@@ -68,16 +68,23 @@ pub struct Zm {
 /// geometry keeps while its vertices only move: what tells a row's heights and measures that a
 /// geometry is still theirs. Geometries laid out differently could share one, though hardly.
 fn layout(geometry: &Geometry) -> u64 {
-    let mix = |seen: u64, n: usize| (seen ^ n as u64).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(23);
-    let ring = |seen: u64, r: &Vec<crate::Coord>| mix(seen, r.len());
-    let parts = |seen: u64, p: &Vec<Vec<crate::Coord>>| p.iter().fold(mix(seen, p.len()), ring);
-    let seen = 0xcbf2_9ce4_8422_2325;
+    let ring = |seen: u64, r: &Vec<crate::Coord>| layout_mix(seen, r.len());
+    let parts = |seen: u64, p: &Vec<Vec<crate::Coord>>| p.iter().fold(layout_mix(seen, p.len()), ring);
+    let seen = LAYOUT_SEED;
     match geometry {
-        Geometry::Point(_) => mix(seen, 1),
-        Geometry::MultiPoint(p) => ring(mix(seen, 2), p),
-        Geometry::Line(p) => parts(mix(seen, 3), p),
-        Geometry::Polygon(p) => p.iter().fold(mix(mix(seen, 4), p.len()), parts),
+        Geometry::Point(_) => layout_mix(seen, 1),
+        Geometry::MultiPoint(p) => ring(layout_mix(seen, 2), p),
+        Geometry::Line(p) => parts(layout_mix(seen, 3), p),
+        Geometry::Polygon(p) => p.iter().fold(layout_mix(layout_mix(seen, 4), p.len()), parts),
     }
+}
+
+/// Where [`layout`] starts, and how it takes in each count: for a chunk that finds a row's
+/// layout from its offsets ([`crate::shapes::Shapes`]).
+pub(crate) const LAYOUT_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+pub(crate) fn layout_mix(seen: u64, n: usize) -> u64 {
+    (seen ^ n as u64).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(23)
 }
 
 /// A [`Zm`]'s values: one allocation, or none for the one or two a point has, so a point with a
@@ -211,6 +218,12 @@ impl Zm {
     /// Whether a replacement with `has_z` heights and `has_m` measures drops either kind this has.
     pub fn lost_kinds(&self, has_z: bool, has_m: bool) -> bool {
         (self.z().is_some() && !has_z) || (self.m().is_some() && !has_m)
+    }
+
+    /// These, told the [`layout`] of the geometry they are kept with.
+    pub(crate) fn laid_out(mut self, of: u64) -> Zm {
+        self.of = of;
+        self
     }
 
     /// How many vertices it has values for.
@@ -484,6 +497,19 @@ impl Shape {
         Ok(Some(Shape(Entry::Tall(Held::try_new(Tall { geometry, zm })?))))
     }
 
+    /// A stored row's entry: `geometry` and the heights and measures a chunk keeps for each of its
+    /// vertices ([`crate::shapes::Shapes`]).
+    pub(crate) fn stored(geometry: Geometry, mut zm: Zm) -> Shape {
+        zm.of = layout(&geometry);
+        Shape(Entry::Tall(Held::new(Tall { geometry, zm })))
+    }
+
+    /// [`Shape::stored`], the entry's allocation reserved fallibly.
+    pub(crate) fn try_stored(geometry: Geometry, mut zm: Zm) -> Result<Shape, TryReserveError> {
+        zm.of = layout(&geometry);
+        Ok(Shape(Entry::Tall(Held::try_new(Tall { geometry, zm })?)))
+    }
+
     /// A copy of the entry, every allocation of it reserved fallibly ([`Geometry::try_clone`]).
     pub(crate) fn try_clone(&self) -> Result<Shape, TryReserveError> {
         Ok(Shape(match &self.0 {
@@ -567,6 +593,7 @@ impl Shape {
     /// The memory the entry holds outside itself, spare capacity included, an allocation
     /// counted as it is: its geometry's vectors, and for one with heights or measures the
     /// allocation they and the geometry are kept in.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn held_bytes(&self) -> usize {
         self.heap_bytes(&|bytes| bytes)
     }
@@ -962,8 +989,9 @@ mod tests {
         let features = layer(keys);
         let flat: Features =
             keys.iter().map(|&k| Feature::new(k as u64, shape_of(k).map(|s| s.into_parts().0), vec![Value::Int(k as i64)])).collect();
-        // Each entry's allocation, and one for the six, three and six values.
-        let held = 3 * size_of::<Tall>() + (6 + 3 + 6) * size_of::<f64>();
+        // A height and a measure for each of the nine vertices: the row without measures has
+        // NaN for them, as its chunk keeps a measure for every vertex once one row has some.
+        let held = 2 * 9 * size_of::<f64>();
         assert_eq!(features.held_bytes(), flat.held_bytes() + held);
         assert_eq!(Features::held_bytes_for_rows(&features.to_rows()), Features::held_bytes_for_rows(&flat.to_rows()) + held);
         // A feature counts the values it owns, though its geometry is no longer theirs.

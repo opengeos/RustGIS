@@ -5400,7 +5400,10 @@ pub(crate) fn dominant_type(ds: &Dataset) -> GeometryType {
 /// given there; a writer that adds a legacy `crs` member passes its own system's coordinates.
 pub fn to_geojson(ds: &Dataset) -> Json {
     let names = geojson_names(&ds.fields);
-    let features: Vec<Json> = ds.features.rows().map(|f| feature_to_geojson(&names, f)).collect();
+    // Each row's geometry is built into the same buffers: a geometry built and dropped a row
+    // would leave the values kept between its pieces, holding more memory than the rows' own.
+    let mut scratch = None;
+    let features: Vec<Json> = ds.features.rows().map(|f| feature_to_geojson(&names, f, &mut scratch)).collect();
     json!({"type": "FeatureCollection", "name": ds.name, "features": features})
 }
 
@@ -5463,9 +5466,10 @@ fn write_geojson_of<'a>(
 }
 
 /// A feature as a GeoJSON Feature, its attributes named by [`geojson_names`].
-fn feature_to_geojson(names: &[Cow<'_, str>], feature: crate::RowRef<'_>) -> Json {
+fn feature_to_geojson(names: &[Cow<'_, str>], feature: crate::RowRef<'_>, scratch: &mut Option<Geometry>) -> Json {
+    let row = Row { id: feature.id(), geometry: feature.geometry_into(scratch).map(Cow::Borrowed), row: feature, moved: None };
     // Making a value can't fail: every key is text.
-    serde_json::to_value(GeoJsonFeature { names, row: &Row::held(feature) }).unwrap_or_default()
+    serde_json::to_value(GeoJsonFeature { names, row: &row }).unwrap_or_default()
 }
 
 /// GeoJSON property names are case-sensitive. Reserve every original name before numbering

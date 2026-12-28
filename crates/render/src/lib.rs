@@ -8062,15 +8062,7 @@ fn draw_frame_attempt(
                     // level drawn when the drawing is thinned: thinned each on its own, neighbours
                     // would no longer share their edges.
                     let level = (!unmerged.same(geoms)).then(|| rustgis_map::lod::level(thin_tol)).flatten();
-                    let made = layer.merged_shapes(
-                        &kept,
-                        |r| geoms.get(r),
-                        (geoms.key(), geoms.len()),
-                        key.to_string(),
-                        level,
-                        &class_env,
-                        &styler,
-                    );
+                    let made = layer.merged_shapes(&kept, geoms, (geoms.key(), geoms.len()), key.to_string(), level, &class_env, &styler);
                     if made.is_none() {
                         approximations::merged_past_memory(&layer.name);
                     }
@@ -8084,7 +8076,10 @@ fn draw_frame_attempt(
             }
             // The layer's points beside the merged polygons, borrowed where they are kept.
             let merged_points: Vec<Option<Cow<'_, Geometry>>> = match &merged {
-                Some(_) => unmerged.iter().map(|g| g.filter(|g| matches!(**g, Geometry::Point(_) | Geometry::MultiPoint(_)))).collect(),
+                // (Its other rows' kind is read, not their geometry built.)
+                Some(_) => (0..unmerged.len())
+                    .map(|r| (unmerged.kind(r) == Some(GeometryType::Point)).then(|| unmerged.get(r)).flatten())
+                    .collect(),
                 None => Vec::new(),
             };
             let (merged_drawn, merged_extents): (Vec<Option<&Geometry>>, Vec<Extent>) = match &merged {
@@ -8149,7 +8144,10 @@ fn draw_frame_attempt(
             // the fills: drawn in `in_order` after the hosts.
             // Those rows, borrowed where they are kept.
             let inverted_others: Vec<Option<Cow<'_, Geometry>>> = match &inverted {
-                Some(_) => drawn.iter().map(|g| g.filter(|g| !matches!(**g, Geometry::Polygon(_)))).collect(),
+                // (Its polygons' kind is read, not their geometry built.)
+                Some(_) => (0..drawn.len())
+                    .map(|r| drawn.kind(r).is_some_and(|k| k != GeometryType::Polygon).then(|| drawn.get(r)).flatten())
+                    .collect(),
                 None => Vec::new(),
             };
             let (inverted_drawn, inverted_extents, others): (Vec<Option<&Geometry>>, Vec<Extent>, Vec<usize>) = match &inverted {
@@ -8458,11 +8456,11 @@ fn draw_frame_attempt(
                     // Vertices drawn since the stop was last looked at (see `cancel`).
                     let mut since_look = 0usize;
                     // A layer filled outside its polygons draws its classes in their order.
-                    let in_order: Box<dyn Iterator<Item = (usize, Option<Cow<'_, Geometry>>)>> = match &inverted {
-                        Some(inv) => Box::new(inv.hosts.iter().chain(&others).filter(|&&r| r < drawn.len()).map(|&r| (r, drawn.get(r)))),
-                        None => Box::new(drawn.iter().enumerate()),
+                    let in_order: Box<dyn Iterator<Item = usize>> = match &inverted {
+                        Some(inv) => Box::new(inv.hosts.iter().chain(&others).filter(|&&r| r < drawn.len()).copied()),
+                        None => Box::new(0..drawn.len()),
                     };
-                    for (row, g) in in_order {
+                    for row in in_order {
                         // And every few thousand features, or vertices, of a large layer.
                         if (row % cancel::EVERY == 0 && row > 0 || since_look >= cancel::EVERY_VERTICES) && cancel::requested() {
                             break;
@@ -8472,27 +8470,28 @@ fn draw_frame_attempt(
                         }
                         #[cfg(test)]
                         cancel::DRAWN.set(cancel::DRAWN.get() + 1);
-                        let Some(shape) = g else { continue };
-                        let g: &Geometry = &shape;
-                        if upright_layer && matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
+                        // The row's kind, vertices and box are read without building its geometry,
+                        // which only a row that is drawn needs.
+                        let Some(kind) = drawn.kind(row) else { continue };
+                        if upright_layer && kind == GeometryType::Point {
                             continue;
                         }
-                        since_look += rustgis_map::lod::vertices(g);
-                        let e = drawn_extents.get(row).copied().unwrap_or_else(|| g.extent());
+                        since_look += drawn.coord_count(row);
+                        let e = drawn_extents.get(row).copied().unwrap_or_else(|| drawn.extent(row));
                         // A point's marks, shifted from it, or a tall image may show while the point is
                         // off the view; a line's stacked strokes, shifted sideways, or its markers too.
                         let marked_in = || {
-                            if globe.is_some() || matches!(g, Geometry::Polygon(_)) {
+                            if globe.is_some() || kind == GeometryType::Polygon {
                                 return false;
                             }
                             // (A line layer with no stacked strokes isn't styled for it.)
-                            if matches!(g, Geometry::Line(_)) && !has_strokes {
+                            if kind == GeometryType::Polyline && !has_strokes {
                                 return false;
                             }
                             let (sym, strokes) = styler.style(row);
-                            let reach = match g {
-                                Geometry::Line(_) if strokes.is_empty() => return false,
-                                Geometry::Line(_) => line_markers::reach(strokes, sym.stroke_width),
+                            let reach = match kind {
+                                GeometryType::Polyline if strokes.is_empty() => return false,
+                                GeometryType::Polyline => line_markers::reach(strokes, sym.stroke_width),
                                 _ => {
                                     let marks = styler.marks(row, strokes);
                                     match sym.marker {
@@ -8505,13 +8504,15 @@ fn draw_frame_attempt(
                             // In the layer's pixels (`ctx` is scaled by its size factor); a curved
                             // arrow bulging past the line's box.
                             let bulge =
-                                if matches!(g, Geometry::Line(_)) && line_arrows::bulges(strokes) { line_arrows::bulge(&e) } else { 0.0 };
+                                if kind == GeometryType::Polyline && line_arrows::bulges(strokes) { line_arrows::bulge(&e) } else { 0.0 };
                             let r = f64::from(reach * ctx.ppp) * map_per_px + bulge;
                             Extent::new(e.min_x - r, e.min_y - r, e.max_x + r, e.max_y + r).intersects(&ctx.cull)
                         };
                         if rows.get(row) != Some(&true) || !(visible(&e) || marked_in()) {
                             continue;
                         }
+                        let Some(shape) = drawn.get(row) else { continue };
+                        let g: &Geometry = &shape;
                         drew_any = true;
                         // A picture draws in its row's turn, so graphics keep their order. (On the globe
                         // the geometry and `px` are both longitude/latitude, so the corners land right.)
@@ -8964,24 +8965,26 @@ fn draw_frame_attempt(
                 let tilted_roofs = matches!(labels_to, Labels::Tilted(..));
                 // As the drawing has it: a row is classed for its stacked fills only where there are any.
                 let has_fills = layer.has_fills();
-                for (row, g) in geoms.iter().enumerate() {
+                for row in 0..geoms.len() {
                     // A stopped frame goes no further, as the drawing loop below does (see `cancel`).
                     if row % cancel::EVERY == 0 && row > 0 && cancel::requested() {
                         break;
                     }
-                    let Some(g) = g else { continue };
-                    let g: &Geometry = &g;
-                    if upright_layer && matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
+                    // Its geometry is built only for a row near enough to be an obstacle.
+                    let Some(kind) = geoms.kind(row) else { continue };
+                    if upright_layer && kind == GeometryType::Point {
                         continue;
                     }
+                    if rows.get(row) != Some(&true) || (globe.is_none() && extents.get(row).is_some_and(|e| !e.intersects(&reach_cull))) {
+                        continue;
+                    }
+                    let Some(g) = geoms.get(row) else { continue };
+                    let g: &Geometry = &g;
                     let (points, outlined) = match g {
                         Geometry::Point(c) => (std::slice::from_ref(c), false),
                         Geometry::MultiPoint(v) => (v.as_slice(), false),
                         Geometry::Line(_) | Geometry::Polygon(_) => (&[][..], true),
                     };
-                    if rows.get(row) != Some(&true) || (globe.is_none() && extents.get(row).is_some_and(|e| !e.intersects(&reach_cull))) {
-                        continue;
-                    }
                     #[cfg(test)]
                     {
                         OBSTACLE_ROWS.with(|c| c.set(c.get() + 1));

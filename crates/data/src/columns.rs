@@ -8,6 +8,7 @@
 //! Rows stay dense and in order: removing rows moves the rows after them up, so a row's position
 //! is what selection, labels and caches key on. Only parts with rows appear in the row index.
 
+use crate::shapes::Shapes;
 use crate::{Coord, Feature, Geometry, Shape, Value, ValueRef, memory::allocation_block};
 use std::borrow::Cow;
 use std::collections::{TryReserveError, VecDeque};
@@ -1186,8 +1187,8 @@ impl Col {
 #[derive(Clone, Debug)]
 pub(crate) struct Part {
     pub(crate) ids: Arc<Vec<u64>>,
-    /// Each row's geometry, with its heights and measures when it has them.
-    pub(crate) geoms: Arc<Vec<Option<Shape>>>,
+    /// Each row's geometry, with its heights and measures when it has them, kept flat.
+    pub(crate) geoms: Arc<Shapes>,
     /// One per field, each as long as `ids`.
     pub(crate) cols: Vec<Arc<Col>>,
 }
@@ -1206,7 +1207,7 @@ impl Part {
     fn of_entries(rows: impl ExactSizeIterator<Item = (u64, Option<Shape>, Vec<Value>)>, ncols: usize) -> Part {
         let n = rows.len();
         let mut ids = Vec::with_capacity(n);
-        let mut geoms = Vec::with_capacity(n);
+        let mut geoms = Shapes::default();
         let mut cols: Vec<Vec<Value>> = (0..ncols).map(|_| Vec::with_capacity(n)).collect();
         for (id, shape, attrs) in rows {
             ids.push(id);
@@ -1216,12 +1217,13 @@ impl Part {
                 col.push(values.next().unwrap_or(Value::Null));
             }
         }
+        geoms.fit();
         let mut shared = Vec::with_capacity(cols.len());
         shared.extend(cols.into_iter().map(|c| Arc::new(Col::from_values(c))));
         Part { ids: Arc::new(ids), geoms: Arc::new(geoms), cols: shared }
     }
 
-    fn of(ids: Vec<u64>, geoms: Vec<Option<Shape>>, cols: Vec<Vec<Value>>) -> Part {
+    fn of(ids: Vec<u64>, geoms: Shapes, cols: Vec<Vec<Value>>) -> Part {
         let mut shared = Vec::with_capacity(cols.len());
         shared.extend(cols.into_iter().map(|c| Arc::new(Col::dense(c))));
         Part { ids: Arc::new(ids), geoms: Arc::new(geoms), cols: shared }
@@ -1230,7 +1232,7 @@ impl Part {
     /// An empty part with all its row buffers reserved.
     fn try_empty(n: usize, width: usize) -> Result<Self, TryReserveError> {
         let ids = reserved(n)?;
-        let geoms = reserved(n)?;
+        let geoms = Shapes::try_with_capacity(n)?;
         let mut cols = reserved(width)?;
         for _ in 0..width {
             cols.push(Arc::new(Col::try_empty(n)?));
@@ -1308,7 +1310,8 @@ impl Part {
             }
         }
         move_prefix(&mut self.ids, &mut right.ids, take);
-        move_prefix(&mut self.geoms, &mut right.geoms, take);
+        let moved = Arc::make_mut(&mut right.geoms).take_front(take);
+        Arc::make_mut(&mut self.geoms).extend_from(&moved, 0..take);
         for (left, right) in self.cols.iter_mut().zip(&mut right.cols) {
             Arc::make_mut(left).make_dense().extend(Arc::make_mut(right).make_dense().drain(..take));
         }
@@ -1325,25 +1328,22 @@ impl Part {
 
     /// Row `i` as a [`Feature`].
     pub(crate) fn feature(&self, i: usize) -> Option<Feature> {
-        let (geometry, zm) = Shape::into_feature(self.geoms.get(i).cloned().flatten());
+        let (geometry, zm) = Shape::into_feature(self.geoms.shape(i));
         Some(Feature { id: *self.ids.get(i)?, geometry, attrs: self.cols.iter().map(|c| c.cloned(i).unwrap_or(Value::Null)).collect(), zm })
     }
 
     /// Keeps the selected rows, moving them out of buffers with no other owner.
-    fn kept(self, keep: &[bool], count: usize, copy: &mut dyn FnMut(usize)) -> (Vec<u64>, Vec<Option<Shape>>, Vec<Vec<Value>>) {
-        (
-            kept_values(self.ids, keep, count, copy),
-            kept_values(self.geoms, keep, count, copy),
-            self.cols.into_iter().map(|col| kept_col(col, keep, count, copy)).collect(),
-        )
+    fn kept(self, keep: &[bool], count: usize, copy: &mut dyn FnMut(usize)) -> (Vec<u64>, Shapes, Vec<Vec<Value>>) {
+        let geoms = self.geoms.kept(keep, count);
+        if Arc::strong_count(&self.geoms) > 1 {
+            copy(geoms.heap_bytes(&allocation_block));
+        }
+        (kept_values(self.ids, keep, count, copy), geoms, self.cols.into_iter().map(|col| kept_col(col, keep, count, copy)).collect())
     }
 
     /// Heap memory the part holds: its vectors (spare capacity included), text and geometry.
     fn bytes(&self) -> usize {
-        let mut n = vec_bytes(&self.ids).saturating_add(vec_bytes(&self.geoms));
-        for shape in self.geoms.iter().flatten() {
-            n = n.saturating_add(shape.held_bytes());
-        }
+        let mut n = vec_bytes(&self.ids).saturating_add(self.geoms.heap_bytes(&|bytes| bytes));
         for c in &self.cols {
             n = n.saturating_add(c.bytes());
         }
@@ -1354,7 +1354,7 @@ impl Part {
 /// Rows [`Table::subset`] copies out of parts it can't share, gathered into a part of their own.
 struct Copied {
     ids: Vec<u64>,
-    geoms: Vec<Option<Shape>>,
+    geoms: Shapes,
     cols: Vec<Vec<Value>>,
 }
 
@@ -1362,13 +1362,13 @@ impl Copied {
     fn new(ncols: usize) -> Result<Copied, TryReserveError> {
         let mut cols = reserved(ncols)?;
         cols.extend((0..ncols).map(|_| Vec::new()));
-        Ok(Copied { ids: Vec::new(), geoms: Vec::new(), cols })
+        Ok(Copied { ids: Vec::new(), geoms: Shapes::default(), cols })
     }
 
     /// Room for `n` more rows, growing as a vector does.
     fn reserve(&mut self, n: usize) -> Result<(), TryReserveError> {
         self.ids.try_reserve(n)?;
-        self.geoms.try_reserve(n)?;
+        self.geoms.try_reserve_exact(n.max(self.ids.capacity().saturating_sub(self.geoms.len())))?;
         self.cols.iter_mut().try_for_each(|c| c.try_reserve(n))
     }
 
@@ -1379,7 +1379,8 @@ impl Copied {
         }
         parts.try_reserve(1)?;
         let ids = fitted(std::mem::take(&mut self.ids))?;
-        let geoms = fitted(std::mem::take(&mut self.geoms))?;
+        let mut geoms = std::mem::take(&mut self.geoms);
+        geoms.try_fit()?;
         let mut cols = reserved(self.cols.len())?;
         for col in &mut self.cols {
             cols.push(Arc::new(Col::from_values(fitted(std::mem::take(col))?)));
@@ -1405,7 +1406,7 @@ fn column_buffer_bytes(len: usize) -> usize {
 }
 
 fn row_bytes(width: usize) -> usize {
-    size_of::<u64>().saturating_add(size_of::<Option<Shape>>()).saturating_add(width.saturating_mul(size_of::<Value>()))
+    size_of::<u64>().saturating_add(Shapes::ROW_BYTES).saturating_add(width.saturating_mul(size_of::<Value>()))
 }
 
 fn vec_bytes<T>(v: &Vec<T>) -> usize {
@@ -1591,7 +1592,8 @@ impl ReadBuilder {
 
     fn row_buffers(rows: usize, width: usize) -> usize {
         allocation_block(rows.saturating_mul(size_of::<u64>()))
-            .saturating_add(allocation_block(rows.saturating_mul(size_of::<Option<Shape>>())))
+            .saturating_add(allocation_block(rows))
+            .saturating_add(allocation_block(rows.saturating_mul(size_of::<u32>())))
             .saturating_add(width.saturating_mul(allocation_block(rows.saturating_mul(size_of::<Value>()))))
     }
 
@@ -1636,17 +1638,22 @@ impl ReadBuilder {
     #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only the desktop's GeoPackage reader builds parts on threads"))]
     pub(crate) fn push_cost(&self, geometry: &Option<Shape>, attrs: &Vec<Value>) -> (usize, usize) {
         let growth = self.growth();
-        let (needed, payload) = self.needed(&growth, geometry, attrs);
+        let (needed, payload) = self.needed(&growth, geometry.as_ref(), attrs);
         let encode = if growth.part_len.saturating_add(1) == PART { self.encode_bound(payload) } else { 0 };
         (needed, encode)
     }
 
     /// What `left` must be for a push growing `growth`, and the row's payload.
-    fn needed(&self, growth: &Growth, geometry: &Option<Shape>, attrs: &Vec<Value>) -> (usize, usize) {
-        let geometry_bytes = geometry.heap_bytes(&allocation_block);
+    /// The row's geometry is counted at what its part's flat buffers grow by, and the old buffer
+    /// one of them moves out of while it grows.
+    fn needed(&self, growth: &Growth, geometry: Option<&Shape>, attrs: &Vec<Value>) -> (usize, usize) {
+        let empty = Shapes::default();
+        let geoms = self.table.parts.last().filter(|p| !growth.new_part && p.len() < PART).map_or(&empty, |p| &*p.geoms);
+        let (geometry_bytes, moving) = geoms.push_bytes(geometry, &allocation_block);
         let payload = attrs.iter().fold(geometry_bytes, |n, v| n.saturating_add(v.heap_bytes(&allocation_block)));
         let row = allocation_block(attrs.capacity().saturating_mul(size_of::<Value>()));
-        let needed = self.held.saturating_add(growth.added).saturating_add(payload).saturating_add(row).saturating_add(growth.resizing);
+        let resizing = growth.resizing.max(moving);
+        let needed = self.held.saturating_add(growth.added).saturating_add(payload).saturating_add(row).saturating_add(resizing);
         (needed, payload)
     }
 
@@ -1704,7 +1711,7 @@ impl ReadBuilder {
             added = Self::row_buffers(rows, width).saturating_sub(Self::row_buffers(old_rows, width));
             // Only one buffer is reallocated at a time. The other old buffers
             // are already counted in their old or new size.
-            let slot = size_of::<Option<Shape>>().max(size_of::<Value>()).max(size_of::<u64>());
+            let slot = size_of::<Value>().max(size_of::<u64>());
             resizing = allocation_block(old_rows.saturating_mul(slot));
         }
         if new_part {
@@ -1738,7 +1745,7 @@ impl ReadBuilder {
             return Err(crate::DataError::Format("a row has more values than the reader's declared fields".into()));
         }
         let growth = self.growth();
-        let (needed, payload) = self.needed(&growth, &geometry, &attrs);
+        let (needed, payload) = self.needed(&growth, geometry.as_ref(), &attrs);
         let Growth { rows, old_rows, new_part, added, .. } = growth;
         let mut held = self.held.saturating_add(added).saturating_add(payload);
         if needed > left {
@@ -1763,8 +1770,8 @@ impl ReadBuilder {
             if !new_part && rows > old_rows {
                 part.try_grow(rows).map_err(no_memory)?;
             }
+            Arc::make_mut(&mut part.geoms).try_push(geometry).map_err(no_memory)?;
             Arc::make_mut(&mut part.ids).push(id);
-            Arc::make_mut(&mut part.geoms).push(geometry);
             let mut attrs = attrs.into_iter();
             for col in &mut part.cols {
                 Arc::make_mut(col).make_dense().push(attrs.next().unwrap_or(Value::Null));
@@ -1774,8 +1781,13 @@ impl ReadBuilder {
             let headroom = left.saturating_sub(held);
             self.last_headroom = headroom;
             if part.len() == PART {
-                // Encoded within the bytes left, then counted at what it keeps (packed, typed or a
-                // dictionary), not as values: the memory its values held is the next part's to use.
+                // Its geometry's spare room freed, and its columns encoded within the bytes left,
+                // then counted at what it keeps (packed, typed or a dictionary), not as values: the
+                // memory its values held is the next part's to use.
+                let geoms = Arc::make_mut(&mut part.geoms);
+                let before = geoms.heap_bytes(&allocation_block);
+                geoms.fit();
+                held = held.saturating_sub(before.saturating_sub(geoms.heap_bytes(&allocation_block)));
                 held = part.encode_cols_counted(Some(headroom), held);
             }
         }
@@ -1992,13 +2004,14 @@ impl Table {
             return 0;
         }
         let width = rows.iter().map(|row| row.attrs.len()).max().unwrap_or(0);
+        let has = |list: fn(&crate::Zm) -> Option<&[f64]>| usize::from(rows.iter().any(|f| f.zm().and_then(list).is_some()));
+        let lists = has(crate::Zm::z) + has(crate::Zm::m);
         let parts = rows.len().div_ceil(PART);
         let part = size_of::<Part>().saturating_add(size_of::<usize>()).saturating_add(width.saturating_mul(size_of::<Arc<Vec<Value>>>()));
         let buffers =
             row_bytes(width).saturating_mul(rows.len()).saturating_add(part.saturating_mul(parts)).saturating_add(size_of::<usize>());
         rows.iter().fold(buffers, |n, f| {
-            n.saturating_add(f.geometry.as_ref().map_or(0, crate::source::chunk_memory::geometry_bytes))
-                .saturating_add(f.zm().map_or(0, |zm| zm.stored_bytes(&|bytes| bytes)))
+            n.saturating_add(Shapes::stored_bytes(f.geometry.as_ref(), lists))
                 .saturating_add(f.attrs.iter().fold(0usize, |v, cell| v.saturating_add(cell.heap_bytes(&|bytes| bytes))))
         })
     }
@@ -2119,7 +2132,8 @@ impl Table {
             return 0;
         }
         let spare_ids = p.ids.capacity().saturating_sub(p.ids.len()).saturating_mul(size_of::<u64>());
-        let spare_geoms = p.geoms.capacity().saturating_sub(p.geoms.len()).saturating_mul(size_of::<Option<Shape>>());
+        let spare_geoms =
+            p.geoms.capacity().saturating_sub(p.geoms.len()).saturating_mul(Shapes::ROW_BYTES).saturating_add(p.geoms.spare_vertex_bytes());
         let spare_cols =
             p.cols.iter().fold(0usize, |n, c| n.saturating_add(c.capacity().saturating_sub(c.len()).saturating_mul(size_of::<Value>())));
         spare_ids.saturating_add(spare_geoms).saturating_add(spare_cols)
@@ -2160,7 +2174,7 @@ impl Table {
         cols.fold(
             spare(p.ids.capacity())
                 .saturating_mul(size_of::<u64>())
-                .saturating_add(spare(p.geoms.capacity()).saturating_mul(size_of::<Option<Shape>>())),
+                .saturating_add(spare(p.geoms.capacity()).saturating_mul(Shapes::ROW_BYTES)),
             |n, c| n.saturating_add(c.saturating_mul(size_of::<Value>())),
         )
     }
@@ -2283,7 +2297,7 @@ impl Table {
         }
         if let Some(p) = self.parts.last_mut() {
             grow(make_mut(&mut p.ids, copy)).push(id);
-            grow(make_mut(&mut p.geoms, copy)).push(shape);
+            make_shapes_mut(&mut p.geoms, copy).push(shape);
             let mut values = attrs.into_iter();
             for c in &mut p.cols {
                 grow(make_dense_mut(c, copy)).push(values.next().unwrap_or(Value::Null));
@@ -2292,6 +2306,10 @@ impl Table {
             // dictionary), a column at a time, so rows a tool makes keep what read rows keep.
             if p.len() == PART {
                 p.encode_cols(None);
+                // Its vertices without the room they grew into, as a reader's full part keeps
+                // them. Kept as they are where the smaller buffers can't be had: they still hold
+                // the rows.
+                let _ = make_shapes_mut(&mut p.geoms, copy).try_fit();
             }
             if let Some(end) = self.starts.last_mut() {
                 *end = end.saturating_add(1);
@@ -2365,15 +2383,16 @@ impl Table {
             let geoms = Arc::make_mut(&mut p.geoms);
             ids.try_reserve_exact(tail)?;
             geoms.try_reserve_exact(tail)?;
+            let len = geoms.len();
             let mut cols = reserved(width)?;
             for c in &mut p.cols {
                 let col = Arc::make_mut(c).try_make_dense(tail)?;
                 cols.push(col);
             }
             for f in rows.by_ref().take(tail) {
-                let shape = Shape::try_of_feature(f.geometry, f.zm)?;
+                let shape = Shape::try_of_feature(f.geometry, f.zm).inspect_err(|_| geoms.truncate(len))?;
+                geoms.try_push(shape).inspect_err(|_| geoms.truncate(len))?;
                 ids.push(f.id);
-                geoms.push(shape);
                 let mut attrs = f.attrs.into_iter();
                 for c in &mut cols {
                     c.push(attrs.next().unwrap_or(Value::Null));
@@ -2392,7 +2411,7 @@ impl Table {
         while !rows.as_slice().is_empty() {
             let n = rows.len().min(PART);
             let mut ids = reserved(n)?;
-            let mut geoms = reserved(n)?;
+            let mut geoms = Shapes::try_with_capacity(n)?;
             let mut values = reserved(width)?;
             let mut cols = reserved(width)?;
             for _ in 0..width {
@@ -2400,8 +2419,8 @@ impl Table {
             }
             for f in rows.by_ref().take(n) {
                 let shape = Shape::try_of_feature(f.geometry, f.zm)?;
+                geoms.try_push(shape)?;
                 ids.push(f.id);
-                geoms.push(shape);
                 let mut attrs = f.attrs.into_iter();
                 for c in &mut values {
                     c.push(attrs.next().unwrap_or(Value::Null));
@@ -2411,6 +2430,7 @@ impl Table {
             // values they replace; nothing else is encoded: a bounded area read checks its budget
             // against dense rows.
             cols.extend(values.into_iter().map(|c| Arc::new(Col::typed_or_dense(c, scratch))));
+            geoms.try_fit()?;
             self.parts.push(Part { ids: Arc::new(ids), geoms: Arc::new(geoms), cols });
         }
         self.restart();
@@ -2426,8 +2446,10 @@ impl Table {
 
     pub(crate) fn set_shape(&mut self, row: usize, shape: Option<Shape>, copy: &mut dyn FnMut(usize)) -> Option<Option<Shape>> {
         let (p, i) = self.part_mut(row)?;
-        p.geoms.get(i)?;
-        make_mut(&mut p.geoms, copy).get_mut(i).map(|g| std::mem::replace(g, shape))
+        if i >= p.geoms.len() {
+            return None;
+        }
+        make_shapes_mut(&mut p.geoms, copy).replace(i, shape)
     }
 
     pub(crate) fn set_id(&mut self, row: usize, id: u64, copy: &mut dyn FnMut(usize)) -> Option<u64> {
@@ -2565,7 +2587,7 @@ impl Table {
                     .collect();
                 Part {
                     ids: Arc::new(ids),
-                    geoms: Arc::new(geometry.by_ref().take(n).map(|g| g.map(Shape::flat)).collect()),
+                    geoms: Arc::new(Shapes::of(geometry.by_ref().take(n).map(|g| g.map(Shape::flat)))),
                     cols: p.cols.clone(),
                 }
             })
@@ -2661,7 +2683,7 @@ impl Table {
                 for &r in now {
                     let i = r.saturating_sub(start);
                     copied.ids.push(if keep_ids { part.ids.get(i).copied().unwrap_or_default() } else { next_id() });
-                    copied.geoms.push(part.geoms.get(i).and_then(Option::as_ref).map(Shape::try_clone).transpose()?);
+                    copied.geoms.try_extend_from(&part.geoms, i..i.saturating_add(1))?;
                     for (k, col) in copied.cols.iter_mut().enumerate() {
                         col.push(part.cols.get(k).map(|c| c.try_cloned(i)).transpose()?.flatten().unwrap_or(Value::Null));
                     }
@@ -2752,7 +2774,7 @@ impl Table {
             self.parts.remove(p);
         } else {
             make_mut(&mut part.ids, copy).remove(i);
-            make_mut(&mut part.geoms, copy).remove(i);
+            make_shapes_mut(&mut part.geoms, copy).remove(i);
             for c in &mut part.cols {
                 make_dense_mut(c, copy).remove(i);
             }
@@ -2803,7 +2825,9 @@ impl Table {
         // giving its prefix away. Trim the spare capacity in the owned buffers.
         for p in out.iter_mut().filter(|p| p.len() < PART / 2) {
             trim_buffer(&mut p.ids);
-            trim_buffer(&mut p.geoms);
+            if let Some(geoms) = Arc::get_mut(&mut p.geoms) {
+                geoms.fit();
+            }
             for c in &mut p.cols {
                 trim_col_buffer(c);
             }
@@ -2820,7 +2844,7 @@ impl Table {
             self.parts.truncate(if i == 0 { p } else { p.saturating_add(1) });
             if let Some(part) = self.parts.get_mut(p) {
                 make_mut(&mut part.ids, copy).truncate(i);
-                make_mut(&mut part.geoms, copy).truncate(i);
+                make_shapes_mut(&mut part.geoms, copy).truncate(i);
                 for c in &mut part.cols {
                     make_dense_mut(c, copy).truncate(i);
                 }
@@ -2829,18 +2853,20 @@ impl Table {
         self.restart();
     }
 
-    /// Every row's id and geometry as a feature without values, the geometry moved out (copied
-    /// out of parts another owner holds) with its heights and measures; [`Table::put_geometry`]
-    /// puts it back.
+    /// Every row's id and geometry as a feature without values, the geometry built with its
+    /// heights and measures, and each part left without it; [`Table::put_geometry`] puts it back.
+    /// A part's geometry another owner holds stays with it, and `copy` is told what is built of it.
     pub(crate) fn take_geometry(&mut self, copy: &mut dyn FnMut(usize)) -> Vec<Feature> {
         let mut out = Vec::with_capacity(self.len());
         for p in &mut self.parts {
-            let ids = &p.ids;
-            let geoms = make_mut(&mut p.geoms, copy);
-            out.extend(ids.iter().zip(geoms.iter_mut()).map(|(id, g)| {
-                let (geometry, zm) = Shape::into_feature(g.take());
+            if Arc::strong_count(&p.geoms) > 1 {
+                copy(p.geoms.heap_bytes(&allocation_block));
+            }
+            out.extend(p.ids.iter().zip(p.geoms.iter()).map(|(id, shape)| {
+                let (geometry, zm) = Shape::into_feature(shape);
                 Feature { id: *id, geometry, attrs: Vec::new(), zm }
             }));
+            p.geoms = Arc::new(Shapes::of(std::iter::repeat_n(None, p.len())));
         }
         out
     }
@@ -2852,12 +2878,16 @@ impl Table {
         for p in &mut self.parts {
             let n = p.len();
             let mut ids = Vec::with_capacity(n);
-            let geoms = Arc::make_mut(&mut p.geoms);
-            for g in geoms.iter_mut() {
-                let Some(f) = rows.next() else { return };
+            let mut geoms = Shapes::default();
+            for f in rows.by_ref().take(n) {
                 ids.push(f.id);
-                *g = Shape::of_feature(f.geometry, f.zm);
+                geoms.push(Shape::of_feature(f.geometry, f.zm));
             }
+            if geoms.len() < n {
+                return;
+            }
+            geoms.fit();
+            p.geoms = Arc::new(geoms);
             if ids.as_slice() != p.ids.as_slice() {
                 ids.resize(n, 0);
                 p.ids = Arc::new(ids);
@@ -2907,10 +2937,9 @@ impl Table {
         let mut out = Vec::with_capacity(self.len());
         for p in self.parts {
             let ids = Arc::unwrap_or_clone(p.ids);
-            let geoms = Arc::unwrap_or_clone(p.geoms);
             let mut cols: Vec<std::vec::IntoIter<Value>> =
                 p.cols.into_iter().map(|c| Arc::unwrap_or_clone(c).into_vec().into_iter()).collect();
-            for (id, shape) in ids.into_iter().zip(geoms) {
+            for (id, shape) in ids.into_iter().zip(p.geoms.iter()) {
                 let (geometry, zm) = Shape::into_feature(shape);
                 out.push(Feature { id, geometry, attrs: cols.iter_mut().map(|c| c.next().unwrap_or(Value::Null)).collect(), zm });
             }
@@ -2973,6 +3002,14 @@ fn grown_capacity(len: usize) -> usize {
 fn make_mut<'a, T: Clone + CellBytes>(v: &'a mut Arc<Vec<T>>, copy: &mut dyn FnMut(usize)) -> &'a mut Vec<T> {
     if Arc::strong_count(v) > 1 {
         copy(measured(v, &allocation_block));
+    }
+    Arc::make_mut(v)
+}
+
+/// [`make_mut`] for a part's geometry.
+fn make_shapes_mut<'a>(v: &'a mut Arc<Shapes>, copy: &mut dyn FnMut(usize)) -> &'a mut Shapes {
+    if Arc::strong_count(v) > 1 {
+        copy(v.heap_bytes(&allocation_block));
     }
     Arc::make_mut(v)
 }
@@ -3287,7 +3324,7 @@ mod tests {
             (
                 p.ids.as_ptr(),
                 p.ids.capacity(),
-                p.geoms.as_ptr(),
+                p.geoms.kinds_ptr(),
                 p.geoms.capacity(),
                 p.cols.iter().map(|c| (c.as_ptr(), c.capacity())).collect::<Vec<_>>(),
             )
@@ -3299,7 +3336,7 @@ mod tests {
         t.extend(rows(PART * 2 + 3), &mut |_| panic!("no rows are shared"));
         // The full parts keep their reserved ids and geometry, their columns encoded as they fill;
         // the last part keeps every reserved buffer.
-        let rows_of = |b: &(*const u64, usize, *const Option<Shape>, usize, Vec<(*const Value, usize)>)| (b.0, b.1, b.2, b.3);
+        let rows_of = |b: &(*const u64, usize, *const u8, usize, Vec<(*const Value, usize)>)| (b.0, b.1, b.2, b.3);
         let filled: Vec<_> = t.parts().iter().map(buffers).collect();
         assert_eq!(filled.iter().map(rows_of).collect::<Vec<_>>(), reserved.iter().map(rows_of).collect::<Vec<_>>());
         assert!(t.parts()[..2].iter().all(|p| p.cols.iter().all(|c| c.is_encoded())));

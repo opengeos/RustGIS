@@ -314,24 +314,27 @@ fn require_schema(f: rustgis_data::RowRef<'_>, width: usize) -> Result<(), Strin
 
 /// Walks `g` in [`COORD_PACE_CHUNK`]-coordinate slices, rejecting non-finite coordinates while
 /// checking Cancel via `pace` and forwarding each finite coordinate to `visit`.
-fn visit_finite_coords_paced(g: &Geometry, pace: &mut crate::control::Pace, mut visit: impl FnMut(Coord)) -> Result<(), String> {
-    fn visit_slice(coords: &[Coord], pace: &mut crate::control::Pace, visit: &mut impl FnMut(Coord)) -> Result<(), String> {
-        if pace.stop(PART_PACE_WORK) {
+/// Visits `coords` in [`COORD_PACE_CHUNK`]-coordinate slices, rejecting non-finite coordinates
+/// and checking Cancel via `pace`.
+fn visit_slice(coords: &[Coord], pace: &mut crate::control::Pace, visit: &mut impl FnMut(Coord)) -> Result<(), String> {
+    if pace.stop(PART_PACE_WORK) {
+        return Err(crate::control::Cancelled.into());
+    }
+    for chunk in coords.chunks(COORD_PACE_CHUNK) {
+        if pace.stop(chunk.len()) {
             return Err(crate::control::Cancelled.into());
         }
-        for chunk in coords.chunks(COORD_PACE_CHUNK) {
-            if pace.stop(chunk.len()) {
-                return Err(crate::control::Cancelled.into());
+        for &c in chunk {
+            if !c.is_finite() {
+                return Err("Geometry conversion requires finite coordinates".into());
             }
-            for &c in chunk {
-                if !c.is_finite() {
-                    return Err("Geometry conversion requires finite coordinates".into());
-                }
-                visit(c);
-            }
+            visit(c);
         }
-        Ok(())
     }
+    Ok(())
+}
+
+fn visit_finite_coords_paced(g: &Geometry, pace: &mut crate::control::Pace, mut visit: impl FnMut(Coord)) -> Result<(), String> {
     match g {
         Geometry::Point(c) => {
             if !c.is_finite() {
@@ -404,9 +407,7 @@ fn count_unsplit_edges(ds: &Dataset, row_ids: &[usize], pace: &mut crate::contro
         if pace.stop(PART_PACE_WORK) {
             return Err(crate::control::Cancelled.into());
         }
-        let Some(f) = ds.features.row(row) else { continue };
-        let Some(shape) = f.geometry() else { continue };
-        let Geometry::Line(parts) = &*shape else { continue };
+        let Some(parts) = ds.features.row(row).and_then(rustgis_data::RowRef::line_parts) else { continue };
         for part in parts {
             if pace.stop(PART_PACE_WORK) {
                 return Err(crate::control::Cancelled.into());
@@ -551,7 +552,7 @@ pub(super) fn unsplit_parts(parts: &[Vec<Coord>], tool: &str, pace: &mut crate::
 /// A line Unsplit Line may join to others: a part of a feature, and where its first vertex is
 /// among the feature's, for its heights and measures.
 struct Edge<'a> {
-    part: &'a Vec<Coord>,
+    part: &'a [Coord],
     row: rustgis_data::RowRef<'a>,
     at: usize,
 }
@@ -636,25 +637,17 @@ pub(super) fn unsplit(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
     }
     let mut out = converted_dataset(ds, p, "Unsplit", GeometryType::Polyline);
     out.features.add_columns(out.fields.len(), Value::Null);
-    let row_ids = rows(inp, p, "input", ds);
-    // The rows' lines, which the edges borrow their parts from: borrowed where they are kept.
-    let mut shapes = Vec::with_capacity(row_ids.len());
-    for (i, &row) in row_ids.iter().enumerate() {
-        if i > 0 && i % 4096 == 0 {
-            crate::control::check()?;
-        }
-        shapes.push(ds.features.geometry(row));
-    }
     let mut edges: Vec<Edge<'_>> = Vec::new();
     let mut nodes: HashMap<_, Vec<(usize, bool)>> = HashMap::new();
     let mut skipped = 0;
+    let row_ids = rows(inp, p, "input", ds);
     let mut pace = crate::control::Pace::default();
     let edge_count = count_unsplit_edges(ds, &row_ids, &mut pace)?;
     crate::control::begin(row_ids.len().saturating_add(edge_count));
     crate::control::check()?;
-    for (&row, g) in row_ids.iter().zip(&shapes) {
+    for row in row_ids {
         crate::control::check()?;
-        unsplit_collect_row(ds, row, g.as_deref(), &mut edges, &mut nodes, &mut skipped, &mut pace)?;
+        unsplit_collect_row(ds, row, &mut edges, &mut nodes, &mut skipped, &mut pace)?;
         crate::control::advance(1);
     }
     // An endpoint is traversable only when both incident edges have the same attributes.
@@ -717,10 +710,10 @@ pub(super) fn unsplit(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
     Ok(result)
 }
 
+/// Row `row`'s parts as edges, borrowed where the layer keeps their vertices.
 fn unsplit_collect_row<'a>(
     ds: &'a Dataset,
     row: usize,
-    g: Option<&'a Geometry>,
     edges: &mut Vec<Edge<'a>>,
     nodes: &mut HashMap<(u64, u64), Vec<(usize, bool)>>,
     skipped: &mut usize,
@@ -728,15 +721,21 @@ fn unsplit_collect_row<'a>(
 ) -> Result<(), String> {
     let Some(f) = ds.features.row(row) else { return Ok(()) };
     require_schema(f, ds.fields.len())?;
-    let Some(g) = g else {
+    if !f.has_geometry() {
         *skipped += 1;
         return Ok(());
-    };
-    require_finite_paced(g, pace)?;
-    let Geometry::Line(parts) = g else {
+    }
+    let Some(parts) = f.line_parts() else {
+        // Its coordinates are checked first, as a line's are.
+        if let Some(g) = f.geometry() {
+            require_finite_paced(&g, pace)?;
+        }
         return Err(format!("Unsplit Line: feature {} is not a line", f.id()));
     };
-    if parts.is_empty() {
+    for part in parts.clone() {
+        visit_slice(part, pace, &mut |_| {})?;
+    }
+    if parts.len() == 0 {
         *skipped += 1;
     }
     let mut start = 0usize;

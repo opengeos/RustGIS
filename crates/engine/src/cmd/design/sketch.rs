@@ -118,9 +118,8 @@ fn cut_polygon_with(s: &mut Session, id: u32, line: &[Coord], own: Option<super:
     if own.is_some() {
         cuts = cut_up.into_iter().map(|(r, f, pieces)| (r, f.to_feature(), pieces)).collect();
     } else {
-        let originals: Vec<std::borrow::Cow<'_, Geometry>> = cut_up.iter().filter_map(|(_, f, _)| f.geometry()).collect();
-        let originals: Vec<&Geometry> = originals.iter().map(|g| &**g).collect();
-        let held = super::held_places(s, id, &originals, &cut_up.iter().flat_map(|(_, _, pieces)| pieces).collect::<Vec<_>>());
+        let originals = cut_up.iter().filter_map(|(_, f, _)| f.geometry());
+        let held = super::held_places_of(s, id, originals, &cut_up.iter().flat_map(|(_, _, pieces)| pieces).collect::<Vec<_>>());
         for (r, f, pieces) in cut_up {
             let pieces = pieces.into_iter().map(|g| l.dataset.edit_from_lonlat(g, &held)).collect::<Result<Vec<_>, _>>()?;
             cuts.push((r, f.to_feature(), pieces));

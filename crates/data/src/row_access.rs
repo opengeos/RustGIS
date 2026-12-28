@@ -154,7 +154,33 @@ impl<'a> RowRef<'a> {
     pub fn geometry(self) -> Option<Cow<'a, Geometry>> {
         match self.at {
             At::Row(f) => f.geometry.as_ref().map(Cow::Borrowed),
-            At::Part(p, i) => p.geoms.get(i).and_then(Option::as_ref).map(|s| Cow::Borrowed(s.geometry())),
+            At::Part(p, i) => p.geoms.geometry(i),
+        }
+    }
+
+    /// The row's geometry, as [`RowRef::geometry`] gives it, built into `out`, whose buffers are
+    /// kept and refilled: for a walk of every row that keeps none of them.
+    #[inline]
+    pub fn geometry_into<'s>(self, out: &'s mut Option<Geometry>) -> Option<&'s Geometry>
+    where
+        'a: 's,
+    {
+        match self.at {
+            At::Row(f) => f.geometry.as_ref(),
+            At::Part(p, i) => p.geoms.geometry_into(i, out),
+        }
+    }
+
+    /// The row's parts, when its geometry is a line: each a run of its vertices, read where they
+    /// are kept, with no copy. `None` without a geometry or for another kind.
+    #[inline]
+    pub fn line_parts(self) -> Option<crate::LineParts<'a>> {
+        match self.at {
+            At::Row(f) => match &f.geometry {
+                Some(Geometry::Line(parts)) => Some(crate::LineParts::of(parts)),
+                _ => None,
+            },
+            At::Part(p, i) => p.geoms.line_parts(i),
         }
     }
 
@@ -163,58 +189,107 @@ impl<'a> RowRef<'a> {
     pub fn zm(self) -> Option<Cow<'a, Zm>> {
         match self.at {
             At::Row(f) => f.zm().map(Cow::Borrowed),
-            At::Part(p, i) => p.geoms.get(i).and_then(Option::as_ref).and_then(Shape::zm).map(Cow::Borrowed),
+            At::Part(p, i) => p.geoms.zm(i),
         }
     }
 
     // What a whole-layer pass reads of a row's geometry without needing the geometry itself: a
-    // layer can keep its geometry in a form these read in place (#3903), where a `&Geometry`
-    // would have to be built for each row.
+    // layer's chunk keeps its geometry flat (#3903), and these read it there, where
+    // [`RowRef::geometry`] builds one.
 
     /// Whether the row has a geometry.
     #[inline]
     pub fn has_geometry(self) -> bool {
         match self.at {
             At::Row(f) => f.geometry.is_some(),
-            At::Part(p, i) => p.geoms.get(i).is_some_and(Option::is_some),
+            At::Part(p, i) => p.geoms.is_some(i),
         }
     }
 
     /// Whether the row's geometry has heights or measures.
     #[inline]
     pub fn has_zm(self) -> bool {
-        self.zm().is_some()
+        match self.at {
+            At::Row(f) => f.zm().is_some(),
+            At::Part(p, i) => p.geoms.has_zm(i),
+        }
     }
 
     /// The kind of the row's geometry, `None` without one ([`Geometry::kind`]).
     #[inline]
     pub fn kind(self) -> Option<crate::GeometryType> {
-        self.geometry().map(|g| g.kind())
+        match self.at {
+            At::Row(f) => f.geometry.as_ref().map(Geometry::kind),
+            At::Part(p, i) => p.geoms.geometry_kind(i),
+        }
     }
 
     /// Whether the row's geometry is a multipoint, which a point layer's writers store apart.
     #[inline]
     pub fn is_multi_point(self) -> bool {
-        matches!(self.geometry().as_deref(), Some(Geometry::MultiPoint(_)))
+        match self.at {
+            At::Row(f) => matches!(f.geometry, Some(Geometry::MultiPoint(_))),
+            At::Part(p, i) => p.geoms.is_multi_point(i),
+        }
     }
 
     /// The box around the row's vertices, empty without a geometry ([`Geometry::extent`]).
     #[inline]
     pub fn extent(self) -> rustgis_geom::Extent {
-        self.geometry().map_or(rustgis_geom::Extent::EMPTY, |g| g.extent())
+        let mut e = rustgis_geom::Extent::EMPTY;
+        self.for_each_coord(|c| e.expand(c));
+        e
     }
 
     /// How many vertices the row's geometry has, 0 without one.
     #[inline]
     pub fn coord_count(self) -> usize {
-        self.geometry().map_or(0, |g| g.coord_count())
+        match self.at {
+            At::Row(f) => f.geometry.as_ref().map_or(0, Geometry::coord_count),
+            At::Part(p, i) => match p.geoms.vertices(i) {
+                Ok(v) => v.len(),
+                Err(whole) => whole.map_or(0, |s| s.geometry().coord_count()),
+            },
+        }
+    }
+
+    /// How many polygons, rings and vertices the row's geometry has, all 0 without one. A point,
+    /// points or a line is one polygon; a point or points one ring, and a line's parts its rings.
+    #[inline]
+    pub fn counts(self) -> (usize, usize, usize) {
+        match self.at {
+            At::Row(f) => f.geometry.as_ref().map_or((0, 0, 0), crate::shapes::counts),
+            At::Part(p, i) => p.geoms.counts(i),
+        }
+    }
+
+    /// The row's geometry with `f` of each vertex ([`Geometry::map_coords`]): one copy, where
+    /// `geometry()` and then `map_coords` would make two.
+    #[inline]
+    pub fn map_coords(self, f: &impl Fn(crate::Coord) -> crate::Coord) -> Option<Geometry> {
+        match self.at {
+            At::Row(feature) => feature.geometry.as_ref().map(|g| g.map_coords(f)),
+            At::Part(p, i) => p.geoms.map_coords(i, f),
+        }
     }
 
     /// Calls `f` with each vertex of the row's geometry, in [`Geometry::for_each_coord`]'s order.
     #[inline]
     pub fn for_each_coord(self, f: impl FnMut(crate::Coord)) {
-        if let Some(g) = self.geometry() {
-            g.for_each_coord(f);
+        match self.at {
+            At::Row(row) => {
+                if let Some(g) = &row.geometry {
+                    g.for_each_coord(f);
+                }
+            }
+            At::Part(p, i) => match p.geoms.vertices(i) {
+                Ok(v) => v.iter().copied().for_each(f),
+                Err(whole) => {
+                    if let Some(s) = whole {
+                        s.geometry().for_each_coord(f);
+                    }
+                }
+            },
         }
     }
 
@@ -223,7 +298,7 @@ impl<'a> RowRef<'a> {
     pub fn shape(self) -> Option<Shape> {
         match self.at {
             At::Row(f) => Shape::of_feature(f.geometry.clone(), f.zm.clone()),
-            At::Part(p, i) => p.geoms.get(i).cloned().flatten(),
+            At::Part(p, i) => p.geoms.shape(i),
         }
     }
 
@@ -235,7 +310,7 @@ impl<'a> RowRef<'a> {
                 let Some(geometry) = &f.geometry else { return Ok(None) };
                 Shape::try_of(geometry.try_clone()?, f.zm().map(Zm::try_clone).transpose()?).map(Some)
             }
-            At::Part(p, i) => p.geoms.get(i).and_then(Option::as_ref).map(Shape::try_clone).transpose(),
+            At::Part(p, i) => p.geoms.try_shape(i),
         }
     }
 
@@ -317,14 +392,25 @@ impl PartialEq for RowRef<'_> {
 /// vertices have heights or measures, `z` and `m`, a number for each vertex in vertex order and
 /// `null` for a vertex without one. A feature in x and y alone is saved without either, as
 /// before there were any (#726).
-impl serde::Serialize for RowRef<'_> {
+impl<'a> serde::Serialize for RowRef<'a> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let zm = self.zm();
-        let (z, m) = PerVertex::lists(zm.as_deref());
+        // A layer's row is written from where its chunk keeps it, never built: the same bytes as
+        // the built geometry and heights would write, without their copies.
+        let (z, m) = match self.at {
+            At::Row(f) => PerVertex::lists(f.zm()),
+            At::Part(p, i) => {
+                let (z, m) = p.geoms.saved_lists(i);
+                let list = |values: &'a [f64]| PerVertex(Cow::Borrowed(values));
+                (z.map(list), m.map(list))
+            }
+        };
         let mut st = s.serialize_struct("Feature", 3 + usize::from(z.is_some()) + usize::from(m.is_some()))?;
         st.serialize_field("id", &self.id())?;
-        st.serialize_field("geometry", &self.geometry())?;
+        match self.at {
+            At::Row(f) => st.serialize_field("geometry", &f.geometry)?,
+            At::Part(p, i) => st.serialize_field("geometry", &p.geoms.saved(i))?,
+        }
         st.serialize_field("attrs", &self.saved_values())?;
         if let Some(z) = z {
             st.serialize_field("z", &z)?;
@@ -1588,6 +1674,43 @@ mod tests {
             }
         }
         assert!(!ds.features.has_geometry(shapes.len()), "past the end");
+    }
+
+    #[test]
+    fn rows_without_heights_beside_rows_with_them_read_back_without() {
+        let c = rustgis_geom::Coord::new;
+        let line = Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, 1.0)]]);
+        let mut ds = Dataset::new("t", GeometryType::Polyline, Vec::new());
+        for _ in 0..5 {
+            ds.push(Some(line.clone()), Vec::new());
+        }
+        ds.push(None, Vec::new());
+        let z = crate::Zm::new(Some(vec![1.0, 2.0]), None).unwrap();
+        let m = crate::Zm::new(None, Some(vec![3.0, 4.0])).unwrap();
+        let mut drops = crate::ZmDrops::default();
+        ds.features.set_shape(1, Some(crate::Shape::with_zm(line.clone(), z.clone()).unwrap()), &mut drops).unwrap();
+        ds.features.set_shape(3, Some(crate::Shape::with_zm(line.clone(), m.clone()).unwrap()), &mut drops).unwrap();
+        let want = [None, Some(&z), None, Some(&m), None, None];
+        let check = |f: &Features, what: &str| {
+            for (r, want) in want.iter().enumerate() {
+                let row = f.row(r).unwrap();
+                assert_eq!(row.zm().as_deref(), *want, "{what}: row {r}");
+                assert_eq!(row.has_zm(), want.is_some(), "{what}: row {r}");
+                assert_eq!(row.shape().and_then(|s| s.zm().cloned()).as_ref(), *want, "{what}: row {r}");
+                assert_eq!(row.to_feature().zm(), *want, "{what}: row {r}");
+                // Saved from where the chunk keeps it, as the row on its own would be.
+                assert_eq!(serde_json::to_string(&row).unwrap(), serde_json::to_string(&row.to_feature()).unwrap(), "{what}: row {r}");
+            }
+        };
+        check(&ds.features, "stored");
+        check(&ds.features.subset_all(&[0, 1, 2, 3, 4, 5]), "a copy");
+        // A row given heights and one losing them leave their neighbours as they were.
+        ds.features.set_shape(1, Some(crate::Shape::flat(line.clone())), &mut drops).unwrap();
+        ds.features.set_shape(2, Some(crate::Shape::with_zm(line, z.clone()).unwrap()), &mut drops).unwrap();
+        let after = [None, None, Some(&z), Some(&m), None, None];
+        for (r, want) in after.iter().enumerate() {
+            assert_eq!(ds.features.row(r).unwrap().zm().as_deref(), *want, "edited: row {r}");
+        }
     }
 
     #[test]

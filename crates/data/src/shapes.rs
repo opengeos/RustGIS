@@ -1,0 +1,1233 @@
+//! A column chunk's geometry, kept flat (#3903): the vertices of all its rows in one buffer, where
+//! each ring, polygon and row ends in offsets beside it, and a kind byte a row. A row's heights and
+//! measures (#726), when it has them, are arrays beside the vertices; a chunk without any keeps none.
+//!
+//! A row's [`Shape`] is built from these when asked for ([`Shapes::shape`]) and written back whole
+//! ([`Shapes::replace`]), so the write rules of [`Shape`] stay the only way in.
+
+use crate::shape::{Shape, Zm};
+use crate::{Coord, Geometry};
+use std::collections::TryReserveError;
+use std::convert::Infallible;
+use std::ops::Range;
+
+/// A row's kind, in the low bits of its byte.
+const NONE: u8 = 0;
+const POINT: u8 = 1;
+const POINTS: u8 = 2;
+const LINE: u8 = 3;
+const POLYGON: u8 = 4;
+/// A row kept whole in [`Shapes::spilled`]: one of [`WHOLE_VERTICES`] or more, or one whose
+/// offsets would pass what a `u32` holds.
+const SPILLED: u8 = 5;
+const KIND: u8 = 7;
+/// The row has heights, or measures: one per vertex in `z` or `m`.
+const HAS_Z: u8 = 8;
+const HAS_M: u8 = 16;
+
+/// A row of this many vertices or more (a MiB of them) is kept whole, as it was given: reading it
+/// borrows it, so no reader copies more than a MiB of a row it only looks at.
+const WHOLE_VERTICES: usize = 1 << 16;
+
+/// The most vertices, rings or polygons one chunk's offsets reach.
+#[cfg(not(test))]
+fn limit() -> usize {
+    u32::MAX as usize
+}
+
+#[cfg(test)]
+thread_local! {
+    static LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(u32::MAX as usize) };
+}
+
+#[cfg(test)]
+fn limit() -> usize {
+    LIMIT.with(std::cell::Cell::get)
+}
+
+/// One chunk's rows' geometry, heights and measures.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Shapes {
+    kinds: Vec<u8>,
+    /// Where each row's polygons end in `polys`. A point, points or a line is one polygon.
+    rows: Vec<u32>,
+    /// Where each polygon's rings end in `rings`. A point or points is one ring; a line's parts are
+    /// its rings.
+    polys: Vec<u32>,
+    /// Where each ring's vertices end in `coords`.
+    rings: Vec<u32>,
+    coords: Vec<Coord>,
+    /// Empty, or a height for every vertex: NaN for those of a row without heights.
+    z: Vec<f64>,
+    /// Empty, or a measure for every vertex, as `z`.
+    m: Vec<f64>,
+    /// The rows whose offsets wouldn't fit in a `u32`, whole, in row order.
+    spilled: Vec<Shape>,
+}
+
+/// How a buffer grows: as a vector does, ending the program when memory runs out ([`Grows`]), or
+/// giving the allocation error back ([`Tries`]).
+trait Room {
+    type Err;
+    /// Reserves room for exactly `additional` more.
+    fn reserve<T>(v: &mut Vec<T>, additional: usize) -> Result<(), Self::Err>;
+    fn copy(shape: &Shape) -> Result<Shape, Self::Err>;
+    fn tall(geometry: Geometry, zm: Zm) -> Result<Shape, Self::Err>;
+}
+
+enum Grows {}
+enum Tries {}
+
+impl Room for Grows {
+    type Err = Infallible;
+    fn reserve<T>(v: &mut Vec<T>, additional: usize) -> Result<(), Infallible> {
+        v.reserve_exact(additional);
+        Ok(())
+    }
+    fn copy(shape: &Shape) -> Result<Shape, Infallible> {
+        Ok(shape.clone())
+    }
+    fn tall(geometry: Geometry, zm: Zm) -> Result<Shape, Infallible> {
+        Ok(Shape::stored(geometry, zm))
+    }
+}
+
+impl Room for Tries {
+    type Err = TryReserveError;
+    fn reserve<T>(v: &mut Vec<T>, additional: usize) -> Result<(), TryReserveError> {
+        v.try_reserve_exact(additional)
+    }
+    fn copy(shape: &Shape) -> Result<Shape, TryReserveError> {
+        shape.try_clone()
+    }
+    fn tall(geometry: Geometry, zm: Zm) -> Result<Shape, TryReserveError> {
+        Shape::try_stored(geometry, zm)
+    }
+}
+
+/// A line's parts, in order, each a run of its vertices read where they are kept, with no copy
+/// ([`crate::RowRef::line_parts`]).
+#[derive(Clone, Debug)]
+pub struct LineParts<'a>(PartsAt<'a>);
+
+#[derive(Clone, Debug)]
+enum PartsAt<'a> {
+    /// Rings `.1` of a part's buffers.
+    Flat(&'a Shapes, Range<usize>),
+    /// A line kept as a value.
+    Whole(std::slice::Iter<'a, Vec<Coord>>),
+}
+
+impl<'a> LineParts<'a> {
+    /// The parts of a line kept as a value.
+    pub fn of(parts: &'a [Vec<Coord>]) -> Self {
+        LineParts(PartsAt::Whole(parts.iter()))
+    }
+}
+
+impl<'a> Iterator for LineParts<'a> {
+    type Item = &'a [Coord];
+
+    fn next(&mut self) -> Option<&'a [Coord]> {
+        match &mut self.0 {
+            PartsAt::Flat(shapes, rings) => rings.next().map(|r| shapes.ring(r)),
+            PartsAt::Whole(parts) => parts.next().map(Vec::as_slice),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.0 {
+            PartsAt::Flat(_, rings) => rings.size_hint(),
+            PartsAt::Whole(parts) => parts.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for LineParts<'_> {}
+
+/// Room in `v` for `n` more, doubling when it grows as a vector does.
+fn room<T, R: Room>(v: &mut Vec<T>, n: usize) -> Result<(), R::Err> {
+    let need = v.len().saturating_add(n);
+    if need <= v.capacity() {
+        return Ok(());
+    }
+    R::reserve(v, need.max(v.capacity().saturating_mul(2)).max(4) - v.len())
+}
+
+fn copied<T: Copy, R: Room>(from: &[T]) -> Result<Vec<T>, R::Err> {
+    let mut v = Vec::new();
+    R::reserve(&mut v, from.len())?;
+    v.extend_from_slice(from);
+    Ok(v)
+}
+
+/// Where element `i` begins: where the one before it ends.
+fn start(ends: &[u32], i: usize) -> usize {
+    i.checked_sub(1).and_then(|j| ends.get(j)).map_or(0, |&e| e as usize)
+}
+
+/// An offset [`Shapes::fits`] checked.
+fn offset(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// A geometry's polygons, rings and vertices, as a chunk counts them.
+pub(crate) fn counts(geometry: &Geometry) -> (usize, usize, usize) {
+    match geometry {
+        Geometry::Point(_) => (1, 1, 1),
+        Geometry::MultiPoint(p) => (1, 1, p.len()),
+        Geometry::Line(parts) => (1, parts.len(), parts.iter().map(Vec::len).sum()),
+        Geometry::Polygon(polys) => (polys.len(), polys.iter().map(Vec::len).sum(), polys.iter().flatten().map(Vec::len).sum()),
+    }
+}
+
+/// Heights or measures for a row's `n` vertices after `before` others: `values` when it has
+/// them, NaN for each otherwise once any row of the chunk has some.
+fn put_values<R: Room>(list: &mut Vec<f64>, before: usize, n: usize, values: Option<&[f64]>) -> Result<(), R::Err> {
+    if values.is_none() && list.is_empty() {
+        return Ok(());
+    }
+    room::<f64, R>(list, before.saturating_sub(list.len()).saturating_add(n))?;
+    list.resize(before, f64::NAN);
+    match values {
+        Some(values) => list.extend_from_slice(values),
+        None => list.resize(before.saturating_add(n), f64::NAN),
+    }
+    Ok(())
+}
+
+impl Shapes {
+    /// What each row takes beside its vertices: its kind and where its polygons end.
+    pub(crate) const ROW_BYTES: usize = 1 + size_of::<u32>();
+
+    /// No rows, with room for `rows` of them.
+    pub(crate) fn try_with_capacity(rows: usize) -> Result<Shapes, TryReserveError> {
+        let mut s = Shapes::default();
+        s.kinds.try_reserve_exact(rows)?;
+        s.rows.try_reserve_exact(rows)?;
+        Ok(s)
+    }
+
+    /// Rows `shapes` in order.
+    pub(crate) fn of(shapes: impl IntoIterator<Item = Option<Shape>>) -> Shapes {
+        let mut s = Shapes::default();
+        for shape in shapes {
+            s.push(shape);
+        }
+        s.fit();
+        s
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.kinds.len()
+    }
+
+    /// How many rows it has room for.
+    pub(crate) fn capacity(&self) -> usize {
+        self.kinds.capacity().min(self.rows.capacity())
+    }
+
+    /// The room its vertex buffers (offsets, places, heights, measures) hold beyond their rows'.
+    pub(crate) fn spare_vertex_bytes(&self) -> usize {
+        let spare = |len: usize, cap: usize, size: usize| cap.saturating_sub(len).saturating_mul(size);
+        [
+            spare(self.polys.len(), self.polys.capacity(), size_of::<u32>()),
+            spare(self.rings.len(), self.rings.capacity(), size_of::<u32>()),
+            spare(self.coords.len(), self.coords.capacity(), size_of::<Coord>()),
+            spare(self.z.len(), self.z.capacity(), size_of::<f64>()),
+            spare(self.m.len(), self.m.capacity(), size_of::<f64>()),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+
+    /// Reserves room for `additional` more rows.
+    pub(crate) fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.kinds.try_reserve_exact(additional)?;
+        self.rows.try_reserve_exact(additional)
+    }
+
+    /// The heap memory it holds, spare capacity included, an allocation of `n` bytes counted as
+    /// `block(n)`.
+    pub(crate) fn heap_bytes(&self, block: &impl Fn(usize) -> usize) -> usize {
+        let spilled = self.spilled.iter().fold(block(self.spilled.capacity().saturating_mul(size_of::<Shape>())), |n, s| {
+            n.saturating_add(crate::columns::CellBytes::heap_bytes(s, block))
+        });
+        [
+            self.kinds.capacity(),
+            self.rows.capacity().saturating_mul(4),
+            self.polys.capacity().saturating_mul(4),
+            self.rings.capacity().saturating_mul(4),
+            self.coords.capacity().saturating_mul(size_of::<Coord>()),
+            self.z.capacity().saturating_mul(8),
+            self.m.capacity().saturating_mul(8),
+        ]
+        .into_iter()
+        .fold(spilled, |n, bytes| n.saturating_add(block(bytes)))
+    }
+
+    /// What one more row of `shape` adds to [`Shapes::heap_bytes`] (`block` rounding each
+    /// buffer), and the most the buffers it outgrows hold while they move: for a reader's budget.
+    pub(crate) fn push_bytes(&self, shape: Option<&Shape>, block: &impl Fn(usize) -> usize) -> (usize, usize) {
+        let grown = |len: usize, cap: usize, n: usize, size: usize| {
+            let need = len.saturating_add(n);
+            if need <= cap {
+                return (0, 0);
+            }
+            let new = need.max(cap.saturating_mul(2)).max(4);
+            let old = block(cap.saturating_mul(size));
+            (block(new.saturating_mul(size)).saturating_sub(old), old)
+        };
+        let (np, nr, nc) = shape.map_or((0, 0, 0), |s| counts(s.geometry()));
+        if let Some(whole) = shape.filter(|_| self.whole((np, nr, nc))) {
+            // Kept whole: the row's own vectors move in as they are, and are held from then on.
+            let held = crate::columns::CellBytes::heap_bytes(whole, block);
+            let rows = [
+                grown(self.kinds.len(), self.kinds.capacity(), 1, 1),
+                grown(self.rows.len(), self.rows.capacity(), 1, 4),
+                grown(self.spilled.len(), self.spilled.capacity(), 1, size_of::<Shape>()),
+            ];
+            return rows.into_iter().fold((held, 0), |(added, moving), (a, old)| (added.saturating_add(a), moving.max(old)));
+        }
+        let zm = shape.and_then(Shape::zm);
+        let values = |list: &Vec<f64>, has: bool| {
+            if has || !list.is_empty() { self.coords.len().saturating_add(nc).saturating_sub(list.len()) } else { 0 }
+        };
+        let grows = [
+            grown(self.kinds.len(), self.kinds.capacity(), 1, 1),
+            grown(self.rows.len(), self.rows.capacity(), 1, 4),
+            grown(self.polys.len(), self.polys.capacity(), np, 4),
+            grown(self.rings.len(), self.rings.capacity(), nr, 4),
+            grown(self.coords.len(), self.coords.capacity(), nc, size_of::<Coord>()),
+            grown(self.z.len(), self.z.capacity(), values(&self.z, zm.and_then(Zm::z).is_some()), 8),
+            grown(self.m.len(), self.m.capacity(), values(&self.m, zm.and_then(Zm::m).is_some()), 8),
+        ];
+        grows.into_iter().fold((0, 0), |(added, moving), (a, old)| (added.saturating_add(a), moving.max(old)))
+    }
+
+    fn kind(&self, i: usize) -> u8 {
+        self.kinds.get(i).map_or(NONE, |k| k & KIND)
+    }
+
+    /// Whether row `i` has a geometry.
+    pub(crate) fn is_some(&self, i: usize) -> bool {
+        self.kind(i) != NONE
+    }
+
+    /// Which of the rows before `i` are spilled: where row `i`'s entry is in `spilled`.
+    fn spilled_before(&self, i: usize) -> usize {
+        if self.spilled.is_empty() {
+            return 0;
+        }
+        self.kinds.get(..i).unwrap_or(&self.kinds).iter().filter(|&&k| k & KIND == SPILLED).count()
+    }
+
+    fn spilled_at(&self, i: usize) -> Option<&Shape> {
+        self.spilled.get(self.spilled_before(i))
+    }
+
+    /// Row `i`'s polygons, rings and vertices, as positions in `polys`, `rings` and `coords`.
+    fn ranges(&self, i: usize) -> (Range<usize>, Range<usize>, Range<usize>) {
+        let p = start(&self.rows, i)..start(&self.rows, i.saturating_add(1));
+        let r = start(&self.polys, p.start)..start(&self.polys, p.end);
+        let c = start(&self.rings, r.start)..start(&self.rings, r.end);
+        (p, r, c)
+    }
+
+    fn ring(&self, ring: usize) -> &[Coord] {
+        self.coords.get(start(&self.rings, ring)..start(&self.rings, ring.saturating_add(1))).unwrap_or(&[])
+    }
+
+    fn rings<R: Room>(&self, rings: Range<usize>) -> Result<Vec<Vec<Coord>>, R::Err> {
+        let mut out = Vec::new();
+        R::reserve(&mut out, rings.len())?;
+        for ring in rings {
+            out.push(copied::<Coord, R>(self.ring(ring))?);
+        }
+        Ok(out)
+    }
+
+    /// Row `i`'s geometry in x and y, built.
+    fn build<R: Room>(&self, i: usize) -> Result<Option<Geometry>, R::Err> {
+        let (polys, rings, coords) = self.ranges(i);
+        Ok(Some(match self.kind(i) {
+            POINT => match self.coords.get(coords.start) {
+                Some(&c) => Geometry::Point(c),
+                None => return Ok(None),
+            },
+            POINTS => Geometry::MultiPoint(copied::<Coord, R>(self.coords.get(coords).unwrap_or(&[]))?),
+            LINE => Geometry::Line(self.rings::<R>(rings)?),
+            POLYGON => {
+                let mut out = Vec::new();
+                R::reserve(&mut out, polys.len())?;
+                for p in polys {
+                    out.push(self.rings::<R>(start(&self.polys, p)..start(&self.polys, p.saturating_add(1)))?);
+                }
+                Geometry::Polygon(out)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// Row `i`'s geometry with `f` of each vertex ([`Geometry::map_coords`]), built from the
+    /// buffers in one copy.
+    pub(crate) fn map_coords(&self, i: usize, f: &impl Fn(Coord) -> Coord) -> Option<Geometry> {
+        let (polys, rings, coords) = self.ranges(i);
+        let points = |at: Range<usize>| self.coords.get(at).unwrap_or(&[]).iter().map(|&c| f(c)).collect::<Vec<_>>();
+        let ring = |r: usize| points(start(&self.rings, r)..start(&self.rings, r.saturating_add(1)));
+        Some(match self.kind(i) {
+            SPILLED => return self.spilled_at(i).map(|s| s.geometry().map_coords(f)),
+            POINT => Geometry::Point(f(*self.coords.get(coords.start)?)),
+            POINTS => Geometry::MultiPoint(points(coords)),
+            LINE => Geometry::Line(rings.map(ring).collect()),
+            POLYGON => Geometry::Polygon(
+                polys.map(|p| (start(&self.polys, p)..start(&self.polys, p.saturating_add(1))).map(ring).collect()).collect(),
+            ),
+            _ => return None,
+        })
+    }
+
+    /// Row `i`'s heights and measures, built.
+    fn build_zm<R: Room>(&self, i: usize) -> Result<Option<Zm>, R::Err> {
+        let flags = self.kinds.get(i).copied().unwrap_or(NONE);
+        let (z, m) = (flags & HAS_Z != 0, flags & HAS_M != 0);
+        if !z && !m {
+            return Ok(None);
+        }
+        let coords = self.ranges(i).2;
+        let z_values = if z { self.z.get(coords.clone()).unwrap_or(&[]) } else { &[] };
+        let m_values = if m { self.m.get(coords).unwrap_or(&[]) } else { &[] };
+        let mut values = Vec::new();
+        R::reserve(&mut values, z_values.len().saturating_add(m_values.len()))?;
+        values.extend_from_slice(z_values);
+        values.extend_from_slice(m_values);
+        Ok(Zm::of_list(values, z, m).map(|zm| zm.laid_out(self.layout(i))))
+    }
+
+    /// Row `i`'s geometry's layout, as [`Shape`] finds it from the geometry, from the offsets.
+    fn layout(&self, i: usize) -> u64 {
+        use crate::shape::{LAYOUT_SEED, layout_mix};
+        let (polys, rings, coords) = self.ranges(i);
+        let ring_len = |r: usize| start(&self.rings, r.saturating_add(1)).saturating_sub(start(&self.rings, r));
+        let rings_of = |seen: u64, rs: Range<usize>| rs.clone().fold(layout_mix(seen, rs.len()), |seen, r| layout_mix(seen, ring_len(r)));
+        let poly_rings = |p: usize| start(&self.polys, p)..start(&self.polys, p.saturating_add(1));
+        match self.kind(i) {
+            POINT => layout_mix(LAYOUT_SEED, 1),
+            POINTS => layout_mix(layout_mix(LAYOUT_SEED, 2), coords.len()),
+            LINE => rings_of(layout_mix(LAYOUT_SEED, 3), rings),
+            _ => polys.clone().fold(layout_mix(layout_mix(LAYOUT_SEED, 4), polys.len()), |seen, p| rings_of(seen, poly_rings(p))),
+        }
+    }
+
+    fn shape_in<R: Room>(&self, i: usize) -> Result<Option<Shape>, R::Err> {
+        if self.kind(i) == SPILLED {
+            return self.spilled_at(i).map(R::copy).transpose();
+        }
+        let Some(geometry) = self.build::<R>(i)? else { return Ok(None) };
+        match self.build_zm::<R>(i)? {
+            Some(zm) => R::tall(geometry, zm).map(Some),
+            None => Ok(Some(Shape::flat(geometry))),
+        }
+    }
+
+    /// Row `i`'s vertices in [`Geometry::for_each_coord`]'s order, read where they are kept, or
+    /// `Err` with the row's entry for a row kept whole.
+    pub(crate) fn vertices(&self, i: usize) -> Result<&[Coord], Option<&Shape>> {
+        match self.kind(i) {
+            SPILLED => Err(self.spilled_at(i)),
+            NONE => Ok(&[]),
+            _ => Ok(self.coords.get(self.ranges(i).2).unwrap_or(&[])),
+        }
+    }
+
+    /// Row `i`'s polygons, rings and vertices ([`counts`]), without building it: all 0 without a
+    /// geometry.
+    pub(crate) fn counts(&self, i: usize) -> (usize, usize, usize) {
+        match self.kind(i) {
+            SPILLED => self.spilled_at(i).map_or((0, 0, 0), |s| counts(s.geometry())),
+            NONE => (0, 0, 0),
+            _ => {
+                let (polys, rings, coords) = self.ranges(i);
+                (polys.len(), rings.len(), coords.len())
+            }
+        }
+    }
+
+    /// Row `i`'s geometry's kind ([`Geometry::kind`]), without building it.
+    pub(crate) fn geometry_kind(&self, i: usize) -> Option<crate::GeometryType> {
+        use crate::GeometryType as T;
+        match self.kind(i) {
+            POINT | POINTS => Some(T::Point),
+            LINE => Some(T::Polyline),
+            POLYGON => Some(T::Polygon),
+            SPILLED => self.spilled_at(i).map(|s| s.geometry().kind()),
+            _ => None,
+        }
+    }
+
+    /// Whether row `i`'s geometry is a multipoint, without building it.
+    pub(crate) fn is_multi_point(&self, i: usize) -> bool {
+        match self.kind(i) {
+            POINTS => true,
+            SPILLED => self.spilled_at(i).is_some_and(|s| matches!(s.geometry(), Geometry::MultiPoint(_))),
+            _ => false,
+        }
+    }
+
+    /// Row `i`'s geometry in x and y, borrowed where it is kept whole and built otherwise.
+    pub(crate) fn geometry(&self, i: usize) -> Option<std::borrow::Cow<'_, Geometry>> {
+        if self.kind(i) == SPILLED {
+            return self.spilled_at(i).map(|s| std::borrow::Cow::Borrowed(s.geometry()));
+        }
+        let Ok(geometry) = self.build::<Grows>(i);
+        geometry.map(std::borrow::Cow::Owned)
+    }
+
+    /// Row `i`'s geometry as [`Shapes::geometry`] gives it, built into `out`, whose buffers are
+    /// kept and refilled: for a walk of every row that keeps none of them, so it allocates only
+    /// as its largest rows grow them, not a geometry a row. A row kept whole is borrowed.
+    pub(crate) fn geometry_into<'s>(&'s self, i: usize, out: &'s mut Option<Geometry>) -> Option<&'s Geometry> {
+        /// `to`'s rings refilled with `rings` of `from`.
+        fn refill(from: &Shapes, to: &mut Vec<Vec<Coord>>, rings: Range<usize>) {
+            to.truncate(rings.len());
+            for (k, r) in rings.enumerate() {
+                match to.get_mut(k) {
+                    Some(ring) => {
+                        ring.clear();
+                        ring.extend_from_slice(from.ring(r));
+                    }
+                    None => to.push(from.ring(r).to_vec()),
+                }
+            }
+        }
+        let (polys, rings, coords) = self.ranges(i);
+        match self.kind(i) {
+            SPILLED => return self.spilled_at(i).map(Shape::geometry),
+            POINT => *out = Some(Geometry::Point(*self.coords.get(coords.start)?)),
+            POINTS => {
+                let from = self.coords.get(coords).unwrap_or(&[]);
+                match out {
+                    Some(Geometry::MultiPoint(v)) => {
+                        v.clear();
+                        v.extend_from_slice(from);
+                    }
+                    _ => *out = Some(Geometry::MultiPoint(from.to_vec())),
+                }
+            }
+            LINE => {
+                if !matches!(out, Some(Geometry::Line(_))) {
+                    *out = Some(Geometry::Line(Vec::new()));
+                }
+                if let Some(Geometry::Line(parts)) = out {
+                    refill(self, parts, rings);
+                }
+            }
+            POLYGON => {
+                if !matches!(out, Some(Geometry::Polygon(_))) {
+                    *out = Some(Geometry::Polygon(Vec::new()));
+                }
+                if let Some(Geometry::Polygon(to)) = out {
+                    to.truncate(polys.len());
+                    for (k, p) in polys.enumerate() {
+                        if to.len() == k {
+                            to.push(Vec::new());
+                        }
+                        if let Some(rings) = to.get_mut(k) {
+                            refill(self, rings, start(&self.polys, p)..start(&self.polys, p.saturating_add(1)));
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        }
+        out.as_ref()
+    }
+
+    /// Row `i`'s parts, when it is a line: each a run of its vertices, read in place.
+    pub(crate) fn line_parts(&self, i: usize) -> Option<LineParts<'_>> {
+        match self.kind(i) {
+            LINE => Some(LineParts(PartsAt::Flat(self, self.ranges(i).1))),
+            SPILLED => match self.spilled_at(i)?.geometry() {
+                Geometry::Line(parts) => Some(LineParts::of(parts)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Row `i`'s heights and measures, when it has them.
+    pub(crate) fn zm(&self, i: usize) -> Option<std::borrow::Cow<'_, Zm>> {
+        if self.kind(i) == SPILLED {
+            return self.spilled_at(i).and_then(Shape::zm).map(std::borrow::Cow::Borrowed);
+        }
+        let Ok(zm) = self.build_zm::<Grows>(i);
+        zm.map(std::borrow::Cow::Owned)
+    }
+
+    /// Row `i`'s geometry as a document saves it, written from the buffers without being built:
+    /// the bytes [`Shapes::geometry`]'s would be, and `None` where that is.
+    pub(crate) fn saved(&self, i: usize) -> Option<Saved<'_>> {
+        match self.kind(i) {
+            SPILLED => self.spilled_at(i).map(|s| Saved::Whole(s.geometry())),
+            POINT => self.coords.get(self.ranges(i).2.start).map(Saved::Point),
+            POINTS | LINE | POLYGON => Some(Saved::Flat(self, i)),
+            _ => None,
+        }
+    }
+
+    /// Row `i`'s heights and measures, each list where the row has it ([`Shapes::zm`]'s), read
+    /// where they are kept.
+    pub(crate) fn saved_lists(&self, i: usize) -> (Option<&[f64]>, Option<&[f64]>) {
+        if self.kind(i) == SPILLED {
+            return self.spilled_at(i).and_then(Shape::zm).map_or((None, None), |zm| (zm.z(), zm.m()));
+        }
+        let flags = self.kinds.get(i).copied().unwrap_or(NONE);
+        let coords = self.ranges(i).2;
+        let z = (flags & HAS_Z != 0).then(|| self.z.get(coords.clone()).unwrap_or(&[]));
+        let m = (flags & HAS_M != 0).then(|| self.m.get(coords).unwrap_or(&[]));
+        // None where `Zm` would refuse them, as [`Shapes::zm`] has none then.
+        if z.iter().chain(&m).any(|list| list.iter().any(|v| v.is_infinite())) {
+            return (None, None);
+        }
+        (z, m)
+    }
+
+    /// Whether row `i` has heights or measures, without building them.
+    pub(crate) fn has_zm(&self, i: usize) -> bool {
+        match self.kind(i) {
+            SPILLED => self.spilled_at(i).is_some_and(|s| s.zm().is_some()),
+            _ => self.kinds.get(i).is_some_and(|k| k & (HAS_Z | HAS_M) != 0),
+        }
+    }
+
+    /// Row `i` as an entry of its own.
+    pub(crate) fn shape(&self, i: usize) -> Option<Shape> {
+        let Ok(shape) = self.shape_in::<Grows>(i);
+        shape
+    }
+
+    /// [`Shapes::shape`], every allocation reserved fallibly.
+    pub(crate) fn try_shape(&self, i: usize) -> Result<Option<Shape>, TryReserveError> {
+        self.shape_in::<Tries>(i)
+    }
+
+    /// Every row's entry, in order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Option<Shape>> + '_ {
+        (0..self.len()).map(|i| self.shape(i))
+    }
+
+    /// Whether a row of this many polygons, rings and vertices is kept whole: one of
+    /// [`WHOLE_VERTICES`] or more, or one that would take an offset past a `u32`.
+    fn whole(&self, n: (usize, usize, usize)) -> bool {
+        n.2 >= WHOLE_VERTICES || !self.fits(n)
+    }
+
+    /// Whether this many more polygons, rings and vertices keep every offset within a `u32`.
+    fn fits(&self, (polys, rings, coords): (usize, usize, usize)) -> bool {
+        let fits = |len: usize, n: usize| len.checked_add(n).is_some_and(|total| total <= limit());
+        fits(self.polys.len(), polys) && fits(self.rings.len(), rings) && fits(self.coords.len(), coords)
+    }
+
+    fn push_in<R: Room>(&mut self, shape: Option<Shape>) -> Result<(), R::Err> {
+        room::<u8, R>(&mut self.kinds, 1)?;
+        room::<u32, R>(&mut self.rows, 1)?;
+        let Some(shape) = shape else {
+            self.kinds.push(NONE);
+            self.rows.push(offset(self.polys.len()));
+            return Ok(());
+        };
+        let geometry = shape.geometry();
+        let n = counts(geometry);
+        if self.whole(n) {
+            room::<Shape, R>(&mut self.spilled, 1)?;
+            self.kinds.push(SPILLED);
+            self.rows.push(offset(self.polys.len()));
+            self.spilled.push(shape);
+            return Ok(());
+        }
+        let (np, nr, nc) = n;
+        room::<u32, R>(&mut self.polys, np)?;
+        room::<u32, R>(&mut self.rings, nr)?;
+        room::<Coord, R>(&mut self.coords, nc)?;
+        let before = self.coords.len();
+        let zm = shape.zm();
+        let (z, m) = (zm.and_then(Zm::z), zm.and_then(Zm::m));
+        put_values::<R>(&mut self.z, before, nc, z)?;
+        if let Err(e) = put_values::<R>(&mut self.m, before, nc, m) {
+            self.z.truncate(before);
+            return Err(e);
+        }
+        let ring = |coords: &mut Vec<Coord>, rings: &mut Vec<u32>, points: &[Coord]| {
+            coords.extend_from_slice(points);
+            rings.push(offset(coords.len()));
+        };
+        let kind = match geometry {
+            Geometry::Point(c) => {
+                ring(&mut self.coords, &mut self.rings, std::slice::from_ref(c));
+                self.polys.push(offset(self.rings.len()));
+                POINT
+            }
+            Geometry::MultiPoint(points) => {
+                ring(&mut self.coords, &mut self.rings, points);
+                self.polys.push(offset(self.rings.len()));
+                POINTS
+            }
+            Geometry::Line(parts) => {
+                parts.iter().for_each(|p| ring(&mut self.coords, &mut self.rings, p));
+                self.polys.push(offset(self.rings.len()));
+                LINE
+            }
+            Geometry::Polygon(polys) => {
+                for p in polys {
+                    p.iter().for_each(|r| ring(&mut self.coords, &mut self.rings, r));
+                    self.polys.push(offset(self.rings.len()));
+                }
+                POLYGON
+            }
+        };
+        self.kinds.push(kind | if z.is_some() { HAS_Z } else { 0 } | if m.is_some() { HAS_M } else { 0 });
+        self.rows.push(offset(self.polys.len()));
+        Ok(())
+    }
+
+    /// Adds a row at the end.
+    pub(crate) fn push(&mut self, shape: Option<Shape>) {
+        let Ok(()) = self.push_in::<Grows>(shape);
+    }
+
+    /// [`Shapes::push`], giving an allocation error back with nothing added.
+    pub(crate) fn try_push(&mut self, shape: Option<Shape>) -> Result<(), TryReserveError> {
+        let len = self.len();
+        self.push_in::<Tries>(shape).inspect_err(|_| self.truncate(len))
+    }
+
+    /// Adds rows `rows` of `from` at the end, their vertices and offsets copied as they are kept.
+    fn extend_in<R: Room>(&mut self, from: &Shapes, rows: Range<usize>) -> Result<(), R::Err> {
+        let rows = rows.start.min(from.len())..rows.end.min(from.len());
+        let polys = start(&from.rows, rows.start)..start(&from.rows, rows.end);
+        let rings = start(&from.polys, polys.start)..start(&from.polys, polys.end);
+        let coords = start(&from.rings, rings.start)..start(&from.rings, rings.end);
+        let spills = from.kinds.get(rows.clone()).unwrap_or(&[]).iter().any(|&k| k & KIND == SPILLED);
+        if spills || !self.fits((polys.len(), rings.len(), coords.len())) {
+            // Row by row, so those past the offsets' reach are kept whole.
+            for i in rows {
+                let shape = from.shape_in::<R>(i)?;
+                self.push_in::<R>(shape)?;
+            }
+            return Ok(());
+        }
+        fn shift(ends: &[u32], at: Range<usize>, by: usize, to: usize) -> impl Iterator<Item = u32> + '_ {
+            ends.get(at).unwrap_or(&[]).iter().map(move |&e| offset((e as usize).saturating_sub(by).saturating_add(to)))
+        }
+        fn values(list: &[f64], coords: Range<usize>) -> Option<&[f64]> {
+            (!list.is_empty()).then(|| list.get(coords).unwrap_or(&[]))
+        }
+        room::<u8, R>(&mut self.kinds, rows.len())?;
+        room::<u32, R>(&mut self.rows, rows.len())?;
+        room::<u32, R>(&mut self.polys, polys.len())?;
+        room::<u32, R>(&mut self.rings, rings.len())?;
+        room::<Coord, R>(&mut self.coords, coords.len())?;
+        let before = self.coords.len();
+        put_values::<R>(&mut self.z, before, coords.len(), values(&from.z, coords.clone()))?;
+        if let Err(e) = put_values::<R>(&mut self.m, before, coords.len(), values(&from.m, coords.clone())) {
+            self.z.truncate(before);
+            return Err(e);
+        }
+        self.kinds.extend_from_slice(from.kinds.get(rows.clone()).unwrap_or(&[]));
+        self.rows.extend(shift(&from.rows, rows, polys.start, self.polys.len()));
+        self.polys.extend(shift(&from.polys, polys, rings.start, self.rings.len()));
+        self.rings.extend(shift(&from.rings, rings, coords.start, before));
+        self.coords.extend_from_slice(from.coords.get(coords).unwrap_or(&[]));
+        Ok(())
+    }
+
+    /// [`Shapes::extend_in`], giving an allocation error back with nothing added.
+    pub(crate) fn try_extend_from(&mut self, from: &Shapes, rows: Range<usize>) -> Result<(), TryReserveError> {
+        let len = self.len();
+        self.extend_in::<Tries>(from, rows).inspect_err(|_| self.truncate(len))
+    }
+
+    /// Adds rows `rows` of `from` at the end.
+    pub(crate) fn extend_from(&mut self, from: &Shapes, rows: Range<usize>) {
+        let Ok(()) = self.extend_in::<Grows>(from, rows);
+    }
+
+    /// Keeps the first `len` rows.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        if len >= self.len() {
+            return;
+        }
+        let cut = self.kinds.get(len..).unwrap_or(&[]).iter().filter(|&&k| k & KIND == SPILLED).count();
+        let polys = start(&self.rows, len);
+        let rings = start(&self.polys, polys);
+        let coords = start(&self.rings, rings);
+        self.kinds.truncate(len);
+        self.rows.truncate(len);
+        self.polys.truncate(polys);
+        self.rings.truncate(rings);
+        self.coords.truncate(coords);
+        self.z.truncate(coords);
+        self.m.truncate(coords);
+        self.spilled.truncate(self.spilled.len().saturating_sub(cut));
+    }
+
+    /// Rows `at..` taken out into a chunk of their own.
+    fn split_off(&mut self, at: usize) -> Shapes {
+        let mut tail = Shapes::default();
+        tail.extend_from(self, at..self.len());
+        self.truncate(at);
+        tail
+    }
+
+    /// Sets row `i` to `shape`, giving back the one it had; `None`, and nothing changes, when
+    /// there is no row `i`. Only this chunk's buffers are rewritten, and in place when the new
+    /// geometry is laid out as the old one is.
+    pub(crate) fn replace(&mut self, i: usize, shape: Option<Shape>) -> Option<Option<Shape>> {
+        if i >= self.len() {
+            return None;
+        }
+        let old = self.shape(i);
+        if !self.overwrite(i, shape.as_ref()) {
+            let tail = self.split_off(i.saturating_add(1));
+            self.truncate(i);
+            self.push(shape);
+            self.extend_from(&tail, 0..tail.len());
+        }
+        Some(old)
+    }
+
+    /// Writes `shape` over row `i` where it has as many polygons, rings and vertices in each as
+    /// the row, of the same kind, with heights and measures where the row has them; false, and
+    /// nothing changes, otherwise.
+    fn overwrite(&mut self, i: usize, shape: Option<&Shape>) -> bool {
+        let Some(shape) = shape else { return false };
+        let (flags, kind) = (self.kinds.get(i).copied().unwrap_or(NONE), self.kind(i));
+        let zm = shape.zm();
+        let (z, m) = (zm.and_then(Zm::z), zm.and_then(Zm::m));
+        let wanted = |has: bool, flag: u8| has == (flags & flag != 0);
+        if !wanted(z.is_some(), HAS_Z) || !wanted(m.is_some(), HAS_M) {
+            return false;
+        }
+        let (polys, rings, coords) = self.ranges(i);
+        let mut parts: Vec<&[Coord]> = Vec::new();
+        let same = match (kind, shape.geometry()) {
+            (POINT, Geometry::Point(c)) => {
+                parts.push(std::slice::from_ref(c));
+                true
+            }
+            (POINTS, Geometry::MultiPoint(p)) => {
+                parts.push(p);
+                true
+            }
+            (LINE, Geometry::Line(p)) => {
+                parts.extend(p.iter().map(Vec::as_slice));
+                true
+            }
+            (POLYGON, Geometry::Polygon(p)) => {
+                p.len() == polys.len()
+                    && p.iter().enumerate().all(|(k, rings)| {
+                        let at = polys.start.saturating_add(k);
+                        parts.extend(rings.iter().map(Vec::as_slice));
+                        start(&self.polys, at.saturating_add(1)).saturating_sub(start(&self.polys, at)) == rings.len()
+                    })
+            }
+            _ => false,
+        };
+        let laid_out =
+            same && parts.len() == rings.len() && parts.iter().zip(rings.clone()).all(|(points, r)| points.len() == self.ring(r).len());
+        if !laid_out {
+            return false;
+        }
+        let Some(to) = self.coords.get_mut(coords.clone()) else { return false };
+        let mut at = to.iter_mut();
+        for c in parts.into_iter().flatten() {
+            if let Some(slot) = at.next() {
+                *slot = *c;
+            }
+        }
+        for (list, values) in [(&mut self.z, z), (&mut self.m, m)] {
+            if let (Some(values), Some(to)) = (values, list.get_mut(coords.clone())) {
+                to.copy_from_slice(values.get(..to.len()).unwrap_or(&[]));
+            }
+        }
+        true
+    }
+
+    /// Removes row `i`, moving those after it up.
+    pub(crate) fn remove(&mut self, i: usize) {
+        if i < self.len() {
+            let tail = self.split_off(i.saturating_add(1));
+            self.truncate(i);
+            self.extend_from(&tail, 0..tail.len());
+        }
+    }
+
+    /// The first `n` rows, moved out into a chunk of their own.
+    pub(crate) fn take_front(&mut self, n: usize) -> Shapes {
+        let tail = self.split_off(n.min(self.len()));
+        std::mem::replace(self, tail)
+    }
+
+    /// The rows `keep` selects (a row past its end is kept), `count` of them, in a chunk of their
+    /// own built to its size.
+    pub(crate) fn kept(&self, keep: &[bool], count: usize) -> Shapes {
+        let mut out = Shapes::default();
+        out.kinds.reserve_exact(count);
+        out.rows.reserve_exact(count);
+        let is_kept = |i: usize| keep.get(i).copied().unwrap_or(true);
+        let mut i = 0;
+        while i < self.len() {
+            let from = i;
+            while i < self.len() && is_kept(i) {
+                i += 1;
+            }
+            if i > from {
+                out.extend_from(self, from..i);
+            }
+            i += 1;
+        }
+        out.fit();
+        out
+    }
+
+    /// Frees spare room: what a chunk built whole, or left at under half its rows, keeps.
+    pub(crate) fn fit(&mut self) {
+        self.kinds.shrink_to_fit();
+        self.rows.shrink_to_fit();
+        self.polys.shrink_to_fit();
+        self.rings.shrink_to_fit();
+        self.coords.shrink_to_fit();
+        self.z.shrink_to_fit();
+        self.m.shrink_to_fit();
+        self.spilled.shrink_to_fit();
+    }
+
+    /// [`Shapes::fit`], giving an allocation error back where moving a buffer into a smaller one
+    /// is refused, with the buffers moved so far moved.
+    pub(crate) fn try_fit(&mut self) -> Result<(), TryReserveError> {
+        fn fit<T>(v: &mut Vec<T>) -> Result<(), TryReserveError> {
+            if v.capacity() > v.len() {
+                let mut smaller = Vec::new();
+                smaller.try_reserve_exact(v.len())?;
+                smaller.append(v);
+                *v = smaller;
+            }
+            Ok(())
+        }
+        fit(&mut self.kinds)?;
+        fit(&mut self.rows)?;
+        fit(&mut self.polys)?;
+        fit(&mut self.rings)?;
+        fit(&mut self.coords)?;
+        fit(&mut self.z)?;
+        fit(&mut self.m)?;
+        fit(&mut self.spilled)
+    }
+
+    /// What a row of `geometry` with `zm` takes in a chunk beyond [`Shapes::ROW_BYTES`], without
+    /// storing it: for an estimate of what rows hold once stored.
+    /// `lists` counts the heights and the measures its chunk keeps, which it keeps for every
+    /// vertex once one row has them.
+    pub(crate) fn stored_bytes(geometry: Option<&Geometry>, lists: usize) -> usize {
+        let (np, nr, nc) = geometry.map_or((0, 0, 0), counts);
+        np.saturating_add(nr).saturating_mul(size_of::<u32>()).saturating_add(nc.saturating_mul(size_of::<Coord>() + 8 * lists))
+    }
+}
+
+#[cfg(test)]
+impl Shapes {
+    /// Where its kinds are kept, to tell whether a buffer moved.
+    pub(crate) fn kinds_ptr(&self) -> *const u8 {
+        self.kinds.as_ptr()
+    }
+}
+
+/// A row's geometry as a document saves it ([`Shapes::saved`]): a [`Geometry`]'s own
+/// serialization, to the byte, written from a chunk's buffers.
+pub(crate) enum Saved<'a> {
+    Point(&'a Coord),
+    /// Row `.1` of these: points, a line or polygons.
+    Flat(&'a Shapes, usize),
+    /// A row kept whole.
+    Whole(&'a Geometry),
+}
+
+impl serde::Serialize for Saved<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use crate::geometry_limit::{write_points, write_polygon_runs, write_runs};
+        let (shapes, i) = match self {
+            Saved::Point(c) => return s.serialize_newtype_variant("Geometry", 0, "Point", c),
+            Saved::Whole(g) => return serde::Serialize::serialize(g, s),
+            Saved::Flat(shapes, i) => (*shapes, *i),
+        };
+        let (polys, rings, coords) = shapes.ranges(i);
+        let ring = move |r: usize| shapes.ring(r);
+        match shapes.kind(i) {
+            POINTS => {
+                struct Points<'a>(&'a [Coord]);
+                impl serde::Serialize for Points<'_> {
+                    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                        write_points(self.0, s)
+                    }
+                }
+                s.serialize_newtype_variant("Geometry", 1, "MultiPoint", &Points(shapes.coords.get(coords).unwrap_or(&[])))
+            }
+            LINE => {
+                struct Parts<R>(R);
+                impl<'a, R: ExactSizeIterator<Item = &'a [Coord]> + Clone> serde::Serialize for Parts<R> {
+                    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                        write_runs(self.0.clone(), s)
+                    }
+                }
+                s.serialize_newtype_variant("Geometry", 2, "Line", &Parts(rings.map(ring)))
+            }
+            _ => {
+                struct Polygons<P>(P);
+                impl<'a, P, R> serde::Serialize for Polygons<P>
+                where
+                    P: ExactSizeIterator<Item = R> + Clone,
+                    R: ExactSizeIterator<Item = &'a [Coord]> + Clone,
+                {
+                    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                        write_polygon_runs(self.0.clone(), s)
+                    }
+                }
+                let rings_of = move |p: usize| (start(&shapes.polys, p)..start(&shapes.polys, p.saturating_add(1))).map(ring);
+                s.serialize_newtype_variant("Geometry", 3, "Polygon", &Polygons(polys.map(rings_of)))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(x: f64, y: f64) -> Coord {
+        Coord::new(x, y)
+    }
+
+    /// Every kind, empty parts and rings, NaN and -0.0, rows without geometry, and heights.
+    fn rows() -> Vec<Option<Shape>> {
+        let square = vec![c(0.0, 0.0), c(1.0, 0.0), c(1.0, 1.0), c(0.0, 0.0)];
+        let tall = |g: Geometry, z: Vec<f64>, m: Option<Vec<f64>>| Shape::with_zm(g, Zm::new(Some(z), m).unwrap()).unwrap();
+        vec![
+            Some(Shape::flat(Geometry::Point(c(f64::NAN, -0.0)))),
+            None,
+            Some(Shape::flat(Geometry::MultiPoint(vec![]))),
+            Some(Shape::flat(Geometry::MultiPoint(vec![c(1.0, 2.0), c(3.0, 4.0)]))),
+            Some(Shape::flat(Geometry::Line(vec![]))),
+            Some(Shape::flat(Geometry::Line(vec![vec![], vec![c(0.0, 0.0), c(5.0, 5.0)]]))),
+            Some(tall(Geometry::Line(vec![vec![c(0.0, 0.0), c(5.0, 5.0)]]), vec![1.0, f64::NAN], Some(vec![-0.0, 2.0]))),
+            Some(Shape::flat(Geometry::Polygon(vec![]))),
+            Some(Shape::flat(Geometry::Polygon(vec![vec![], vec![square.clone()]]))),
+            // An unclosed ring.
+            Some(tall(Geometry::Polygon(vec![vec![square[..3].to_vec()]]), vec![7.0, 8.0, 9.0], None)),
+            Some(tall(Geometry::Point(c(1.0, 1.0)), vec![3.0], None)),
+            None,
+        ]
+    }
+
+    /// Two shapes the same, bit for bit (NaN equal to itself, -0 not 0).
+    fn same(a: &Option<Shape>, b: &Option<Shape>) -> bool {
+        format!("{a:?}") == format!("{b:?}") && a.as_ref().map(|s| s.zm()) == b.as_ref().map(|s| s.zm())
+    }
+
+    fn all_same(a: &[Option<Shape>], s: &Shapes) {
+        assert_eq!(a.len(), s.len());
+        for (i, want) in a.iter().enumerate() {
+            assert!(same(want, &s.shape(i)), "row {i}: {want:?} != {:?}", s.shape(i));
+            let geometry = s.geometry(i);
+            assert_eq!(format!("{:?}", want.as_ref().map(Shape::geometry)), format!("{:?}", geometry.as_deref()), "row {i}");
+            assert_eq!(want.as_ref().and_then(Shape::zm), s.zm(i).as_deref(), "row {i}");
+            assert_eq!(want.as_ref().is_some_and(|w| w.zm().is_some()), s.has_zm(i), "row {i}");
+        }
+    }
+
+    #[test]
+    fn every_row_comes_back_as_it_was_given() {
+        let rows = rows();
+        let s = Shapes::of(rows.clone());
+        all_same(&rows, &s);
+        assert!(s.spilled.is_empty());
+        // Edits, removals, cuts and copies.
+        let mut edited = s.clone();
+        let mut want = rows.clone();
+        for (i, to) in [(5, 9), (0, 3), (9, 1), (6, 6), (8, 2)] {
+            let shape = rows[to].clone();
+            assert!(same(&edited.replace(i, shape.clone()).unwrap(), &want[i]));
+            want[i] = shape;
+            all_same(&want, &edited);
+        }
+        edited.remove(4);
+        want.remove(4);
+        all_same(&want, &edited);
+        let front = edited.take_front(3);
+        all_same(&want[..3], &front);
+        all_same(&want[3..], &edited);
+        let keep: Vec<bool> = (0..rows.len()).map(|i| i % 3 != 1).collect();
+        let kept: Vec<_> = rows.iter().zip(&keep).filter(|(_, k)| **k).map(|(r, _)| r.clone()).collect();
+        all_same(&kept, &s.kept(&keep, kept.len()));
+        let mut joined = s.clone();
+        joined.extend_from(&s, 2..7);
+        let mut both = rows.clone();
+        both.extend(rows[2..7].iter().cloned());
+        all_same(&both, &joined);
+        joined.truncate(4);
+        all_same(&rows[..4], &joined);
+        assert_eq!(s.replace_out_of_range(), None);
+    }
+
+    impl Shapes {
+        fn replace_out_of_range(&self) -> Option<Option<Shape>> {
+            self.clone().replace(self.len(), None)
+        }
+    }
+
+    #[test]
+    fn a_chunk_without_heights_keeps_none() {
+        let s = Shapes::of(rows().into_iter().map(|r| r.map(|s| Shape::flat(s.into_parts().0))));
+        assert!(s.z.is_empty() && s.m.is_empty());
+        assert!((0..s.len()).all(|i| !s.has_zm(i)));
+    }
+
+    #[test]
+    fn rows_past_the_offsets_reach_are_kept_whole() {
+        LIMIT.with(|l| l.set(6));
+        let rows = rows();
+        let mut s = Shapes::of(rows.clone());
+        assert!(!s.spilled.is_empty());
+        assert!(s.coords.len() <= 6 && s.rings.len() <= 6 && s.polys.len() <= 6);
+        all_same(&rows, &s);
+        let mut want = rows.clone();
+        s.replace(0, rows[8].clone());
+        want[0] = rows[8].clone();
+        all_same(&want, &s);
+        s.remove(1);
+        want.remove(1);
+        all_same(&want, &s);
+        let keep: Vec<bool> = (0..want.len()).map(|i| i % 2 == 0).collect();
+        let kept: Vec<_> = want.iter().zip(&keep).filter(|(_, k)| **k).map(|(r, _)| r.clone()).collect();
+        all_same(&kept, &s.kept(&keep, kept.len()));
+        LIMIT.with(|l| l.set(u32::MAX as usize));
+    }
+
+    #[test]
+    fn readers_in_place_match_the_built_geometry() {
+        for limit in [u32::MAX as usize, 6] {
+            LIMIT.with(|l| l.set(limit));
+            let rows = rows();
+            let s = Shapes::of(rows.clone());
+            for (i, want) in rows.iter().enumerate() {
+                let g = want.as_ref().map(Shape::geometry);
+                let mut walked = Vec::new();
+                match s.vertices(i) {
+                    Ok(v) => walked.extend_from_slice(v),
+                    Err(whole) => whole.into_iter().for_each(|w| w.geometry().for_each_coord(|c| walked.push(c))),
+                }
+                let mut built = Vec::new();
+                if let Some(g) = g {
+                    g.for_each_coord(|c| built.push(c));
+                }
+                assert_eq!(format!("{walked:?}"), format!("{built:?}"), "row {i}, limit {limit}");
+                assert_eq!(s.geometry_kind(i), g.map(Geometry::kind), "row {i}, limit {limit}");
+                assert_eq!(s.is_multi_point(i), matches!(g, Some(Geometry::MultiPoint(_))), "row {i}, limit {limit}");
+            }
+        }
+        LIMIT.with(|l| l.set(u32::MAX as usize));
+    }
+
+    /// What a document saves for row `i`: its geometry, heights and measures as JSON, and whether
+    /// each limit `within` is given lets it be written.
+    fn saved_as(geometry: &impl serde::Serialize, lists: (Option<&[f64]>, Option<&[f64]>)) -> (String, Vec<bool>) {
+        let json = serde_json::to_string(&(geometry, lists)).unwrap();
+        let fits = (0..400)
+            .step_by(8)
+            .map(|limit| crate::geometry_limit::within(limit, || serde_json::to_string(geometry).is_ok()).is_ok())
+            .collect();
+        (json, fits)
+    }
+
+    fn saves_as_built(want: &[Option<Shape>], s: &Shapes) {
+        for (i, want) in want.iter().enumerate() {
+            let zm = want.as_ref().and_then(Shape::zm);
+            let built = saved_as(&want.as_ref().map(Shape::geometry), (zm.and_then(Zm::z), zm.and_then(Zm::m)));
+            assert_eq!(built, saved_as(&s.saved(i), s.saved_lists(i)), "row {i}");
+        }
+    }
+
+    #[test]
+    fn rows_save_from_the_buffers_as_their_geometry_would() {
+        let rows = rows();
+        saves_as_built(&rows, &Shapes::of(rows.clone()));
+        // Kept whole.
+        LIMIT.with(|l| l.set(6));
+        let spilled = Shapes::of(rows.clone());
+        LIMIT.with(|l| l.set(u32::MAX as usize));
+        assert!(!spilled.spilled.is_empty());
+        saves_as_built(&rows, &spilled);
+        // Rows without heights beside rows with them, which keep NaN for theirs.
+        let mixed = [rows[3].clone(), rows[10].clone(), rows[5].clone(), rows[6].clone(), None];
+        saves_as_built(&mixed, &Shapes::of(mixed.clone()));
+    }
+
+    #[test]
+    fn a_large_row_is_kept_whole_and_read_without_a_copy() {
+        let line = |n: usize| Some(Shape::flat(Geometry::Line(vec![(0..n).map(|i| c(i as f64, 0.0)).collect()])));
+        let rows = vec![line(WHOLE_VERTICES - 1), line(WHOLE_VERTICES), line(2)];
+        let s = Shapes::of(rows.clone());
+        all_same(&rows, &s);
+        saves_as_built(&rows, &s);
+        assert_eq!(s.spilled.len(), 1);
+        assert!(matches!(s.geometry(1), Some(std::borrow::Cow::Borrowed(_))));
+        assert!(matches!(s.geometry(0), Some(std::borrow::Cow::Owned(_))));
+        // Counted for a reader's budget as the row's own vectors, held from then on.
+        let block = |n: usize| n;
+        let mut grown = Shapes::default();
+        let (added, _) = grown.push_bytes(rows[1].as_ref(), &block);
+        let before = grown.heap_bytes(&block);
+        grown.push(rows[1].clone());
+        assert_eq!(grown.heap_bytes(&block) - before, added);
+    }
+
+    #[test]
+    fn rows_map_their_vertices_as_their_geometry_would() {
+        let f = |c: Coord| Coord::new(c.x * 2.0 + 1.0, -c.y);
+        let rows = rows();
+        for s in [Shapes::of(rows.clone()), {
+            LIMIT.with(|l| l.set(6));
+            let spilled = Shapes::of(rows.clone());
+            LIMIT.with(|l| l.set(u32::MAX as usize));
+            spilled
+        }] {
+            for (i, want) in rows.iter().enumerate() {
+                let want = want.as_ref().map(|w| w.geometry().map_coords(&f));
+                assert_eq!(format!("{want:?}"), format!("{:?}", s.map_coords(i, &f)), "row {i}");
+            }
+        }
+    }
+
+    /// One geometry refilled row after row, through every change of kind and size, in both
+    /// directions, holds each row's geometry exactly; a row kept whole is borrowed.
+    #[test]
+    fn rows_build_into_one_geometry_as_each_would_alone() {
+        let rows = rows();
+        for s in [Shapes::of(rows.clone()), {
+            LIMIT.with(|l| l.set(6));
+            let spilled = Shapes::of(rows.clone());
+            LIMIT.with(|l| l.set(u32::MAX as usize));
+            spilled
+        }] {
+            let mut out = None;
+            for i in (0..rows.len()).chain((0..rows.len()).rev()) {
+                let want = s.geometry(i);
+                let kept_whole = matches!(want, Some(std::borrow::Cow::Borrowed(_)));
+                let got = s.geometry_into(i, &mut out);
+                assert_eq!(format!("{:?}", want.as_deref()), format!("{got:?}"), "row {i}");
+                if kept_whole {
+                    assert!(std::ptr::eq(got.unwrap(), &*want.unwrap()), "row {i} borrowed");
+                }
+            }
+        }
+    }
+}

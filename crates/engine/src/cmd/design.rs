@@ -2020,10 +2020,20 @@ fn vertex_edit(
 /// before the grid did each time), the other layers of its system keep theirs.
 /// Empty while the layer is in longitude/latitude: its edits are written as they are.
 pub(crate) fn held_places(s: &Session, id: u32, originals: &[&Geometry], edited: &[&Geometry]) -> rustgis_data::HeldPlaces {
+    held_places_of(s, id, originals.iter().copied(), edited)
+}
+
+/// [`held_places`] of `originals` given one at a time, each let go once its places are held.
+pub(crate) fn held_places_of<G: std::borrow::Borrow<Geometry>>(
+    s: &Session,
+    id: u32,
+    originals: impl IntoIterator<Item = G>,
+    edited: &[&Geometry],
+) -> rustgis_data::HeldPlaces {
     let mut held = rustgis_data::HeldPlaces::default();
     let Some(l) = s.map().layer(id).filter(|l| !l.dataset.edits_in_lonlat()) else { return held };
     for g in originals {
-        l.dataset.hold_places(g, None, &mut held);
+        l.dataset.hold_places(g.borrow(), None, &mut held);
     }
     // Only what an edited place still lacks is held from here on.
     held.want_only(edited);
@@ -2195,13 +2205,19 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
     // in them, the places it keeps as stored; a feature with a place that can't be given there
     // refuses the merge, naming it: the merged shape would lose that place.
     let own = OwnGrid::of(l).is_some();
-    let with_ids: Vec<(u64, std::borrow::Cow<'_, Geometry>)> =
-        sel.iter().filter_map(|r| l.dataset.features.row(*r)).filter_map(|f| Some((f.id(), f.geometry()?))).collect();
-    let originals: Vec<&Geometry> = with_ids.iter().map(|(_, g)| &**g).collect();
+    // The rows, each geometry read where it is used rather than held built beside the copies.
+    let with_ids: Vec<(u64, rustgis_data::RowRef<'_>)> =
+        sel.iter().filter_map(|r| l.dataset.features.row(*r)).filter(|f| f.has_geometry()).map(|f| (f.id(), f)).collect();
     let geoms: Vec<Geometry> = if own {
-        originals.iter().map(|g| (*g).clone()).collect()
+        with_ids.iter().filter_map(|(_, f)| f.geometry().map(std::borrow::Cow::into_owned)).collect()
     } else {
-        with_ids.iter().map(|(fid, g)| l.dataset.feature_to_lonlat(*fid, g).map(std::borrow::Cow::into_owned)).collect::<Result<_, _>>()?
+        with_ids
+            .iter()
+            .filter_map(|(fid, f)| {
+                let g = f.geometry()?;
+                Some(l.dataset.feature_to_lonlat(*fid, &g).map(std::borrow::Cow::into_owned))
+            })
+            .collect::<Result<_, _>>()?
     };
     let kind = |g: &Geometry| match g {
         Geometry::Point(_) | Geometry::MultiPoint(_) => 0,
@@ -2223,8 +2239,8 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
         merged
     } else {
         let mut held = rustgis_data::HeldPlaces::default();
-        for g in &originals {
-            l.dataset.hold_places(g, None, &mut held);
+        for g in with_ids.iter().filter_map(|(_, f)| f.geometry()) {
+            l.dataset.hold_places(&g, None, &mut held);
         }
         l.dataset.edit_from_lonlat(merged, &held)?
     };
@@ -2233,14 +2249,13 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
     // its height and measure where every feature has them (concatenated directly without copying
     // the coordinates again). A union of polygons has vertices of its own, in x and y alone.
     let same_parts = match &merged {
+        // The features' parts and vertices read from the rows, not built again.
         Geometry::Line(parts) => {
-            let mut want = originals.iter().flat_map(|g| match g {
-                Geometry::Line(ps) => ps.as_slice(),
-                _ => &[],
-            });
+            let mut want = with_ids.iter().filter_map(|(_, f)| f.line_parts()).flatten();
             parts.iter().all(|p| want.next().is_some_and(|w| w.len() == p.len())) && want.next().is_none()
         }
-        Geometry::MultiPoint(points) => originals.iter().map(|g| g.coord_count()).sum::<usize>() == points.len(),
+        Geometry::MultiPoint(points) => with_ids.iter().map(|(_, f)| f.coord_count()).sum::<usize>() == points.len(),
+
         _ => false,
     };
     let merged = if same_parts {

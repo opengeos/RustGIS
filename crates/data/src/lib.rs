@@ -77,6 +77,7 @@ pub mod rows;
 pub mod s3_address;
 pub mod secrets;
 mod shape;
+mod shapes;
 pub mod sheets;
 mod sidecar;
 pub mod source;
@@ -102,6 +103,7 @@ pub use geometry_z::{CoordZ, GeometryZ, Inserted};
 pub use row_access::{LeftOutZm, PerVertex, RowRef, RowsIter, SavedValues, Values};
 pub use rustgis_geom::{Coord, Extent};
 pub use shape::{Shape, Zm, ZmDrops, ZmError};
+pub use shapes::LineParts;
 pub use value::{Field, FieldType, Moment, Value, ValueRef};
 pub use zone::Zone;
 
@@ -981,8 +983,8 @@ impl Piece {
         if let Some(ids) = held.downcast_ref::<Vec<u64>>() {
             return measured(ids, &block);
         }
-        if let Some(geoms) = held.downcast_ref::<Vec<Option<Shape>>>() {
-            return measured(geoms, &block);
+        if let Some(geoms) = held.downcast_ref::<shapes::Shapes>() {
+            return geoms.heap_bytes(&block);
         }
         0
     }
@@ -3237,8 +3239,10 @@ impl Dataset {
             let mut out = Extent::EMPTY;
             for start in (0..n).step_by(PLACES_PIECE) {
                 look()?;
-                for g in (start..start.saturating_add(PLACES_PIECE).min(n)).filter_map(|i| self.features.geometry(i)) {
-                    out = out.union(&g.extent());
+                for r in
+                    (start..start.saturating_add(PLACES_PIECE).min(n)).filter_map(|i| self.features.row(i)).filter(|r| r.has_geometry())
+                {
+                    out = out.union(&r.extent());
                 }
             }
             look()?;
