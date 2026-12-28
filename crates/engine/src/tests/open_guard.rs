@@ -2698,6 +2698,11 @@ fn open_guard_refuses_a_protected_source_beside_an_approved_destination() {
         assert!(error.contains(&refusal_at(&source, YOURSELF)), "{name}: {error}");
         assert!(!out.exists());
     }
+    // Nor what a map draws, listed with the picture's path.
+    let mark = s.notice_mark();
+    let ran = run_approved(&mut s, &Call::command("share.exportMap", json!({"path": swap.protected.join("private.png")})));
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).chain(ran.err()).collect();
+    assert!(said.iter().any(|text| text.contains(&refusal_at(&source, YOURSELF))), "{said:?}");
 }
 
 /// Export Features leaves its destination as the named file, so an approved protected destination

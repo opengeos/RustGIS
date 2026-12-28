@@ -108,7 +108,11 @@ pub(super) fn open_guard(
             let guard = rustgis_data::open_guard::Guard::new(roots.clone(), &files, way_out(&scope.kind).0);
             let guard = match (&approved, named) {
                 (Some(approved), _) => guard.approving_as(approved),
-                (None, Some(named)) => guard.approving(named, node.file_places.as_deref().unwrap_or_default(), node.file_read.as_deref()),
+                (None, Some(named)) => {
+                    let listed = node.file_places.iter().flatten().cloned();
+                    let (parts, others): (Vec<_>, Vec<_>) = listed.partition(|_| !node.file_written);
+                    guard.approving(named, &parts, &others.into_iter().chain(node.file_read.clone()).collect::<Vec<_>>())
+                }
                 (None, None) => guard,
             };
             Some(match inside {
