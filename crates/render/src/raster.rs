@@ -1222,8 +1222,10 @@ fn cell_ground_m_at(r: &Raster, lonlat: Option<Coord>) -> f64 {
 /// any other style.
 pub(crate) fn adjusted_z(r: &Raster, style: &RasterStyle, view: &View, place: Place) -> Option<f64> {
     let RasterRenderer::ShadedRelief { z_factor, z_adjust: Some(adjust), .. } = style.renderer else { return None };
-    // Without the direct operation, which only a raster off the view's centre is placed by.
-    Some(adjust.z_factor(z_factor, pixel_ground_m(r, view, place, None).unwrap_or(0.0)))
+    // `pixel_ground_m` uses the direct operation only when the view's centre has no
+    // longitude/latitude; skip building it on ordinary views.
+    let direct = screen_to_lonlat(view, place, view.width * 0.5, view.height * 0.5).is_none().then(|| direct_of(r, place)).flatten();
+    Some(adjust.z_factor(z_factor, pixel_ground_m(r, view, place, direct.as_ref()).unwrap_or(0.0)))
 }
 
 /// Returns the larger of the horizontal and vertical ground steps (in metres) covered by one
