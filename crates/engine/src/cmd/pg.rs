@@ -152,7 +152,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         // column given another SRID since), converted straight to the table's.
         // Its heights are converted too where the two say they are in different systems.
         let held = rustgis_data::source::edits::HeldIn::of(&s.map().layer(id).ok_or("no such layer")?.dataset);
-        let saved = match src.save(&edits, &fields, held).map_err(err)? {
+        let mut saved = match src.save(&edits, &fields, held).map_err(err)? {
             Ok(saved) => saved,
             Err(conflicts) => {
                 let mut said: Vec<String> = conflicts.iter().take(20).map(ToString::to_string).collect();
@@ -170,6 +170,8 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         // take the keys they were saved with.
         let key_field = fields.iter().position(|f| f.name == edit.key);
         let versions: std::collections::HashMap<u64, i64> = saved.versions.iter().copied().collect();
+        let mut changed = 0usize;
+        let mut drops = rustgis_data::ZmDrops::default();
         if let Some(l) = s.map_mut().layer_mut(id) {
             if !saved.moments.is_empty() {
                 use rustgis_data::source::edits::SavedRow;
@@ -195,6 +197,30 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                     l.dataset.features.set_value(*row, i, rustgis_data::Value::Int(key.cast_signed()));
                 }
             }
+            let mut moved = false;
+            for i in 0..l.dataset.features.len() {
+                if saved.read_back.is_empty() {
+                    break;
+                }
+                let Some(row) = l.dataset.features.row(i) else { continue };
+                let Some(change) = saved.read_back.remove(&row.id()) else { continue };
+                let mut different = change.shape.is_some();
+                if let Some(shape) = change.shape {
+                    l.dataset.features.set_shape(i, Some(shape), &mut drops);
+                    moved = true;
+                }
+                for (field, value) in change.values {
+                    // The moments taken back above already have their own notices.
+                    if l.dataset.features.value(i, field) != value {
+                        l.dataset.features.set_value(i, field, value);
+                        different = true;
+                    }
+                }
+                changed += usize::from(different);
+            }
+            if moved {
+                l.touch_geometry();
+            }
             let baseline = rustgis_map::source::versions_of(l.dataset.features.rows(), &edit.versions, &versions);
             if let Some(pg) = l.postgis.as_mut() {
                 pg.versions = baseline;
@@ -209,6 +235,18 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
             format!("{name}: saved to {table}: {} new, {} changed, {} deleted", saved.inserted.len(), saved.updated, saved.deleted),
             false,
         );
+        if changed > 0 {
+            s.say(rustgis_data::loss::Note::loss(
+                rustgis_data::loss::LossCode::ChangedDatabase,
+                format!("{name}: {table} stored different values for {changed} feature(s). The layer now shows the saved values"),
+            ));
+        }
+        if let Some(note) = drops.note(&super::saved_target(&name, &table)) {
+            s.say(note);
+        }
+        for note in std::mem::take(&mut saved.read_notes) {
+            s.say(note.prefixed(&super::saved_target(&name, &table)));
+        }
         if !saved.skipped_fields.is_empty() {
             // Their values aren't in the table: lost from the save, as a GeoPackage save says.
             s.say(rustgis_data::loss::Note::loss(

@@ -143,7 +143,9 @@ fn postgis_time_zone_live() {
     copy.attrs[key] = rustgis_data::Value::Int(9);
     copy.attrs[short] = rustgis_data::Value::parse("2026-01-05T08:00:00", rustgis_data::FieldType::DateTime);
     s.map_mut().layer_mut(id).unwrap().dataset.features.push_row(copy);
+    let mark = s.notice_mark();
     s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")), "{:?}", texts(&s, mark));
     assert_eq!(ds(&s).value(row, short).to_string(), "2026-01-05T20:30:01Z");
     assert_eq!(ds(&s).value(ds(&s).features.len() - 1, short).to_string(), "2026-01-05T14:00:00Z");
     assert!(ds(&s).features.iter().any(|f| f.id == 9));
@@ -738,6 +740,129 @@ fn postgis_add_layer_says_missing_codes_live() {
     assert!(lossy[0].starts_with("T: ") && lossy[0].contains("-99997 in 'v' (3 rows)"), "{lossy:?}");
     let clean = said(&format!("{table}_clean"));
     assert!(clean.is_empty(), "{clean:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_postgis_readback(case: &str, trigger: Option<&str>, expected: (f64, f64, &str)) {
+    let Some(mut live) = ExportDb::open(&[case]) else { return };
+    let table = format!("public.{}", live.tables[0]);
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id int PRIMARY KEY, name text, geom geometry(Point, 3826));
+             INSERT INTO {table} VALUES (1, 'seed', ST_SetSRID(ST_MakePoint(305990, 2769990), 3826))"
+        ))
+        .unwrap();
+    if let Some(body) = trigger {
+        live.db
+            .batch_execute(&format!(
+                "CREATE FUNCTION pg_temp.adjust() RETURNS trigger LANGUAGE plpgsql AS $$
+                   BEGIN {body}; RETURN NEW; END $$;
+                 CREATE TRIGGER adjust BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.adjust()"
+            ))
+            .unwrap();
+    }
+    let mut s = live.session();
+    let layer = json!({"layer": "T"});
+    s.run("pg.addLayer", &json!({"table": table, "name": "T"})).unwrap();
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+    if expected.2 == "seed" {
+        s.run("edit.vertex", &json!({"layer":"T", "row":0, "index":0, "action":"move", "x":306000.4, "y":2770000.6})).unwrap();
+    } else {
+        s.run("edit.setValue", &json!({"layer":"T", "row":0, "field":"name", "value":"Maple"})).unwrap();
+    }
+    assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 1);
+    let mark = s.notice_mark();
+    assert_eq!(s.run("pg.saveEdits", &layer).unwrap()["updated"], 1);
+    let sql = format!("SELECT ST_X(geom), ST_Y(geom), name, xmin::text::int8 FROM {table} WHERE id = 1");
+    let stored = live.db.query_one(sql.as_str(), &[]).unwrap();
+    let actual = (stored.get::<_, f64>(0), stored.get::<_, f64>(1), stored.get::<_, &str>(2));
+    assert_eq!(actual, expected);
+    let check = |s: &mut Session| {
+        let l = s.map().layers.iter().find(|l| l.name == "T").unwrap();
+        let ds = &l.dataset;
+        assert_eq!(ds.coord_crs().epsg(), 3826);
+        let rustgis_data::Geometry::Point(p) = ds.features.geometry(0).unwrap() else { panic!() };
+        let name = ds.value(0, ds.field_index("name").unwrap()).as_str().unwrap();
+        assert_eq!((p.x, p.y, name), actual);
+        assert_eq!(l.postgis.as_ref().unwrap().versions.get(1).unwrap().version, stored.get::<_, i64>(3));
+        assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 0);
+    };
+    check(&mut s);
+    let notices = s.notices_since(mark);
+    let changed: Vec<_> = notices.iter().filter(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")).collect();
+    assert_eq!(changed.len(), usize::from(trigger.is_some()), "{notices:?}");
+    if let Some(n) = changed.first() {
+        assert!(n.text.contains("1 feature") && n.text.contains(&live.tables[0]), "{n:?}");
+    }
+    assert_eq!(s.run("pg.saveEdits", &layer).unwrap()["saved"], false);
+    s.run("pg.discardEdits", &layer).unwrap();
+    check(&mut s);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_snapped_point_live() {
+    check_postgis_readback("xy_snap", Some("NEW.geom := ST_SnapToGrid(NEW.geom, 1)"), (306000.0, 2770001.0, "seed"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_plain_point_live() {
+    check_postgis_readback("xy_plain", None, (306000.4, 2770000.6, "seed"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_normalized_text_live() {
+    check_postgis_readback("attr_upper", Some("NEW.name := upper(NEW.name)"), (305990.0, 2769990.0, "MAPLE"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_plain_text_live() {
+    check_postgis_readback("attr_plain", None, (305990.0, 2769990.0, "Maple"));
+}
+
+/// RETURNING sees the BEFORE trigger's value, but a subsequent AFTER trigger restores the
+/// submitted moment. The layer must keep the final value, even when it equals the edit.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_final_moment_live() {
+    let Some(mut live) = ExportDb::open(&["final_moment"]) else { return };
+    let table = format!("public.{}", live.tables[0]);
+    live.db.batch_execute(&format!(
+        "CREATE TABLE {table} (id int PRIMARY KEY, seen timestamptz, geom geometry(Point, 3826)); \
+         INSERT INTO {table} VALUES (1, '2026-01-01T00:00:00Z', ST_SetSRID(ST_MakePoint(305990, 2769990), 3826)); \
+         CREATE FUNCTION pg_temp.before_moment() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF pg_trigger_depth() = 1 THEN NEW.seen := NEW.seen + interval '1 hour'; END IF; RETURN NEW; END $$; \
+         CREATE FUNCTION pg_temp.after_moment() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF pg_trigger_depth() = 1 THEN UPDATE {table} SET seen = '2026-01-02T00:00:00Z' WHERE id = NEW.id; END IF; RETURN NULL; END $$; \
+         CREATE TRIGGER before_moment BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.before_moment(); \
+         CREATE TRIGGER after_moment AFTER UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.after_moment();"
+    )).unwrap();
+    let mut s = live.session();
+    let result = s.run("pg.addLayer", &json!({"table":table, "name":"T"})).unwrap();
+    let id = result["layers"][0].as_u64().unwrap() as u32;
+    let layer = json!({"layer":"T"});
+    s.run("edit.enable", &json!({"on":true})).unwrap();
+    s.run("edit.setValue", &json!({"layer":"T", "row":0, "field":"seen", "value":"2026-01-02T00:00:00Z"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    let table_time: String = live
+        .db
+        .query_one(format!("SELECT to_char(seen AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM {table}").as_str(), &[])
+        .unwrap()
+        .get(0);
+    let ds = &s.map().layer(id).unwrap().dataset;
+    assert_eq!(table_time, "2026-01-02T00:00:00Z");
+    assert_eq!(ds.value(0, ds.field_index("seen").unwrap()).to_string(), table_time);
+    assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 0);
+    assert!(s.notices_since(mark).iter().all(|n| !n.loss().is_some_and(|c| c.spec().id == "changed.database")));
 }
 
 /// A layer `name` of `rows` squares, each with a text value for `field`, added to `s`.

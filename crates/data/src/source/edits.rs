@@ -92,6 +92,9 @@ pub struct Saved {
     pub deleted: usize,
     /// The version of each row inserted or updated, as saved.
     pub versions: Vec<(u64, i64)>,
+    /// Differences read back after the writes, by the saved key.
+    pub read_back: std::collections::HashMap<u64, StoredChange>,
+    pub read_notes: crate::loss::Notes,
     /// The layer's fields the table has no column for, which weren't saved.
     pub skipped_fields: Vec<String>,
     /// For each of the layer's fields, the date-times at an offset other than UTC's written to a
@@ -121,6 +124,13 @@ pub struct Saved {
     /// Whether the table has a place for heights, and for measures. Both when it takes either, but
     /// not the two in one row.
     pub zm_held: (bool, bool),
+}
+
+/// What the database stored differently for one feature, in the layer's coordinates and field order.
+#[derive(Debug)]
+pub struct StoredChange {
+    pub shape: Option<crate::Shape>,
+    pub values: Vec<(usize, crate::Value)>,
 }
 
 /// Whether `kept` lacks the heights `given`, and the measures, a missing one (NaN) not counted.
