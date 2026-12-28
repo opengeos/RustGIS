@@ -2501,13 +2501,29 @@ fn becomes_a_moment(v: &Value, column: &str) -> bool {
     holds_moments(column) && matches!(v, Value::DateTime(t) if t.offset().is_none())
 }
 
-/// The UTC instant that [`text_in_zone`] sends for an unzoned date-time in `field` (assuming UTC
-/// when `field` has no zone, matching the session's `TimeZone = 'UTC'`).
-fn expected_moment(v: crate::ValueRef<'_>, field: Option<&Field>) -> Option<crate::date::DateTime> {
-    let wall = unzoned(v)?;
-    let secs = field.and_then(|f| f.zone).map_or(0, |z| z.offset(wall.micros()).0);
-    let utc = wall.micros().checked_sub(secs.checked_mul(1_000_000)?)?;
-    crate::date::DateTime::with_offset(utc, 0)
+/// The stored date-time value that PostgreSQL produces without a trigger when `v` is written to a
+/// timestamp column (`timestamptz` normalizes unzoned and non-UTC-offset values to UTC; `timestamp`
+/// strips any offset to keep wall-clock time). Returns `None` when no offset/zone normalization
+/// occurs so normal equality applies.
+fn expected_date_time(v: crate::ValueRef<'_>, field: &Field, column: &str) -> Option<crate::date::DateTime> {
+    let crate::ValueRef::DateTime(t) = v else { return None };
+    if holds_moments(column) {
+        match t.offset() {
+            None => {
+                let secs = field.zone.map_or(0, |z| z.offset(t.micros()).0);
+                let utc = t.micros().checked_sub(secs.checked_mul(1_000_000)?)?;
+                crate::date::DateTime::with_offset(utc, 0)
+            }
+            Some(0) => None,
+            Some(_) => crate::date::DateTime::with_offset(t.micros(), 0),
+        }
+    } else if column.starts_with("timestamp") {
+        let off = t.offset()?;
+        let wall = t.micros().checked_add(i64::from(off).checked_mul(60_000_000)?)?;
+        crate::date::DateTime::local(wall)
+    } else {
+        None
+    }
 }
 
 /// What the columns of `asked` (the layer's fields) hold, from a row that returns each as text in
@@ -2888,7 +2904,7 @@ impl PostgisSource {
                 prior_wkb: Option<Option<(usize, u64)>>,
                 prior_zm: (bool, bool),
                 storable_dims: (bool, bool),
-                asked: Vec<usize>,
+                normalized_dates: Vec<(usize, crate::date::DateTime)>,
             }
             let mut written: std::collections::HashMap<i64, Written<'_>> = std::collections::HashMap::new();
             // As checked above, so it converts; were it not to, nothing is saved (rolled back),
@@ -2915,7 +2931,9 @@ impl PostgisSource {
                 .iter()
                 .filter_map(|r| {
                     let wkb = wkb_fingerprint(row_wkb(r));
-                    self.feature(r, &mut Vec::new()).transpose().map(|read| read.map(|decoded| (decoded, wkb)))
+                    // Retain NULL-geometry rows so drawing a shape on one later can save cleanly,
+                    // while still refusing genuinely undecodable WKB.
+                    self.readback_feature(r, &mut Vec::new()).transpose().map(|read| read.map(|decoded| (decoded, wkb)))
                 })
                 .map(|read| {
                     let ((mut f, lost), wkb) = read?;
@@ -3014,6 +3032,7 @@ impl PostgisSource {
                 let mut sets = Vec::new();
                 // The columns whose moments are taken back, as text, and their fields.
                 let (mut back, mut asked): (Vec<String>, Vec<usize>) = Default::default();
+                let mut normalized_dates = Vec::new();
                 let mut params: Vec<Param> = Vec::new();
                 for tg in &targets {
                     let value = f.attrs.get(tg.field).unwrap_or(&Value::Null);
@@ -3024,6 +3043,9 @@ impl PostgisSource {
                     if becomes_a_moment(value, &tg.ty) {
                         back.push(format!("{}::text", ident(&tg.name)));
                         asked.push(tg.field);
+                    }
+                    if let Some(expected) = expected_date_time(value.view(), tg.zoned, &tg.ty) {
+                        normalized_dates.push((tg.field, expected));
                     }
                     params.push(Box::new(text_in_zone(value.view(), tg.zoned, &tg.ty)));
                     sets.push(format!("{} = CAST(${}::text AS {})", ident(&tg.name), params.len(), tg.ty));
@@ -3089,17 +3111,20 @@ impl PostgisSource {
                         prior_wkb: Some(was.and_then(|w| w.wkb)),
                         prior_zm: stored,
                         storable_dims,
-                        asked,
+                        normalized_dates,
                     },
                 );
             }
 
+            // Free the pre-update row map before inserts and readback so we do not hold a second
+            // copy of updated features alongside the readback differences.
             drop(current);
 
             // New rows: their values, the defaults for the rest.
             for (n, f) in edits.inserts.iter().enumerate() {
                 let (mut names, mut values, mut params): (Vec<String>, Vec<String>, Vec<Param>) = Default::default();
                 let (mut back, mut asked) = (format!("{k}::int8"), Vec::new());
+                let mut normalized_dates = Vec::new();
                 if let Some(v) = new_key(f) {
                     params.push(Box::new(v));
                     names.push(k.clone());
@@ -3114,6 +3139,9 @@ impl PostgisSource {
                     if becomes_a_moment(value, &tg.ty) {
                         back.push_str(&format!(", {}::text", ident(&tg.name)));
                         asked.push(tg.field);
+                    }
+                    if let Some(expected) = expected_date_time(value.view(), tg.zoned, &tg.ty) {
+                        normalized_dates.push((tg.field, expected));
                     }
                     params.push(Box::new(text_in_zone(value.view(), tg.zoned, &tg.ty)));
                     names.push(ident(&tg.name));
@@ -3164,7 +3192,7 @@ impl PostgisSource {
                         prior_wkb: None,
                         prior_zm: (false, false),
                         storable_dims,
-                        asked,
+                        normalized_dates,
                     },
                 );
             }
@@ -3174,11 +3202,23 @@ impl PostgisSource {
                 saved.deleted =
                     usize::try_from(t.execute(format!("DELETE FROM {from} WHERE {k} = ANY($1::int8[])").as_str(), &[&gone])?).unwrap_or(0);
             }
-            // Read the final rows with their versions, after all statements and triggers (including
-            // deferred constraint triggers). Stream them and keep only differences until commit.
+            // Read the final rows with their versions, after all statements and triggers.
+            // Stream them and keep only differences until commit.
             if !written.is_empty() {
                 use postgres::fallible_iterator::FallibleIterator;
-                t.execute("SET CONSTRAINTS ALL IMMEDIATE", &[])?;
+                // Only flush deferred constraints when this table actually has an enabled
+                // user-defined deferrable constraint trigger (PostgreSQL standalone constraint
+                // triggers have tgconstraint = 0 and cannot be named individually in SET CONSTRAINTS),
+                // leaving unrelated deferred FK/UNIQUE constraints untouched on ordinary tables.
+                let has_deferred_trigger: bool = t
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = $1::text::regclass AND tgdeferrable AND NOT tgisinternal AND tgenabled <> 'D')",
+                        &[&rel],
+                    )?
+                    .try_get(0)?;
+                if has_deferred_trigger {
+                    t.execute("SET CONSTRAINTS ALL IMMEDIATE", &[])?;
+                }
                 let keys: Vec<i64> = written.keys().copied().collect();
                 let g = self.table.geom();
                 let sql = format!(
@@ -3201,35 +3241,37 @@ impl PostgisSource {
                         return Ok(Err(format!("{}: unexpected row {id} after writing. Nothing was saved", self.table.label())));
                     };
                     let after_wkb = wkb_fingerprint(row_wkb(&r));
-                    let (mut row, lost) = match self.readback_feature(&r, &mut unread) {
-                        Ok(Some(decoded)) => decoded,
-                        Ok(None) => return Ok(Err(format!("{}: can't read row {id} back. Nothing was saved", self.table.label()))),
-                        Err(e) => return Ok(Err(e.to_string())),
+                    // Skip decoding WKB on attribute-only updates when the geometry fingerprint is unchanged.
+                    let unchanged_geom = !w.wrote_geom && w.prior_wkb == Some(after_wkb);
+                    let (mut row, lost) = if unchanged_geom {
+                        (Feature::new(id.cast_unsigned(), None, self.row_attrs(&r, &mut unread)), Lost::default())
+                    } else {
+                        match self.readback_feature(&r, &mut unread) {
+                            Ok(Some(decoded)) => decoded,
+                            Ok(None) => return Ok(Err(format!("{}: can't read row {id} back. Nothing was saved", self.table.label()))),
+                            Err(e) => return Ok(Err(e.to_string())),
+                        }
                     };
-                    // Keep the moment readback only when the final stored value matches the
-                    // submitted wall-clock time normalized to its field's zone, so trigger or
-                    // column changes still report `changed.database`.
-                    for field in w.asked {
-                        let sent_val = w.sent.attrs.get(field).unwrap_or(&Value::Null);
-                        if let Some(expected) = expected_moment(sent_val.view(), fields.get(field))
-                            && mapped.iter().position(|i| *i == Some(field)).and_then(|i| row.attrs.get(i)) == Some(&Value::DateTime(expected))
-                        {
+                    // Keep date-time normalization readback only when the final stored value matches
+                    // the expected UTC instant or wall-clock time (already covered by time-zone
+                    // notices), so trigger or column changes still report `changed.database`.
+                    for (field, expected) in w.normalized_dates {
+                        if mapped.iter().position(|i| *i == Some(field)).and_then(|i| row.attrs.get(i)) == Some(&Value::DateTime(expected)) {
                             saved.moments.push((w.row, field, expected));
                         }
                     }
                     // Compare in the table's coordinate/height system before converting back to
                     // `held`, avoiding false `changed.database` notices from projection round trips
                     // or unchanged stored Z/M on attribute-only updates.
-                    let moved = if !w.wrote_geom {
-                        if let Some(prior_fp) = w.prior_wkb {
-                            let changed = after_wkb != prior_fp;
-                            if !changed {
-                                if w.sent.geometry.is_some() && w.sent.as_row().zm().is_none() && w.prior_zm != (false, false) {
-                                    saved.zm_kept += 1;
-                                }
-                                zm_left_out += usize::from(w.left_out.is_some());
-                            }
-                            changed
+                    let moved = if unchanged_geom {
+                        if w.sent.geometry.is_some() && w.sent.as_row().zm().is_none() && w.prior_zm != (false, false) {
+                            saved.zm_kept += 1;
+                        }
+                        zm_left_out += usize::from(w.left_out.is_some());
+                        false
+                    } else if !w.wrote_geom {
+                        if w.prior_wkb.is_some() {
+                            true
                         } else {
                             row.geometry.is_some()
                         }
@@ -6182,8 +6224,11 @@ mod tests {
 
         let mut field = Field::new("seen", FieldType::DateTime);
         let wall = Value::DateTime(crate::date::DateTime::parse("2026-01-05T08:00:00").unwrap());
-        assert_eq!(expected_moment(wall.view(), Some(&field)).unwrap().to_string(), "2026-01-05T08:00:00Z");
+        assert_eq!(expected_date_time(wall.view(), &field, "timestamp with time zone").unwrap().to_string(), "2026-01-05T08:00:00Z");
         field.zone = crate::Zone::find("America/Chicago");
-        assert_eq!(expected_moment(wall.view(), Some(&field)).unwrap().to_string(), "2026-01-05T14:00:00Z");
+        assert_eq!(expected_date_time(wall.view(), &field, "timestamp with time zone").unwrap().to_string(), "2026-01-05T14:00:00Z");
+        let offset = Value::DateTime(crate::date::DateTime::parse("2026-01-05T10:00:00+02:00").unwrap());
+        assert_eq!(expected_date_time(offset.view(), &field, "timestamp with time zone").unwrap().to_string(), "2026-01-05T08:00:00Z");
+        assert_eq!(expected_date_time(offset.view(), &field, "timestamp without time zone").unwrap().to_string(), "2026-01-05T10:00:00");
     }
 }

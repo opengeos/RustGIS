@@ -898,6 +898,23 @@ fn postgis_readback_final_moment_live() {
         "{:?}",
         s.notices_since(mark)
     );
+
+    // Drop BEFORE trigger: an offset-valued timestamp stored as the same UTC instant must update
+    // the layer to UTC without emitting a false changed.database notice (the offset notice covers it).
+    live.db.batch_execute(&format!("DROP TRIGGER before_moment ON {table}")).unwrap();
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "seen", "value": "2026-01-05T10:00:00+02:00"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    let stored = table_time(&mut live.db);
+    let ds = &s.map().layer(id).unwrap().dataset;
+    assert_eq!(stored, "2026-01-05T08:00:00Z");
+    assert_eq!(ds.value(0, ds.field_index("seen").unwrap()).to_string(), stored);
+    assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 0);
+    assert!(
+        s.notices_since(mark).iter().all(|n| !n.loss().is_some_and(|c| c.spec().id == "changed.database")),
+        "{:?}",
+        s.notices_since(mark)
+    );
 }
 
 /// Edge cases for PostGIS save readback: attribute-only insert into a nullable geometry column,
@@ -941,7 +958,7 @@ fn postgis_readback_edge_cases_live() {
     assert!(notices.iter().any(|n| n.text.contains("without heights or measures") && n.text.contains("were kept")), "{notices:?}");
 
     // 2. Attribute-only insert (geometry: None) into a nullable geometry column succeeds and reads
-    //    back database defaults.
+    //    back database defaults; drawing a shape on that NULL-geometry row later saves cleanly too.
     {
         let l = s.map_mut().layer_mut(id).unwrap();
         let fields = l.dataset.fields.clone();
@@ -956,6 +973,15 @@ fn postgis_readback_edge_cases_live() {
     assert!(ds.features.geometry(row2).is_none());
     assert_eq!(ds.value(row2, ds.field_index("name").unwrap()).as_str(), Some("from_db"));
     assert!(s.notices_since(mark).iter().any(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")));
+    {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        let pt = rustgis_data::Geometry::Point(rustgis_geom::Coord::new(305995.0, 2769995.0));
+        let zm = rustgis_data::Zm::new(Some(vec![10.0]), None).unwrap();
+        let shape = rustgis_data::Shape::with_zm(pt, zm).unwrap();
+        l.dataset.features.set_shape(row2, Some(shape), &mut rustgis_data::ZmDrops::default());
+    }
+    assert_eq!(s.run("pg.saveEdits", &layer).unwrap()["updated"], 1);
+    assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 0);
 
     // 3. Deferred constraint trigger runs via SET CONSTRAINTS ALL IMMEDIATE before readback.
     live.db

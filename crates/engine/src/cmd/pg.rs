@@ -152,6 +152,10 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         // column given another SRID since), converted straight to the table's.
         // Its heights are converted too where the two say they are in different systems.
         let held = rustgis_data::source::edits::HeldIn::of(&s.map().layer(id).ok_or("no such layer")?.dataset);
+        // Runs synchronously on the UI thread with the rest of `pg.saveEdits` (matching
+        // `gpkg.saveEdits`) so the layer features, `PostgisEdit` baseline, and `saved_over` state
+        // update atomically inside `Session`; moving database edit saves off the UI thread is
+        // separate work.
         let mut saved = match src.save(&edits, &fields, held).map_err(err)? {
             Ok(saved) => saved,
             Err(conflicts) => {
