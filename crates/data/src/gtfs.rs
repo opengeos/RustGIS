@@ -767,9 +767,11 @@ impl Feed {
         );
         say(s.interpolated, LossCode::ApproximatedTravelTime, "stop time(s) interpolated between scheduled calls");
         say(s.frequencies, LossCode::DroppedFeature, "frequency row(s) that can't be read were left out");
-        if self.clocks() == Clocks::Unknown && self.calls.iter().any(|c| c.arrive >= 86_400) {
+        let clocks = self.clocks();
+        let known = self.span().map_or(clocks != Clocks::Unknown, |(first, _)| clocks.known_from(first));
+        if !known && self.calls.iter().any(|c| c.arrive >= 86_400) {
             let text = format!(
-                "GTFS: clock changes in the time zone '{}' aren't known: trips past midnight may be an hour out on those days",
+                "GTFS: clock changes in the time zone '{}' aren't known for all the timetable's days: trips past midnight may be an hour out on those days",
                 self.timezone
             );
             out.push(LossMessage { code: LossCode::ApproximatedTravelTime, text });
@@ -959,6 +961,28 @@ mod tests {
         let directory = archive.windows(4).rposition(|s| s == b"PK\x01\x02").unwrap();
         archive[directory + 16] ^= 1;
         assert!(Feed::read_zip(&archive).unwrap_err().to_string().contains("checksum"));
+    }
+
+    #[test]
+    fn days_before_the_clock_rule_began_are_reported() {
+        let calendar = |year: &str| CALENDAR.replace("2025", year);
+        for (year, said) in [("2006", 1), ("2025", 0)] {
+            let f = feed(&[
+                ("agency.txt", "agency_name,agency_timezone\nMATA,America/Chicago\n"),
+                ("stops.txt", STOPS),
+                ("routes.txt", ROUTES),
+                ("calendar.txt", &calendar(year)),
+                ("trips.txt", "route_id,service_id,trip_id\nR,W,t1\n"),
+                (
+                    "stop_times.txt",
+                    "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nt1,23:55:00,23:55:00,A,1\nt1,24:10:00,24:10:00,B,2\n",
+                ),
+            ])
+            .unwrap();
+            let clocks =
+                f.losses().iter().filter(|l| l.code == LossCode::ApproximatedTravelTime && l.text.contains("clock changes")).count();
+            assert_eq!(clocks, said, "{year}");
+        }
     }
 
     #[test]

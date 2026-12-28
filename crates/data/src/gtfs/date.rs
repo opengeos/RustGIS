@@ -147,8 +147,27 @@ impl Clocks {
         }
     }
 
-    /// Whether the clocks are an hour forward at noon of a day.
+    /// The first day the rule holds; clocks changed on other days before it.
+    fn since(self) -> Option<Date> {
+        match self {
+            Clocks::NorthAmerica => Date::new(2007, 1, 1),
+            Clocks::NewZealand => Date::new(2007, 9, 30),
+            Clocks::Europe(_) => Date::new(1996, 1, 1),
+            Clocks::Fixed | Clocks::Unknown => None,
+        }
+    }
+
+    /// Whether the rule covers a day, and every one after it.
+    pub fn known_from(self, day: Date) -> bool {
+        self != Clocks::Unknown && self.since().is_none_or(|since| day >= since)
+    }
+
+    /// Whether the clocks are an hour forward at noon of a day. Before the rule began they are
+    /// taken as unchanging, as an unknown zone's are.
     fn forward(self, day: Date) -> bool {
+        if !self.known_from(day) {
+            return false;
+        }
         let (year, ..) = day.ymd();
         let (from, to) = match self {
             Clocks::NorthAmerica => (sunday(year, 3, 2), sunday(year, 11, 1)),
@@ -231,5 +250,22 @@ mod tests {
         assert_eq!(eu.seconds_to(day("20251025"), 1), 86_400 + 3600);
         assert_eq!(Clocks::of("America/Phoenix").seconds_to(day("20250308"), 1), 86_400);
         assert_eq!(Clocks::of("Asia/Tokyo"), Clocks::Unknown);
+    }
+
+    #[test]
+    fn a_rule_holds_only_from_when_it_began() {
+        let day = |t: &str| Date::parse(t).unwrap();
+        for (zone, before, from) in [
+            ("America/Chicago", "20061231", "20070101"),
+            ("Europe/Berlin", "19951231", "19960101"),
+            ("Pacific/Auckland", "20070929", "20070930"),
+        ] {
+            let clocks = Clocks::of(zone);
+            assert_eq!((clocks.known_from(day(before)), clocks.known_from(day(from))), (false, true), "{zone}");
+        }
+        assert!(Clocks::of("America/Phoenix").known_from(day("19500101")));
+        assert!(!Clocks::of("Asia/Tokyo").known_from(day("20250101")));
+        // 12 March 2006 would be the change by today's rule; the clocks changed on 2 April.
+        assert_eq!(Clocks::of("America/Chicago").seconds_to(day("20060311"), 1), 86_400);
     }
 }
