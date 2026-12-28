@@ -13,6 +13,28 @@ const MAX_LAYERS: usize = 4096;
 const MAX_ITEMS: usize = 1 << 20;
 /// Cap on property bytes cloned per tile (tags may reference one long string many times).
 const PROP_BUDGET: usize = 64 << 20;
+/// The most memory a tile's features and their geometries may take: each point of a multipoint is
+/// a part of its own, so a tile of two-byte points would take some twenty times its size. One
+/// that takes more is refused. (Tiles made for a map are far below it.)
+const SHAPE_BUDGET: usize = if cfg!(target_arch = "wasm32") { 128 << 20 } else { 256 << 20 };
+/// What a feature takes before its parts, and a part before its vertices: a place in its list,
+/// which grows by doubling, and the least an allocator gives a list of its own.
+const FEATURE_BYTES: usize = 2 * std::mem::size_of::<Feature>() + 32;
+const PART_BYTES: usize = 2 * std::mem::size_of::<Vec<[f32; 2]>>() + 32;
+
+/// What of a tile's memory is left to take.
+struct Budget {
+    props: usize,
+    /// `None` once a feature would have taken more than was left.
+    shapes: Option<usize>,
+}
+
+impl Budget {
+    fn take_shapes(&mut self, bytes: usize) -> Option<()> {
+        self.shapes = self.shapes?.checked_sub(bytes);
+        self.shapes.map(|_| ())
+    }
+}
 
 /// A decoded tile.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -401,7 +423,7 @@ impl<'a> Pb<'a> {
 fn parse_tile<const SAMPLE: bool>(buf: &[u8]) -> Result<Tile, String> {
     let mut pb = Pb::new(buf);
     let mut tile = Tile::default();
-    let mut budget = PROP_BUDGET;
+    let mut budget = Budget { props: PROP_BUDGET, shapes: Some(SHAPE_BUDGET) };
     while !pb.done() {
         let (field, wire) = pb.key().ok_or("malformed field key")?;
         if field == 3 && wire == 2 {
@@ -416,7 +438,7 @@ fn parse_tile<const SAMPLE: bool>(buf: &[u8]) -> Result<Tile, String> {
     Ok(tile)
 }
 
-fn parse_layer<const SAMPLE: bool>(buf: &[u8], budget: &mut usize) -> Result<Layer, String> {
+fn parse_layer<const SAMPLE: bool>(buf: &[u8], budget: &mut Budget) -> Result<Layer, String> {
     let mut pb = Pb::new(buf);
     let mut name = String::new();
     let mut version_present = false;
@@ -460,7 +482,13 @@ fn parse_layer<const SAMPLE: bool>(buf: &[u8], budget: &mut usize) -> Result<Lay
     if SAMPLE && (name.is_empty() || !version_present) {
         return Err("a vector tile layer is missing its name or version".into());
     }
-    let features = raw.into_iter().filter_map(|f| parse_feature(f, &keys, &values, budget)).collect();
+    let mut features = Vec::new();
+    for f in raw {
+        features.extend(parse_feature(f, &keys, &values, budget));
+        if budget.shapes.is_none() {
+            return Err(format!("its features would take more than {} MB of memory", SHAPE_BUDGET >> 20));
+        }
+    }
     Ok(Layer { name, extent, features })
 }
 
@@ -494,7 +522,7 @@ fn parse_value(buf: &[u8]) -> Option<Value> {
 }
 
 /// Decodes one feature; `None` for malformed or empty geometry.
-fn parse_feature(buf: &[u8], keys: &[String], values: &[Option<Value>], budget: &mut usize) -> Option<Feature> {
+fn parse_feature(buf: &[u8], keys: &[String], values: &[Option<Value>], budget: &mut Budget) -> Option<Feature> {
     let mut pb = Pb::new(buf);
     let mut id = None;
     let mut kind = GeomKind::Unknown;
@@ -517,10 +545,11 @@ fn parse_feature(buf: &[u8], keys: &[String], values: &[Option<Value>], budget: 
             _ => pb.skip(wire)?,
         }
     }
-    let geometry = decode_geometry(kind, &geom)?;
+    let geometry = decode_geometry(kind, &geom, budget)?;
     if geometry.is_empty() {
         return None;
     }
+    budget.take_shapes(FEATURE_BYTES)?;
     let mut props = Vec::new();
     for pair in tags.as_chunks::<2>().0 {
         let (Some(&k), Some(&v)) = (pair.first(), pair.get(1)) else {
@@ -530,10 +559,10 @@ fn parse_feature(buf: &[u8], keys: &[String], values: &[Option<Value>], budget: 
             continue;
         };
         let cost = key.len() + if let Value::String(s) = val { s.len() } else { 8 } + 16;
-        if cost > *budget {
+        if cost > budget.props {
             break;
         }
-        *budget -= cost;
+        budget.props -= cost;
         props.push((key.clone(), val.clone()));
     }
     Some(Feature { id, kind, geometry, props })
@@ -543,8 +572,9 @@ fn zigzag(n: u32) -> i64 {
     i64::from((n >> 1) as i32 ^ -((n & 1) as i32))
 }
 
-/// Runs the geometry command stream. `None` for malformed streams and unknown geometry types.
-fn decode_geometry(kind: GeomKind, cmds: &[u32]) -> Option<Vec<Vec<[f32; 2]>>> {
+/// Runs the geometry command stream. `None` for malformed streams, unknown geometry types and one
+/// that takes more than `budget` has left.
+fn decode_geometry(kind: GeomKind, cmds: &[u32], budget: &mut Budget) -> Option<Vec<Vec<[f32; 2]>>> {
     if kind == GeomKind::Unknown {
         return None;
     }
@@ -561,6 +591,7 @@ fn decode_geometry(kind: GeomKind, cmds: &[u32]) -> Option<Vec<Vec<[f32; 2]>>> {
                         return None;
                     }
                     if kind == GeomKind::LineString && cur.len() >= 2 {
+                        budget.take_shapes(PART_BYTES)?;
                         out.push(std::mem::take(&mut cur));
                     }
                     cur.clear();
@@ -573,8 +604,10 @@ fn decode_geometry(kind: GeomKind, cmds: &[u32]) -> Option<Vec<Vec<[f32; 2]>>> {
                     y = y.saturating_add(zigzag(it.next()?));
                     let p = [x as f32, y as f32];
                     if kind == GeomKind::Point {
+                        budget.take_shapes(PART_BYTES)?;
                         out.push(vec![p]);
                     } else {
+                        budget.take_shapes(std::mem::size_of_val(&p))?;
                         cur.push(p);
                     }
                 }
@@ -586,6 +619,7 @@ fn decode_geometry(kind: GeomKind, cmds: &[u32]) -> Option<Vec<Vec<[f32; 2]>>> {
                 if cur.len() >= 3
                     && let Some(&first) = cur.first()
                 {
+                    budget.take_shapes(PART_BYTES)?;
                     cur.push(first);
                     out.push(std::mem::take(&mut cur));
                 }
@@ -595,6 +629,7 @@ fn decode_geometry(kind: GeomKind, cmds: &[u32]) -> Option<Vec<Vec<[f32; 2]>>> {
         }
     }
     if kind == GeomKind::LineString && cur.len() >= 2 {
+        budget.take_shapes(PART_BYTES)?;
         out.push(cur);
     }
     Some(out)
@@ -938,6 +973,24 @@ mod tests {
         let t = decode(&tile(&[layer("x", None, &[], &[], &fs)])).unwrap();
         assert_eq!(t.layers[0].features.len(), 1);
         assert_eq!(t.layers[0].features[0].geometry, vec![vec![[1.0, 1.0]]]);
+    }
+
+    /// A tile of points of two bytes each, which would take gigabytes over its layers, is refused;
+    /// the budget is the whole tile's, not each layer's.
+    #[test]
+    fn a_tile_whose_points_take_too_much_memory_is_refused() {
+        let points = SHAPE_BUDGET / PART_BYTES;
+        let layer = |points: usize| {
+            let mut cmds = vec![cmd(1, points as u32)];
+            cmds.resize(1 + 2 * points, 0);
+            layer("points", None, &[], &[], &[feature(None, 1, &[], &cmds)])
+        };
+        let small = decode(&tile(&[layer(points / 4)])).unwrap();
+        assert_eq!(small.layers[0].features[0].geometry.len(), points / 4);
+        let two = tile(&[layer(points / 3 * 2), layer(points / 3 * 2)]);
+        assert!(two.len() < MAX_INFLATE, "{}", two.len());
+        let err = decode(&two).unwrap_err();
+        assert!(err.contains("256 MB"), "{err}");
     }
 
     #[test]
