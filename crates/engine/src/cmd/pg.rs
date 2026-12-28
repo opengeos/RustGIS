@@ -1459,6 +1459,17 @@ mod tests {
             };
             assert_eq!(refused(&other, &[live]), guarded, "another layer: {server:?}");
         }
+        // A layer a project reopened, read in place and not open yet, is asked for as well.
+        let mut unopened = rustgis_map::Layer::new(3, rustgis_data::Dataset::new("Parcels", rustgis_data::GeometryType::Point, Vec::new()));
+        let mut source = rustgis_map::source::SourceLayer::default();
+        source.postgis = Some(origin.clone());
+        unopened.source = Some(source);
+        let mut s = crate::Session::new(crate::Project::default());
+        s.map_mut().layers.push(unopened);
+        s.sync_live_postgis();
+        let live = s.live_postgis.lock().unwrap().clone();
+        assert_eq!(live.len(), 1);
+        assert!(!refused(&other, &live), "its connection reaches another server");
     }
 
     #[test]

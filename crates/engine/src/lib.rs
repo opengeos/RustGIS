@@ -2287,11 +2287,8 @@ impl Session {
                         instance_id: layer.instance_id(),
                         name: layer.name.clone(),
                         origin: origin.clone(),
-                        server_id: if let Some(src) = layer.source.as_ref() {
-                            Some(src.postgis_server_id())
-                        } else {
-                            layer.postgis_server_id.clone()
-                        },
+                        // A source that is open says its servers itself; one not open yet has read nothing.
+                        server_id: layer.postgis_server_id.clone(),
                         live_source,
                         reservation_id: None,
                     });
