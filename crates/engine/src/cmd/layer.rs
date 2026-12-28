@@ -5379,7 +5379,6 @@ pub(crate) fn add_layers(
         _ if lower.ends_with(".zip") => {
             let crs = crs.map(|text| super::parse_crs(s, text)).transpose()?;
             // Only the layer picked is read, the zip's other Shapefiles named.
-            #[cfg(not(target_arch = "wasm32"))]
             if let Some(want) = ps(p, "layer").map(str::trim).filter(|t| !t.is_empty()) {
                 let reads = rustgis_data::io::read_zip_layers_picked(file_name, bytes, &zip_options(p, crs)?, encoding, want)
                     .map_err(|e| e.to_string())?;
@@ -5518,8 +5517,7 @@ fn carry_file_wide(reads: &mut [rustgis_data::io::LayerRead], file_wide: Vec<(Op
 /// unpacked to be read in place as an open source ([`add_source_with`]), saved by the zip's path
 /// and its member's name (never the private folder it was unpacked into). A Shapefile that isn't
 /// the layer picked ([`ZipLayerRead::Unpicked`](rustgis_data::io::ZipLayerRead::Unpicked)) is only
-/// named, and what the zip says of itself still said.
-#[cfg(not(target_arch = "wasm32"))]
+/// named, and what the zip says of itself still said. The browser unpacks none.
 fn add_picked_zip(
     s: &mut Session,
     p: &Value,
@@ -5528,8 +5526,14 @@ fn add_picked_zip(
     zoom: Option<bool>,
 ) -> CmdResult {
     use rustgis_data::io::ZipLayerRead;
+    #[cfg(not(target_arch = "wasm32"))]
     use rustgis_data::source::FeatureSource as _;
-    let (mut unpacked, mut whole, mut unpicked) = (Vec::new(), Vec::new(), Vec::new());
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut unpacked = Vec::new();
+    // The browser unpacks none.
+    #[cfg(target_arch = "wasm32")]
+    let unpacked: Vec<std::convert::Infallible> = Vec::new();
+    let (mut whole, mut unpicked) = (Vec::new(), Vec::new());
     // Every layer's name, in the zip's order, for a pick that matches none.
     let mut names: Vec<String> = Vec::new();
     for read in reads {
@@ -5538,6 +5542,7 @@ fn add_picked_zip(
                 names.push(layer.dataset.name.clone());
                 whole.push(*layer);
             }
+            #[cfg(not(target_arch = "wasm32"))]
             ZipLayerRead::Streamed(layer) => {
                 names.push(layer.source.info().name.clone());
                 unpacked.push(*layer);
@@ -5555,7 +5560,9 @@ fn add_picked_zip(
     // What the zip says of itself (members skipped and the like) is said once, whichever layers
     // are added.
     let prefix = format!("{file_name}: ");
-    let mut wide: Vec<rustgis_data::loss::Note> = unpacked.iter_mut().flat_map(|u| std::mem::take(&mut u.extra_notes).into_vec()).collect();
+    let mut wide: Vec<rustgis_data::loss::Note> = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    wide.extend(unpacked.iter_mut().flat_map(|u| std::mem::take(&mut u.extra_notes).into_vec()));
     wide.extend(unpicked.into_iter().flat_map(|notes| notes.into_vec()));
     for read in &mut whole {
         wide.extend(read.report.messages.iter().filter(|n| n.text.starts_with(&prefix)).cloned());
@@ -5566,6 +5573,7 @@ fn add_picked_zip(
         // By its full name or its last word, as [`add_picked`] picks.
         let pick = |n: &str| rustgis_data::io::picks_layer(n, want);
         let file_wide = file_wide_notes(&whole, &pick, false, file_name);
+        #[cfg(not(target_arch = "wasm32"))]
         unpacked.retain(|u| pick(&u.source.info().name));
         whole.retain(|r| pick(&r.dataset.name));
         if unpacked.is_empty() && whole.is_empty() {
@@ -5593,6 +5601,7 @@ fn add_picked_zip(
     // Layer ids are each map's: a local engineering drawing lands on a map of its own (#1971).
     let before: std::collections::HashSet<(usize, u32)> =
         s.project.maps.iter().enumerate().flat_map(|(m, map)| map.layers.iter().map(move |l| (m, l.id))).collect();
+    #[cfg(not(target_arch = "wasm32"))]
     for layer in unpacked {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let name = layer.source.info().name.clone();

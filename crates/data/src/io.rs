@@ -8526,11 +8526,11 @@ fn read_zip_budget(file_name: &str, bytes: &[u8], crs: Option<Crs>, budget: &mut
         .collect())
 }
 
-/// A layer of a zip on this computer ([`read_zip_layers_file_in_place`]): read whole, or a
-/// Shapefile unpacked into a private folder to be read in place.
-#[cfg(not(target_arch = "wasm32"))]
+/// A layer of a zip: read whole, a Shapefile unpacked into a private folder to be read in place
+/// ([`read_zip_layers_file_in_place`], desktop builds), or one only named.
 pub enum ZipLayerRead {
     Whole(Box<LayerRead>),
+    #[cfg(not(target_arch = "wasm32"))]
     Streamed(Box<ZipStreamedLayer>),
     /// A Shapefile that isn't the layer picked ([`ZipStreamOptions::pick`],
     /// [`read_zip_layers_picked`]): its members checked,
@@ -8585,11 +8585,6 @@ impl ZipStreamOptions<'_> {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-enum ZipLayerRead {
-    Whole(Box<LayerRead>),
-}
-
 impl ZipLayerRead {
     fn whole(layer: LayerRead) -> Self {
         Self::Whole(Box::new(layer))
@@ -8599,7 +8594,8 @@ impl ZipLayerRead {
         match self {
             Self::Whole(layer) => Some(*layer),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Streamed(_) | Self::Unpicked { .. } => None,
+            Self::Streamed(_) => None,
+            Self::Unpicked { .. } => None,
         }
     }
 
@@ -8607,7 +8603,8 @@ impl ZipLayerRead {
         match self {
             Self::Whole(layer) => layer.dataset.dbf_encoding.is_some(),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Streamed(_) | Self::Unpicked { .. } => true,
+            Self::Streamed(_) => true,
+            Self::Unpicked { .. } => true,
         }
     }
 
@@ -8618,7 +8615,6 @@ impl ZipLayerRead {
             Self::Whole(layer) => &mut layer.report.messages,
             #[cfg(not(target_arch = "wasm32"))]
             Self::Streamed(streamed) => &mut streamed.extra_notes,
-            #[cfg(not(target_arch = "wasm32"))]
             Self::Unpicked { notes, .. } => notes,
         }
     }
@@ -8659,7 +8655,6 @@ fn read_zip_layers_budget(
 
 /// [`read_zip_layers_with_encoding`] with the layer `pick` wanted ([`picks_layer`]): a Shapefile
 /// that isn't it is never read, only named ([`ZipLayerRead::Unpicked`]), its members checked.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn read_zip_layers_picked(
     file_name: &str,
     bytes: &[u8],
@@ -8861,7 +8856,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
 ) -> Result<Vec<ZipLayerRead>> {
     let ZipShapefiles { in_place, pick } = shapefiles;
     #[cfg(target_arch = "wasm32")]
-    let _ = (in_place, pick);
+    let _ = in_place;
     let crs = opts.crs;
     // The tables' options: not every member holds the columns given.
     let member = CsvOptions { columns_optional: true, ..opts.clone() };
@@ -9016,10 +9011,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     let mut out = Vec::new();
     // The layers that count toward [`MAX_ZIP_LAYERS`]: a Shapefile another layer is picked over is
     // only named, so it hides no picked layer behind it.
-    #[cfg(not(target_arch = "wasm32"))]
     let held = |out: &[ZipLayerRead]| out.iter().filter(|r| !matches!(r, ZipLayerRead::Unpicked { .. })).count();
-    #[cfg(target_arch = "wasm32")]
-    let held = |out: &[ZipLayerRead]| out.len();
     // Members that couldn't be read are skipped, and said in the first layer's report.
     let mut skipped: Vec<String> = left_inside.into_inner();
     // Shapefiles picked to be read in place but read from the archive, each with why.
@@ -9092,7 +9084,6 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         // One that isn't the layer picked is never unpacked or read, only named, for the error a
         // pick that matches none gives. Its members are checked after the layers are read, so they
         // take none of the archive's allowance from the layer picked.
-        #[cfg(not(target_arch = "wasm32"))]
         if pick.is_some_and(|want| !picks_layer(&name, want)) {
             deferred_checks.extend([Some(shp), Some(dbf), shx, prj_entry, cpg_entry].into_iter().flatten());
             out.push(ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() });
