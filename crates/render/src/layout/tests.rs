@@ -10917,6 +10917,19 @@ fn a_ground_sections_names_are_in_the_shape_and_apart() {
         assert!(got.len() == 2 && got.iter().all(inside) && apart(&got[0], &got[1]), "{got:?}");
         assert!(!drawn(&FrameShape::Rectangle).iter().all(inside));
     }
+    // In a frame shaped by polygons such a line runs across the whole box: its names are where they
+    // first have room, and a vertical one's, one above the other, are as large as in a box.
+    let middle = [vec![(0.4, 0.0), (0.6, 0.0), (0.6, 1.0), (0.4, 1.0)]];
+    let across = |line, trace: [(f64, f64); 2], name: &str, shape| {
+        let mut pm = Canvas::new(400, 200).unwrap();
+        let section = Section::new(name.into(), line);
+        draw_sections(&mut pm, &[(&section, trace.to_vec())], 1.0, (w, h), shape).into_iter().map(|(_, b)| b).collect::<Vec<_>>()
+    };
+    let got = across(SectionLine::Horizontal(at), [(0.0, 100.0), (400.0, 100.0)], "A", Drawn::Rings(&middle));
+    assert!(got.len() == 2 && got[0][0] >= 159.9 && got[1][2] <= 240.1 && apart(&got[0], &got[1]), "{got:?}");
+    let down = |shape| across(SectionLine::Vertical(at), [(200.0, 0.0), (200.0, 200.0)], "Long name", shape);
+    let (got, plain) = (down(Drawn::Rings(&middle)), down(rect));
+    assert!(got.len() == 2 && got.iter().zip(&plain).all(|(a, b)| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1.5)), "{got:?} {plain:?}");
     // A box that only touches the side of a polygon is in it.
     let low = [(100.0, 192.0), (300.0, 192.0)];
     let all = [vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]];

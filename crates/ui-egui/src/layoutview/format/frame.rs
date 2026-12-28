@@ -25,10 +25,13 @@ fn section_rows(
 ) -> Option<&'static str> {
     // On this thread: once per change (`LayoutView::section_gaps`), as the page itself is drawn, from
     // the same polygons as thinned for the frame and a bounded number of places for each name.
-    let of = (layout.instance_id(), app.session.revision, rustgis_engine::map::source::generation());
+    let read = (rustgis_engine::map::source::generation(), rustgis_engine::render::fonts::font_generation());
+    let of = (layout.instance_id(), app.session.revision, read);
     let gaps = match &app.layout.section_gaps {
         Some((was, gaps)) if *was == of => gaps.clone(),
         _ => {
+            // Of the layout as it is now: a row above can have changed it since `layout` was taken.
+            let layout = app.session.project.layouts.get(li).unwrap_or(layout);
             let gaps = std::rc::Rc::new(rustgis_engine::render::layout::sections_not_drawn(layout, &app.session.project.maps));
             app.layout.section_gaps = Some((of, gaps.clone()));
             gaps

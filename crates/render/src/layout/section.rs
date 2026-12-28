@@ -375,9 +375,8 @@ pub fn sections_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<SectionGap> {
         }
         let shown = map_index(maps, map).and_then(|i| maps.get(i)).map(|m| (m, frame_camera(m, *center, *scale, *bearing, *pitch)));
         let size = (e.w * PT_PER_MM, e.h * PT_PER_MM);
-        // The polygons that shape it, as it is drawn: only a section over the ground asks for them.
-        let rings =
-            shown.as_ref().filter(|_| sections.iter().any(|s| s.line.path().is_some())).and_then(|(m, cam)| shape_rings(m, e, *cam));
+        // The polygons that shape it, as it is drawn.
+        let rings = shown.as_ref().and_then(|(m, cam)| shape_rings(m, e, *cam));
         let drawn = match (&rings, shape) {
             (Some(rings), _) => Drawn::Rings(rings),
             (None, FrameShape::Layer { .. }) => Drawn::Shape(&FrameShape::Rectangle),
@@ -490,10 +489,9 @@ fn name_bounds<'b>(cell: &'b std::cell::OnceCell<Bounds>, shape: Drawn, size: (f
 }
 
 /// Whether a section's names are placed by [`names_over_ground`]: those of one over the ground, and
-/// of one straight on the page that ends at the rim of a frame of another shape, which would cut
-/// them. (In one shaped by a layer's polygons it runs across the whole box, and is cut by them.)
+/// of one straight on the page in a frame of another shape than a box, which would cut them.
 fn names_fitted(s: &Section, shape: Drawn) -> bool {
-    s.line.path().is_some() || matches!(shape, Drawn::Shape(shape) if *shape != FrameShape::Rectangle)
+    s.line.path().is_some() || !shape.is_box()
 }
 
 /// Where the names of a section over the ground go, drawn along `trace` on a frame `w` × `h` points:
@@ -506,7 +504,9 @@ fn names_over_ground(s: &Section, trace: &[(f64, f64)], (w, h): (f64, f64), shap
     let pieces = || trace.iter().zip(trace.iter().skip(1));
     let length: f64 = pieces().map(|(p, q)| (q.0 - p.0).hypot(q.1 - p.1)).sum();
     let full = SECTION_NAME_PT * 1.33;
-    let boxes_long: f32 = names.iter().map(|n| 2.0 * name_half(n, full)).sum();
+    // (Those of a vertical line are one above the other.)
+    let vertical = matches!(s.line, SectionLine::Vertical(_));
+    let boxes_long: f32 = names.iter().map(|n| 2.0 * if vertical { full * 0.8 } else { name_half(n, full) }).sum();
     let fitted = ((length as f32 - 2.0) / boxes_long).clamp(SECTION_NAME_LEAST, 1.0);
     let back: Vec<(f64, f64)> = trace.iter().rev().copied().collect();
     let fits = |b: &NameBox| {
@@ -550,7 +550,10 @@ fn name_places(trace: &[(f64, f64)], length: f64, half: (f64, f64), (w, h): (f64
     // Inside the end by a point, but never past the line's middle.
     let inset = (1.0 + ux.abs() * hw + uy.abs() * hh).min(length / 2.0);
     let near = std::iter::once((end.0 + ux * inset, end.1 + uy * inset));
-    let steps = (4.0 * (hw + hh)).ceil() as usize;
+    // One straight on the page runs across the whole box of a frame shaped by a layer's polygons, so
+    // its names go where it first has room in them, up to its middle.
+    let far = if trace.len() == 2 { length / 2.0 } else { 0.0 };
+    let steps = (4.0 * (hw + hh)).max(far).ceil() as usize;
     let along = points_along(trace, (1..=steps).map(move |i| inset + i as f64).take_while(move |d| *d <= length));
     let beside = (2..=6).flat_map(move |r| {
         let (rx, ry) = ((hw + 1.0) * f64::from(r) / 2.0, (hh + 1.0) * f64::from(r) / 2.0);

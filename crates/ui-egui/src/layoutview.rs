@@ -189,9 +189,9 @@ pub struct LayoutView {
     /// The last notice of the section lines the page's frames don't draw.
     section_warning: Option<rustgis_engine::data::loss::Note>,
     /// The section lines the frames of the layout in the Format pane don't draw whole, and what they
-    /// were found for: the layout, the project's revision and that of its layers' reads. Finding them
+    /// were found for: the layout, the project's revision, its layers' reads and the fonts. Finding them
     /// goes through the polygons that shape a frame, so it runs once per change, not on every redraw.
-    section_gaps: Option<((u64, u64, u64), std::rc::Rc<Vec<rustgis_engine::render::layout::SectionGap>>)>,
+    section_gaps: Option<((u64, u64, (u64, u32)), std::rc::Rc<Vec<rustgis_engine::render::layout::SectionGap>>)>,
     /// The last notice of the pictures the page draws as a grey box.
     picture_warning: Option<String>,
     /// Why the page couldn't be drawn, as last said; none once it is drawn.
