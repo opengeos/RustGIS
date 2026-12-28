@@ -15,6 +15,7 @@ mod formats_out;
 mod grads;
 mod graphics_delete;
 #[cfg(not(target_arch = "wasm32"))]
+mod hdf4;
 mod held_databases;
 mod label_keys;
 mod own_grid_edits;

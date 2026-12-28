@@ -3201,7 +3201,7 @@ pub(crate) fn add_geodatabase_with(
                 }
                 let began = s.project.active_map;
                 let res = match ready.remove(raster_name) {
-                    Some(Ok((c, r))) => super::raster::add_gdal_read(s, &q, path, physical, c, r),
+                    Some(Ok((subdataset, r))) => super::raster::add_gdal_read(s, &q, path, physical, subdataset, r),
                     Some(Err(e)) => Err(e),
                     None => super::raster::add_gdal_path(s, &q, path),
                 };
@@ -18320,7 +18320,6 @@ mod geodatabase_tests {
     fn filegdb_raster_failures_and_probe_errors_report_once_with_loss_code() {
         use crate::Session;
         use rustgis_data::loss::LossCode;
-        use rustgis_data::raster::gdal::Converted;
         use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
         use serde_json::json;
         use std::collections::HashMap;
@@ -18367,7 +18366,7 @@ mod geodatabase_tests {
         );
 
         // 2. Clean prepared conversions on a mixed .gdb: feature class + both rasters land, zero loss notices.
-        let make_raster = |name: &str, origin_x: f64| -> (Converted, Raster) {
+        let make_raster = |name: &str, origin_x: f64| -> (Option<String>, Raster) {
             let r = Raster::new(
                 name,
                 2,
@@ -18380,13 +18379,7 @@ mod geodatabase_tests {
                 "Float32",
             )
             .unwrap();
-            let c = Converted {
-                path: dir.0.join(format!("{name}.tif")),
-                subdataset: Some(name.into()),
-                others: Vec::new(),
-                assumed_lonlat: false,
-            };
-            (c, r)
+            (Some(name.into()), r)
         };
         let mut s_ok = Session::new(crate::Project::default());
         let mark = s_ok.notice_mark();

@@ -1,0 +1,478 @@
+//! HDF4 and HDF-EOS2 files (`.hdf`), such as MODIS land products, read natively through terrio's
+//! HDF4 reader (#396) on the desktop, on phones and in the browser.
+//!
+//! `.hdf` names HDF5 files too, so a file is told by its first bytes ([`is_hdf4`]); an HDF5 one is
+//! read as before ([`super::gdal`]). A file holds several rasters (fields of its grids, or its
+//! scientific datasets and images), named as GDAL names them: a layer keeps the short name of the
+//! one it reads, as one GDAL converts does, so projects saved either way open the same raster.
+//!
+//! Memory: the grid it gives, 4 bytes a cell kept (`f32`), and beside it one strip of rows
+//! ([`STRIP_SAMPLES`]). A file held in memory (an upload, the browser) is copied once for the
+//! reader; a file on disk is read by range.
+
+use std::path::Path;
+
+use terrio::raster::RasterData;
+use terrio::{LazyRaster, Window, WindowOptions};
+
+use super::{ColorHint, Crs, GeoTransform, Raster, assumed_wgs84_note, looks_geographic, max_samples, pam, step_within, wraps};
+use crate::loss::{LossCode, Note};
+use crate::{DataError, Result};
+
+/// The first bytes of every HDF4 file.
+const SIGNATURE: [u8; 4] = [0x0e, 0x03, 0x13, 0x01];
+/// Samples read at a time, unless one row of the file's chunks holds more.
+const STRIP_SAMPLES: usize = 4 << 20;
+/// Most names listed in a message.
+const NAMED: usize = 20;
+/// Where a band's scale, offset and name come from, for what is said of them.
+const ATTRIBUTES: &str = "its HDF4 attributes";
+
+/// Whether a file starting with `bytes` is an HDF4 file.
+pub fn is_hdf4(bytes: &[u8]) -> bool {
+    bytes.starts_with(&SIGNATURE)
+}
+
+/// Whether a file name is one HDF4 files have (`.hdf`), which HDF5 files have too.
+pub fn is_hdf_name(name: &str) -> bool {
+    Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("hdf"))
+}
+
+/// Whether `path` is an HDF4 file on disk: a regular file named `.hdf` with HDF4's first bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_hdf4_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0; 4];
+    is_hdf_name(&path.to_string_lossy())
+        && path.metadata().is_ok_and(|m| m.is_file())
+        && std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok()
+        && is_hdf4(&head)
+}
+
+fn bad(e: impl std::fmt::Display) -> DataError {
+    DataError::Format(format!("HDF4: {e}"))
+}
+
+/// A raster of an HDF4 file, with the name a layer keeps to read it again.
+pub struct Read {
+    pub raster: Raster,
+    pub subdataset: Option<String>,
+}
+
+/// Reads a file on disk: its raster `layer` (by short or full name; the first when none is given),
+/// in the coordinate system `crs` when the file doesn't say its own.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_path(path: &Path, layer: Option<&str>, crs: Option<&str>) -> Result<Read> {
+    crate::provenance::path(path);
+    let full = std::path::absolute(path)?;
+    let full = full.to_str().ok_or_else(|| bad(format!("{}: the path is not valid UTF-8", path.display())))?;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
+    let mut read = read(stem, layer, crs, |name| terrio::hdf4::open(name.unwrap_or(full)).map_err(bad))?;
+    read.raster.source = Some(path.display().to_string());
+    Ok(read)
+}
+
+/// [`read_path`] for a file held in memory, `file_name` its name.
+pub fn read_bytes(file_name: &str, bytes: &[u8], layer: Option<&str>, crs: Option<&str>) -> Result<Read> {
+    if !is_hdf4(bytes) {
+        return Err(DataError::Unsupported(
+            "an HDF5 file is read on the desktop, with GDAL installed: only HDF4 files are read here".into(),
+        ));
+    }
+    read(stem_of(file_name), layer, crs, |name| terrio::hdf4::open_bytes(bytes.to_vec(), name.unwrap_or(file_name)).map_err(bad))
+}
+
+/// The subdataset of `raster`, just read from the file `file_name` held in memory: its name after
+/// the file's ([`read`] names it so).
+pub fn subdataset_of(file_name: &str, raster: &Raster) -> Option<String> {
+    raster.name.strip_prefix(stem_of(file_name))?.strip_prefix(' ').map(str::to_string)
+}
+
+fn stem_of(file_name: &str) -> &str {
+    Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster")
+}
+
+/// The part of a raster's full name after its file's (`"MOD Grid":yx`), which is one raster's alone.
+fn tail(name: &str) -> &str {
+    name.split_once('"').and_then(|(_, rest)| rest.split_once("\":")).map_or(name, |(_, tail)| tail)
+}
+
+fn short(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name).trim_matches('"')
+}
+
+fn read(stem: &str, layer: Option<&str>, crs: Option<&str>, open: impl Fn(Option<&str>) -> Result<LazyRaster>) -> Result<Read> {
+    crate::progress::check()?;
+    let layer = layer.map(str::trim).filter(|l| !l.is_empty());
+    // The file alone opens as its first raster, and lists them all.
+    let mut source = open(None)?;
+    let names: Vec<String> = source.subdatasets().into_iter().map(|s| s.name).collect();
+    // A short name two rasters share (a field in the 500 m and the 1 km grid) needs its grid's too.
+    let label = |name: &str| {
+        let shared = names.iter().filter(|n| short(n).eq_ignore_ascii_case(short(name))).count() > 1;
+        if shared { tail(name) } else { short(name) }.to_string()
+    };
+    let listed = |names: &mut dyn Iterator<Item = &String>, count: usize| {
+        let shown: Vec<String> = names.take(NAMED).map(|n| label(n)).collect();
+        let more = count.saturating_sub(shown.len());
+        format!("{}{}", shown.join(", "), if more > 0 { format!(", and {more} more") } else { String::new() })
+    };
+    let picked = match layer {
+        Some(l) if names.is_empty() => return Err(bad(format!("no subdataset '{l}': the file is one raster"))),
+        Some(l) => Some(
+            names
+                .iter()
+                .find(|n| *n == l || tail(n) == l)
+                .or_else(|| names.iter().find(|n| short(n).eq_ignore_ascii_case(l)))
+                .ok_or_else(|| bad(format!("no subdataset '{l}' (it has: {})", listed(&mut names.iter(), names.len()))))?,
+        ),
+        None => names.first(),
+    };
+    if let Some(name) = picked {
+        // Before the next is opened: it holds a copy of a file in memory.
+        drop(source);
+        source = open(Some(name))?;
+    }
+    let mut raster = grid(stem, &mut source, crs)?;
+    let subdataset = picked.map(|n| label(n));
+    if let Some(s) = &subdataset {
+        raster.name = format!("{stem} {s}");
+    }
+    let others = names.len().saturating_sub(1);
+    if layer.is_none() && others > 0 {
+        let mut rest = names.iter().filter(|n| Some(*n) != picked);
+        raster.lost.push(format!("it has {others} more variables ({}): add one with \"layer\"", listed(&mut rest, others)));
+    }
+    Ok(Read { raster, subdataset })
+}
+
+/// The system of a raster whose edges are `extent` (west, south, east, north), whether it is
+/// assumed, and what reading it said. `given` is used only where the file doesn't say its own.
+fn system(source: &LazyRaster, given: Option<&str>, extent: [f64; 4]) -> Result<(Crs, bool, Vec<Note>)> {
+    let own = source.crs();
+    // MODIS's grids are drawn on a sphere, with latitudes and longitudes that are WGS 84's: nothing
+    // is off for want of a datum shift.
+    let sphere = own.proj4.as_deref().and_then(super::planetary::proj4_axes).is_some_and(|(a, b)| a == b);
+    let own = match (own.epsg.and_then(Crs::from_epsg), own.wkt, own.proj4) {
+        (Some(crs), ..) => Some((crs, Vec::new())),
+        (None, Some(wkt), _) => Some(super::wkt::read_wkt_noted(&wkt).map_err(DataError::Format)?),
+        (None, None, Some(proj)) => Some((Crs::parse(&proj).map_err(DataError::Format)?, Vec::new())),
+        (None, None, None) => None,
+    };
+    let given = given.map(str::trim).filter(|c| !c.is_empty()).map(super::ascii_crs).transpose()?;
+    match (own, given) {
+        (Some((own, mut notes)), given) => {
+            if sphere {
+                notes.retain(|n| n.loss != Some(LossCode::ApproximatedDatum));
+            }
+            if let Some((given, _)) = given.filter(|(g, _)| *g != own) {
+                notes.push(Note::plain(super::crs_set_aside(given, own)));
+            }
+            Ok((own, false, notes))
+        }
+        (None, Some((given, note))) => Ok((given, false, note.into_iter().collect())),
+        (None, None) if looks_geographic(extent) => {
+            let text = format!("{} (give \"crs\" if not)", assumed_wgs84_note("it doesn't say its coordinate system"));
+            Ok((Crs::LonLat, true, vec![Note::loss(LossCode::AssumedCrs, text)]))
+        }
+        (None, None) => Err(bad("the raster doesn't say its coordinate system: give it (\"crs\", such as EPSG:32633)")),
+    }
+}
+
+/// Reads the raster `source` opened, every `step`-th row and column of one too large to hold.
+fn grid(stem: &str, source: &mut LazyRaster, crs: Option<&str>) -> Result<Raster> {
+    let (cols, rows, bands) = (source.width(), source.height(), source.band_count());
+    if !source.has_geo_transform() {
+        return Err(bad("the raster isn't georeferenced: it has no grid (a swath, or a plain array)"));
+    }
+    let [west, dx, rx, north, ry, dy] = source.geo_transform();
+    if rx != 0.0 || ry != 0.0 {
+        return Err(bad("the raster's grid is rotated, which isn't read"));
+    }
+    let (east, south) = (west + dx * cols as f64, north + dy * rows as f64);
+    let extent = [west.min(east), south.min(north), west.max(east), south.max(north)];
+    let (crs, assumed, notes) = system(source, crs, extent)?;
+    if crs.is_geographic() && wraps(extent, Some(dx.abs())) {
+        return Err(bad("the raster's longitudes run from 0 to 360, which isn't read"));
+    }
+    let step = step_within(cols.saturating_mul(bands), rows, max_samples()).ok_or_else(|| bad("the raster is too large to open"))?;
+    let (width, height) = (cols.div_ceil(step), rows.div_ceil(step));
+    let size = |n: usize| u32::try_from(n).map_err(|_| bad("the raster is too large to open"));
+    let nodata = source.nodata();
+    let mut data = Vec::with_capacity(bands);
+    for _ in 0..bands {
+        data.push(super::grid::<f32>(width, height)?);
+    }
+    let mut rounded = vec![0u64; bands];
+    // Whole rows of the file's chunks at a time, so none is decoded twice.
+    let chunk = source.block_size().map_or(1, |b| b.1).clamp(1, rows.max(1));
+    let strip = (STRIP_SAMPLES / cols.saturating_mul(bands).max(1) / chunk).max(1) * chunk;
+    crate::progress::begin(rows);
+    let mut top = 0;
+    while top < rows {
+        let n = strip.min(rows - top);
+        crate::progress::check()?;
+        let read = source.read_window(Window::new(0, top, cols, n), &WindowOptions::default()).map_err(bad)?;
+        let count = cols * n;
+        for (b, (out, rounded)) in data.iter_mut().zip(&mut rounded).enumerate() {
+            let kept = Kept { from: b * count, cols, top, rows: n, step };
+            *rounded += kept.push(&read.raster.data, nodata, out)?;
+        }
+        crate::progress::step(n)?;
+        top += n;
+    }
+    let palette = source.band_color_table(1).to_vec();
+    let meta = source.band_metadata();
+    let red = meta.first().and_then(|m| m.color_interp.as_deref()) == Some("Red");
+    let color = match bands {
+        1 if !palette.is_empty() => ColorHint::Palette(palette),
+        3 if red => ColorHint::Rgb { alpha: false },
+        _ => ColorHint::Gray,
+    };
+    let k = step as f64;
+    let transform = GeoTransform { origin_x: west, origin_y: north, pixel_width: dx * k, pixel_height: dy * k };
+    let mut r = Raster::new(stem, size(width)?, size(height)?, data, transform, crs, nodata, color, type_name(source))?;
+    if step > 1 {
+        r.overview = Some((size(cols)?, size(rows)?));
+        r.step = u32::try_from(step).unwrap_or(1);
+    }
+    r.crs_assumed = assumed;
+    r.lost.extend(notes);
+    if rounded.iter().any(|n| *n > 0) {
+        r.rounded = rounded;
+    }
+    let bands = (1..).zip(source.band_metadata()).map(|(band, m)| pam::PamBand {
+        band,
+        description: m.description.clone(),
+        scale: m.scale,
+        offset: m.offset,
+        ..Default::default()
+    });
+    r.apply_pam(&pam::Pam { bands: bands.collect(), ..Default::default() }, ATTRIBUTES);
+    Ok(r)
+}
+
+/// A sample type's name, as the other readers write it.
+fn type_name(source: &LazyRaster) -> &'static str {
+    use terrio::DataType as T;
+    match source.data_type() {
+        T::U8 => "UInt8",
+        T::I8 => "Int8",
+        T::U16 => "UInt16",
+        T::I16 => "Int16",
+        T::U32 => "UInt32",
+        T::I32 => "Int32",
+        T::U64 => "UInt64",
+        T::I64 => "Int64",
+        T::F32 => "Float32",
+        T::F64 => "Float64",
+    }
+}
+
+/// Which samples of a strip a band keeps: the strip's `rows` rows start at the file's row `top`,
+/// and the band's samples at `from`.
+struct Kept {
+    from: usize,
+    cols: usize,
+    top: usize,
+    rows: usize,
+    step: usize,
+}
+
+impl Kept {
+    /// Adds the band's samples kept to `out`, and counts those `f32` doesn't hold.
+    fn push(&self, data: &RasterData, nodata: Option<f64>, out: &mut Vec<f32>) -> Result<u64> {
+        match data {
+            RasterData::U8(v) => self.samples(v, out, |v| (f32::from(v), true)),
+            RasterData::I8(v) => self.samples(v, out, |v| (f32::from(v), true)),
+            RasterData::U16(v) => self.samples(v, out, |v| (f32::from(v), true)),
+            RasterData::I16(v) => self.samples(v, out, |v| (f32::from(v), true)),
+            RasterData::F32(v) => self.samples(v, out, |v| (v, true)),
+            RasterData::U32(v) => self.samples(v, out, |v| narrowed(f64::from(v), nodata)),
+            RasterData::I32(v) => self.samples(v, out, |v| narrowed(f64::from(v), nodata)),
+            RasterData::F64(v) => self.samples(v, out, |v| narrowed(v, nodata)),
+            RasterData::U64(v) => self.samples(v, out, |v| (v as f32, (v as f32) as u128 == u128::from(v) || Some(v as f64) == nodata)),
+            RasterData::I64(v) => self.samples(v, out, |v| (v as f32, (v as f32) as i128 == i128::from(v) || Some(v as f64) == nodata)),
+        }
+    }
+
+    fn samples<T: Copy>(&self, all: &[T], out: &mut Vec<f32>, value: impl Fn(T) -> (f32, bool)) -> Result<u64> {
+        let short = || bad("the raster holds fewer cells than its size says");
+        let band = all.get(self.from..).and_then(|v| v.get(..self.cols * self.rows)).ok_or_else(short)?;
+        let mut rounded = 0;
+        for (row, line) in (self.top..).zip(band.chunks_exact(self.cols)) {
+            if row % self.step == 0 {
+                out.extend(line.iter().step_by(self.step).map(|v| {
+                    let (v, held) = value(*v);
+                    rounded += u64::from(!held);
+                    v
+                }));
+            }
+        }
+        Ok(rounded)
+    }
+}
+
+/// `v` as `f32`, and whether that holds it (a no-data value isn't one the raster gives).
+fn narrowed(v: f64, nodata: Option<f64>) -> (f32, bool) {
+    let f = v as f32;
+    (f, v.is_nan() || f64::from(f) == v || nodata == Some(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GRIDS: &[u8] = include_bytes!("../../tests/data/hdf4/grids.hdf");
+
+    fn grid(layer: &str) -> Raster {
+        read_bytes("grids.hdf", GRIDS, Some(layer), None).unwrap().raster
+    }
+
+    fn texts(r: &Raster) -> Vec<&str> {
+        r.lost.texts().collect()
+    }
+
+    #[test]
+    fn the_first_field_is_read_and_the_others_named() {
+        let read = read_bytes("grids.hdf", GRIDS, None, None).unwrap();
+        let r = &read.raster;
+        assert_eq!((read.subdataset.as_deref(), r.name.as_str(), r.width, r.height), (Some("yx"), "grids yx", 12, 10));
+        // Each cell holds its own number, from the north-west along the rows.
+        assert_eq!(r.bands[0].data, (0..120).map(|n| n as f32).collect::<Vec<_>>());
+        let said = texts(r);
+        assert!(said.iter().any(|t| t.starts_with("it has 11 more variables (xy, byx,")), "{said:?}");
+        // A sinusoidal system.
+        assert!(!r.crs_assumed && !r.crs.is_geographic(), "{:?}", r.crs);
+    }
+
+    #[test]
+    fn a_field_is_picked_by_name_and_two_of_one_name_by_their_grids() {
+        let bands = grid("yxb");
+        assert_eq!((bands.bands.len(), bands.bands[2].data[1]), (3, 5.0));
+        assert!(!texts(&bands).iter().any(|t| t.contains("more variables")));
+        assert_eq!(grid("MERGED A").bands[0].data.len(), 120);
+        for (name, utm) in [("\"Zone 18\":u", true), ("\"Equal area\":u", false)] {
+            let read = read_bytes("grids.hdf", GRIDS, Some(name), None).unwrap();
+            assert_eq!(read.subdataset.as_deref(), Some(name));
+            assert_eq!(Some(read.raster.crs) == Crs::from_epsg(32618), utm, "{name}");
+        }
+        assert_eq!(grid("ll").crs, Crs::LonLat);
+        let e = read_bytes("grids.hdf", GRIDS, Some("ndvi"), None).err().unwrap().to_string();
+        assert!(e.contains("no subdataset 'ndvi'") && e.contains("yx, xy"), "{e}");
+    }
+
+    /// MODIS's own sphere (no code names its ellipsoid) approximates nothing; the fixture's grid as
+    /// it is names Clarke 1866, with no shift to WGS 84, and that is said.
+    #[test]
+    fn a_sphere_loses_no_datum_shift_and_an_old_ellipsoid_does() {
+        let (code, own) = (b"\t\tSphereCode=0\n", b"\tSphereCode=-1\n");
+        let mut modis = GRIDS.to_vec();
+        let found: Vec<usize> = (0..modis.len() - code.len()).filter(|i| modis[*i..].starts_with(code)).collect();
+        assert!(!found.is_empty());
+        for i in found {
+            modis[i..i + own.len()].copy_from_slice(own);
+        }
+        // Not the band's scale, which is still to be applied here.
+        let approximated = |r: &Raster| r.lost.iter().any(|n| n.loss == Some(LossCode::ApproximatedDatum));
+        let sphere = read_bytes("grids.hdf", &modis, Some("yx"), None).unwrap().raster;
+        assert!(!approximated(&sphere));
+        // The south-west corner of the grid: 30° N on that sphere.
+        let corner = sphere.crs.transformer().unwrap().to_lonlat(sphere.transform.to_world(0.0, 10.0)).unwrap();
+        assert!((corner.y - 30.0).abs() < 1e-6, "{corner:?}");
+        assert!(approximated(&grid("yx")));
+    }
+
+    #[test]
+    fn a_field_of_four_dimensions_gives_all_its_bands() {
+        let r = grid("bayx");
+        assert_eq!((r.bands.len(), r.bands[11].data[0]), (12, 1320.0));
+    }
+
+    /// A field stored a column at a time is laid out by its dimensions' names (GDAL reads it as if
+    /// stored by rows), and its fill value, text that is no number, is no no-data value.
+    #[test]
+    fn a_field_stored_by_columns_is_read_by_rows() {
+        let r = grid("xy");
+        let want: Vec<f32> = (0..10).flat_map(|y| (0..12).map(move |x| (x * 10 + y) as f32)).collect();
+        assert_eq!((&r.bands[0].data, r.nodata), (&want, None));
+    }
+
+    #[test]
+    fn a_file_that_is_cut_or_is_not_hdf4_is_refused() {
+        for end in [0, 4, 100, GRIDS.len() / 2] {
+            let _ = read_bytes("grids.hdf", &GRIDS[..end], None, None);
+        }
+        assert!(read_bytes("a.hdf", &GRIDS[..4], None, None).is_err());
+        let e = read_bytes("a.hdf", b"\x89HDF\r\n\x1a\n", None, None).err().unwrap().to_string();
+        assert!(e.contains("HDF5"), "{e}");
+    }
+
+    #[test]
+    fn a_grid_past_the_limit_keeps_every_other_cell() {
+        let all: Vec<i16> = (0..60).collect();
+        let mut out = Vec::new();
+        let mut rounded = 0;
+        for (top, rows) in [(0, 3), (3, 3)] {
+            let data = RasterData::I16(all[top * 10..(top + rows) * 10].to_vec());
+            rounded += Kept { from: 0, cols: 10, top, rows, step: 2 }.push(&data, None, &mut out).unwrap();
+        }
+        let want: Vec<f32> = [0, 2, 4].iter().flat_map(|r| (0..10).step_by(2).map(move |c| (r * 10 + c) as f32)).collect();
+        assert_eq!((out, rounded), (want, 0));
+    }
+
+    #[test]
+    fn values_f32_does_not_hold_are_counted() {
+        let data = RasterData::I32(vec![16_777_217, 5, -2_147_483_647, 16_777_219]);
+        let mut out = Vec::new();
+        let kept = Kept { from: 0, cols: 4, top: 0, rows: 1, step: 1 };
+        assert_eq!(kept.push(&data, Some(-2_147_483_647.0), &mut out).unwrap(), 2);
+        assert!(kept.push(&RasterData::U8(vec![1]), None, &mut out).is_err());
+    }
+
+    /// The file on disk reads as its bytes do, through the readers a layer opens and reopens with.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_reads_as_its_bytes_do() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hdf4/grids.hdf");
+        for layer in [None, Some("ybx"), Some("\"Zone 18\":u")] {
+            let file = super::super::read_path_with(&path, layer, None).unwrap();
+            let held = read_bytes("grids.hdf", GRIDS, layer, None).unwrap().raster;
+            assert_eq!((&file.name, file.transform, file.crs, file.nodata), (&held.name, held.transform, held.crs, held.nodata));
+            assert!(file.bands.iter().zip(&held.bands).all(|(a, b)| a.data == b.data));
+        }
+    }
+
+    /// GDAL's reading of each field, where it runs with its HDF4 driver.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fields_read_as_gdal_reads_them() {
+        use super::super::gdal;
+        if !crate::source::gdal::test_runs().unwrap() {
+            return;
+        }
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hdf4/grids.hdf");
+        // CI's GDAL is built without the driver.
+        if gdal::subdatasets(&path).is_err() {
+            return;
+        }
+        // Not "xy" ([`a_field_stored_by_columns_is_read_by_rows`]), nor "bayx", whose four dimensions
+        // are all read here and three of twelve bands by GDAL.
+        for layer in ["yx", "byx", "ybx", "merged b", "ll"] {
+            let want = super::super::read_converted(&path, &gdal::convert(&path, Some(layer), None).unwrap()).unwrap();
+            let got = grid(layer);
+            assert_eq!((got.width, got.height, got.bands.len()), (want.width, want.height, want.bands.len()), "{layer}");
+            assert_eq!(got.nodata, want.nodata, "{layer}");
+            assert!(got.bands.iter().zip(&want.bands).all(|(a, b)| a.data == b.data), "{layer}");
+            let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b.abs().max(1.0);
+            assert!(
+                near(got.transform.origin_x, want.transform.origin_x) && near(got.transform.pixel_height, want.transform.pixel_height),
+                "{layer}"
+            );
+            // The same place on the ground, whichever way each writes the system.
+            let place = |r: &Raster| r.crs.transformer().unwrap().to_lonlat(r.transform.to_world(5.0, 5.0)).unwrap();
+            let (a, b) = (place(&got), place(&want));
+            assert!((a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9, "{layer}: {a:?} against {b:?}");
+        }
+    }
+}

@@ -471,6 +471,9 @@ pub(crate) fn add_data_extensions() -> Vec<&'static str> {
     // GrADS descriptors, read by path with the data file they name (#3888).
     #[cfg(not(target_arch = "wasm32"))]
     exts.extend(["ctl"]);
+    // HDF4 rasters (MODIS), read natively; the desktop's list has `.hdf` among GDAL's.
+    #[cfg(target_arch = "wasm32")]
+    exts.push("hdf");
     // Rasters GDAL reads (every one it is asked to read).
     #[cfg(not(target_arch = "wasm32"))]
     exts.extend_from_slice(rustgis_engine::data::raster::gdal::EXTENSIONS);
@@ -894,7 +897,7 @@ fn read_download(
     use rustgis_engine::cmd::raster;
     let _probe = rustgis_engine::data::progress::install(Some(std::sync::Arc::new(syncmark::Stop(left.clone()))));
     // An ASCII grid's CRS must be text, as an import's is: a number or an object is refused, not read as none.
-    let crs = raster::ascii_crs(p, name)?;
+    let crs = raster::given_crs(p, name, !place)?;
     // A GrADS descriptor's `UNDEF` cells kept as values when `"undef"` is false (#3888).
     let undef = raster::grads_undef(p)?;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4079,6 +4082,7 @@ impl RustGisApp {
             return dialogs::open_dxf(self, name, dialogs::DxfSource::Bytes(bytes.to_vec()));
         }
         if rustgis_engine::data::raster::is_raster_name(name)
+            || rustgis_engine::data::raster::hdf4::is_hdf_name(name)
             || rustgis_engine::data::source::is_source_name(name)
             || rustgis_engine::data::io::is_multi_layer_name(name)
             || rustgis_engine::data::sheets::is_sheet_name(name)

@@ -3422,6 +3422,7 @@ fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         "grib",
                         "grb2",
                         "grib2",
+                        "hdf",
                         // A GrADS descriptor, read with the data file it names (#3888).
                         "ctl",
                         // A File Geodatabase's folder, listed as data above.
