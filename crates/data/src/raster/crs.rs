@@ -1577,10 +1577,14 @@ pub fn missing_grids_between(source: Crs, target: Crs) -> Vec<MissingGrid> {
     direct_operation(source, target, &from, &to).map(|op| op.missing.clone()).unwrap_or_default()
 }
 
-/// The two systems whose direct operation is noted under `key` ([`DirectPair::new`] notes it), for the
-/// grids it needs; `None` for a key that isn't a pair's, or one not kept.
-pub fn pair_systems(key: &str) -> Option<(Crs, Crs)> {
-    direct().lock().unwrap_or_else(|e| e.into_inner()).get(key).map(|d| d.systems)
+/// The direct operation between two systems ([`DirectPair::new`]) or the conversion of heights
+/// ([`note_heights`]) noted under `key`, for the grids it needs; `None` for a system's key, or one not
+/// kept.
+pub fn noted_under(key: &str) -> Option<GridsOf> {
+    if is_of_heights(key) {
+        return heights_noted().lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned().map(GridsOf::Heights);
+    }
+    direct().lock().unwrap_or_else(|e| e.into_inner()).get(key).map(|d| GridsOf::Pair(d.systems.0, d.systems.1))
 }
 
 /// Transformer `t`, built for `key` while the grids were those of `generation`
@@ -1717,7 +1721,7 @@ pub fn missing_grids(crs: Crs) -> Vec<MissingGrid> {
 /// definition read from a file can name any grid PROJ knows: this keeps what it can make RustGIS
 /// fetch to PROJ's own, freely licensed grids. Only its GeoTIFF grids: the server's other files
 /// (deformation models, point lists) aren't grids RustGIS downloads.
-fn downloadable(grid: &terrio_crs::GridUse) -> bool {
+pub(super) fn downloadable(grid: &terrio_crs::GridUse) -> bool {
     !grid.available
         && grid.name.ends_with(".tif")
         && !grid.optional
@@ -1727,18 +1731,69 @@ fn downloadable(grid: &terrio_crs::GridUse) -> bool {
 }
 
 /// What a read waits for the datum grids of ([`wait_for_grids`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum GridsOf {
     /// A system's own, to and from WGS 84 ([`missing_grids`]).
     System(Crs),
     /// The direct operation's from one system to another ([`missing_grids_between`]).
     Pair(Crs, Crs),
+    /// A conversion's of heights, at the places of a layer.
+    Heights(std::sync::Arc<super::heights::HeightNeed>),
+}
+
+impl GridsOf {
+    /// The grids it needs that RustGIS doesn't have and can download.
+    pub fn missing(&self) -> Vec<MissingGrid> {
+        match self {
+            GridsOf::System(crs) => missing_grids(*crs),
+            GridsOf::Pair(source, target) => missing_grids_between(*source, *target),
+            GridsOf::Heights(need) => need.missing(),
+        }
+    }
+}
+
+/// The conversions of heights that went on without a grid they need, by the key each is noted under
+/// ([`note_heights`]): up to [`MAX_BUILT`], as the transformers are.
+fn heights_noted() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<super::heights::HeightNeed>>> {
+    static NOTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<super::heights::HeightNeed>>>> =
+        std::sync::OnceLock::new();
+    NOTED.get_or_init(Default::default)
+}
+
+/// Notes that heights were converted by a less accurate geoid model or transformation than `need`'s
+/// best, whose grid is missing, for the session to say as it does a system's ([`take_approximated`]).
+pub(super) fn note_heights(need: &std::sync::Arc<super::heights::HeightNeed>) {
+    let key = need.key();
+    {
+        let mut noted = heights_noted().lock().unwrap_or_else(|e| e.into_inner());
+        if noted.len() < MAX_BUILT || noted.contains_key(&key) {
+            noted.insert(key.clone(), need.clone());
+        }
+    }
+    {
+        let mut needs = needs_grid().lock().unwrap_or_else(|e| e.into_inner());
+        if !needs.contains(&key) {
+            needs.push(key.clone());
+        }
+    }
+    note_used(&key, || need.label());
+    if let Some(mark) = ConvertMark::of(&key, || need.label()) {
+        mark.hit();
+    }
+}
+
+/// The start of the keys conversions of heights are noted under: no system's, nor a pair's.
+pub(super) const HEIGHTS_KEY: &str = "HEIGHTS ";
+
+/// Whether `key` is that of a conversion of heights ([`grid_notes_text`] is about places).
+pub fn is_of_heights(key: &str) -> bool {
+    key.starts_with(HEIGHTS_KEY)
 }
 
 /// What waits for the datum grids a system or a pair of systems needs ([`set_grid_waiter`]): what
 /// it waits for, and the read it waits for (a number of this thread's own), so a read's systems
 /// share one wait.
-type GridWaiter = fn(GridsOf, u64);
+type GridWaiter = fn(&GridsOf, u64);
 
 fn grid_waiter() -> &'static std::sync::RwLock<Option<GridWaiter>> {
     static WAITER: std::sync::RwLock<Option<GridWaiter>> = std::sync::RwLock::new(None);
@@ -1798,7 +1853,7 @@ pub(crate) fn not_waiting_for_grids<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Waits for the grids `of` needs, on a thread that may ([`waiting_for_grids`]), once a read.
-fn wait_for_grids(of: GridsOf) {
+pub(super) fn wait_for_grids(of: GridsOf) {
     if !MAY_WAIT.try_with(std::cell::Cell::get).unwrap_or(false) {
         return;
     }
@@ -1807,7 +1862,7 @@ fn wait_for_grids(of: GridsOf) {
             let mut w = w.borrow_mut();
             let first = !w.contains(&of);
             if first {
-                w.push(of);
+                w.push(of.clone());
             }
             first
         })
@@ -1818,7 +1873,7 @@ fn wait_for_grids(of: GridsOf) {
     let Some(waiter) = *grid_waiter().read().unwrap_or_else(|e| e.into_inner()) else { return };
     // The waiter asks for transformers itself: not again from inside it.
     let _may = MayWait::set(false);
-    waiter(of, READ.try_with(std::cell::Cell::get).unwrap_or(0));
+    waiter(&of, READ.try_with(std::cell::Cell::get).unwrap_or(0));
 }
 
 /// The middle of the area of use of `crs`: an EPSG code's own, else that of the geographic system
@@ -2573,6 +2628,13 @@ pub fn grid_notes_text(count: usize, names: &str) -> String {
         1 => format!("{names}: {TAIL}"),
         _ => format!("{count} coordinate systems ({names}): {TAIL}"),
     }
+}
+
+/// [`grid_notes_text`] for conversions of heights ([`is_of_heights`]), named by `names`.
+pub fn height_grid_notes_text(names: &str) -> String {
+    format!(
+        "Converting {names}: the most accurate geoid model or height transformation needs a grid RustGIS doesn't have yet, so the next one was used; the heights are less accurate"
+    )
 }
 
 /// The middle of an EPSG system's area of use, as the registry gives it (west past east runs

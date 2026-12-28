@@ -16,11 +16,12 @@
 //! the target's datum then. A missing height (NaN) stays missing, its place
 //! converted as one without heights.
 
-use super::crs::Crs;
+use super::crs::{Crs, GridsOf, grid_generation, wait_for_grids};
 use super::reproject::Reprojection;
 use crate::crs_block::CrsBlock;
 use crate::{Dataset, Geometry, Zm};
 use rustgis_geom::Coord;
+use std::sync::Arc;
 
 /// How far, in metres, a height may move a place from where the conversion of x and y alone puts
 /// it: a datum shift of 1 km moves it by about 1.5 m over 10,000 m of height. Farther, terrio-crs
@@ -249,13 +250,18 @@ impl HeightConversion {
 impl HeightConversion {
     /// [`HeightConversion::geometry`]'s heights alone, for a caller that has or keeps the places.
     fn heights(&self, g: &Geometry, z: &[f64]) -> Result<Vec<f64>, HeightFault> {
+        self.heights_or_where(g, z).map_err(|(fault, _)| fault)
+    }
+
+    /// [`HeightConversion::heights`], a failure with the first place and height that can't be converted.
+    fn heights_or_where(&self, g: &Geometry, z: &[f64]) -> Result<Vec<f64>, (HeightFault, (Coord, f64))> {
         let mut heights = Vec::with_capacity(z.len());
         let mut fault = None;
         g.for_each_coord(|c| {
             let height = z.get(heights.len()).copied().unwrap_or(f64::NAN);
             let there = if c.is_finite() && fault.is_none() { self.point(c, height).map(|(_, z)| z) } else { Ok(height) };
             heights.push(there.unwrap_or_else(|e| {
-                fault = Some(e);
+                fault = Some((e, (c, height)));
                 height
             }));
         });
@@ -263,39 +269,178 @@ impl HeightConversion {
     }
 }
 
+/// A conversion of heights in one horizontal system, and the places it is for: what its grids are
+/// asked for by, as which geoid model is best differs from place to place (a US layer's in Alaska
+/// and in Puerto Rico are two files).
+#[derive(Debug, PartialEq)]
+pub struct HeightNeed {
+    crs: Crs,
+    from: CrsBlock,
+    to: CrsBlock,
+    at: Vec<(Coord, f64)>,
+}
+
+/// How many cells across and down a layer's extent is cut into to ask which grids its heights need:
+/// one vertex of each is asked about, so 1,024 at most.
+const CELLS: f64 = 32.0;
+
+/// How often a conversion of heights is made again with the grids that arrived for a height it
+/// refused: each time brings those of one more place [`HeightNeed::of`] didn't ask about.
+const HEIGHT_ROUNDS: usize = 8;
+
+impl HeightNeed {
+    /// What the conversion of the heights of `ds` to `to` needs, asked at a vertex with a height in
+    /// each cell of its extent ([`CELLS`]). `None` when it has no heights.
+    fn of(ds: &Dataset, from: &CrsBlock, to: &CrsBlock) -> Result<Option<Self>, String> {
+        let each = |look: &mut dyn FnMut(Coord, f64)| -> Result<(), String> {
+            for (i, f) in ds.features.rows().enumerate() {
+                crate::stop_when_asked(i)?;
+                let (Some(g), Some(zm)) = (f.geometry(), f.zm()) else { continue };
+                let Some(z) = zm.z() else { continue };
+                let mut z = z.iter();
+                g.for_each_coord(|c| {
+                    if let Some(z) = z.next().filter(|z| z.is_finite() && c.is_finite()) {
+                        look(c, *z);
+                    }
+                });
+            }
+            Ok(())
+        };
+        let mut extent = rustgis_geom::Extent::EMPTY;
+        each(&mut |c, _| extent.expand(c))?;
+        let cell = |v: f64, min: f64, max: f64| if max > min { ((v - min) / (max - min) * CELLS).min(CELLS - 1.0) as u16 } else { 0 };
+        let mut seen = std::collections::HashSet::new();
+        let mut at = Vec::new();
+        each(&mut |c, z| {
+            if seen.insert((cell(c.x, extent.min_x, extent.max_x), cell(c.y, extent.min_y, extent.max_y))) {
+                at.push((c, z));
+            }
+        })?;
+        Ok((!at.is_empty()).then(|| Self { crs: ds.held_in, from: from.clone(), to: to.clone(), at }))
+    }
+
+    /// The grids its best transformations and geoid models need at its places that RustGIS doesn't
+    /// have, each once, those it can't download included.
+    fn lacking(&self) -> Vec<terrio_crs::GridUse> {
+        let (Ok(a), Ok(b)) = (with_heights(self.crs, &self.from), with_heights(self.crs, &self.to)) else { return Vec::new() };
+        // With ballparks: without them, terrio-crs refuses a pair whose geoid models all miss their
+        // grids before it can be asked which.
+        let options =
+            terrio_crs::TransformOptions { promote_to_3d: self.from.is_ellipsoidal() || self.to.is_ellipsoidal(), ..Default::default() };
+        let Ok(op) = terrio_crs::Transformer::with_options(&a, &b, &options) else { return Vec::new() };
+        let op = op.with_warning_handler(|_| {});
+        let mut lacking: Vec<terrio_crs::GridUse> = Vec::new();
+        for (c, z) in &self.at {
+            for grid in op.best_operation_grids_3d_at(c.x, c.y, *z).unwrap_or_default() {
+                if !grid.available && !grid.optional && !lacking.iter().any(|g| g.name == grid.name) {
+                    lacking.push(grid);
+                }
+            }
+        }
+        lacking
+    }
+
+    /// The grids it needs that RustGIS doesn't have and can download.
+    pub fn missing(&self) -> Vec<super::crs::MissingGrid> {
+        let can = self.lacking().into_iter().filter(super::crs::downloadable);
+        can.filter_map(|g| Some(super::crs::MissingGrid { url: g.url?, name: g.name })).collect()
+    }
+
+    /// What a notice calls it.
+    pub(super) fn label(&self) -> String {
+        format!("{} to {}", self.from.label(), self.to.label())
+    }
+
+    /// What it is noted under: the same for the same systems, wherever its places are.
+    pub(super) fn key(&self) -> String {
+        let of = |block: &CrsBlock| serde_json::to_string(block).unwrap_or_else(|_| block.label());
+        format!("{}{} {} {}", super::crs::HEIGHTS_KEY, self.crs.label(), of(&self.from), of(&self.to))
+    }
+
+    /// What a refusal says of the grids it lacks ([`lacking_text`]).
+    fn lacking_text(&self) -> String {
+        lacking_text(&self.lacking())
+    }
+}
+
+/// What a refusal says of the grids `lacking`: which, and which of them PROJ's grid server doesn't
+/// give. Empty without any.
+fn lacking_text(lacking: &[terrio_crs::GridUse]) -> String {
+    let names = |grids: &[&terrio_crs::GridUse]| {
+        // A few by name, each cut, and the rest counted: a definition can name any grid.
+        let named: Vec<String> = grids.iter().take(6).map(|g| g.name.chars().take(80).collect()).collect();
+        let more = if grids.len() > named.len() { format!(" and {} more", grids.len() - named.len()) } else { String::new() };
+        (if grids.len() == 1 { "grid" } else { "grids" }, format!("{}{more}", named.join(", ")))
+    };
+    let all: Vec<&terrio_crs::GridUse> = lacking.iter().collect();
+    if all.is_empty() {
+        return String::new();
+    }
+    let (word, needed) = names(&all);
+    let cannot: Vec<&terrio_crs::GridUse> = lacking.iter().filter(|g| !super::crs::downloadable(g)).collect();
+    let rest = match cannot.len() {
+        0 => String::new(),
+        n if n == all.len() => ", and can't download from PROJ's grid server".into(),
+        _ => format!(", and can't download {} from PROJ's grid server", names(&cannot).1),
+    };
+    format!("; it needs the {word} {needed}, which RustGIS doesn't have{rest}")
+}
+
+/// Why heights can't be converted, and the place and height that can't, if it is one's.
+type Refused = (String, Option<(Coord, f64)>);
+
 impl Dataset {
     /// Converts its heights to those `to` names, another vertical system or the ellipsoid of its
     /// own datum, and records it ([`Dataset::crs_block`]). Its x and y, its measures and its
     /// missing heights stay as they are. Refused, naming the first feature, when a height can't be
     /// converted: its vertical system isn't known, or no transformation or geoid model RustGIS has
-    /// applies there. Nothing changes then, nor on a Cancel. Holds the new heights, 8 bytes a
-    /// vertex, beside the layer until all are converted.
+    /// applies there; the grids it lacks are named. Nothing changes then, nor on a Cancel. Holds the
+    /// new heights, 8 bytes a vertex, beside the layer until all are converted. On a thread that may
+    /// ([`super::crs::waiting_for_grids`]), it waits for the grids it needs first; heights converted
+    /// by a less accurate model for want of one are noted ([`super::crs::take_approximated`]).
     pub fn convert_heights(&mut self, to: &CrsBlock) -> Result<(), String> {
         if self.windowed {
             return Err(format!("{}: the heights of a layer read in place are its source's", self.name));
         }
         let from = self.crs_block.clone().unwrap_or_else(CrsBlock::unknown);
-        let held = self.held_in;
-        let convert = HeightConversion::new(held, &from, held, to).map_err(|e| format!("{}: {e}", self.name))?;
-        let mut converted = Vec::new();
-        for (i, f) in self.features.rows().enumerate() {
-            crate::stop_when_asked(i)?;
-            let (Some(g), Some(zm)) = (f.geometry(), f.zm()) else { continue };
-            let Some(z) = zm.z() else { continue };
-            let refused = |_| {
-                format!(
-                    "{}: feature {} has a height that can't be converted from {} to {}: no transformation or geoid model RustGIS has applies there",
-                    self.name,
-                    f.id(),
-                    from.label(),
-                    to.label()
-                )
-            };
-            let z = convert.heights(&g, z).map_err(refused)?;
-            converted.push((i, zm.with_heights(z).ok_or_else(|| refused(HeightFault::Height))?));
+        // Its grids first, where a thread may wait for them. None for a number that stays as it is.
+        let mut need = if from.is_unknown() || from.same_system(to) { None } else { HeightNeed::of(self, &from, to)? };
+        if let Some(need) = &need {
+            wait_for_grids(GridsOf::Heights(Arc::new(HeightNeed {
+                crs: need.crs,
+                from: from.clone(),
+                to: to.clone(),
+                at: need.at.clone(),
+            })));
         }
+        let mut round = 0;
+        let converted = loop {
+            let generation = grid_generation();
+            let (refusal, at) = match self.heights_in(&from, to)? {
+                Ok(converted) => break converted,
+                Err(refused) => refused,
+            };
+            // One of a place not asked about: its grids, then all again, so that no height is by
+            // another model than its place's best.
+            let here = at.map(|at| HeightNeed { crs: self.held_in, from: from.clone(), to: to.clone(), at: vec![at] });
+            if let (Some(here), Some(need)) = (here, &mut need) {
+                need.at.extend(here.at.iter().copied());
+                let here = Arc::new(here);
+                wait_for_grids(GridsOf::Heights(here.clone()));
+                round += 1;
+                if grid_generation() == generation || round > HEIGHT_ROUNDS {
+                    return Err(format!("{refusal}{}", here.lacking_text()));
+                }
+            } else {
+                return Err(format!("{refusal}{}", need.map(|need| need.lacking_text()).unwrap_or_default()));
+            }
+        };
         if converted.is_empty() {
             return Err(format!("{}: it has no heights to convert", self.name));
+        }
+        // Converted by the next model where the best one's grid is missing: said, not kept quiet.
+        if let Some(need) = need.filter(|need| !need.lacking().is_empty()) {
+            super::crs::note_heights(&Arc::new(need));
         }
         self.features.with_geometry_rows(|rows| {
             for (i, zm) in converted {
@@ -306,6 +451,40 @@ impl Dataset {
         });
         self.crs_block = Some(to.clone());
         Ok(())
+    }
+
+    /// Its rows' heights in `to`, by row: or why one can't be converted, naming the first feature,
+    /// with that place and height; without them when no height can. Fails on a Cancel.
+    fn heights_in(&self, from: &CrsBlock, to: &CrsBlock) -> Result<Result<Vec<(usize, Zm)>, Refused>, String> {
+        let convert = match HeightConversion::new(self.held_in, from, self.held_in, to) {
+            Ok(convert) => convert,
+            Err(e) => return Ok(Err((format!("{}: {e}", self.name), None))),
+        };
+        let mut converted = Vec::new();
+        for (i, f) in self.features.rows().enumerate() {
+            crate::stop_when_asked(i)?;
+            let (Some(g), Some(zm)) = (f.geometry(), f.zm()) else { continue };
+            let Some(z) = zm.z() else { continue };
+            let refused = |at| {
+                let text = format!(
+                    "{}: feature {} has a height that can't be converted from {} to {}: no transformation or geoid model RustGIS has applies there",
+                    self.name,
+                    f.id(),
+                    from.label(),
+                    to.label()
+                );
+                Ok(Err((text, at)))
+            };
+            let z = match convert.heights_or_where(&g, z) {
+                Ok(z) => z,
+                Err((_, at)) => return refused(Some(at)),
+            };
+            match zm.with_heights(z) {
+                Some(zm) => converted.push((i, zm)),
+                None => return Ok(Err((format!("{}: feature {}'s heights don't match its vertices", self.name, f.id()), None))),
+            }
+        }
+        Ok(Ok(converted))
     }
 
     /// The conversion of its rows into `crs` ([`Crs::to`]), their places at their heights when it
@@ -663,6 +842,30 @@ mod tests {
         near(convert((32632, &egm96), (4326, &ellipsoid), (500_000.0, 5_200_000.0), 100.0), 9.0, 46.953_529_202, 150.092_941_595, 1e-9);
         // Outside it, refused.
         assert_eq!(convert((4326, &egm96), (4326, &ellipsoid), (20.0, 47.0), 100.0), Err(HeightFault::Height));
+    }
+
+    /// A refusal names the grids it lacks, and those among them that can't be downloaded: without an
+    /// address, or not PROJ's own GeoTIFF.
+    #[test]
+    fn a_refusal_names_the_grids_it_lacks() {
+        let grid = |name: &str, on_cdn: bool| terrio_crs::GridUse {
+            name: name.into(),
+            url: on_cdn.then(|| format!("https://cdn.proj.org/{name}")),
+            direct_download: on_cdn,
+            open_license: on_cdn,
+            available: false,
+            optional: false,
+        };
+        assert_eq!(lacking_text(&[]), "");
+        assert_eq!(lacking_text(&[grid("a.tif", true)]), "; it needs the grid a.tif, which RustGIS doesn't have");
+        let none = "; it needs the grid b.gri, which RustGIS doesn't have, and can't download from PROJ's grid server";
+        assert_eq!(lacking_text(&[grid("b.gri", false)]), none);
+        assert_eq!(
+            lacking_text(&[grid("a.tif", true), grid("b.gri", false)]),
+            "; it needs the grids a.tif, b.gri, which RustGIS doesn't have, and can't download b.gri from PROJ's grid server"
+        );
+        let many: Vec<_> = (0..8).map(|i| grid(&format!("{i}.tif"), true)).collect();
+        assert!(lacking_text(&many).contains("5.tif and 2 more, which"));
     }
 
     /// An unknown vertical system is refused, and a missing height stays missing, its place

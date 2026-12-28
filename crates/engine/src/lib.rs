@@ -1407,10 +1407,10 @@ pub struct Session {
     /// The definitions of the systems whose datum grid note this session has said
     /// ([`Session::say_grid_notes`]).
     crs_notes_said: Vec<String>,
-    /// The pairs of systems whose direct operation's grid note this session has said, so their
-    /// grids are asked for again when downloads are turned on ([`Session::want_grids_in_use`]),
+    /// The direct operations between two systems and the conversions of heights whose grid note this
+    /// session has said, so their grids are asked for again when downloads are turned on ([`Session::want_grids_in_use`]),
     /// as the systems in use are.
-    grid_pairs: Vec<(rustgis_data::raster::Crs, rustgis_data::raster::Crs)>,
+    grid_needs: Vec<rustgis_data::raster::crs::GridsOf>,
     /// The coordinate systems a background export or a layout page used on its worker thread, as
     /// (definition, label), for [`Session::say_grid_notes`].
     pub crs_used_elsewhere: Vec<(String, String)>,
@@ -2462,7 +2462,7 @@ impl Session {
             losses_given: Vec::new(),
             beyond_said: None,
             crs_notes_said: Vec::new(),
-            grid_pairs: Vec::new(),
+            grid_needs: Vec::new(),
             crs_used_elsewhere: Vec::new(),
             element_checks: Default::default(),
             crs_converted_elsewhere: Vec::new(),
@@ -5275,18 +5275,23 @@ impl Session {
         // Without a limit: each system is said once, and their number is bounded by the tables
         // and the custom systems a run keeps.
         if !found.is_empty() {
-            let labels: Vec<String> = found.iter().map(|(_, label)| label.clone()).collect();
+            let labelled = |heights: bool| -> Vec<String> {
+                let of = found.iter().filter(|(d, _)| rustgis_data::raster::crs::is_of_heights(d) == heights);
+                of.map(|(_, label)| label.clone()).collect()
+            };
+            let (labels, heights) = (labelled(false), labelled(true));
             // What gets the grids: the downloads started for them, when the user has them on,
             // else where to turn them on, where this front end has the setting.
             // The systems behind them, by definition, for downloading the grids a note says are missing.
             let behind = self.systems_in_use();
             // And the direct operations between two systems a command converted between (an
-            // export from a layer's system to another), whose grids are their own.
-            let pairs: Vec<(&str, (rustgis_data::raster::Crs, rustgis_data::raster::Crs))> =
-                found.iter().filter_map(|(d, _)| Some((d.as_str(), rustgis_data::raster::crs::pair_systems(d)?))).collect();
-            for (_, pair) in &pairs {
-                if !self.grid_pairs.contains(pair) {
-                    self.grid_pairs.push(*pair);
+            // export from a layer's system to another) and conversions of heights, whose grids are
+            // their own.
+            let pairs: Vec<(&str, rustgis_data::raster::crs::GridsOf)> =
+                found.iter().filter_map(|(d, _)| Some((d.as_str(), rustgis_data::raster::crs::noted_under(d)?))).collect();
+            for (_, of) in &pairs {
+                if !self.grid_needs.contains(of) {
+                    self.grid_needs.push(of.clone());
                 }
             }
             let mut coming: Vec<String> = Vec::new();
@@ -5294,7 +5299,7 @@ impl Session {
                 .iter()
                 .filter(|(def, _)| found.iter().any(|(d, _)| d == def))
                 .flat_map(|(_, crs)| crate::grids::want(*crs))
-                .chain(pairs.iter().flat_map(|(_, (a, b))| crate::grids::want_between(*a, *b)));
+                .chain(pairs.iter().flat_map(|(_, of)| crate::grids::want_of(of)));
             for name in wanted {
                 if !coming.contains(&name) {
                     coming.push(name);
@@ -5321,7 +5326,7 @@ impl Session {
             } else if behind
                 .iter()
                 .any(|(d, crs)| found.iter().any(|(f, _)| f == d) && !rustgis_data::raster::crs::missing_grids(*crs).is_empty())
-                || pairs.iter().any(|(_, (a, b))| !rustgis_data::raster::crs::missing_grids_between(*a, *b).is_empty())
+                || pairs.iter().any(|(_, of)| !of.missing().is_empty())
             {
                 ". Settings › Datum Grids › Download Datum Grids gets them from PROJ's grid server".to_string()
             } else {
@@ -5330,9 +5335,16 @@ impl Session {
                 String::new()
             };
             // A few named, each cut, and the rest counted: the notice stays short however many.
+            let mut said = Vec::new();
+            if !labels.is_empty() {
+                said.push(grid_notes_text(labels.len(), &names_said(&labels)));
+            }
+            if !heights.is_empty() {
+                said.push(rustgis_data::raster::crs::height_grid_notes_text(&names_said(&heights)));
+            }
             // Those said before that the command went through again are counted in it: one
             // notice of the loss per command.
-            let full: notice_text::NoticeText = format!("{}{tail}", grid_notes_text(labels.len(), &names_said(&labels))).into();
+            let full: notice_text::NoticeText = format!("{}{tail}", said.join(". ")).into();
             let text = match again {
                 0 => full,
                 _ => notice_text::NoticeText::format(also, [("notice", full), ("count", again.to_string().into())]),
@@ -5424,14 +5436,14 @@ impl Session {
     }
 
     /// Starts downloading the datum grids the systems in use need, and those of the conversions
-    /// between two systems a grid note named, when downloads are on (the
+    /// between two systems and of heights a grid note named, when downloads are on (the
     /// setting turned on, a grid that arrived and brings up the next), and says which: the names of
     /// those on their way.
     pub fn want_grids_in_use(&mut self) -> Vec<String> {
         let mut coming: Vec<String> = Vec::new();
         let systems = self.systems_in_use().into_iter().flat_map(|(_, crs)| crate::grids::want(crs));
-        // And those of the conversions between two systems a note named.
-        let pairs = self.grid_pairs.iter().flat_map(|(a, b)| crate::grids::want_between(*a, *b));
+        // And those of the conversions between two systems, and of heights, a note named.
+        let pairs = self.grid_needs.iter().flat_map(crate::grids::want_of);
         for name in systems.chain(pairs).collect::<Vec<_>>() {
             if !coming.contains(&name) {
                 coming.push(name);
