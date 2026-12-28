@@ -2171,6 +2171,23 @@ fn a_measurement_read_ahead_reads_the_file_and_works_its_volume_out() {
     stopped.cancel();
     assert!(ahead.run(&stopped).is_err(), "Cancel stops it");
     assert_eq!(s.measurements.len(), made);
+
+    // Heights read in one unit aren't taken once the layer is in another: they are read again.
+    let scaled = d.join("scaled.tif");
+    std::fs::copy(&path, &scaled).unwrap();
+    let sidecar = r#"<PAMDataset><PAMRasterBand band="1"><Scale>0.1</Scale></PAMRasterBand></PAMDataset>"#;
+    std::fs::write(d.join("scaled.tif.aux.xml"), sidecar).unwrap();
+    s.statistics_need_read_ahead(false);
+    s.run("layer.addData", &json!({"path": scaled.display().to_string()})).unwrap();
+    let height = json!({"layer": "scaled", "kind": "height", "points": [ll(400, 512), ll(513, 512)]});
+    let physical = s.run("raster.measure", &height).unwrap();
+    let read = crate::cmd::reads::read_ahead(&mut s, "raster.measure", &height).unwrap();
+    assert!(read.reads());
+    let read = read.run(&control()).unwrap();
+    assert_eq!(s.run("raster.scaled", &json!({"layer": "scaled", "scaled": false})).unwrap()["changed"], json!(true));
+    let landed = crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert_eq!(landed, s.run("raster.measure", &height).unwrap());
+    assert_ne!(landed, physical);
 }
 
 /// `profile.alongLine` and `profile.alongSelected` pin the lines resolved when background

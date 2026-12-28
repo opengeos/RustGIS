@@ -4970,7 +4970,7 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
             (v.ground, Some(v.volume))
         }
         // Working it out again here would hold the window.
-        Some(_) => return Err("the elevation raster changed while the volume was worked out: measure it again".into()),
+        Some(_) => return Err("the volume was worked out for another raster, map body or request: measure it again".into()),
         None => (None, None),
     };
     let read = match (&held, kind) {

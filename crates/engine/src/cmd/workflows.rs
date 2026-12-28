@@ -574,12 +574,14 @@ impl Along {
 }
 
 /// What a prepared read of `command`'s ground `along` is kept by: the layer (by its id, which stays
-/// as it is renamed), its file and the box, so a read of another is never taken for it.
+/// as it is renamed), its file, whether its scales are applied and the box, so a read of another,
+/// or of the same in other units (`raster.scaled` meanwhile), is never taken for it.
 #[cfg(not(target_arch = "wasm32"))]
 fn ground_key(input: &Input, along: &Along, command: &str) -> String {
     let e = along.extent;
     let box_ = [e.min_x, e.min_y, e.max_x, e.max_y];
-    format!("ground:{command}:{}:{:?}:{box_:?}:{}", input.layer, input.file, along.round)
+    let scaled = !input.held.applied_scales.is_empty();
+    format!("ground:{command}:{}:{:?}:{scaled}:{box_:?}:{}", input.layer, input.file, along.round)
 }
 
 /// Whether the lines go across 180°, or lie across the own edge of a raster in degrees or in Web

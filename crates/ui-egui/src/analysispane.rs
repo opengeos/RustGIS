@@ -8201,6 +8201,15 @@ mod tests {
         assert!(!app.workflow.measure_request.1 && app.workflow.result.as_ref().is_some_and(|r| r["kind"] == "distance"));
         run(&mut app, "raster.measure", json!({"layer": "dem", "kind": "volume", "points": [[0.1, 0.1]]}));
         assert!(!app.workflow.measure_request.1 && app.workflow.error.as_deref().is_some_and(|e| e.contains("three or more")));
+        // A layer that is no name or id is refused, not taken for the active one.
+        app.session.active_layer = app.session.map().layer_by_name("dem").map(|l| l.id);
+        for layer in [json!({}), json!(true)] {
+            let mut p = asked("volume");
+            p["layer"] = layer.clone();
+            let made = app.session.measurements.len();
+            assert!(crate::readjob::run(&mut app, "raster.measure", p).unwrap_err().contains("name or id"), "{layer}");
+            assert_eq!((crate::readjob::under_way(&app), app.session.measurements.len()), (None, made), "{layer}");
+        }
 
         // Another section, or another project, opened meanwhile shows nothing of it.
         run(&mut app, "raster.measure", asked("volume"));

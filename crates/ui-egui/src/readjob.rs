@@ -485,7 +485,8 @@ fn run_presented(
                 | "select.layerFromSelection"
         )
         // Its layer is optional: without one it measures on the globe, not on the active layer.
-        || (command == "raster.measure" && p.get("layer").is_some_and(|layer| !layer.is_null()))
+        // One that is no name or id is left for the command to refuse.
+        || (command == "raster.measure" && p.get("layer").is_some_and(|layer| layer.is_string() || layer.is_number()))
         || (matches!(command, "edit.convertField" | "edit.addField" | "edit.fieldTimeZone" | "select.byAttributes")
             && p.get("table").is_none_or(Value::is_null)))
     .then(|| app.session.layer_id(&p).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))
