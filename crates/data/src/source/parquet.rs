@@ -1410,7 +1410,8 @@ impl ParquetSource {
         // counted first (`takes`) has a step that fits them, so it never thins.
         let by_id = late && !complete_extent;
         let mut lost = Lost::default();
-        let mut lost_by: std::collections::HashMap<u64, Lost> = std::collections::HashMap::new();
+        let mut lost_by: Vec<(u64, super::OneLoss)> = Vec::new();
+        let lost_held = std::cell::Cell::new(0u64);
         let mut starts = Vec::with_capacity(md.num_row_groups());
         let mut first_row = 0u64;
         // From the declared row counts, not the capped ones, so ids stay put whatever is read.
@@ -1428,7 +1429,8 @@ impl ParquetSource {
         // group's decode, this the rows the sample keeps until the read returns. Charged as rows
         // are kept, and counted again over what the sample still holds when it has thinned (a
         // pass over its rows that thinning has just made anyway). Within twice the budget: a row
-        // kept holds its slots and string capacity besides the values the budget counts.
+        // kept holds its slots and string capacity besides the values the budget counts. What a
+        // sample's features lost counts too (`lost_held`).
         let held = std::cell::Cell::new(0u64);
         let held_limit = if complete_extent { (*feature_budget / 2).min(decoded.saturating_mul(2)) } else { decoded.saturating_mul(2) };
         let charge = |items: &Vec<Feature>, added: u64, thinned: bool, g: usize| -> Result<()> {
@@ -1438,7 +1440,7 @@ impl ParquetSource {
             let bytes = if complete_extent {
                 bytes.saturating_add(items.capacity().saturating_mul(std::mem::size_of::<Feature>()) as u64)
             } else {
-                bytes
+                bytes.saturating_add(lost_held.get())
             };
             if bytes > held_limit {
                 if complete_extent {
@@ -1455,14 +1457,15 @@ impl ParquetSource {
         let mut note_lost = |own: Lost, id: u64, items: &[Feature], thinned: bool| {
             if own != Lost::default() {
                 if by_id {
-                    lost_by.entry(id).or_default().add(&own);
+                    lost_by.extend(own.each().map(|loss| (id, loss)));
                 } else {
                     lost.add(&own);
                 }
             }
             if thinned {
-                lost_by.retain(|id, _| items.binary_search_by_key(id, |f| f.id).is_ok());
+                lost_by.retain(|(id, _)| items.binary_search_by_key(id, |f| f.id).is_ok());
             }
+            lost_held.set(std::mem::size_of_val(lost_by.as_slice()) as u64);
         };
         for (&g, take) in groups.iter().zip(&takes) {
             if checked {
@@ -1725,8 +1728,8 @@ impl ParquetSource {
             )));
         }
         // Only the losses of features the sample still holds are left.
-        debug_assert!(lost_by.keys().all(|id| sample.items.binary_search_by_key(id, |f| f.id).is_ok()));
-        lost_by.values().for_each(|own| lost.add(own));
+        debug_assert!(lost_by.iter().all(|(id, _)| sample.items.binary_search_by_key(id, |f| f.id).is_ok()));
+        lost_by.into_iter().for_each(|(_, loss)| lost.add_one(loss));
         let complete = sample.complete() && thinned == 1;
         let features = match pieces {
             Some((_, visit)) if complete_extent => {

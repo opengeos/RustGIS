@@ -5102,6 +5102,44 @@ fn a_sampled_geoparquet_says_only_what_its_features_lose() {
     }
 }
 
+/// What a view's features lost counts against the budget of what a read keeps, as the features do.
+#[test]
+fn what_a_geoparquet_views_features_lost_is_held_to_the_budget() {
+    use arrow_schema::{DataType, Field as AField, Schema, TimeUnit};
+    let point = wkb::encode(&Geometry::Point(Coord::new(2.0, 2.0)));
+    let schema = Arc::new(Schema::new(vec![
+        AField::new("seen", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+        AField::new("geometry", DataType::Binary, false),
+    ]));
+    let geo = r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":[]}}}"#;
+    // 200 rows, two to a group, whose date-times have digits past the microsecond or not.
+    let open = |nanos: i64| {
+        let props = ::parquet::file::properties::WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![::parquet::file::metadata::KeyValue::new("geo".to_string(), geo.to_string())]))
+            .build();
+        let mut file = Vec::new();
+        let mut writer = ::parquet::arrow::ArrowWriter::try_new(&mut file, schema.clone(), Some(props)).unwrap();
+        for _ in 0..100 {
+            let places = arrow_array::BinaryArray::from(vec![point.as_slice(); 2]);
+            let seen = arrow_array::TimestampNanosecondArray::from(vec![nanos; 2]);
+            writer.write(&arrow_array::RecordBatch::try_new(schema.clone(), vec![Arc::new(seen), Arc::new(places)]).unwrap()).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        parquet::ParquetSource::open_bytes(file, "d").unwrap()
+    };
+    let view = Request { extent: Some(Extent::new(-5.0, -5.0, 5.0, 5.0)), limit: 1000, own: None };
+    let held = 200 * std::mem::size_of::<Value>() as u64;
+    // Room for the values and half as much again.
+    let budget = held * 3 / 4;
+    assert_eq!(open(1_000).with_decoded_bytes(budget).read(&view).unwrap().features.len(), 200);
+    let error = open(1_001).with_decoded_bytes(budget).read(&view).unwrap_err().to_string();
+    assert!(error.contains("choose a smaller view or a lower limit"), "{error}");
+    // Room for both.
+    let read = open(1_001).with_decoded_bytes(held * 2).read(&view).unwrap();
+    assert_eq!((read.features.len(), read.rounded_dates), (200, vec![200]));
+}
+
 /// A sample of a GeoParquet counts the date-times it rounded in the features it gives, not in one of
 /// an earlier row group that it left out again.
 #[test]

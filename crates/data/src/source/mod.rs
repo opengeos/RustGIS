@@ -550,7 +550,8 @@ impl RowsServer {
     }
 }
 
-/// Adds the counts of a later read to `counts` ([`Batch::unread_dates`]).
+/// Adds the counts of a later read or feature to `counts`, each by its field's position, as
+/// [`Batch::unread_dates`] and the other counts by field are.
 pub fn add_unread_dates(counts: &mut Vec<usize>, more: &[usize]) {
     if counts.len() < more.len() {
         counts.resize(more.len(), 0);
@@ -3169,6 +3170,18 @@ pub(crate) struct Lost {
     pub(crate) nonfinite: Vec<usize>,
 }
 
+/// One thing a feature lost, no larger than one of its values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum OneLoss {
+    PartKept,
+    InfiniteZm,
+    /// A value of the field at `field`, counted in one of [`Lost`]'s lists, by its place there.
+    Value {
+        list: u8,
+        field: usize,
+    },
+}
+
 impl Lost {
     pub(crate) fn geometry(&mut self, lost: GeometryLost) {
         self.part_kept += usize::from(lost.part);
@@ -3191,6 +3204,30 @@ impl Lost {
             (&mut self.nonfinite, &more.nonfinite),
         ] {
             add_unread_dates(counts, more);
+        }
+    }
+
+    /// Each loss by itself, for a reader that holds many features' losses in little memory.
+    pub(crate) fn each(&self) -> impl Iterator<Item = OneLoss> + '_ {
+        let parts = std::iter::repeat_n(OneLoss::PartKept, self.part_kept);
+        let infinite = (0..self.infinite_zm).map(|_| OneLoss::InfiniteZm);
+        let by_field = [&self.unread_dates, &self.rounded_dates, &self.null_text, &self.not_utf8, &self.nonfinite];
+        let fields = (0u8..).zip(by_field).flat_map(|(list, counts)| {
+            counts.iter().enumerate().flat_map(move |(field, &n)| std::iter::repeat_n(OneLoss::Value { list, field }, n))
+        });
+        parts.chain(infinite).chain(fields)
+    }
+
+    /// Adds back a loss [`Lost::each`] gave.
+    pub(crate) fn add_one(&mut self, loss: OneLoss) {
+        let (list, field) = match loss {
+            OneLoss::PartKept => return self.part_kept += 1,
+            OneLoss::InfiniteZm => return self.infinite_zm += 1,
+            OneLoss::Value { list, field } => (list, field),
+        };
+        let by_field = [&mut self.unread_dates, &mut self.rounded_dates, &mut self.null_text, &mut self.not_utf8, &mut self.nonfinite];
+        if let Some(counts) = by_field.into_iter().nth(list.into()) {
+            unread_date(counts, field);
         }
     }
 
