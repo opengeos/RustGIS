@@ -2860,4 +2860,20 @@ fn binary_columns_are_read_alike_or_said() {
             "{said:?}"
         );
     }
+
+    // Both readers turn a non-finite Visual FoxPro double into Null and report it.
+    table(&[("HEIGHT", b'B')], &[vec![1.5f64.to_le_bytes()], vec![f64::NAN.to_le_bytes()], vec![f64::INFINITY.to_le_bytes()]]);
+    let source = ShpSource::open_path(&path, "fox").unwrap();
+    let (whole, report) = crate::io::read_path(&path).unwrap();
+    let batch = source.read(&Request::all()).unwrap();
+    let expected = [vec![Value::Float(1.5)], vec![Value::Null], vec![Value::Null]];
+    for (k, row) in expected.iter().enumerate() {
+        assert_eq!((&batch.features[k].attrs, &whole.features[k].attrs), (row, row), "non-finite row {k}");
+    }
+    let nonfinite = |notes: &[crate::loss::Note]| {
+        notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedValue)).map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
+    for said in [nonfinite(&batch.notes), nonfinite(&report.messages)] {
+        assert!(matches!(said.as_slice(), [one] if one.contains("2 numbers aren't finite") && one.contains("HEIGHT")), "{said:?}");
+    }
 }

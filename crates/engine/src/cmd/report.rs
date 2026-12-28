@@ -950,7 +950,7 @@ struct Cut {
     /// charts of those it appends too.
     bars: usize,
     /// The picture files looked for once the picture budget is spent, and whether each is there:
-    /// one look for each, however many records name it.
+    /// one look for each up to a bounded cache, however many records name it.
     files: HashMap<String, bool>,
 }
 
@@ -1145,8 +1145,9 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
                     Some(&named) => named,
                     None => {
                         let named = names_picture(text, folder);
-                        // (Only a path takes a look at the disk; picture data isn't kept.)
-                        if is_picture_path(text.trim()) {
+                        // (Only a path takes a look at the disk; picture data isn't kept, and the
+                        // cache is capped so memory stays bounded on reports with many distinct paths.)
+                        if cut.files.len() < 4096 && is_picture_path(text.trim()) {
                             cut.files.insert(text.to_string(), named);
                         }
                         named

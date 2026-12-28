@@ -10538,7 +10538,11 @@ fn dbf_attrs(record: &mut shapefile::dbase::Record, fields: &[Field], counts: &m
                 }
             },
             Some(FieldValue::Integer(i)) => Value::Int(i64::from(*i)),
-            Some(FieldValue::Double(d)) => Value::Float(*d),
+            Some(FieldValue::Double(d)) if d.is_finite() => Value::Float(*d),
+            Some(FieldValue::Double(_)) => {
+                *nonfinite += 1;
+                Value::Null
+            }
             // (The reader gives these 8 bytes as they are.)
             Some(FieldValue::Currency(d)) if f.ty == FieldType::DateTime => match crate::dbf::moment(d.to_le_bytes()) {
                 Ok(moment) => moment.map_or(Value::Null, Value::DateTime),
