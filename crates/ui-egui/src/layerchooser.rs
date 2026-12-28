@@ -495,6 +495,12 @@ fn several(listing: &Value) -> bool {
     listing["count"].as_u64().is_some_and(|n| n > 1)
 }
 
+/// Whether the layers of a listing are shown to choose from: several, with Ask Which Layers to Add
+/// on (`pick`), or that open only by name (`"named"`), as the file without one is refused.
+fn lists(pick: bool, listing: &Value) -> bool {
+    several(listing) && (pick || listing["named"] == true)
+}
+
 /// The files asked for while a project was read to open, for the project it replaced (`was`): they
 /// are for the project it opened.
 #[cfg(not(target_arch = "wasm32"))]
@@ -559,8 +565,8 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         let landed = if waits { None } else { slot.lock().unwrap_or_else(|e| e.into_inner()).take() };
         match landed {
             None => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
-            Some(Ok(v)) if (c.pick && several(&v)) || v["link"].is_object() => {
-                if c.pick && several(&v) {
+            Some(Ok(v)) if lists(c.pick, &v) || v["link"].is_object() => {
+                if lists(c.pick, &v) {
                     c.layers =
                         v["layers"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|l| (l.to_string(), true)).collect();
                     c.datasets = v["items"].as_array().into_iter().flatten().any(|i| i["dataset"].is_string());
@@ -1258,6 +1264,24 @@ mod tests {
         assert_eq!(shown(small, true), (false, false), "every table copied: nothing to say");
         let one = json!({"count": 1, "layers": ["a"], "link": {"linked": true, "copy": true}});
         assert_eq!(shown(one, false), (false, false), "one table: no rule to follow per table");
+    }
+
+    /// Several layers that open only by name are listed with Ask Which Layers to Add off too, as
+    /// the file added without one is refused (#5341); others aren't.
+    #[test]
+    fn layers_that_open_only_by_name_are_always_listed() {
+        let listed_names = |named: bool| {
+            let mut h = harness(RustGisApp::new(Session::new(Project::default())));
+            let opened = h.state().session.opened;
+            let listing = json!({"count": 2, "layers": ["a", "b"], "named": named, "link": {"linked": false, "copy": true}});
+            let mut c = listed(opened, "/nonexistent/buildings.parquet", Ok(listing));
+            c.pick = false;
+            h.state_mut().ui.choosing.push(c);
+            h.run_steps(2);
+            h.state().ui.choosing[0].layers.clone()
+        };
+        assert_eq!(listed_names(true), [("a".to_string(), true), ("b".to_string(), true)]);
+        assert!(listed_names(false).is_empty());
     }
 
     /// Cancel, or the window closed, stops the listing still on its way (AGENTS.md › Never hold
