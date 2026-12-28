@@ -329,7 +329,11 @@ fn measure(plan: &Plan, ds: &rustgis_data::Dataset) -> Result<Measured, String> 
                 Some(Err(e)) => return Err(format!("feature {}: {e}", f.id())),
                 None => return Err("no way into longitude/latitude".into()),
             };
-            let Some(g) = rustgis_data::Dataset::converted_for_measure(to, g) else {
+            // On a plane, the vertices as they are; what the ellipsoid measures may need more.
+            let on_ground = || rustgis_data::Dataset::converted_for_measure(to, g);
+            let converted =
+                if planar.is_some() || measure.is_none() { rustgis_data::Dataset::converted_to_lonlat(to, g) } else { on_ground() };
+            let Some(g) = converted else {
                 unplaced += 1;
                 nulls += 1;
                 values.push((*row, Value::Null));
@@ -388,7 +392,10 @@ fn measure(plan: &Plan, ds: &rustgis_data::Dataset) -> Result<Measured, String> 
                     * metres.powi(if m == Measure::Area { 2 } else { 1 });
                 // Far from where the system is true, the plane stretches the shape: counted, against
                 // the ellipsoid, so a code meant for somewhere else doesn't pass unseen.
-                if g.wgs84_measure_sided(m, ds.polygon_on_left).is_some_and(|e| e > 0.0 && (on_plane / e - 1.0).abs() > DISTORTED) {
+                if on_ground()
+                    .and_then(|g| g.wgs84_measure_sided(m, ds.polygon_on_left))
+                    .is_some_and(|e| e > 0.0 && (on_plane / e - 1.0).abs() > DISTORTED)
+                {
                     distorted += 1;
                 }
                 on_plane_count += 1;

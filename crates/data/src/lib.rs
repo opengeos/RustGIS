@@ -1692,21 +1692,19 @@ impl Dataset {
         if to.is_identity() || to.source().is_geographic() {
             return Some(out);
         }
-        let Geometry::Polygon(own) = g else { return Some(out) };
-        for (i, rings) in own.iter().enumerate() {
-            for (k, own) in rings.iter().enumerate() {
-                let Geometry::Polygon(polys) = out.as_ref() else { break };
-                let Some(ring) = polys.get(i).and_then(|rings| rings.get(k)) else { continue };
-                let kept_off = off_the_pole(ring);
-                let ring = kept_off.as_deref().unwrap_or(ring);
-                if rustgis_geom::ring_pole_turns(ring) == 0 {
-                    continue;
-                }
-                let edged = pole_loop_with_edges(to, own, ring);
-                if let Geometry::Polygon(polys) = out.to_mut()
-                    && let Some(ring) = polys.get_mut(i).and_then(|rings| rings.get_mut(k))
-                {
-                    *ring = edged;
+        let turned = match out.as_ref() {
+            Geometry::Polygon(polys) => {
+                polys.iter().flatten().filter(|r| rustgis_geom::ring_pole_turns(r) != 0).map(|r| degrees_turned(r)).sum()
+            }
+            _ => 0.0,
+        };
+        if turned > 0.0
+            && let (Geometry::Polygon(own), Geometry::Polygon(polys)) = (g, out.to_mut())
+        {
+            let step = LOOP_EDGE_STEP.max(turned / MAX_LOOP_POINTS as f64);
+            for (own, ring) in own.iter().flatten().zip(polys.iter_mut().flatten()) {
+                if rustgis_geom::ring_pole_turns(ring) != 0 {
+                    *ring = pole_loop_with_edges(to, own, ring, step);
                 }
             }
         }
@@ -3796,38 +3794,25 @@ fn unplaced_in_lonlat(to: &raster::Reprojection) -> String {
     format!("a place of this feature in {} can't be given in longitude/latitude", to.source().label())
 }
 
-/// The nearest a vertex comes to a pole (degrees, about 22 m) in a ring measured as going round it:
-/// one within about 11 m reads as the pole itself, where a ring in longitude and latitude ends.
-const NEAREST_POLE: f64 = 2e-4;
-
-/// `ring`, from a projected system, with its vertices nearer a pole than [`NEAREST_POLE`] moved out
-/// to it: a corner 5 m from the pole would otherwise keep the ring from being read as going round
-/// it, and measure as the whole Earth. `None` with none there, or with one at the pole itself, whose
-/// longitude says nothing.
-fn off_the_pole(ring: &[Coord]) -> Option<Vec<Coord>> {
-    let near = |c: &Coord| c.y.abs() > 90.0 - NEAREST_POLE;
-    if !ring.iter().any(near) || ring.iter().any(|c| c.y.abs() >= 90.0 - 1e-9) {
-        return None;
-    }
-    Some(ring.iter().map(|c| if near(c) { Coord::new(c.x, (90.0 - NEAREST_POLE).copysign(c.y)) } else { *c }).collect())
-}
-
 /// The longitude (degrees) between the points [`pole_loop_with_edges`] puts along an edge: the
 /// area of a polar square then comes within a millionth of its edges' own.
 const LOOP_EDGE_STEP: f64 = 0.1;
 
-/// The most points [`pole_loop_with_edges`] adds to a ring of few vertices, whose steps are longer
-/// where it turns back and forth so often that they would take more.
+/// The most points [`Dataset::converted_for_measure`] adds to a geometry: its steps are longer
+/// where its loops turn so far, or back and forth so often, that they would take more.
 pub(crate) const MAX_LOOP_POINTS: usize = 1 << 14;
 
-/// `ring`, which loops around a pole in longitude/latitude, with points along the straight edges it
-/// has in its own system (`own`, vertex for vertex): at most [`MAX_LOOP_POINTS`] more. An edge
+/// How far a ring's edges go round in longitude (degrees), either way.
+fn degrees_turned(ring: &[Coord]) -> f64 {
+    rustgis_geom::pole_loop_steps(ring).map(f64::abs).sum()
+}
+
+/// `ring`, which loops around a pole in longitude/latitude, with a point each `step` degrees of
+/// longitude along the straight edges it has in its own system (`own`, vertex for vertex). An edge
 /// stays as it is where they go round the other way than its ends do, as they do across the edge
 /// of a map (from 180° to -180° in Web Mercator), or where one can't be converted.
-fn pole_loop_with_edges(to: &raster::Reprojection, own: &[Coord], ring: &[Coord]) -> Vec<Coord> {
-    let turned: f64 = rustgis_geom::pole_loop_steps(ring).map(f64::abs).sum();
-    let step = LOOP_EDGE_STEP.max(turned / MAX_LOOP_POINTS as f64);
-    let mut out = Vec::with_capacity(ring.len() + ((turned / step) as usize).min(MAX_LOOP_POINTS));
+fn pole_loop_with_edges(to: &raster::Reprojection, own: &[Coord], ring: &[Coord], step: f64) -> Vec<Coord> {
+    let mut out = Vec::with_capacity(ring.len() + ((degrees_turned(ring) / step) as usize).min(MAX_LOOP_POINTS));
     let ends = own.iter().zip(own.iter().cycle().skip(1));
     let held = ring.iter().zip(ring.iter().cycle().skip(1));
     for (((a, b), (from, end)), dlon) in ends.zip(held).zip(rustgis_geom::pole_loop_steps(ring)) {
@@ -3843,7 +3828,8 @@ fn pole_loop_with_edges(to: &raster::Reprojection, own: &[Coord], ring: &[Coord]
             };
             along += rustgis_geom::wrap_lon(c.x - last.x);
             last = c;
-            if c.y.abs() <= 90.0 - NEAREST_POLE {
+            // (Within about 11 m a point would read as the pole itself, where such a ring ends.)
+            if c.y.abs() < 90.0 - 1.01e-4 {
                 out.push(c);
             }
         }
@@ -4595,6 +4581,10 @@ mod tests {
         for x in [0.02, 5.0, 15.0, 30.0] {
             assert!((triangle(x) / triangle(0.0) - 1.0).abs() < 1e-3, "{x}: {} for {}", triangle(x), triangle(0.0));
         }
+        // One of 10 m around the pole is its 75 square metres, over the scale there.
+        let small = [(10.0, 0.0), (-5.0, 5.0), (-5.0, -5.0)].map(|(x, y)| Coord::new(x, y)).to_vec();
+        let small = d.wgs84_measure(&Geometry::Polygon(vec![vec![small]]), Measure::Area).unwrap().unwrap();
+        assert!((75.0..85.0).contains(&small), "{small}");
         // Across the edge of the map, and in degrees of another datum: between the vertices.
         for (crs, own) in [
             (raster::Crs::WebMercator, [-120.0f64, 0.0, 120.0].map(|x| Coord::new(x * 111_319.490_793, 1.8e7))),
@@ -4609,9 +4599,11 @@ mod tests {
         }
         // Turning back and forth: the points added are bounded.
         let to = raster::Crs::from_epsg(3413).unwrap().to(raster::Crs::LonLat).unwrap();
-        let ring: Vec<Coord> = (0..30_001).map(|i| f64::from(i) * 2.5).map(|a: f64| Coord::new(1e5 * a.cos(), 1e5 * a.sin())).collect();
-        let held: Vec<Coord> = ring.iter().map(|&c| to.point(c).unwrap()).collect();
-        assert!(pole_loop_with_edges(&to, &ring, &held).len() <= ring.len() + MAX_LOOP_POINTS);
+        let ring: Vec<Coord> = (0..145).map(|i| f64::from(i) * 2.5).map(|a: f64| Coord::new(1e5 * a.cos(), 1e5 * a.sin())).collect();
+        let g = Geometry::Polygon(vec![vec![ring.clone()], vec![ring]]);
+        assert_eq!(Dataset::converted_to_lonlat(&to, &g).unwrap().pole_loop_rings(), 2);
+        let added = Dataset::converted_for_measure(&to, &g).unwrap().coord_count() - g.coord_count();
+        assert!((1..=MAX_LOOP_POINTS).contains(&added), "{added}");
     }
 
     /// An edit's conversion keeps a missing coordinate (NaN) as it is, as edits in
