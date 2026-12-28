@@ -674,7 +674,11 @@ back to it. In **Home › Add › Add Data › Database…**, give a PostgreSQL 
 
 - **Edit › Manage Edits › Save to PostGIS…** (`pg.saveEdits`), there while a layer is loaded for
   editing, shows how many of the layer's rows are new, changed and deleted, and writes them to its
-  table in one transaction. **Discard PostGIS Edits…** (`pg.discardEdits`)
+  table in one transaction. RustGIS reads back the rows it inserts or updates before committing. If
+  the database changes a value, for example when a trigger rounds a coordinate, the layer shows the
+  stored value and a message counts the affected features (deferred constraint triggers that run
+  only at commit are loaded by Discard PostGIS Edits). If a written row can no longer be read back,
+  the transaction is refused. **Discard PostGIS Edits…** (`pg.discardEdits`)
   loads the rows again as they are in the database, dropping the edits (Undo brings them back).
 
 A table needs a single-column integer primary key to be added this way. The key becomes each
@@ -882,6 +886,10 @@ becomes a layer per type, points on top. Features keep their ids between views f
 integer primary key; a table without one has its rows numbered as read, so theirs can change
 between views.
 
+Reading a whole table (to load it, export it or run a tool on it) opens a connection of its own,
+read only and closed after the read, so other reads of the server go on meanwhile. When the server
+refuses another connection, the read uses the shared one, and other reads wait for it.
+
 A definition query on a layer read a view at a time is sent to the server as it is for
 [PostgreSQL](#postgresql-and-postgis), for the same part of it, except a `LIKE` with a backslash.
 Decimals are compared as the numbers RustGIS reads; a condition on a `FLOAT`, `DOUBLE`,
@@ -929,6 +937,11 @@ more rows match than a view draws; small tables are loaded whole. Curves are lin
 coordinates converted to longitude/latitude. Only rows with the first non-null geometry's SRID
 are read; give `"crs"` for SRID 0. Mixed geometry families become separate layers. An integer
 primary key provides stable feature ids; without one (including views), ids are numbered as read.
+
+Reading a whole table (to load it, export it or run a tool on it) opens a connection of its own,
+read only and closed after the read, so other reads of the server go on meanwhile. When the server
+refuses another connection, the read uses the shared one, and other reads wait for it.
+
 A definition query on a layer read a view at a time is sent to the server as it is for
 [PostgreSQL](#postgresql-and-postgis), for the same part of it, except a `LIKE`, a list of more than 10 texts, a float too small to be normal, more than 2,000 values, and a `BIT`, `DATE`, `DATETIME`, `DATETIME2`, `SMALLDATETIME` or `DATETIMEOFFSET` column, which the layer applies.
 
@@ -1789,7 +1802,9 @@ can also be deleted by hand.
 On the desktop, a zip past 8 MiB holding a Shapefile that would be read in place unzipped and
 unpacks to 32 MiB or more is unpacked once into a private folder, `zip-shp` in the index folder,
 and read there in place, with the zip's size and checksum checks; Add Data's `"stream": false`
-reads it whole instead. Its saved path, inputs and reload stay the zip's. The copy goes when the
+reads it whole instead. With `"layer"` given, only the Shapefile it picks is unpacked. Cancel
+also stops the wait for the folder and the clearing of old copies; the next unpack clears the
+rest. Its saved path, inputs and reload stay the zip's. The copy goes when the
 layer and its Undo steps do, and one an ended RustGIS left behind goes at the next start; it is
 never reused, so a changed zip is unpacked again. Without room on the disk, past 8 GiB of
 unpacked copies or more of them than it counts, with the index folder in the system's temporary
@@ -2297,6 +2312,21 @@ with its foot, so its walls come out gentler than they are: 25° to 40° suits i
 can start higher. Missing keys keep the current rock's (or those defaults), and `"rock": false`
 removes it; it is off by default and saved with the project only when set.
 
+**Rock hachures**, on a Shaded Relief layer (`raster.symbology`
+`"rockHachures": {"from": 35, "spacing": 1.2, "length": 3, "width": 0.25, "color": "#4A4440"}`),
+draw short strokes running downhill on rock and cliffs. Seeds sit on a jittered grid `spacing`
+millimetres apart on the page (default 1.2), so their density stays the same at any scale, and each
+stroke is followed down the gradient until it is `length` millimetres long (default 3) or the slope
+falls below `from` degrees (the ground's own, without the Z factor; left out or `null`: the rock
+colour's **To**, or else 40). `width` is in points (default 0.25) and `color` the strokes' colour.
+Allowed: `from` 0 to 89, `spacing` 0.5 to 50, `length` 0.2 to 50, `width` 0.05 to 10. Missing keys
+keep the current hachures' (or the defaults), and `false` removes them. The strokes are the same on
+lit and shaded faces. They are drawn over the relief and under the layers above, as vectors in a PDF
+or SVG (part of the layer's picture when it has a mask or a tone curve), and follow the smoothed
+heights of a generalised relief. A raster read in place draws none, and web tiles refuse a layer
+that has them. A layer tries at most 250,000 seeds in a drawing: past that the spacing is widened
+by a whole factor, and said.
+
 **Ambient** and **Balanced light**, on a Shaded Relief layer (`raster.symbology` `"ambient"`, 0 to
 1, and `"balanced"`, true or false), set how the sun's light shades the colour. Each cell is drawn
 at `ambient × sky + (1 − ambient) × h × direct` of its colour, where `h` is how squarely it faces
@@ -2412,7 +2442,7 @@ RustGIS that draws it.
 in one click with a saved set of its light: the sun's azimuth and altitude, Z factor, cast shadows
 and their softness, sky visibility, fill light, ambient, balanced light, aerial perspective,
 terrain type, flat-area detail, generalisation, texture shading, light adapted to the landforms,
-coloured light (the sun and shadow colours) and rock. A setting a preset
+coloured light (the sun and shadow colours), rock and rock hachures. A setting a preset
 leaves out goes to its default, as does one set to `null` (an object's keys too). The colour ramp, band, stretch and
 resampling of a Shaded Relief stay: they belong to the data and the map, the light to the terrain.
 A layer drawn otherwise becomes a Shaded Relief with its colour ramp, or grey when it has none (an

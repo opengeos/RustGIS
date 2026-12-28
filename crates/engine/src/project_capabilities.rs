@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use super::{FORMAT, ModelGraph, ModelNodeKind, ModelStep, Project};
 use crate::cmd::exports::Output;
+use crate::model::step_needs_layer_lists;
 
 impl Serialize for Project {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -926,6 +927,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-frame-border", command_uses_frame_border),
     ("layout-section", command_uses_section),
     ("layout-profile", command_uses_profile),
+    ("layout-section-line", command_uses_section_line),
     ("layout-bivariate", command_uses_bivariate),
     ("layout-bivariate-shares", command_uses_bivariate_shares),
     ("layout-text-size", command_uses_text_size),
@@ -934,6 +936,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-hidden-classes", command_uses_legend_hidden_classes),
     ("layout-legend-headings", command_uses_legend_headings),
     ("layout-legend-class-titles", command_uses_legend_class_titles),
+    ("layout-legend-class-texts", command_uses_legend_class_texts),
     ("layout-legend-patches", command_uses_legend_patches),
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
@@ -1017,6 +1020,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-tones", command_sets_tones),
     ("raster-relief-preset", command_uses_relief_preset),
     ("shaded-relief-texture", command_sets_texture),
+    ("shaded-relief-rock-hachures", command_sets_rock_hachures),
     ("layout-publication-crs", command_gives_publication_crs),
     ("layout-element-anchor", command_anchors_element),
     ("raster-classify-manual", command_classes_raster_by_hand),
@@ -1334,6 +1338,22 @@ fn command_sets_texture(id: &str, params: &Value) -> bool {
             crate::cmd::raster::symbology_is_relief(params) && crate::cmd::f(params, "texture").is_some_and(|v| v > 0.0 && v <= 1.0)
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_texture)),
+        _ => false,
+    }
+}
+
+/// A saved `raster.symbology` that sets a Shaded Relief's rock hachures (#5195): an older reader
+/// runs it without the key, saying nothing, so the relief would be drawn without its strokes. Read
+/// as the command reads it, with its parser; a recorded `raster.reliefPreset` step's settings are
+/// read likewise, their object's unknown keys left out as the preset leaves them.
+fn command_sets_rock_hachures(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.symbology" => {
+            crate::cmd::raster::symbology_is_relief(params)
+                && params.get("rockHachures").is_some_and(|v| matches!(crate::cmd::raster::relief_hachures(v, None), Ok(Some(_))))
+        }
+        "raster.reliefPreset" => params.get("settings").and_then(|s| s.get("rockHachures")).is_some_and(Value::is_object),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_rock_hachures)),
         _ => false,
     }
 }
@@ -1947,15 +1967,36 @@ fn legend_has_headings(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_has_headings()
 }
 
-/// A layout command that gives a legend's class a code or a title (#5196): an older reader ignores
+/// Whether a command's `classDetails` gives a class one of the parts `keys`, not blank.
+fn gives_class_detail(params: &Value, keys: &[&str]) -> bool {
+    has_class_detail(params, |d| keys.iter().any(|k| d.get(k).and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())))
+}
+
+/// Whether a command's `classDetails` has a class whose details `wanted` finds.
+fn has_class_detail(params: &Value, wanted: impl Fn(&Value) -> bool) -> bool {
+    params.get("classDetails").and_then(Value::as_object).is_some_and(|layers| {
+        let mut classes = layers.values().filter_map(Value::as_object).flat_map(|c| c.values());
+        classes.any(&wanted)
+    })
+}
+
+/// A layout command that names a `text` for a legend's class (#5196): a reader that knows codes and
+/// titles alone refuses the key, even one that takes a text off, though it keeps a saved legend's
+/// text and says it isn't drawn.
+fn command_uses_legend_class_texts(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => has_class_detail(params, |d| d.get("text").is_some()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_class_texts)),
+        _ => false,
+    }
+}
+
+/// A layout command that gives a legend's class a code, a title or a text (#5196): an older reader ignores
 /// `classDetails`, and a legend saved with them, writing the labels alone. `null`, a blank one and
 /// an empty object only take them off.
 fn command_uses_legend_class_titles(id: &str, params: &Value) -> bool {
     match id {
-        "layout.addElement" | "layout.update" => params.get("classDetails").and_then(Value::as_object).is_some_and(|layers| {
-            let mut classes = layers.values().filter_map(Value::as_object).flat_map(|c| c.values());
-            classes.any(|d| ["code", "title"].iter().any(|k| d.get(k).and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())))
-        }),
+        "layout.addElement" | "layout.update" => gives_class_detail(params, &["code", "title", "text"]),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"class_details\""], legend_details_classes),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_class_titles)),
         _ => false,
@@ -2321,10 +2362,41 @@ fn command_uses_section(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A map frame with a section over the ground, or a profile with an exaggeration (#5194).
+fn uses_section_line(e: &rustgis_map::layout::Element) -> bool {
+    match &e.kind {
+        rustgis_map::layout::ElementKind::MapFrame { sections, .. } => sections.iter().any(|s| s.line.path().is_some()),
+        rustgis_map::layout::ElementKind::Profile(p) => p.exaggeration.is_some(),
+        _ => false,
+    }
+}
+
+/// A layout command that adds or changes a section over the ground (#5194), or gives a profile an
+/// `exaggeration`: an older reader refuses the direction and ignores the key.
+fn command_uses_section_line(id: &str, params: &Value) -> bool {
+    let over_ground = |p: &Value| {
+        p.get("direction").and_then(Value::as_str).is_some_and(|d| ["line", "path"].iter().any(|k| d.trim().eq_ignore_ascii_case(k)))
+            || ["from", "to", "where"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+    };
+    let exaggerated = params.get("exaggeration").is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => params.get("kind").and_then(Value::as_str).is_some_and(|k| {
+            k.trim().eq_ignore_ascii_case("section") && over_ground(params) || k.trim().eq_ignore_ascii_case("profile") && exaggerated
+        }),
+        "layout.update" => exaggerated || params.get("section").is_some_and(over_ground),
+        // A layout file, read as each of these commands reads its own (`imported_layout_text`).
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_uses(id, params, &["\"Line\"", "\"Path\"", "\"exaggeration\""], uses_section_line)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_section_line)),
+        _ => false,
+    }
+}
+
 /// The keys of `layout.update` only a profile reads (#2863 part 2), besides a `section` given as a
 /// name, which a map frame takes as an object. A chart drawn as a range takes `min` too (#5314):
 /// an update doesn't say which it changes, and a reader that knows the range knows the profile.
-const PROFILE_ONLY_KEYS: &[&str] = &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min"];
+const PROFILE_ONLY_KEYS: &[&str] = &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min", "exaggeration"];
 
 /// A layout command that adds, changes or brings in a profile beside a map frame (#2863 part 2): an
 /// older reader refuses the kind `profile` of `layout.addElement`, the keys of `layout.update` only
@@ -3534,16 +3606,6 @@ fn imported_layout_text<'a>(id: &str, params: &'a Value) -> Option<(Option<Strin
 
 const MODEL_LAYER_LISTS: &str = "model-layer-lists";
 
-/// Older graph runners join wired names with semicolons. An unavailable tool
-/// may also take a list, so keep the boundary until its ports can be checked.
-fn layer_port(tool: &str, port: &str, require_many: bool) -> bool {
-    let Some(resolved) = rustgis_analysis::resolve_published(tool) else {
-        // Command payloads such as a legend's layer order are not tool inputs.
-        return crate::cmd::spec(tool).is_none();
-    };
-    resolved.spec().params.iter().any(|p| p.name == port && crate::model::port_kind(p.kind).is_some_and(|(_, many)| !require_many || many))
-}
-
 fn wired_lists<'a>(
     inputs: impl Iterator<Item = (&'a str, &'a str)>,
     tools: impl Iterator<Item = (&'a str, &'a str)>,
@@ -3559,7 +3621,7 @@ fn wired_lists<'a>(
     }
     edges
         .filter(|(from, _, _)| names.contains(from) || by_id.contains_key(from))
-        .any(|(_, to, port)| by_id.get(to).is_some_and(|tool| layer_port(tool, port, true)))
+        .any(|(_, to, port)| by_id.get(to).is_some_and(|tool| crate::model::is_list_port(tool, port)))
 }
 
 fn graph_needs_layer_lists(graph: &ModelGraph) -> bool {
@@ -3583,21 +3645,6 @@ fn command_needs_layer_lists(id: &str, params: &Value) -> bool {
         return crate::model::graph_from_json(graph).is_ok_and(|g| graph_needs_layer_lists(&g));
     }
     false
-}
-
-fn step_needs_layer_lists(id: &str, params: &Value) -> bool {
-    params.as_object().is_some_and(|p| {
-        p.iter().any(|(key, value)| {
-            // Single references, padded references and semicolon lists containing
-            // a reference all differ from older readers on multi-layer ports.
-            let text_ref = value.as_str().is_some_and(|s| s.split(';').any(|part| crate::model::step_reference(part.trim()).is_some()));
-            let list = value.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string));
-            // A single-layer port also used to trim before recognizing a
-            // reference. Only a padded literal changes meaning there.
-            let padded = value.as_str().is_some_and(|s| s != s.trim() && crate::model::step_reference(s.trim()).is_some());
-            (text_ref || list) && layer_port(id, key, !padded)
-        })
-    })
 }
 
 fn model_needs_layer_lists(steps: &[ModelStep], graph: Option<&ModelGraph>) -> bool {
@@ -3955,6 +4002,12 @@ fn sets_aerial(layer: &Layer) -> bool {
 /// and save it away.
 fn sets_texture(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { texture, .. } if *texture != 0.0))
+}
+
+/// Whether a layer gives its Shaded Relief rock hachures (#5195): an older reader would draw it
+/// without and save it away.
+fn sets_rock_hachures(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { rock_hachures: Some(_), .. }))
 }
 
 /// Whether a layer sets its Shaded Relief's terrain type (#3142): an older reader would light it
@@ -4345,6 +4398,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (sets_z_adjust(layer), "shaded-relief-z-scaling"),
         (sets_tones(layer), "shaded-relief-tones"),
         (sets_texture(layer), "shaded-relief-texture"),
+        (sets_rock_hachures(layer), "shaded-relief-rock-hachures"),
         (layer.size_by.is_some(), super::SIZE_BY_CAPABILITY),
         (sizes_lines(layer), super::LINE_WIDTH_BY_CAPABILITY),
         (heat_map(layer), super::HEAT_MAP),
@@ -4482,6 +4536,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut inverted = false;
     let mut displacing = false;
     let mut texture = false;
+    let mut hachured = false;
     let mut raster_class_style = false;
     let mut keyframe_turn = false;
     let mut undef_kept = false;
@@ -4568,6 +4623,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         z_scaling |= map.layers.iter().any(sets_z_adjust);
         tones |= map.layers.iter().any(sets_tones);
         texture |= map.layers.iter().any(sets_texture);
+        hachured |= map.layers.iter().any(sets_rock_hachures);
         sized |= map.layers.iter().any(|layer| layer.size_by.is_some());
         widths |= map.layers.iter().any(sizes_lines);
         heat |= map.layers.iter().any(heat_map);
@@ -4628,6 +4684,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (z_scaling, "shaded-relief-z-scaling"),
         (tones, "shaded-relief-tones"),
         (texture, "shaded-relief-texture"),
+        (hachured, "shaded-relief-rock-hachures"),
         (legends, "normalized-legend-urls"),
         (sized, super::SIZE_BY_CAPABILITY),
         (widths, super::LINE_WIDTH_BY_CAPABILITY),
@@ -4717,7 +4774,6 @@ fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::
         removed_shared: _,
         read_notices: _,
         styles_unread: _,
-        class_texts_undrawn: _,
         unread_rasters: _,
         halos_unread: _,
         turns_dropped: _,
@@ -4915,6 +4971,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
+        (elements().any(uses_section_line), "layout-section-line"),
         (elements().any(is_bivariate), "layout-bivariate"),
         (elements().any(has_bivariate_shares), "layout-bivariate-shares"),
         (elements().any(|e| e.kind.has_custom_text_size()), "layout-text-size"),
@@ -5588,6 +5645,9 @@ mod tests {
             "shaded-relief-generalize" if wanted => {
                 Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_generalize.rgis")).unwrap()
             }
+            "shaded-relief-rock-hachures" if wanted => {
+                Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_rock_hachures.rgis")).unwrap()
+            }
             "shaded-relief-texture" if wanted => {
                 Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_texture.rgis")).unwrap()
             }
@@ -5708,6 +5768,7 @@ mod tests {
             "label-obstacles",
             "shaded-relief-generalize",
             "shaded-relief-texture",
+            "shaded-relief-rock-hachures",
             "raster-tone-curve",
             "raster-class-style",
             "shaded-relief-adapt",
@@ -6624,6 +6685,11 @@ mod tests {
             (&["layout-legend-hidden-classes"], "layout.update", json!({"element": 1, "hiddenClasses": {"a": ["x"]}})),
             (&["layout-legend-headings"], "layout.update", json!({"element": 1, "headings": [{"text": "H"}]})),
             (&["layout-legend-class-titles"], "layout.update", json!({"element": 1, "classDetails": {"a": {"x": {"title": "T"}}}})),
+            (
+                &["layout-legend-class-titles", "layout-legend-class-texts"],
+                "layout.update",
+                json!({"element": 1, "classDetails": {"a": {"x": {"text": "T"}}}}),
+            ),
             (&["layout-legend-patches"], "layout.update", json!({"element": 1, "patches": {"a": {"fill": "#8C8C8C"}}})),
             (&["layout-legend-patches"], "layout.update", json!({"element": 1, "patches": {"a": {"x": {"outline": "#FFFFFF"}}}})),
             (&["layout-legend-counts"], "layout.update", json!({"element": 1, "showCounts": true})),
@@ -6767,6 +6833,7 @@ mod tests {
             (&[], "raster.symbology", json!({"type": "shadedRelief", "aerial": "0"})),
             (&["shaded-relief-aerial"], "raster.symbology", json!({"type": "shadedRelief", "aerial": "0.5"})),
             // The texture (#3146): null, 0 and a refused value are the none an older reader draws.
+            (&["shaded-relief-rock-hachures"], "raster.symbology", json!({"type": "shadedRelief", "rockHachures": {}})),
             (&["shaded-relief-texture"], "raster.symbology", json!({"type": "shadedRelief", "texture": 0.65})),
             (&["shaded-relief-texture"], "raster.symbology", json!({"type": "hillshade", "texture": "1"})),
             (&[], "raster.symbology", json!({"type": "shadedRelief", "texture": null})),
@@ -6910,6 +6977,12 @@ mod tests {
                     "kind": {"Ellipse": {"fill": [255, 255, 255, 255], "outline": [0, 0, 0, 255], "width": 0.5}}, "shadow": {}}]}).to_string()}),
             ),
             (&["layout-grid-halo"], "layout.addElement", json!({"kind": "grid", "halo": false})),
+            (
+                &["layout-section", "layout-section-line"],
+                "layout.addElement",
+                json!({"kind": "section", "direction": "line", "from": [0, 0], "to": [1, 1]}),
+            ),
+            (&["layout-profile", "layout-section-line"], "layout.addElement", json!({"kind": "profile", "exaggeration": 5})),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
             (&["layout-grid-step-y"], "layout.addElement", json!({"kind": "grid", "step": 10, "stepY": 5})),
             // Classify by bounds typed by hand (#4074): breaks alone mean manual, and manual alone
@@ -7392,7 +7465,8 @@ mod tests {
         // The fixtures reach each layout capability this RustGIS reads (#3253 follow-up), not
         // a list kept by hand: one added to `CAPABILITIES` with no fixture fails here. A capability
         // only a command asks for, never a saved layout, is named in `ONLY_FOR_COMMANDS`.
-        const ONLY_FOR_COMMANDS: [&str; 6] = [
+        const ONLY_FOR_COMMANDS: [&str; 7] = [
+            "layout-legend-class-texts",
             "layout-publication-language",
             "layout-publication-scale",
             "layout-publication-locator-map",
@@ -10256,12 +10330,14 @@ mod tests {
             "z_adjust",
             "tones",
             "texture",
+            "rock_hachures",
             "sun_color",
             "shadow_color",
         ] {
             let mut value = serde_json::to_value(&clean).unwrap();
             value["raster"]["style"]["renderer"]["ShadedRelief"][field] = match field {
                 "rock" => serde_json::to_value(rustgis_map::raster::Rock::DEFAULT).unwrap(),
+                "rock_hachures" => serde_json::to_value(rustgis_map::raster::RockHachures::DEFAULT).unwrap(),
                 "flats" => json!({"amount": 0.0, "size": 6}),
                 "z_adjust" => json!({"power": 0.664, "factor": 0.024}),
                 "tones" => json!({"flat": [1, 2, 3, 255]}),
@@ -10288,6 +10364,7 @@ mod tests {
                     "z_adjust" => "shaded-relief-z-scaling",
                     "tones" => "shaded-relief-tones",
                     "texture" => "shaded-relief-texture",
+                    "rock_hachures" => "shaded-relief-rock-hachures",
                     "sun_color" | "shadow_color" => "shaded-relief-light-color",
                     _ => "shaded-relief-effects",
                 };

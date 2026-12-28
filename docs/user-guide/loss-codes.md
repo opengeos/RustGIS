@@ -182,7 +182,7 @@ A **Reproject Vector** output kept in WGS 84 is not one with an unknown system: 
 
 A vertical system for heights is not kept: one a coordinate system gives, so heights are read as they are, without it, or a layer's own, which an exported file does not say.
 
-**Where you see it:** exporting a layer whose heights are in a known vertical system to GeoJSON, whose heights are above the WGS 84 ellipsoid, to a Shapefile or a PostGIS table, whose `.prj` or SRID gives the horizontal system alone, or to a GeoPackage, FlatGeobuf or GeoParquet in a coordinate system it can't be written beside, such as a local one (otherwise these three are written with it, and GeoParquet refuses a horizontal system with no EPSG code); exporting heights to a coordinate system that names another vertical system than theirs, such as `EPSG:7415`, since they are written as they are, not converted; reading a `.prj` or other coordinate system text that gives a vertical system after its horizontal one, `,VERTCS[...]`, or in a compound system (`COMPD_CS[...]`, `COMPOUNDCRS[...]`), into a layer that keeps no heights, a raster, or when it is not one EPSG has (not every reader says it yet: see [Coordinate Systems and Accuracy](coordinates.md)); publishing a layer in another system back to a Shapefile with such a `.prj`, which is replaced; adding an ArcGIS layer whose description names a vertical system that isn't one EPSG has, or names one when the layer is read in GeoJSON, which has no place for it. A plugin that gives heights above the ellipsoid (`"ellipsoidal"`) gets it too: they are recorded as in an unknown vertical system. An edit published in the file's own system keeps its `.prj` as it is. A tool that reads several layers, such as Merge, gives it when their heights are in different vertical systems, or one's isn't known: the heights are as they were in each layer, and the result's vertical system is recorded as unknown.
+**Where you see it:** exporting a layer whose heights are in a known vertical system to GeoJSON, whose heights are above the WGS 84 ellipsoid, to a Shapefile or a PostGIS table, whose `.prj` or SRID gives the horizontal system alone, or to a GeoPackage, FlatGeobuf or GeoParquet in a coordinate system it can't be written beside, such as a local one (otherwise these three are written with it, and GeoParquet refuses a horizontal system with no EPSG code); exporting heights to a coordinate system that names another vertical system than theirs, such as `EPSG:7415`, since they are written as they are, not converted; reading a `.prj` or other coordinate system text that gives a vertical system after its horizontal one, `,VERTCS[...]`, or in a compound system (`COMPD_CS[...]`, `COMPOUNDCRS[...]`), into a layer that keeps no heights, a raster, or when it is not one EPSG has (not every reader says it yet: see [Coordinate Systems and Accuracy](coordinates.md)); publishing a layer in another system back to a Shapefile with such a `.prj`, which is replaced; adding an ArcGIS layer whose description names a vertical system that isn't one EPSG has, or names one when the layer is read in GeoJSON, which has no place for it. An edit published in the file's own system keeps its `.prj` as it is. A tool that reads several layers, such as Merge, gives it when their heights are in different vertical systems, or one's isn't known: the heights are as they were in each layer, and the result's vertical system is recorded as unknown.
 
 **What to do:** Nothing changes in x and y. Where heights matter, note the vertical system the message names, and compare heights only with data in the same one. A layer with heights is never published over a `.prj` that names their vertical system in this way: the publish is refused, so export a copy instead.
 
@@ -575,11 +575,11 @@ hidden classes on the legend again.
 
 ### `dropped.legend-detail` { #dropped.legend-detail }
 
-A legend left out a code, title or text it gives a class (`classDetails`), or a `classLabels` text where the class also has a title: sizes drawn one inside another have room for their labels alone, a code is written only in a patch that is a box with room for it, a text a file gives a class is kept but not drawn, and a title takes the `classLabels` text's place.
+A legend left out a code, title or text it gives a class (`classDetails`), or a `classLabels` text where the class also has a title: sizes drawn one inside another have room for their labels alone, a code is written only in a patch that is a box with room for it, a text is drawn up to its 200th line, and a title takes the `classLabels` text's place.
 
-**Where you see it:** exporting or drawing a layout whose legend gives such classes a title, code, text or a `classLabels` text alongside a title, or opening one with a text. The notice counts the classes, or the legends on opening.
+**Where you see it:** exporting or drawing a layout whose legend gives such classes a title, code, text or a `classLabels` text alongside a title. The notice counts the classes.
 
-**What to do:** List the sizes one under another (`sizes`: `rows`); give a class with a code a larger patch (`patchWidth`, `patchHeight`), a shorter code, or a line's row a patch of `shape` `box`; put a shortened text (at most 200 characters) in the class's title; take off either the classLabels text or the title.
+**What to do:** List the sizes one under another (`sizes`: `rows`); give a class with a code a larger patch (`patchWidth`, `patchHeight`), a shorter code, or a line's row a patch of `shape` `box`; give a long text a wider `wrapWidth` or fewer line breaks; take off either the classLabels text or the title.
 
 ### `dropped.label-move` { #dropped.label-move }
 
@@ -817,6 +817,14 @@ Tables or views of a database file were left out because they have no geometry c
 
 **What to do:** Join the table to one with a geometry column in an SQL query (`layer.addSql`), or export it to CSV and add that as a table.
 
+### `dropped.rock-hachures` { #dropped.rock-hachures }
+
+A Shaded Relief's rock hachures weren't drawn, as its raster is read in place or memory ran short.
+
+**Where you see it:** drawing or exporting a map with a raster read in place that has rock hachures, or when the row buffer for tracing them couldn't be allocated. The notice names the layer.
+
+**What to do:** Add the raster as a file read whole, or draw a smaller map frame or page.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.
@@ -897,6 +905,14 @@ Text could not be represented in its source or destination encoding, so replacem
 
 **What to do:** For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. For a MapInfo file, correct the Charset line of its .mif. For a member of a ZIP, rename it and zip it again with UTF-8 names. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file.
 
+### `changed.database` { #changed.database }
+
+The database stored different coordinates, heights, measures or field values for a feature. The layer shows the saved values.
+
+**Where you see it:** Save to PostGIS (`pg.saveEdits`) when a trigger or a column changes a value.
+
+**What to do:** Check the column types, defaults and triggers on the table before you edit the feature again.
+
 ### `changed.rounded` { #changed.rounded }
 
 A number or time was rounded to what the format or the field holds.
@@ -928,6 +944,14 @@ A map frame shaped by a layer's polygons was drawn as its rectangle, because the
 **Where you see it:** adding a map frame shaped by a layer (`"shape": {"layer": …}`) or changing its shape or map (`layout.addFrame`, `layout.update`) says the reasons its map gives (no such polygon layer, one read in place, a filter that doesn't read or picks none, a globe); drawing or exporting its layout says those and the ones only placing the polygons shows (wholly outside the frame, a buffer that leaves nothing in it or is too much to work out, or that the frame's map can't place). The notice names the frame and the reason.
 
 **What to do:** Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, move or untilt the frame's map over them, or use a smaller buffer or a filter that takes fewer polygons.
+
+### `approximated.rock-hachures` { #approximated.rock-hachures }
+
+A Shaded Relief's rock hachures were drawn otherwise than set: seeded farther apart, as the view would hold more seeds than one drawing tries, or as part of the layer's picture in a PDF or SVG, under its mask or tone curve or when memory ran short.
+
+**Where you see it:** drawing the map or exporting it (PNG, PDF or SVG) with rock hachures (`raster.symbology` `"rockHachures"`). The notice names the layer, and the spacing drawn or the reason for the picture.
+
+**What to do:** For the spacing set, use a smaller map frame or page, or wider spacing; for vector strokes, take the layer's mask and tone curve away.
 
 ### `approximated.frame-shape` { #approximated.frame-shape }
 

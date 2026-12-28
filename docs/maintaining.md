@@ -136,6 +136,9 @@ given as `mask` by a saved `layer.tone` step),
 `keep_order` on a layer or in a saved style, or brought by a saved `style.add`, `style.import`,
 `layer.addLayerFile`, `map.import` or `project.openText` step whose inline text has it),
 `shaded-relief-effects` (cast shadows, sky visibility, fill light or rock colour),
+`shaded-relief-rock-hachures` (a Shaded Relief's rock hachures, stored as `rock_hachures`, left out
+when none, or set by a saved step's `"rockHachures"` object on a Shaded Relief or in a recorded
+relief preset's settings, where `false` and `null` are none),
 `shaded-relief-light` (a Shaded Relief's ambient or balanced light),
 `shaded-relief-shadow-softness` (a softness stored for a Shaded Relief's cast shadows, or set by a saved step;
 `raster.symbology` stores the default as none),
@@ -694,6 +697,10 @@ saved `layout.addElement` of a section requires it too, and so does a `layout.up
 `section` object, which an older reader warns that it ignores. A saved `layout.import` whose `text`
 has such a frame requires it as well.
 
+Projects with a section over the ground (`direction` line or path), or a profile with an
+`exaggeration`, require `layout-section-line` (#5194), and so do the saved commands and layout
+files that add one.
+
 Projects with a profile beside a map frame (an element of kind `Profile`) require `layout-profile`,
 so an older reader refuses them instead of dropping the element (#2863 part 2). A saved
 `layout.addElement` of a profile requires it too, and so does a `layout.update` with a key only a
@@ -749,10 +756,12 @@ Projects with a legend that gives a class a code, title or text (`class_details`
 `layout-legend-class-titles`, so an older reader refuses them instead of drawing the labels alone
 and saving the legend again without them (#5196). The first readers of this name keep a code and
 say that they don't draw it, so a code asks for no other name (a saved
-command that gives one is refused there, which is said); a text is still kept, not drawn and
-said. Saved `layout.addElement` and
-`layout.update` commands whose `classDetails` give a code or a title require it too; `null`, a blank one and an
-empty object need nothing. A saved `layout.import` whose `text` has such a legend requires it as
+command that gives one is refused there, which is said). They keep a text too and say that they don't
+draw it, so a legend with one asks for no other name, but a saved command that gives one requires
+`layout-legend-class-texts` as well, even with a `null` or blank `text`: those readers refuse the
+key whatever it holds. Saved `layout.addElement` and `layout.update` commands whose `classDetails`
+give a code, a title or a text require `layout-legend-class-titles`; those that only take them off,
+with `null`, a blank one or an empty object, don't. A saved `layout.import` whose `text` has such a legend requires it as
 well, and a layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend that gives a layer or class a patch of its own (`patches` on a legend
@@ -983,7 +992,8 @@ with one require `crs-block`, a window onto a streamed source too. A vertical sy
 can't use, or any other word, is taken as unknown, said once as the file is read
 (`assumed.vertical-crs`), and saved again unchanged. Reading a file with heights records it
 (`Dataset::record_vertical`), and exports to GeoPackage, FlatGeobuf and GeoParquet write it into the
-file's own system (`file_crs`). A coordinate epoch is left for a capability of its own.
+file's own system (`file_crs`). A layer saved without a block opens without one, in a geographic 3D
+system (`EPSG:4979`) too, as 0.13.0 saved them: its heights may be from another surface. A coordinate epoch is left for a capability of its own.
 
 A layer or table whose source says each polygon lies on the left of its rings (GeoParquet's
 `"orientation": "counterclockwise"`, SQL Server's `geography`) is saved with `polygon_on_left: true`

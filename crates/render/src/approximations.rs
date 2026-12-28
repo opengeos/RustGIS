@@ -764,6 +764,39 @@ fn note_capped_marks(name: Option<&str>, n: u32) {
     );
 }
 
+/// Layer `name`'s rock hachures (#5195) are seeded `drawn` mm apart, not the `asked`: the view
+/// would have held more seeds than one frame tries.
+pub(crate) fn hachures_widened(name: &str, asked: f64, drawn: f64) {
+    // To a hundredth: 1.2 mm three times over isn't 3.5999999999999996 mm.
+    let drawn = (drawn * 100.0).round() / 100.0;
+    let text = format!(
+        "{name}: its rock hachures are seeded {drawn} mm apart, not {asked} mm, as a layer tries at most {} seeds a drawing; draw a smaller map frame or page, or use wider spacing",
+        crate::raster::MAX_SEEDS
+    );
+    note_loss(format!("{name} hachures spacing"), LossCode::ApproximatedRockHachures, text);
+}
+
+/// Layer `name`'s rock hachures (#5195) aren't drawn, as its raster is read in place.
+pub(crate) fn hachures_left_out(name: &str) {
+    let text = format!("{name}: its rock hachures aren't drawn on a raster read in place; open the file whole to draw them");
+    note_loss(format!("{name} hachures left out"), LossCode::DroppedRockHachures, text);
+}
+
+/// Layer `name`'s rock hachures (#5195) aren't drawn, as the row buffer couldn't be allocated.
+pub(crate) fn hachures_out_of_memory(name: &str) {
+    let text = format!("{name}: its rock hachures weren't drawn, as there isn't memory for them; draw a smaller map frame or page");
+    note_loss(format!("{name} hachures memory"), LossCode::DroppedRockHachures, text);
+}
+
+/// Layer `name`'s rock hachures (#5195) are part of its picture in a PDF or SVG, under its mask or
+/// tone curve.
+pub(crate) fn hachures_in_picture(name: &str) {
+    let text = format!(
+        "{name}: its rock hachures are part of the layer's picture, not vectors, as it has a mask or a tone curve, or memory ran short"
+    );
+    note_loss(format!("{name} hachures picture"), LossCode::ApproximatedRockHachures, text);
+}
+
 /// Layer `name`'s drop shadow or outer glow (#3734), `what` ([`crate::shadow::Beneath::what`]),
 /// wasn't drawn: the pictures it is cast with couldn't be allocated. Said as a dropped effect
 /// (#4109), as are [`heat_shadow_short`] and [`shadow_not_stood_up`].
@@ -833,14 +866,17 @@ pub(crate) fn legend_swatch_left_out(name: &str) {
     );
 }
 
-/// A legend left out what it gives some classes (#5196), each how many: the text a file gave them,
-/// the code of a row with no box to write it in, a code its patch has no room for, the details of
-/// sizes drawn one inside another, and the `classLabels` text of those that also have a title.
+/// A legend left out what it gives some classes (#5196), each how many: the end of a text
+/// longer than a text draws, the code of a row with no box to write it in, a code its patch has no
+/// room for, the details of sizes drawn one inside another, and the `classLabels` text of those that
+/// also have a title.
 pub(crate) fn legend_details_left_out([texts, no_box, cramped, nested, labels]: [usize; 5]) {
     let legend = ELEMENT.with_borrow(Clone::clone).map_or_else(String::new, |e| format!("{e}: "));
     let mut left = Vec::new();
     if texts > 0 {
-        left.push(format!("the text of {texts} class(es) isn't drawn"));
+        left.push(format!(
+            "the text of {texts} class(es) is cut at its 200th line: a wider wrapWidth or fewer line breaks of its own shorten it"
+        ));
     }
     if no_box > 0 {
         left.push(format!("the code of {no_box} class(es) isn't drawn, as a line or point row has no box to write it in"));

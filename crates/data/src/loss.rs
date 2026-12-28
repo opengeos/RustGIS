@@ -404,8 +404,8 @@ loss_codes! {
     DroppedLegendDetail => (
         "dropped.legend-detail",
         Dropped,
-        "A legend left out a code, title or text it gives a class (classDetails), or a classLabels text where the class also has a title: sizes drawn one inside another have room for their labels alone, a code is written only in a patch that is a box with room for it, a text a file gives a class is kept but not drawn, and a title takes the classLabels text's place.",
-        "List the sizes one under another (`sizes`: `rows`); give a class with a code a larger patch (`patchWidth`, `patchHeight`), a shorter code, or a line's row a patch of `shape` `box`; put a shortened text (at most 200 characters) in the class's title; take off either the classLabels text or the title.",
+        "A legend left out a code, title or text it gives a class (classDetails), or a classLabels text where the class also has a title: sizes drawn one inside another have room for their labels alone, a code is written only in a patch that is a box with room for it, a text is drawn up to its 200th line, and a title takes the classLabels text's place.",
+        "List the sizes one under another (`sizes`: `rows`); give a class with a code a larger patch (`patchWidth`, `patchHeight`), a shorter code, or a line's row a patch of `shape` `box`; give a long text a wider `wrapWidth` or fewer line breaks; take off either the classLabels text or the title.",
     ),
     DroppedLabelMove => (
         "dropped.label-move",
@@ -581,6 +581,12 @@ loss_codes! {
         "Text could not be represented in its source or destination encoding, so replacement characters or equivalent ASCII text were used.",
         "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. For a MapInfo file, correct the Charset line of its .mif. For a member of a ZIP, rename it and zip it again with UTF-8 names. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file."
     ),
+    ChangedDatabase => (
+        "changed.database",
+        Changed,
+        "The database stored different coordinates, heights, measures or field values for a feature. The layer shows the saved values.",
+        "Check the column types, defaults and triggers on the table before you edit the feature again."
+    ),
     ChangedRounded => (
         "changed.rounded",
         Changed,
@@ -604,6 +610,18 @@ loss_codes! {
         Changed,
         "A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, an inward buffer leaves nothing of them in the frame, a buffer is too much to work out round so many corners, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon, or a polygon across the edge of a world projection's map), or the frame is on a globe.",
         "Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, move or untilt the frame's map over them, or use a smaller buffer or a filter that takes fewer polygons.",
+    ),
+    ApproximatedRockHachures => (
+        "approximated.rock-hachures",
+        Approximated,
+        "A Shaded Relief's rock hachures were drawn otherwise than set: seeded farther apart, as the view would hold more seeds than one drawing tries, or as part of the layer's picture in a PDF or SVG, under its mask or tone curve or when memory ran short.",
+        "For the spacing set, use a smaller map frame or page, or wider spacing; for vector strokes, take the layer's mask and tone curve away.",
+    ),
+    DroppedRockHachures => (
+        "dropped.rock-hachures",
+        Dropped,
+        "A Shaded Relief's rock hachures weren't drawn, as its raster is read in place or memory ran short.",
+        "Add the raster as a file read whole, or draw a smaller map frame or page.",
     ),
     ApproximatedFrameShape => (
         "approximated.frame-shape",
