@@ -38,6 +38,8 @@ pub struct ExportJob {
     /// A Download as mosaic or as point cloud request, until the download lands. Kept here rather
     /// than in the replaceable STAC pane state.
     list_after: Option<(MosaicFor, crate::stacui::ListFor)>,
+    /// The PDF of a layout to print, opened once it is written ([`print_after_export`]).
+    print: Option<std::path::PathBuf>,
 }
 
 /// The project ([`rustgis_engine::Session::opened`]) and the map (`instance_id`) a Download as
@@ -228,7 +230,7 @@ pub fn start(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Va
             *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ExportDone { wrote, write, list_hash });
         })
         .map_err(|e| e.to_string())?;
-    app.export_job = Some(ExportJob { started, command, name, control, slot, writes, table_step, list_after: None });
+    app.export_job = Some(ExportJob { started, command, name, control, slot, writes, table_step, list_after: None, print: None });
     Ok(json!({"started": name}))
 }
 
@@ -248,6 +250,24 @@ pub(crate) fn add_list_after_download(app: &mut RustGisApp, answer: &Value, to: 
     } else {
         missing_list_notice(app, kind);
     }
+}
+
+/// Opens the PDF at `path`, which `layout.export` was just run for, in the system's viewer to be
+/// printed: once it is written, or now when that command ran here.
+pub(crate) fn print_after_export(app: &mut RustGisApp, path: std::path::PathBuf) -> Result<Value, String> {
+    match &mut app.export_job {
+        Some(job) if job.command == "layout.export" => {
+            job.print = Some(path);
+            Ok(json!({"started": job.name}))
+        }
+        _ => open_to_print(app, &path).map(|()| Value::Null),
+    }
+}
+
+fn open_to_print(app: &mut RustGisApp, path: &std::path::Path) -> Result<(), String> {
+    crate::open_with_system(path)?;
+    app.session.notify(crate::i18n::fmt("Opened {name} for printing", &[("name", &path.display().to_string())]), false);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -285,6 +305,7 @@ fn land_export(app: &mut RustGisApp) -> bool {
     let cancelled = job.control.is_cancelled();
     let table_step = job.table_step.take();
     let list_after = job.list_after.take();
+    let print = job.print.take();
     // Read before delivery: replacing the project can refuse the answer after the worker has
     // already written the files and list.
     let saved_list = (command == "stac.download" && list_after.is_some())
@@ -332,6 +353,11 @@ fn land_export(app: &mut RustGisApp) -> bool {
         && let Some((to, kind)) = list_after
     {
         finish_list_download(app, to, kind, saved_list.as_deref(), list_hash, cancelled || landed.is_err());
+    }
+    if let Some(path) = print.filter(|_| landed.is_ok())
+        && let Err(e) = open_to_print(app, &path)
+    {
+        app.session.notify(e, true);
     }
     if matches!(command, "project.save" | "project.saveAs") {
         if landed.is_ok() {
@@ -692,6 +718,31 @@ mod tests {
         assert!(list_contents_within(&path_str, 15).is_none());
     }
 
+    /// Print draws the page on another thread and opens it once it is written; a second one waits
+    /// for the first, whose file it would remove.
+    #[test]
+    fn print_draws_its_page_off_the_window() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run("layout.new", json!({"name": "Page", "template": "map"})).unwrap();
+        let opened = || crate::OPENED.with(|o| o.borrow().clone());
+        app.run("ui.printLayout", json!({})).unwrap();
+        assert!(app.export_job.is_some() && opened().is_empty(), "drawn on the window's thread");
+        let e = app.run("ui.printLayout", json!({})).unwrap_err();
+        assert!(e.contains("still running"), "{e}");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while land(&mut app) {
+            assert!(std::time::Instant::now() < end, "the page never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the export worker publishes completion to its polled slot
+        }
+        let opened = opened();
+        assert!(
+            matches!(opened.as_slice(), [path] if path.ends_with("Page.pdf") && std::fs::read(path).unwrap().starts_with(b"%PDF")),
+            "{opened:?}"
+        );
+        assert!(app.session.notices.iter().any(|n| n.text.contains("for printing")));
+    }
+
     /// The desktop command dispatch starts the table export worker, rather than sorting inline.
     /// Its completion lands through the frame's export finalizer and writes the ranked rows.
     #[test]
@@ -794,6 +845,7 @@ mod tests {
                 writes: None,
                 table_step: Some(TableStep { params, active, recording_gen: app.ws.recording_gen }),
                 list_after: None,
+                print: None,
             });
             assert!(!land(&mut app));
             assert!(app.export_job.is_none());
@@ -1042,6 +1094,7 @@ mod tests {
             writes: None,
             table_step: None,
             list_after: None,
+            print: None,
         });
         let mark = app.session.notice_mark();
         assert!(!land(&mut app));
