@@ -1089,7 +1089,17 @@ impl Features {
     /// its shape is new, and the largest id may be its.
     fn appended(&mut self, id: u64) {
         self.shapes_changed();
+        self.values_changed();
         self.max_id = self.max_id.map(|m| m.max(id));
+    }
+
+    /// Before or after any change to the rows or their values: the codes kept for them go.
+    fn values_changed(&mut self) {
+        // Rows added one at a time come here for each: a new place only when a copy shares this one.
+        match std::sync::Arc::get_mut(&mut self.codes) {
+            Some(kept) => *kept.get_mut().unwrap_or_else(|e| e.into_inner()) = None,
+            None => self.codes = Default::default(),
+        }
     }
 
     fn table_for_append(&mut self) -> (&mut Table, impl FnMut(usize) + use<>) {
@@ -1100,11 +1110,7 @@ impl Features {
         if shapes {
             self.shapes_changed();
         }
-        // Rows added one at a time come here for each: a new place only when a copy shares this one.
-        match std::sync::Arc::get_mut(&mut self.codes) {
-            Some(kept) => *kept.get_mut().unwrap_or_else(|e| e.into_inner()) = None,
-            None => self.codes = Default::default(),
-        }
+        self.values_changed();
         let t = std::sync::Arc::make_mut(&mut self.table);
         t.changing();
         (t, rows_copy::fire)

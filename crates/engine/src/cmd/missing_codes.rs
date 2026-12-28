@@ -31,7 +31,8 @@ pub(crate) fn look_through_all<'a>(datasets: impl IntoIterator<Item = &'a Datase
 ///
 /// A file read on a read thread was looked through there ([`look_through`]), so this only takes
 /// what was found. Rows that come another way (pasted, drawn from a service, any in the browser) are
-/// looked through here, as the layer or table lands: one pass over each numeric column, which
+/// looked through here, on the window thread, as the layer or table lands, and without Cancel: they
+/// come from many readers, and this is the one place they all pass. It is one pass over each numeric column, which
 /// allocates nothing for a cell; 500,000 rows of 100 numeric fields, 50 million cells, took about a
 /// third of a second in an optimized build. A layer read in place holds no rows to look at.
 pub(super) fn note(name: &str, ds: &Dataset) -> Option<NoticeText> {

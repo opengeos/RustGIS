@@ -140,11 +140,19 @@ fn a_file_read_ahead_is_looked_through_before_it_lands() {
     for name in ["areas.geojson", "areas.gpkg", "areas.shp"] {
         home.run("share.exportLayer", &json!({"layer": "cbs", "path": dir.join(name)})).unwrap();
     }
-    for name in ["areas.csv", "areas.geojson", "areas.gpkg", "areas.shp"] {
+    home.run("share.exportLayer", &json!({"layer": "cbs", "path": dir.join("areas.parquet")})).unwrap();
+    let uploaded = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(std::fs::read(dir.join("areas.parquet")).unwrap())
+    };
+    for name in ["areas.csv", "areas.geojson", "areas.gpkg", "areas.shp", "areas.parquet", "uploaded"] {
         let mut s = Session::new(Project::default());
         let mark = s.notice_mark();
-        let params = json!({"path": dir.join(name), "stream": false});
-        let read = read_ahead(&mut s, "layer.addData", &params).unwrap();
+        let (command, params) = match name {
+            "uploaded" => ("layer.addDataBytes", json!({"fileName": "areas.parquet", "data": uploaded, "stream": false})),
+            _ => ("layer.addData", json!({"path": dir.join(name), "stream": false})),
+        };
+        let read = read_ahead(&mut s, command, &params).unwrap();
         assert!(read.reads(), "{name}");
         let read = read.run(&Control::new()).unwrap();
         let looks = rustgis_data::missing_codes::looks();

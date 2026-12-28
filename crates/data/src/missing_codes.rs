@@ -131,6 +131,13 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&found, &ds.missing_codes().unwrap()), "the other keeps its own");
         copy.push(None, vec![Value::Null, Value::Int(-99_997)]);
         assert_eq!(copy.missing_codes().unwrap().len(), 1);
+        // However a row is added.
+        let rows = |ds: &Dataset| ds.missing_codes().unwrap().first().map_or(0, |c| c.rows);
+        let before = rows(&copy);
+        copy.features.try_push_shape(98, None, vec![Value::Null, Value::Int(-99_997)]).unwrap();
+        assert_eq!(rows(&copy), before + 1);
+        copy.features.try_push_row(crate::Feature::new(99, None, vec![Value::Null, Value::Int(-99_997)])).unwrap();
+        assert_eq!(rows(&copy), before + 2);
         // Other fields are numeric than those looked through.
         ds.fields.swap(0, 1);
         assert!(ds.missing_codes().unwrap().is_empty());

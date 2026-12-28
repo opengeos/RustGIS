@@ -45,6 +45,8 @@ use std::process::{Command, Stdio};
 /// Rows in the generated table: enough that the table dominates the process's own memory, few
 /// enough that every scenario takes a few seconds.
 const ROWS: usize = 60_000;
+/// A number some row of each 2000 has in every numeric field, for "set_null" to change.
+const SET_NULL: u64 = 5000;
 /// Rows in the join table, keyed on every other row of the main table.
 const JOIN_ROWS: usize = ROWS / 2;
 /// Tiles of the generated virtual point cloud, and the points in each (#4900): all of them shown,
@@ -182,7 +184,7 @@ fn scenarios(dir: &Path) -> Vec<Scenario> {
             what: "Set Values To Null in the 40 numeric fields, each with values changed in every part",
             cmds: vec![
                 r#"gp.run={"tool":"setValuesToNull","params":{"input":"rows","values":SET_NULL,"output":"nulled"}}"#
-                    .replace("SET_NULL", &serde_json::Value::from((0..100).map(|i| i * 10_000).collect::<Vec<u32>>()).to_string()),
+                    .replace("SET_NULL", &serde_json::Value::from((0..100).map(|i| SET_NULL + i * 10_000).collect::<Vec<u64>>()).to_string()),
             ],
             save: false,
         },
@@ -299,14 +301,16 @@ fn write_tables(dir: &Path) -> Result<(), String> {
     }
     csv.push('\n');
     for row in 0..ROWS {
+        // A row in each part of a column whose numbers are all ones "set_null" looks for.
+        let coded = row % 2000 == 0;
         let x = -93.5 + rng.below(400_000) as f64 / 1e6;
         let y = 44.8 + rng.below(400_000) as f64 / 1e6;
         let _ = write!(csv, "{x:.6},{y:.6},{row}");
         for i in 0..FIELDS {
             let _ = match i % 3 {
                 0 => write!(csv, ",text {}", rng.below(1000)),
-                1 => write!(csv, ",{}", rng.below(1_000_000)),
-                _ => write!(csv, ",{:.3}", rng.below(10_000_000) as f64 / 1000.0),
+                1 => write!(csv, ",{}", if coded { SET_NULL } else { rng.below(1_000_000) }),
+                _ => write!(csv, ",{:.3}", if coded { SET_NULL as f64 } else { rng.below(10_000_000) as f64 / 1000.0 }),
             };
         }
         csv.push('\n');
