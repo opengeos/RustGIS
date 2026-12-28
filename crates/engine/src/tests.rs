@@ -25546,6 +25546,88 @@ fn raster_export_paths_report_band_class_and_credit_changes() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A plain GeoTIFF keeps a raster's colour table where its samples are the table's indexes, and says
+/// so where they aren't (#2008).
+#[test]
+fn a_plain_geotiff_keeps_the_colour_table_or_says_so() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let mut s = Session::new(Project::default());
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 42.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let colors: Vec<[u8; 4]> = (0..256u32).map(|i| [i as u8, 9, 9, 255]).collect();
+    for (name, bands, band, kept) in [("one", vec![vec![1.0; 4]], 1, true), ("two", vec![vec![1.0; 4]; 2], 2, false)] {
+        let r = Raster::new(name, 2, 2, bands, gt, Crs::LonLat, None, ColorHint::Palette(colors.clone()), "UInt8").unwrap();
+        let bytes = geotiff::write_all(&r).unwrap();
+        crate::cmd::raster::add_raster(&mut s, name, rustgis_map::RasterLayer::from_bytes(r, "r.tif", bytes)).unwrap();
+        let mark = s.notice_mark();
+        let (_, bytes) = crate::cmd::raster::geotiff_bytes(&mut s, &json!({"layer": name, "band": band})).unwrap();
+        let written = rustgis_data::raster::read_bytes("written.tif", &bytes).unwrap();
+        assert_eq!(matches!(&written.color, ColorHint::Palette(t) if *t == colors), kept, "{name}");
+        let said = s.notices_since(mark).iter().filter(|n| n.loss == Some(LossCode::DroppedColorTable)).count();
+        assert_eq!(said, usize::from(!kept), "{name}");
+    }
+}
+
+/// A polygon of more points than pixel editing takes is refused, not cut to its first ones (#2008).
+#[test]
+fn pixel_editing_refuses_a_polygon_it_would_cut() {
+    let mut s = world();
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
+    let dem = s.map().layers.iter().find(|l| l.is_raster()).unwrap().name.clone();
+    let ring = vec![json!([10.01, 45.01]); 10_001];
+    let error = s.run("raster.editPixels", &json!({"layer": dem, "polygon": ring, "value": 1})).unwrap_err();
+    assert!(error.contains("10001 points"), "{error}");
+}
+
+/// What a report's limits leave out is said where it is and once by its export, with counts; a
+/// report within them says nothing (#2008).
+#[test]
+fn a_report_says_what_its_limits_leave_out() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_map::report::Block;
+    let dir = std::env::temp_dir().join(format!("rustgis-report-limits-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let point =
+        |properties: Value| json!({"type": "Feature", "properties": properties, "geometry": {"type": "Point", "coordinates": [0, 0]}});
+    let file = |features: Vec<Value>| json!({"type": "FeatureCollection", "features": features}).to_string();
+    for (n, attached, categories) in [(3, 2, 25), (203, 53, 30)] {
+        let mut s = Session::new(Project::default());
+        let files: Vec<String> = (0..attached).map(|i| format!("f{i}.txt")).collect();
+        let sites = (0..categories).map(|i| point(json!({"site": format!("s{i}"), "files": files.join(";")}))).collect();
+        s.run("layer.addDataText", &json!({"fileName": "sites.geojson", "text": file(sites)})).unwrap();
+        let visits = (0..n).map(|i| point(json!({"site": "s0", "visit": i}))).collect();
+        s.run("layer.addDataText", &json!({"fileName": "visits.geojson", "text": file(visits)})).unwrap();
+        s.run(
+            "data.relate",
+            &json!({"name": "Visits", "origin": "sites", "originKey": "site", "destination": "visits", "destinationKey": "site"}),
+        )
+        .unwrap();
+        s.run("report.new", &json!({"layer": "sites", "name": "Sites"})).unwrap();
+        s.run("report.subreport", &json!({"relationship": "Visits"})).unwrap();
+        s.run("report.chart", &json!({"category": "site"})).unwrap();
+        s.project.reports[0].attachments_field = Some("files".into());
+        let doc = crate::cmd::report::build(&s, 0).unwrap();
+        let texts: Vec<&String> = doc.blocks.iter().filter_map(|b| if let Block::Text(t) = b { Some(t) } else { None }).collect();
+        let title = doc.blocks.iter().find_map(|b| if let Block::Chart { title, .. } = b { Some(title.as_str()) } else { None }).unwrap();
+        let mark = s.notice_mark();
+        s.run("report.export", &json!({"path": dir.join("sites.pdf").to_str().unwrap(), "dpi": 72})).unwrap();
+        let said: Vec<_> =
+            s.notices_since(mark).iter().filter(|n| n.loss == Some(LossCode::DroppedOverLimit)).map(|n| n.text.clone()).collect();
+        if n == 3 {
+            assert!(said.is_empty() && title == "Records by site", "{said:?} {title}");
+            continue;
+        }
+        assert!(texts.iter().any(|t| *t == "and 3 more in Visits"), "{texts:?}");
+        assert_eq!(title, "Records by site (the 25 largest of 30)");
+        assert!(doc.blocks.iter().any(|b| matches!(b, Block::Attachments(names) if names.len() == 51 && names[50] == "and 3 more")));
+        assert_eq!(said.len(), 1, "{said:?}");
+        for part in ["3 related record(s)", "5 chart categories", "90 attachment(s)"] {
+            assert!(said[0].contains(part), "{part}: {said:?}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Class labels describe source values; interpolating or averaging those values drops the labels
 /// with a notice, while nearest, mode and palette-safe sampling retain them.
 #[test]

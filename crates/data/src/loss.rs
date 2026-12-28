@@ -470,7 +470,7 @@ loss_codes! {
     DroppedColorTable => (
         "dropped.color-table",
         Dropped,
-        "A raster's colour table was not kept: its colour indexes were resampled as grey values, so the result is drawn in greys, not in the table's colours.",
+        "A raster's colour table was not kept: its colour indexes were resampled as grey values, or written to a GeoTIFF that can't hold the table (several bands, or values that aren't whole numbers from 0 to 255), so the result is drawn in greys, not in the table's colours.",
         "Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.",
     ),
     DroppedClassNames => (

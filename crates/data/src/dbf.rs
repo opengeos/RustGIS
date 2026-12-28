@@ -412,6 +412,38 @@ pub(crate) fn field_decimals(dbf: &[u8]) -> Vec<u8> {
     decimals
 }
 
+/// Marks the date-time columns (`T`, and dBASE 7's `@`) as currency in the header, and returns their
+/// positions: the reader then gives a value's 8 bytes as they are, where its own date-times end the
+/// read at a blank one. [`moment`] reads them.
+pub(crate) fn moments_as_currency(dbf: &mut [u8]) -> Vec<usize> {
+    let mut columns = retype_columns(dbf, b'T', b'Y');
+    columns.extend(retype_columns(dbf, b'@', b'Y'));
+    columns
+}
+
+/// A currency (`Y`) field's value: a whole number of ten-thousandths. `None` when it's blank.
+pub(crate) fn currency(field: [u8; 8]) -> Option<f64> {
+    (field != [b' '; 8]).then(|| i64::from_le_bytes(field) as f64 / 10_000.0)
+}
+
+/// A date-time (`T`, `@`) field's value: the Julian day, then the milliseconds since midnight.
+/// `Ok(None)` when it's blank or zeros, and `Err(())` when it isn't a date and time.
+pub(crate) fn moment(field: [u8; 8]) -> std::result::Result<Option<crate::date::DateTime>, ()> {
+    /// The Julian day of 1970-01-01.
+    const EPOCH: i64 = 2_440_588;
+    let [d0, d1, d2, d3, t0, t1, t2, t3] = field;
+    let (day, ms) = (i32::from_le_bytes([d0, d1, d2, d3]), i32::from_le_bytes([t0, t1, t2, t3]));
+    if day == 0 || field == [b' '; 8] {
+        return Ok(None);
+    }
+    // (A day may end on its last moment, written as 24:00.)
+    if !(0..=86_400_000).contains(&ms) {
+        return Err(());
+    }
+    let ms = (i64::from(day) - EPOCH) * 86_400_000 + i64::from(ms);
+    crate::date::DateTime::local(ms * 1000).map(Some).ok_or(())
+}
+
 /// Changes the type of the `.dbf` columns whose type letter is `from` (either case) to `to` in the
 /// header, and returns their positions among the columns.
 fn retype_columns(dbf: &mut [u8], from: u8, to: u8) -> Vec<usize> {

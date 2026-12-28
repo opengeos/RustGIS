@@ -8344,7 +8344,10 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
     // Refused, it says what was left out too, as the error for too few points does.
     points_held_in_degrees(crs, &raw_pts, &ds.name).map_err(|e| with_note(with_note(e, beyond_note.as_deref()), why.as_deref()))?;
     // Points at the same place as one, so the kriging matrix isn't singular.
+    let given_points = raw_pts.len();
     let pts = merge_coincident(raw_pts)?;
+    let merged_note = (pts.len() < given_points)
+        .then(|| format!("Ordinary Kriging: {given_points} points lie at {} places: those at one place were averaged into one", pts.len()));
     if pts.len() < 2 {
         return Err(with_note(with_note("kriging needs at least two points with values".into(), beyond_note.as_deref()), why.as_deref()));
     }
@@ -8601,6 +8604,7 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         output: Output::Layers(layers),
         messages: [msg, model_message]
             .into_iter()
+            .chain(merged_note)
             .chain(lags_note)
             .chain(cross)
             .chain(neighbours_note)
@@ -20214,6 +20218,22 @@ mod tests {
         let e = crate::run_with("kriging", &m, &params, &cancelled).unwrap_err();
         assert!(e.contains("cancelled"), "{e}");
         assert_eq!(cancelled.looked(), 15);
+    }
+
+    /// Points at one place are averaged into one, and that is said; points apart say nothing (#2008).
+    #[test]
+    fn kriging_says_the_points_it_averages() {
+        for (xs, said) in [([0.0, 1.0, 2.0, 2.0], true), ([0.0, 1.0, 2.0, 3.0], false)] {
+            let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+            for (i, x) in xs.into_iter().enumerate() {
+                ds.push(Some(Geometry::Point(Coord::new(x, x))), vec![Value::Float(i as f64)]);
+            }
+            let inputs = Map(HashMap::from([("pts".to_string(), ds)]));
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "0,0,2,2", "pixelSize": 0.5});
+            let messages = crate::run("kriging", &inputs, &p).unwrap().messages;
+            let note = "Ordinary Kriging: 4 points lie at 3 places: those at one place were averaged into one";
+            assert_eq!(messages.iter().any(|m| m == note), said, "{messages:?}");
+        }
     }
 
     /// #4523: every run says the variogram it used and how it was found; `crossValidation` adds a

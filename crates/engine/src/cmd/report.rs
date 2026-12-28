@@ -28,6 +28,10 @@ const PICTURE_BUDGET: usize = if cfg!(target_arch = "wasm32") { 64 << 20 } else 
 const MAX_DEPTH: usize = 3;
 /// Most related records listed under one record.
 const MAX_RELATED: usize = 200;
+/// Most attachments listed under one record.
+const MAX_ATTACHMENTS: usize = 50;
+/// Most categories a report's chart draws, the largest.
+const MAX_BARS: usize = 25;
 /// Largest PDF a report export holds (less in the browser).
 const PDF_BUDGET: usize = if cfg!(target_arch = "wasm32") { 256 << 20 } else { 1 << 30 };
 
@@ -896,8 +900,22 @@ fn picture_of(text: &str, folder: Option<&Path>) -> Option<(String, u32, u32)> {
     Some((b64, w, h))
 }
 
+/// Whether a picture field's or attachment's value is one [`picture_of`] would look for: said as
+/// left out where the budget is spent, without reading it.
+fn names_picture(text: &str) -> bool {
+    let t = text.trim();
+    let is_file = Path::new(t).extension().is_some_and(|e| ["png", "jpg", "jpeg"].iter().any(|p| e.eq_ignore_ascii_case(p)));
+    // (Base64 data of a PNG or JPEG, as itself or as a data address.)
+    is_file || t.starts_with("iVBOR") || t.starts_with("/9j/") || t.starts_with("data:image/")
+}
+
 /// Turns a report into blocks for the renderer.
 pub fn build(s: &Session, i: usize) -> Result<Doc, String> {
+    Ok(build_noting(s, i)?.0)
+}
+
+/// [`build`], with what the report leaves out.
+fn build_noting(s: &Session, i: usize) -> Result<(Doc, Cut), String> {
     let r = s.project.reports.get(i).ok_or("no report")?;
     let mut doc = Doc {
         title: if r.title.is_empty() { r.name.clone() } else { r.title.clone() },
@@ -906,11 +924,40 @@ pub fn build(s: &Session, i: usize) -> Result<Doc, String> {
         blocks: Vec::new(),
     };
     let mut seen = vec![i];
-    blocks(s, i, &mut doc.blocks, &mut seen, 0)?;
-    Ok(doc)
+    let mut cut = Cut::default();
+    blocks(s, i, &mut doc.blocks, &mut seen, 0, &mut cut)?;
+    Ok((doc, cut))
 }
 
-fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, depth: usize) -> Result<(), String> {
+/// What a report leaves out past its limits, itself and the reports it appends: said on its pages
+/// where it is left out, and once by its export ([`Cut::note`]).
+#[derive(Default)]
+struct Cut {
+    records: usize,
+    related: usize,
+    categories: usize,
+    attachments: usize,
+    pictures: usize,
+}
+
+impl Cut {
+    fn note(&self) -> Option<String> {
+        let parts: Vec<String> = [
+            (self.records, format!("record(s) past the first {MAX_RECORDS} of a report")),
+            (self.related, format!("related record(s) past the first {MAX_RELATED} of a record")),
+            (self.categories, format!("chart categories past the {MAX_BARS} largest")),
+            (self.attachments, format!("attachment(s) past the first {MAX_ATTACHMENTS} of a record")),
+            (self.pictures, format!("picture(s) past the {MAX_PICTURES} or {} MB of a report", PICTURE_BUDGET >> 20)),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+        (!parts.is_empty()).then(|| format!("The report leaves out {}", parts.join(", ")))
+    }
+}
+
+fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, depth: usize, cut: &mut Cut) -> Result<(), String> {
     let r = s.project.reports.get(i).ok_or("no report")?;
     let layer = layer_of(s, i)?;
     let ds = &layer.dataset;
@@ -978,6 +1025,7 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
     });
     // Sorted first, so a capped report lists the first records in its order.
     let truncated = keyed.len() > MAX_RECORDS;
+    cut.records += keyed.len().saturating_sub(MAX_RECORDS);
     let rows: Vec<usize> = keyed.into_iter().take(MAX_RECORDS).map(|k| k.2).collect();
     let title = if r.title.is_empty() { r.name.clone() } else { r.title.clone() };
     out.push(Block::Title(title));
@@ -1011,6 +1059,8 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
     let att = r.attachments_field.as_deref().and_then(|n| ds.field_index(n));
     let mut pictures = 0usize;
     let mut picture_bytes = 0usize;
+    // Those past the budget, which are not read.
+    let mut pictures_cut = 0usize;
     // Subreports: related records per key value.
     let subs: Vec<(String, Vec<String>, Vec<Option<usize>>, &rustgis_data::Dataset, HashMap<String, Vec<usize>>, Option<usize>)> = r
         .sections
@@ -1075,36 +1125,39 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
         }
         out.push(Block::Row(fi.iter().map(|f| cell(ds, row, *f)).collect()));
         // Once the picture budget is spent, no more picture files are read.
-        if let Some(pf) = pic
-            && pictures < MAX_PICTURES
-            && picture_bytes < PICTURE_BUDGET
-            && let Some((image, width, height)) = picture_of(&cell(ds, row, Some(pf)), folder)
-            && picture_bytes.saturating_add(image.len()) <= PICTURE_BUDGET
-        {
-            pictures += 1;
-            picture_bytes += image.len();
-            out.push(Block::Picture { image, width, height });
+        let mut picture = |out: &mut Vec<Block>, text: &str| {
+            if pictures >= MAX_PICTURES || picture_bytes >= PICTURE_BUDGET {
+                pictures_cut += usize::from(names_picture(text));
+            } else if let Some((image, width, height)) = picture_of(text, folder) {
+                if picture_bytes.saturating_add(image.len()) > PICTURE_BUDGET {
+                    pictures_cut += 1;
+                } else {
+                    pictures += 1;
+                    picture_bytes += image.len();
+                    out.push(Block::Picture { image, width, height });
+                }
+            }
+        };
+        if let Some(pf) = pic {
+            picture(out, &cell(ds, row, Some(pf)));
         }
         if let Some(af) = att {
-            let items: Vec<String> =
-                cell(ds, row, Some(af)).split(';').map(str::trim).filter(|x| !x.is_empty()).take(50).map(str::to_string).collect();
+            let listed = cell(ds, row, Some(af));
+            let mut items: Vec<&str> = listed.split(';').map(str::trim).filter(|x| !x.is_empty()).collect();
+            let more = items.len().saturating_sub(MAX_ATTACHMENTS);
+            items.truncate(MAX_ATTACHMENTS);
             if !items.is_empty() {
-                let names = items
+                let mut names: Vec<String> = items
                     .iter()
-                    .map(|x| Path::new(x).file_name().map_or_else(|| x.clone(), |n| n.to_string_lossy().into_owned()))
+                    .map(|x| Path::new(x).file_name().map_or_else(|| x.to_string(), |n| n.to_string_lossy().into_owned()))
                     .collect();
+                if more > 0 {
+                    cut.attachments += more;
+                    names.push(format!("and {more} more"));
+                }
                 out.push(Block::Attachments(names));
                 for x in &items {
-                    if pictures >= MAX_PICTURES || picture_bytes >= PICTURE_BUDGET {
-                        break;
-                    }
-                    if let Some((image, width, height)) = picture_of(x, folder)
-                        && picture_bytes.saturating_add(image.len()) <= PICTURE_BUDGET
-                    {
-                        pictures += 1;
-                        picture_bytes += image.len();
-                        out.push(Block::Picture { image, width, height });
-                    }
+                    picture(out, x);
                 }
             }
         }
@@ -1117,9 +1170,18 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
             for &orow in related.iter().take(MAX_RELATED) {
                 out.push(Block::SubRow(idx.iter().map(|f| cell(ods, orow, *f)).collect()));
             }
+            let more = related.len().saturating_sub(MAX_RELATED);
+            if more > 0 {
+                cut.related += more;
+                out.push(Block::Text(format!("and {more} more in {name}")));
+            }
         }
     }
     close(out, 0, &mut open, &mut group_rows);
+    if pictures_cut > 0 {
+        cut.pictures += pictures_cut;
+        out.push(Block::Text(format!("{pictures_cut} more picture(s) aren't included")));
+    }
     // The report's summary and chart.
     out.push(Block::Heading { level: 0, text: "Summary".into() });
     out.push(Block::Stats(stat_lines(r, ds, &rows)));
@@ -1138,11 +1200,16 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
         }
         let mut bars: Vec<(String, f64)> = sums.into_iter().collect();
         bars.sort_by(|a, b| b.1.total_cmp(&a.1));
-        bars.truncate(25);
-        let title = match &c.value {
+        let categories = bars.len();
+        bars.truncate(MAX_BARS);
+        let mut title = match &c.value {
             Some(v) => format!("{v} by {}", c.category),
             None => format!("Records by {}", c.category),
         };
+        if categories > MAX_BARS {
+            cut.categories += categories - MAX_BARS;
+            title.push_str(&format!(" (the {MAX_BARS} largest of {categories})"));
+        }
         out.push(Block::Chart { title, bars });
     }
     // Pages after the records, then related reports.
@@ -1168,7 +1235,7 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
             // A related report that can't be built (its layer gone, its where clause stale) is
             // noted in place rather than failing this one.
             let mut sub = Vec::new();
-            match blocks(s, j, &mut sub, seen, depth + 1) {
+            match blocks(s, j, &mut sub, seen, depth + 1, cut) {
                 Ok(()) => out.extend(sub),
                 Err(e) => out.push(Block::Text(format!("The related report {report} couldn't be included: {e}"))),
             }
@@ -1181,9 +1248,15 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
 /// read in place holds those of the view, and the report says so); an export reads them whole
 /// ([`report_bytes`]).
 pub fn pages(s: &Session, i: usize) -> Result<(Doc, Vec<rustgis_render::report::Page>), String> {
-    let doc = build(s, i)?;
-    let pages = rustgis_render::report::paginate(&doc);
+    let (doc, pages, _) = pages_noting(s, i)?;
     Ok((doc, pages))
+}
+
+/// [`pages`], with what the report leaves out.
+fn pages_noting(s: &Session, i: usize) -> Result<(Doc, Vec<rustgis_render::report::Page>, Cut), String> {
+    let (doc, cut) = build_noting(s, i)?;
+    let pages = rustgis_render::report::paginate(&doc);
+    Ok((doc, pages, cut))
 }
 
 /// The report as a PDF (every page) or a PNG (the first page), and its page count: every record of
@@ -1321,7 +1394,10 @@ fn drawn_bytes(
     pdf: bool,
     download: Option<(super::exports::Room, &str)>,
 ) -> Result<(Vec<u8>, usize), String> {
-    let (doc, pages) = pages(s, i)?;
+    let (doc, pages, cut) = pages_noting(s, i)?;
+    if let Some(note) = cut.note() {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedOverLimit, note.into());
+    }
     let revision = |s: &Session| {
         pages
             .iter()

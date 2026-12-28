@@ -245,10 +245,11 @@ Part of a mask lies past the squares of a raster that have four valid cell centr
 
 ### `dropped.color-table` { #dropped.color-table }
 
-A raster's colour table was not kept: its colour indexes were resampled as grey values, so the result is drawn in greys, not in the table's colours.
+A raster's colour table was not kept: its colour indexes were resampled as grey values, or written to a GeoTIFF that can't hold the table (several bands, or values that aren't whole numbers from 0 to 255), so the result is drawn in greys, not in the table's colours.
 
 **Where you see it:** a resample by a factor (`raster.process` with the `resample` operation) of a
-raster with a colour table, held or read in place from its file.
+raster with a colour table, held or read in place from its file, and an export of one to a plain
+GeoTIFF (`share.exportRaster`).
 
 **What to do:** Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.
 
