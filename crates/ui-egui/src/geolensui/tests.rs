@@ -1931,8 +1931,10 @@ fn a_result_below_the_edge_scrolls_into_view() {
     h.set_size(egui::vec2(900.0, 560.0));
     ready(&mut h, &server);
     choose_connection(&mut h);
-    // Clicked without the pointer: the fields can push the button itself below the edge.
-    control(&h, "Analyze").click_accesskit();
+    // The fields can push the button itself below the edge.
+    control(&h, "Analyze").scroll_to_me();
+    h.run_steps(60);
+    click(&mut h, "Analyze");
     h.run_steps(60);
     assert!(h.state().ui.geolens.report.is_some(), "Analyze gave no report");
     let shown =

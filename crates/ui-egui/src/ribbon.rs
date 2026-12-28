@@ -9963,8 +9963,7 @@ mod tests {
 
     /// When no rasters remain in the map, a layer whose `raster_mask` names a missing raster
     /// still shows `{name} (not in the map)` in the Masking menu, without an empty ComboBox, and
-    /// "No mask" stays reachable (#5375). A test of its own for each place it shows: together, their
-    /// apps overflow a test thread's stack on Windows.
+    /// "No mask" stays reachable (#5375).
     #[test]
     fn a_missing_raster_mask_still_shows_when_no_rasters_remain() {
         use egui::accesskit::Role;
