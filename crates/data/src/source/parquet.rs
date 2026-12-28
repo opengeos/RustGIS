@@ -217,7 +217,7 @@ impl ParquetSource {
 
     /// [`ParquetSource::open_path_in`], reading the geometry column `chosen` names
     /// ([`geometry_columns`]).
-    fn open_path_chosen(path: &Path, name: &str, chosen: Option<&str>, given: Option<Crs>) -> Result<Self> {
+    fn open_path_chosen(path: &Path, name: &str, chosen: Option<Layer>, given: Option<Crs>) -> Result<Self> {
         let file = crate::provenance::open(path)?;
         let mut source = Self::new_chosen(Arc::new(SerializedFileReader::new(file).map_err(err)?), name, None, chosen, given)?;
         source.path = Some(Attributed::File(path.to_path_buf()));
@@ -484,12 +484,32 @@ impl ParquetSource {
     }
 }
 
+/// How a GeoParquet's geometry column is named.
+#[derive(Clone, Copy, Debug)]
+pub enum Layer<'a> {
+    /// As Add Data's `"layer"` names it: a column, or for a file of one geometry column the file's
+    /// own name, which `info.fileLayers` lists.
+    Listed(&'a str),
+    /// As a saved layer keeps it: a column and nothing else, so a file that lost the column is
+    /// refused even when it is named like it (#5341).
+    Saved(&'a str),
+}
+
+impl<'a> Layer<'a> {
+    /// The name as given.
+    pub fn name(self) -> &'a str {
+        match self {
+            Layer::Listed(name) | Layer::Saved(name) => name,
+        }
+    }
+}
+
 /// Opens a Parquet file: a GeoParquet as a layer's source, and one with no geometry column at all
 /// as a standalone table's ([`ParquetTable`], #3539).
 /// `layer` names a geometry column to read ([`geometry_columns`]); left out, the main one. A
 /// GeoParquet's coordinates are read in `given` when there is one ([`ParquetSource::open_path_in`]);
 /// a table has none.
-pub fn open_any_path(path: &Path, name: &str, layer: Option<&str>, given: Option<Crs>) -> Result<Box<dyn FeatureSource>> {
+pub fn open_any_path(path: &Path, name: &str, layer: Option<Layer>, given: Option<Crs>) -> Result<Box<dyn FeatureSource>> {
     match ParquetSource::open_path_chosen(path, name, layer, given) {
         Err(e) if declared::no_geometry(&e) => {
             let reader = SerializedFileReader::new(crate::provenance::open(path)?).map_err(err)?;
@@ -500,7 +520,7 @@ pub fn open_any_path(path: &Path, name: &str, layer: Option<&str>, given: Option
 }
 
 /// [`open_any_path`], for a file held in memory.
-pub fn open_any_shared(bytes: super::Shared, name: &str, layer: Option<&str>, given: Option<Crs>) -> Result<Box<dyn FeatureSource>> {
+pub fn open_any_shared(bytes: super::Shared, name: &str, layer: Option<Layer>, given: Option<Crs>) -> Result<Box<dyn FeatureSource>> {
     let reader = SerializedFileReader::new(Bytes::from_owner(bytes.clone())).map_err(err);
     match reader.and_then(|reader| ParquetSource::new_chosen(Arc::new(reader), name, None, layer, given)) {
         Err(e) if declared::no_geometry(&e) => {
@@ -511,9 +531,18 @@ pub fn open_any_shared(bytes: super::Shared, name: &str, layer: Option<&str>, gi
     }
 }
 
-/// The geometry columns of a Parquet file, which open as layers of their own (`"layer"`): the main
-/// one first. Empty for a table with no geometry column.
-pub fn geometry_columns(path: &Path) -> Result<Vec<String>> {
+/// The geometry columns of a Parquet file, which open as layers of their own (`"layer"`).
+pub struct GeometryColumns {
+    /// The main one first when it can be read. Empty for a table with no geometry column.
+    pub names: Vec<String>,
+    /// The first is the main one, read when none is named. Without it, one has to be named.
+    pub main: bool,
+    /// Those the metadata declares that can't be read, left out of `names`.
+    pub unread: Vec<String>,
+}
+
+/// [`GeometryColumns`] of the file at `path`.
+pub fn geometry_columns(path: &Path) -> Result<GeometryColumns> {
     let reader = SerializedFileReader::new(crate::provenance::open(path)?).map_err(err)?;
     Ok(declared::geometry_columns(reader.metadata()))
 }
@@ -577,16 +606,24 @@ impl ParquetSource {
         reader: Arc<dyn FileReader>,
         name: &str,
         remote: Option<Arc<Remote>>,
-        chosen: Option<&str>,
+        chosen: Option<Layer>,
         given: Option<Crs>,
     ) -> Result<Self> {
         let md = reader.metadata();
         validate_chunks(md)?;
         let schema = md.file_metadata().schema_descr();
         let chosen = match chosen {
-            Some(c) => {
+            Some(layer) => {
+                let (c, alias) = match layer {
+                    // (Not the name of a geometry column the file has but that can't be read.)
+                    Layer::Listed(c) => (c, c == name && !declared::geometry_columns(md).unread.iter().any(|u| u == c)),
+                    Layer::Saved(c) => (c, false),
+                };
                 let columns = declared::geometry_columns(md);
-                if columns.len() == 1 && (c == name || c == columns[0]) { None } else { Some(c) }
+                match columns.names.as_slice() {
+                    [only] if columns.main && (alias || c == only) => None,
+                    _ => Some(c),
+                }
             }
             None => None,
         };
@@ -955,7 +992,8 @@ impl FeatureSource for ParquetSource {
         let chosen = self.picked.clone();
         let suffix = chosen.as_ref().map(|c| format!(" ({c})"));
         let name = suffix.as_deref().and_then(|x| self.info.name.strip_suffix(x)).unwrap_or(&self.info.name).to_string();
-        let mut fresh = ParquetSource::new_chosen(self.reader.clone(), &name, self.remote.clone(), chosen.as_deref(), Some(crs))?;
+        let mut fresh =
+            ParquetSource::new_chosen(self.reader.clone(), &name, self.remote.clone(), chosen.as_deref().map(Layer::Saved), Some(crs))?;
         fresh.path = self.path.take();
         fresh.converted = self.converted;
         fresh.exact = self.exact;
@@ -4627,11 +4665,11 @@ pub(crate) trait GroupRows: Sync {
     /// Row `i`, its values as the file takes them.
     fn row(&self, i: usize) -> Option<crate::RowRef<'_>>;
     /// Row `i`'s geometry as the file takes it.
-    fn geometry(&self, i: usize) -> Option<&crate::Geometry> {
+    fn geometry(&self, i: usize) -> Option<Cow<'_, crate::Geometry>> {
         self.row(i).and_then(crate::RowRef::geometry)
     }
     /// The heights and measures of the vertices of row `i`'s geometry as the file takes it.
-    fn held_zm(&self, i: usize) -> Option<&Zm> {
+    fn held_zm(&self, i: usize) -> Option<Cow<'_, Zm>> {
         self.row(i)?.zm()
     }
     /// [`GroupRows::held_zm`] as a file whose geometries have measures only when `measures` holds
@@ -4640,7 +4678,7 @@ pub(crate) trait GroupRows: Sync {
     fn zm(&self, i: usize, measures: bool) -> Option<Cow<'_, Zm>> {
         let zm = self.held_zm(i)?;
         if measures || zm.m().is_none() {
-            return Some(Cow::Borrowed(zm));
+            return Some(zm);
         }
         Zm::new(Some(zm.z()?.to_vec()), None).ok().map(Cow::Owned)
     }
@@ -4767,9 +4805,9 @@ fn write_groups_on<W: std::io::Write + Send>(
     feed(true, &mut |rows| {
         crate::progress::step(rows.len())?;
         for (i, g) in (0..rows.len()).filter_map(|i| Some((i, rows.geometry(i)?))) {
-            rows.check_zm(i, g)?;
+            rows.check_zm(i, &g)?;
             let zm = rows.zm(i, native);
-            let t = wkb_type_code_with(g, zm.as_deref());
+            let t = wkb_type_code_with(&g, zm.as_deref());
             if !types.contains(&t) {
                 types.push(t);
             }
@@ -4907,14 +4945,14 @@ impl GroupWriter<'_> {
             Part::Geometry => {
                 let (vals, defs) = levels((0..rows.len()).map(|i| {
                     let zm = rows.zm(i, self.native);
-                    rows.geometry(i).map(|g| ByteArray::from(wkb::encode_with(g, zm.as_deref())))
+                    rows.geometry(i).map(|g| ByteArray::from(wkb::encode_with(&g, zm.as_deref())))
                 }));
                 let (bytes, mut closed) =
                     self.column(0, &mut |c| c.typed::<ByteArrayType>().write_batch(&vals, Some(&defs), None).map(drop))?;
                 if self.native {
                     let stats = Box::new(geo_statistics((0..rows.len()).filter_map(|i| {
                         let (g, zm) = (rows.geometry(i)?, rows.zm(i, true));
-                        let code = wkb_type_code_with(g, zm.as_deref());
+                        let code = wkb_type_code_with(&g, zm.as_deref());
                         Some((g, zm, code))
                     })));
                     closed.metadata = closed.metadata.into_builder().set_geo_statistics(stats).build().map_err(err)?;
@@ -5063,15 +5101,15 @@ pub(crate) fn encode_columns(
 /// as it is closed: the `parquet` crate leaves them to an accumulator built only with its `geospatial`
 /// feature or registered once for the whole process, which whatever writes a GEOMETRY column first
 /// would fix.
-pub(crate) fn geo_statistics<'g>(
-    geometries: impl Iterator<Item = (&'g crate::Geometry, Option<Cow<'g, Zm>>, i32)>,
+pub(crate) fn geo_statistics<'g, G: std::borrow::Borrow<crate::Geometry>>(
+    geometries: impl Iterator<Item = (G, Option<Cow<'g, Zm>>, i32)>,
 ) -> parquet::geospatial::statistics::GeospatialStatistics {
     use parquet::geospatial::{bounding_box::BoundingBox, statistics::GeospatialStatistics};
     let mut extent = Extent::EMPTY;
     let mut types: Vec<i32> = Vec::new();
     let (mut heights, mut measures) = (Range::default(), Range::default());
     for (g, zm, code) in geometries {
-        extent = extent.union(&g.extent());
+        extent = extent.union(&g.borrow().extent());
         heights.add(zm.as_deref().and_then(Zm::z));
         measures.add(zm.as_deref().and_then(Zm::m));
         if !types.contains(&code) {
@@ -5301,7 +5339,7 @@ mod tests {
             ds.push(Some(Geometry::Polygon(vec![vec![ring(i)]])), vec![Value::Text(format!("polygon {i}"))]);
         }
         (ds.held_in, ds.crs) = (utm, Some(utm));
-        let per_row = ds.features.row(0).map_or(0, |r| group_row_bytes(r, r.geometry(), &[0], 1));
+        let per_row = ds.features.row(0).map_or(0, |r| group_row_bytes(r, r.geometry().as_deref(), &[0], 1));
         let to = utm.to(Crs::LonLat).unwrap();
         let (copy, left_out) = crate::io::project_leaving_out(&ds, Crs::LonLat).unwrap();
         assert_eq!(left_out, 1);

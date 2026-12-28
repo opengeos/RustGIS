@@ -143,8 +143,8 @@ impl AmbiguousAreas {
             }
             let Some(g) = row.geometry() else { continue };
             let rings = match &to {
-                Some(to) => rustgis_data::Dataset::converted_for_measure(to, g)
-                    .map_or_else(|| to.geometry(g).ambiguous_area_rings(), |g| g.ambiguous_area_rings()),
+                Some(to) => rustgis_data::Dataset::converted_for_measure(to, &g)
+                    .map_or_else(|| to.geometry(&g).ambiguous_area_rings(), |g| g.ambiguous_area_rings()),
                 None => g.ambiguous_area_rings(),
             };
             if rings > 0 {
@@ -155,10 +155,10 @@ impl AmbiguousAreas {
         Ok(counts)
     }
 
-    fn from_geometries<'a>(geometries: impl Iterator<Item = &'a rustgis_data::Geometry>) -> Self {
+    fn from_geometries(geometries: impl Iterator<Item = impl std::borrow::Borrow<rustgis_data::Geometry>>) -> Self {
         let mut counts = Self::default();
         for geometry in geometries {
-            let rings = geometry.ambiguous_area_rings();
+            let rings = geometry.borrow().ambiguous_area_rings();
             if rings > 0 {
                 counts.rings = counts.rings.saturating_add(rings);
                 counts.features = counts.features.saturating_add(1);
@@ -2172,18 +2172,19 @@ impl SourceLayer {
                     return Err(format!("{path} has no table '{t}' (it has {list}): choose one (\"table\")"));
                 }
             }
-            // A persisted GeoParquet geometry column (`self.table`) identifies an exact column,
-            // never a file-stem alias, so Repair/Reload refuses a replacement missing that column.
-            let persisted = table.is_none() || table == self.table.as_deref();
+            // The name of a GeoParquet of one geometry column, chosen for the repair as Add Data's
+            // `"layer"` takes it, is its main column, which nothing needs saying of; unless it is also
+            // the name of a geometry column that can't be read, which is then refused. The column the
+            // layer kept is a column alone: the opening below refuses a file without it.
             if (lower.ends_with(".parquet") || lower.ends_with(".geoparquet"))
-                && persisted
-                && let Some(t) = &new.table
-                && let Ok(cols) = rustgis_data::source::parquet::geometry_columns(std::path::Path::new(path))
-                && !cols.is_empty()
-                && !cols.iter().any(|c| c == t)
+                && let Some(t) = table.filter(|t| self.table.as_deref() != Some(*t))
+                && std::path::Path::new(path).file_stem().and_then(|s| s.to_str()) == Some(t)
+                && let Ok(columns) = rustgis_data::source::parquet::geometry_columns(std::path::Path::new(path))
+                && columns.main
+                && columns.names.len() == 1
+                && !columns.unread.iter().any(|u| u == t)
             {
-                let list = cols.iter().map(|c| format!("'{c}'")).collect::<Vec<_>>().join(", ");
-                return Err(format!("{path}: no geometry column '{t}': its geometry columns are {list}"));
+                new.table = None;
             }
         }
         let named = |e: &str| rustgis_data::diagnostics::message_with_address(path, e);
@@ -2872,7 +2873,7 @@ impl SourceLayer {
                 let (name, bytes, crs) = (name.to_owned(), bytes.clone(), self.lidar_crs);
                 return self.open_local(move || rustgis_data::source::open_shared_with_crs(&name, bytes, None, crs));
             }
-            rustgis_data::source::open_shared_with_crs(name, bytes.clone(), self.table.as_deref(), self.given_crs())
+            rustgis_data::source::reopen_shared_with_crs(name, bytes.clone(), self.table.as_deref(), self.given_crs())
         } else if let Some(p) = &self.path {
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -2955,10 +2956,10 @@ impl SourceLayer {
                     )
                     .map(|src| Box::new(src) as Box<dyn FeatureSource>)
                 } else {
-                    rustgis_data::source::open_path_with_crs(std::path::Path::new(p), self.table.as_deref(), fields, self.given_crs())
+                    rustgis_data::source::reopen_path_with_crs(std::path::Path::new(p), self.table.as_deref(), fields, self.given_crs())
                 }
                 #[cfg(target_arch = "wasm32")]
-                rustgis_data::source::open_path_with_crs(std::path::Path::new(p), self.table.as_deref(), fields, self.given_crs())
+                rustgis_data::source::reopen_path_with_crs(std::path::Path::new(p), self.table.as_deref(), fields, self.given_crs())
             };
             match (opened, &self.duckdb) {
                 // Queries and server origins retain their existing restoration restrictions.
@@ -3253,7 +3254,7 @@ impl SourceLayer {
                 &url.clone(),
                 Box::new(move |r| {
                     let r = match r {
-                        Ok(bytes) => rustgis_data::source::open_shared_with_crs(&name, Arc::new(bytes), table.as_deref(), crs)
+                        Ok(bytes) => rustgis_data::source::reopen_shared_with_crs(&name, Arc::new(bytes), table.as_deref(), crs)
                             .and_then(|s| as_kept(s, crs, &columns))
                             .map(Arc::from)
                             .map_err(|e| {
