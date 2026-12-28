@@ -551,8 +551,8 @@ fn name_places(trace: &[(f64, f64)], length: f64, half: (f64, f64), (w, h): (f64
     let inset = (1.0 + ux.abs() * hw + uy.abs() * hh).min(length / 2.0);
     let near = std::iter::once((end.0 + ux * inset, end.1 + uy * inset));
     // One straight on the page runs across the whole box of a frame shaped by a layer's polygons, so
-    // its names go where it first has room in them, up to its middle.
-    let far = if trace.len() == 2 { length / 2.0 } else { 0.0 };
+    // its names go where it first has room in them, which may be past its middle.
+    let far = if trace.len() == 2 { length } else { 0.0 };
     let steps = (4.0 * (hw + hh)).max(far).ceil() as usize;
     let along = points_along(trace, (1..=steps).map(move |i| inset + i as f64).take_while(move |d| *d <= length));
     let beside = (2..=6).flat_map(move |r| {

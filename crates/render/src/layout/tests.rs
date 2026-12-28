@@ -10919,6 +10919,7 @@ fn a_ground_sections_names_are_in_the_shape_and_apart() {
     }
     // In a frame shaped by polygons such a line runs across the whole box: its names are where they
     // first have room, and a vertical one's, one above the other, are as large as in a box.
+    let asides = [0.1, 0.7].map(|x| (x, [vec![(x, 0.0), (x + 0.2, 0.0), (x + 0.2, 1.0), (x, 1.0)]]));
     let middle = [vec![(0.4, 0.0), (0.6, 0.0), (0.6, 1.0), (0.4, 1.0)]];
     let across = |line, trace: [(f64, f64); 2], name: &str, shape| {
         let mut pm = Canvas::new(400, 200).unwrap();
@@ -10927,6 +10928,12 @@ fn a_ground_sections_names_are_in_the_shape_and_apart() {
     };
     let got = across(SectionLine::Horizontal(at), [(0.0, 100.0), (400.0, 100.0)], "A", Drawn::Rings(&middle));
     assert!(got.len() == 2 && got[0][0] >= 159.9 && got[1][2] <= 240.1 && apart(&got[0], &got[1]), "{got:?}");
+    // Past the line's middle too, for one to either side of it: the first name is still the first.
+    for (x, rings) in &asides {
+        let got = across(SectionLine::Horizontal(at), [(0.0, 100.0), (400.0, 100.0)], "A", Drawn::Rings(rings));
+        let (from, to) = (*x as f32 * 400.0 - 0.1, (*x as f32 + 0.2) * 400.0 + 0.1);
+        assert!(got.len() == 2 && got[0][0] >= from && got[0][2] <= got[1][0] && got[1][2] <= to, "{x}: {got:?}");
+    }
     let down = |shape| across(SectionLine::Vertical(at), [(200.0, 0.0), (200.0, 200.0)], "Long name", shape);
     let (got, plain) = (down(Drawn::Rings(&middle)), down(rect));
     assert!(got.len() == 2 && got.iter().zip(&plain).all(|(a, b)| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1.5)), "{got:?} {plain:?}");
