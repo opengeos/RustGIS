@@ -7024,9 +7024,13 @@ fn add_source_prepared(
             None => format!("{label}: {noun}"),
         });
     }
+    let start_map = s.project.active_map;
     let empty_before = super::map_is_empty(s);
-    // The map made ready for a layer read in place, to be framed there (#1971).
-    let mut moved_map: Option<usize> = None;
+    // Maps this add made or took from empty, to be framed once all of their layers land (#1971).
+    let mut ready_maps: Vec<usize> = Vec::new();
+    if empty_before {
+        ready_maps.push(start_map);
+    }
     let mut ids = Vec::new();
     // The map each of `ids` landed on (#1971).
     let mut landed: Vec<usize> = Vec::new();
@@ -7167,8 +7171,8 @@ fn add_source_prepared(
             }
             // Read in place, it has a place on the globe (a drawing is read whole, above): never
             // on a drawing's map (#1971), and framed on a map made for it.
-            if super::navigate::map_for_system(s, rustgis_data::raster::Crs::LonLat, &name) {
-                moved_map = Some(s.project.active_map);
+            if super::navigate::map_for_system(s, rustgis_data::raster::Crs::LonLat, &name) && !ready_maps.contains(&s.project.active_map) {
+                ready_maps.push(s.project.active_map);
             }
             let unique = unique_name(s, &name);
             for n in &info.notes {
@@ -7308,13 +7312,14 @@ fn add_source_prepared(
                     };
                     rl.subdataset = Some(table_name);
                     let maps_before = s.project.maps.len();
+                    let empty_here = super::map_is_empty(s);
                     let added = super::raster::add_file_raster(s, &title, rl, Some(false), None)?;
                     if let Some(id) = added["layer"].as_u64().and_then(|v| u32::try_from(v).ok()) {
                         ids.push(id);
                         landed.push(s.project.active_map);
-                        // Gone to a new map made for it (#1971): framed once all of its layers land.
-                        if s.project.maps.len() > maps_before {
-                            moved_map = Some(s.project.active_map);
+                        // Gone to a map made or taken from empty for it (#1971): framed once all of its layers land.
+                        if (s.project.maps.len() > maps_before || empty_here) && !ready_maps.contains(&s.project.active_map) {
+                            ready_maps.push(s.project.active_map);
                         }
                     }
                     tables_added += 1;
@@ -7374,14 +7379,16 @@ fn add_source_prepared(
         .map(|(id, m)| json!({"map": s.project.maps.get(*m).map(|m| m.name.as_str()), "layer": id}))
         .collect();
     let shown: Vec<u32> = ids.iter().zip(&landed).filter(|(_, m)| **m == here).map(|(id, _)| *id).collect();
-    if zoom.unwrap_or(empty_before || moved_map == Some(here)) {
+    if zoom.unwrap_or(ready_maps.contains(&here)) {
         s.zoom_to_layers(&shown, rustgis_map::ExtentOf::All);
     }
-    if let Some(m) = moved_map.filter(|&m| m != here)
-        && zoom != Some(false)
-    {
-        let on_moved: Vec<u32> = ids.iter().zip(&landed).filter(|(_, at)| **at == m).map(|(id, _)| *id).collect();
-        s.frame_map_layers(m, &on_moved, rustgis_map::ExtentOf::All);
+    if zoom != Some(false) {
+        for &m in &ready_maps {
+            if m != here {
+                let on_m: Vec<u32> = ids.iter().zip(&landed).filter(|(_, at)| **at == m).map(|(id, _)| *id).collect();
+                s.frame_map_layers(m, &on_m, rustgis_map::ExtentOf::All);
+            }
+        }
     }
     if let Some(note) = attribute_note {
         s.notify(format!("{label}: {note}"), false);
@@ -19012,6 +19019,189 @@ mod geodatabase_tests {
         let center_lon2 = s2.map().to_lonlat(s2.map().camera.center).unwrap().x;
         assert!((center_lon2 - 15.0).abs() < 1.0, "expected globe map framed around both tables, got center lon {center_lon2}");
         assert!(s2.back.is_empty(), "new map framing should not push an intermediate first-table extent: {:?}", s2.back);
+
+        // Starting from an empty default project, a mixed GeoPackage whose streamed globe tables
+        // take the empty map before a drawing table opens a second map still frames the taken map.
+        let mut s3 = crate::Session::new(crate::Project::default());
+        s3.run("layer.addData", &serde_json::json!({"path": gpkg_path, "stream": true})).unwrap();
+        assert_eq!(s3.project.maps.len(), 2);
+        assert_eq!(s3.project.active_map, 1);
+        let center_lon3 = s3.project.maps[0].to_lonlat(s3.project.maps[0].camera.center).unwrap().x;
+        assert!((center_lon3 - 15.0).abs() < 1.0, "expected taken empty map framed around both globe tables, got center lon {center_lon3}");
+
+        // Starting from an empty default project, a GeoPackage with a local drawing raster listed
+        // before a globe raster frames both the taken drawing map and the newly created globe map.
+        let raster_gpkg = dir.0.join("mixed_rasters.gpkg");
+        {
+            let conn = rusqlite::Connection::open(&raster_gpkg).unwrap();
+            let mut tile = Vec::new();
+            let pixels = [100.0f32; 16];
+            tile.extend_from_slice(b"II");
+            tile.extend_from_slice(&42u16.to_le_bytes());
+            tile.extend_from_slice(&8u32.to_le_bytes());
+            let entries: &[(u16, u16, u32, u32)] = &[
+                (256, 4, 1, 4),
+                (257, 4, 1, 4),
+                (258, 3, 1, 32),
+                (259, 3, 1, 1),
+                (262, 3, 1, 1),
+                (273, 4, 1, 8 + 2 + 10 * 12 + 4),
+                (277, 3, 1, 1),
+                (278, 4, 1, 4),
+                (279, 4, 1, (pixels.len() * 4) as u32),
+                (339, 3, 1, 3),
+            ];
+            tile.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for &(tag, ty, count, val) in entries {
+                tile.extend_from_slice(&tag.to_le_bytes());
+                tile.extend_from_slice(&ty.to_le_bytes());
+                tile.extend_from_slice(&count.to_le_bytes());
+                tile.extend_from_slice(&val.to_le_bytes());
+            }
+            tile.extend_from_slice(&0u32.to_le_bytes());
+            for p in pixels {
+                tile.extend_from_slice(&p.to_le_bytes());
+            }
+            conn.execute_batch(
+                "CREATE TABLE gpkg_spatial_ref_sys (
+                    srs_name TEXT NOT NULL,
+                    srs_id INTEGER NOT NULL PRIMARY KEY,
+                    organization TEXT NOT NULL,
+                    organization_coordsys_id INTEGER NOT NULL,
+                    definition TEXT NOT NULL,
+                    description TEXT
+                 );
+                 CREATE TABLE gpkg_contents (
+                    table_name TEXT NOT NULL PRIMARY KEY,
+                    data_type TEXT NOT NULL,
+                    identifier TEXT,
+                    description TEXT DEFAULT '',
+                    last_change DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                    min_x DOUBLE,
+                    min_y DOUBLE,
+                    max_x DOUBLE,
+                    max_y DOUBLE,
+                    srs_id INTEGER
+                 );
+                 CREATE TABLE gpkg_tile_matrix_set (
+                    table_name TEXT NOT NULL PRIMARY KEY,
+                    srs_id INTEGER NOT NULL,
+                    min_x DOUBLE NOT NULL,
+                    min_y DOUBLE NOT NULL,
+                    max_x DOUBLE NOT NULL,
+                    max_y DOUBLE NOT NULL
+                 );
+                 CREATE TABLE gpkg_tile_matrix (
+                    table_name TEXT NOT NULL,
+                    zoom_level INTEGER NOT NULL,
+                    matrix_width INTEGER NOT NULL,
+                    matrix_height INTEGER NOT NULL,
+                    tile_width INTEGER NOT NULL,
+                    tile_height INTEGER NOT NULL,
+                    pixel_x_size DOUBLE NOT NULL,
+                    pixel_y_size DOUBLE NOT NULL,
+                    PRIMARY KEY (table_name, zoom_level)
+                 );
+                 CREATE TABLE gpkg_2d_gridded_coverage_ancillary (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tile_matrix_set_name TEXT NOT NULL UNIQUE,
+                    datatype TEXT NOT NULL DEFAULT 'float',
+                    scale REAL NOT NULL DEFAULT 1.0,
+                    offset REAL NOT NULL DEFAULT 0.0,
+                    precision REAL DEFAULT 1.0,
+                    data_null REAL,
+                    grid_cell_encoding TEXT DEFAULT 'grid-value-is-center'
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO gpkg_spatial_ref_sys VALUES ('Local Site', 999001, 'LOCAL', 999001, ?1, NULL)",
+                [std::str::from_utf8(SITE_PRJ).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO gpkg_spatial_ref_sys VALUES ('WGS 84 / Pseudo-Mercator', 3857, 'EPSG', 3857, 'PROJCS[\"WGS 84 / Pseudo-Mercator\"]', NULL)",
+                [],
+            )
+            .unwrap();
+            for (table, srs_id, min_x, min_y, max_x, max_y, px) in [
+                ("a_drawing_dem", 999001i64, 5000.0, 5000.0, 5040.0, 5040.0, 10.0),
+                ("b_globe_dem", 3857i64, 1_100_000.0, 6_000_000.0, 1_200_000.0, 6_100_000.0, 25_000.0),
+            ] {
+                conn.execute(
+                    "INSERT INTO gpkg_contents (table_name, data_type, identifier, min_x, min_y, max_x, max_y, srs_id)
+                     VALUES (?1, '2d-gridded-coverage', ?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![table, min_x, min_y, max_x, max_y, srs_id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO gpkg_tile_matrix_set VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![table, srs_id, min_x, min_y, max_x, max_y],
+                )
+                .unwrap();
+                conn.execute("INSERT INTO gpkg_tile_matrix VALUES (?1, 0, 1, 1, 4, 4, ?2, ?2)", rusqlite::params![table, px]).unwrap();
+                conn.execute(
+                    "INSERT INTO gpkg_2d_gridded_coverage_ancillary (tile_matrix_set_name, datatype, scale, offset, precision, data_null, grid_cell_encoding)
+                     VALUES (?1, 'float', 1.0, 0.0, 1.0, NULL, 'grid-value-is-center')",
+                    [table],
+                )
+                .unwrap();
+                conn.execute_batch(&format!(
+                    "CREATE TABLE \"{table}\" (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        zoom_level INTEGER NOT NULL,
+                        tile_column INTEGER NOT NULL,
+                        tile_row INTEGER NOT NULL,
+                        tile_data BLOB NOT NULL
+                     );"
+                ))
+                .unwrap();
+                conn.execute(
+                    &format!("INSERT INTO \"{table}\" (zoom_level, tile_column, tile_row, tile_data) VALUES (0, 0, 0, ?1)"),
+                    [&tile],
+                )
+                .unwrap();
+            }
+        }
+        let mut s4 = crate::Session::new(crate::Project::default());
+        s4.run("layer.addData", &serde_json::json!({"path": raster_gpkg})).unwrap();
+        assert_eq!(s4.project.maps.len(), 2);
+        assert_eq!(s4.project.active_map, 1);
+        assert!(
+            (s4.project.maps[0].camera.center.x - 5020.0).abs() < 1.0 && (s4.project.maps[0].camera.center.y - 5020.0).abs() < 1.0,
+            "expected taken empty drawing map framed around its raster, got {:?}",
+            s4.project.maps[0].camera.center
+        );
+        let center_lon4 = s4.project.maps[1].to_lonlat(s4.project.maps[1].camera.center).unwrap().x;
+        assert!((center_lon4 - 10.33).abs() < 0.5, "expected new globe map framed around its raster, got center lon {center_lon4}");
+
+        // When framing an inactive new map fails (e.g. latitude 89° in Web Mercator), report
+        // BEYOND_PROJECTION once without changing the active map, its camera, or navigation history.
+        let polar_gpkg = dir.0.join("polar_mixed.gpkg");
+        let mut polar_a = rustgis_data::Dataset::new("a_polar_1", Point, vec![]);
+        polar_a.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(10.0, 89.0))), vec![]);
+        gpkg::write_in(&polar_a, &polar_gpkg, Crs::LonLat).unwrap();
+        let mut polar_b = rustgis_data::Dataset::new("b_polar_2", Point, vec![]);
+        polar_b.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(20.0, 89.0))), vec![]);
+        gpkg::write_table_in(&polar_b, &polar_gpkg, Crs::LonLat, &GpkgTable { mode: GpkgMode::AddTable, name: None }).unwrap();
+        gpkg::write_table_in(&drawing, &polar_gpkg, Crs::Engineering, &GpkgTable { mode: GpkgMode::AddTable, name: None }).unwrap();
+
+        let mut s5 = crate::Session::new(crate::Project::default());
+        let mut plan5 = rustgis_data::Dataset::new("plan", Point, vec![]);
+        plan5.held_in = Crs::Engineering;
+        plan5.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![]);
+        plan5.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(100.0, 100.0))), vec![]);
+        super::add_dataset(&mut s5, plan5);
+        let mark5 = s5.notice_mark();
+        let before5 = s5.map().camera;
+        s5.run("layer.addData", &serde_json::json!({"path": polar_gpkg, "stream": true})).unwrap();
+        assert_eq!(s5.project.maps.len(), 2);
+        assert_eq!(s5.project.active_map, 0);
+        assert_eq!(s5.project.maps[0].camera, before5);
+        assert!(s5.back.is_empty(), "inactive map framing must not push navigation history: {:?}", s5.back);
+        let notices: Vec<String> = s5.notices_since(mark5).iter().map(|n| n.text.clone()).collect();
+        let beyond_count = notices.iter().filter(|t| t.as_str() == crate::BEYOND_PROJECTION).count();
+        assert_eq!(beyond_count, 1, "expected BEYOND_PROJECTION once, got {notices:?}");
     }
 
     /// A layer picked of a zip read whole (a large one with "stream": false, a small one, one
