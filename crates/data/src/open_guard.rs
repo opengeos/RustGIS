@@ -40,8 +40,8 @@ struct Approved {
     real: PathBuf,
     /// The files its reader opens with it, whatever their names (absolute).
     parts: HashSet<PathBuf>,
-    /// The other files the run reads (an export's sources, absolute): neither they nor their parts,
-    /// as they are called or where they lead, are covered, even those named as a part of `named`
+    /// The other files the run reads (an export's sources), as they are called (absolute) and where
+    /// they lead: neither they nor their parts are covered, even those named as a part of `named`
     /// would be.
     others: Vec<PathBuf>,
 }
@@ -61,11 +61,7 @@ impl Approved {
         }
         let beside = |path: &Path, file: &Path| path.parent() == file.parent();
         let of_other = |path: &Path, other: &Path| path == other || (beside(path, other) && part_of(path, other).is_some());
-        let of_others = |other: &PathBuf| {
-            let leads = resolved(other);
-            [&absolute, &place].into_iter().any(|path| of_other(path, other) || leads.as_ref().is_some_and(|other| of_other(path, other)))
-        };
-        if self.others.iter().any(of_others) {
+        if self.others.iter().any(|other| of_other(&absolute, other) || of_other(&place, other)) {
             return false;
         }
         let named_alike = || {
@@ -119,12 +115,21 @@ impl Guard {
     /// The same guard, letting through the file `named`, which is in one of the folders and which the
     /// user is asked about by that name, where it leads now; and its own parts there, `parts` being
     /// those its reader opens that may not be named after it. `others` are the other files the run
-    /// reads, which aren't let through (`named` itself and its database's companions among them are). Nor is any the run opens besides, such as a part that is a link to
-    /// one of the app's settings: the user wasn't told of it (#5119). Where `named` leads can't be
-    /// told (a dangling link), nothing is let through.
+    /// reads, which aren't let through (`named` itself and its database's companions among them
+    /// are). Nor is any the run opens besides, such as a part that is a link to one of the app's
+    /// settings: the user wasn't told of it (#5119). Where `named` leads can't be told (a dangling
+    /// link), nothing is let through.
     pub fn approving(mut self, named: &Path, parts: &[PathBuf], others: &[PathBuf]) -> Self {
-        let its_own = |other: &PathBuf| other.parent() == named.parent() && matches!(part_of(other, named), Some(Part::Added(_)));
-        let others = others.iter().filter(|other| !its_own(other)).filter_map(|other| std::path::absolute(other).ok()).collect();
+        let leads = resolved(named);
+        let added = |other: &Path, file: &Path| other.parent() == file.parent() && matches!(part_of(other, file), Some(Part::Added(_)));
+        let its_own = |other: &PathBuf| added(other, named) || leads.as_deref().is_some_and(|real| added(other, real));
+        // (A source that leads nowhere has no parts to keep out, and is refused itself.)
+        let others = others
+            .iter()
+            .filter(|other| !its_own(other))
+            .filter_map(|other| std::path::absolute(other).ok())
+            .flat_map(|other| resolved(&other).into_iter().chain([other]))
+            .collect();
         let parts = parts.iter().filter_map(|part| std::path::absolute(part).ok()).collect();
         self.approved = std::path::absolute(named)
             .ok()
@@ -646,6 +651,18 @@ mod tests {
         with_guard(Some(gpkg_export), || {
             assert!(check(&data_out).is_ok());
             assert!(check_sqlite(&source_gpkg).is_err());
+        });
+        // A destination that is a link keeps the companions of the database it leads to.
+        let (linked, database) = (ordinary.join("export.gpkg"), protected.join("database.gpkg"));
+        let journal = protected.join("database.gpkg-journal");
+        std::fs::write(&database, "").unwrap();
+        std::fs::write(&journal, "").unwrap();
+        symlink(&database, &linked).unwrap();
+        let written = [linked.clone(), database.clone(), journal.clone(), own.clone()];
+        let linked_export = Guard::new(vec![protected.clone()], &written, YOURSELF).approving(&linked, &[], &written);
+        with_guard(Some(linked_export), || {
+            assert!(check(&linked).is_ok() && check(&database).is_ok() && check(&journal).is_ok());
+            assert!(check(&own).is_err());
         });
         // Kept distinguishes an approved guard from an unapproved one sharing roots and bound.
         let unapproved = Guard::new(vec![protected.clone()], std::slice::from_ref(&own), YOURSELF);
