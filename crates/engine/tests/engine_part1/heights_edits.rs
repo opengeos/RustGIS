@@ -354,3 +354,65 @@ fn merged_and_exploded_points_keep_their_heights() {
     assert!(said.is_empty(), "{said:?}");
     assert_eq!(all(&s), vec![(Some(vec![7.0]), Some(vec![1.0])), (Some(vec![8.0]), Some(vec![2.0])), (Some(vec![9.0]), Some(vec![3.0]))]);
 }
+
+/// Cut Polygon and Reshape leave the polygon's own vertices their heights and measures, and work out
+/// those where the line crosses an edge; the line's other vertices have none. Both are said once,
+/// and nothing for a polygon in x and y alone. The layer in longitude/latitude, in a geographic
+/// system edited through it, and in one edited in its own grid; Undo puts the values back.
+#[test]
+fn a_cut_or_reshaped_polygon_keeps_its_heights() {
+    let ring = [(10.0, 45.0), (10.02, 45.0), (10.02, 45.01), (10.0, 45.01), (10.0, 45.0)];
+    let polygon = || Geometry::Polygon(vec![vec![ring.iter().map(|(x, y)| Coord::new(*x, *y)).collect()]]);
+    let (heights, measures) = (vec![0.0, 10.0, 20.0, 30.0, 0.0], vec![1.0, 2.0, 3.0, 4.0, 1.0]);
+    // Each vertex's height, rounded to a hundredth and sorted, one with none last.
+    let rounded = |s: &Session, row: usize| -> Vec<Option<i64>> {
+        let mut v: Vec<_> = z(s, row).unwrap().iter().map(|z| (!z.is_nan()).then(|| (z * 100.0).round() as i64)).collect();
+        v.sort_by_key(|z| z.unwrap_or(i64::MAX));
+        v.dedup();
+        v
+    };
+    let across = json!({"type": "LineString", "coordinates": [[10.005, 44.9], [10.005, 45.005], [10.005, 45.1]]});
+    let bump = json!({"type": "LineString", "coordinates": [[10.005, 45.002], [10.005, 44.99], [10.015, 44.99], [10.015, 45.002]]});
+    for held in [None, Some(4258), Some(32632)] {
+        for tall in [true, false] {
+            let make = || {
+                let mut s = crate::common::new_session(rustgis_engine::Project::default());
+                let mut ds = Dataset::new("lines", GeometryType::Polygon, Vec::new());
+                ds.push(Some(polygon()), Vec::new());
+                if let Some(held) = held {
+                    ds.hold_in(Crs::from_epsg(held).unwrap()).unwrap();
+                }
+                if tall {
+                    let zm = Zm::new(Some(heights.clone()), Some(measures.clone())).unwrap();
+                    let shape = Shape::with_zm(ds.features.geometry(0).unwrap().into_owned(), zm).unwrap();
+                    ds.features.set_shape(0, Some(shape), &mut ZmDrops::default());
+                }
+                rustgis_engine::cmd::layer::add_dataset(&mut s, ds);
+                select(&mut s, &[0]);
+                s
+            };
+            for (cmd, line) in [("edit.cutPolygon", &across), ("edit.reshape", &bump)] {
+                let mut s = make();
+                let (_, said) = run(&mut s, cmd, json!({"line": line}));
+                if !tall {
+                    assert!(said.is_empty() && z(&s, 0).is_none(), "{cmd}, {held:?}: {said:?}");
+                    continue;
+                }
+                let codes: Vec<_> = said.iter().map(|(code, _)| *code).collect();
+                assert_eq!(codes, [Some(LossCode::ApproximatedZm); 2], "{cmd}, {held:?}: {said:?}");
+                assert!(said[0].1.contains("1 feature(s) got") && said[1].1.contains("1 feature(s) have new"), "{said:?}");
+                if cmd == "edit.reshape" {
+                    let want = [Some(0), Some(250), Some(750), Some(1000), Some(2000), Some(3000), None];
+                    assert_eq!(rounded(&s, 0), want, "{held:?}");
+                } else {
+                    // The larger piece keeps the row.
+                    assert_eq!(rounded(&s, 0), [Some(250), Some(1000), Some(2000), Some(2750), None], "{held:?}");
+                    assert_eq!(rounded(&s, 1), [Some(0), Some(250), Some(2750), Some(3000), None], "{held:?}");
+                }
+                assert!(m(&s, 0).is_some());
+                s.run("edit.undo", &serde_json::Value::Null).unwrap();
+                assert_eq!((z(&s, 0), m(&s, 0)), (Some(heights.clone()), Some(measures.clone())), "{cmd}, {held:?}: undone");
+            }
+        }
+    }
+}
