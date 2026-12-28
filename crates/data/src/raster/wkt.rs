@@ -309,6 +309,9 @@ pub(crate) fn vertical_dropped(title: &str) -> Note {
     )
 }
 
+/// Heights above another ellipsoid than that of the system the coordinates are read in, in a notice.
+pub(crate) const ANOTHER_DATUM: &str = "heights above the ellipsoid of another datum than the coordinates'";
+
 /// What `text` says heights are in, for a layer to record beside them
 /// ([`crate::Dataset::crs_block`]), taken out of `notes`, which said it isn't kept
 /// ([`vertical_note`]): its vertical system, or above the ellipsoid of its own datum, by a third axis
@@ -324,7 +327,7 @@ pub(crate) fn vertical_recorded(text: &str, crs: Option<Crs>, notes: &mut crate:
             let why = if !metres {
                 "heights above the ellipsoid that aren't in metres, up"
             } else if !same_datum() {
-                "heights above the ellipsoid of another datum than the coordinates'"
+                ANOTHER_DATUM
             } else {
                 return CrsBlock::ellipsoidal();
             };
@@ -431,10 +434,34 @@ fn on_datum_of(text: &str, crs: Crs) -> bool {
     if (code == Some(4326) && near_wgs84(&own)) || theirs.iter().any(|theirs| name(theirs) == name(&own)) {
         return true;
     }
-    match esri_datum_code(&own, None) {
+    match named_datum(&own) {
         Some(known) => code.is_some_and(|code| on(code) == on(known)) || (known == 4258 && etrs89()),
         None => !theirs.is_empty(),
     }
+}
+
+/// [`on_datum_of`] of a system in PROJJSON, by its definition, whatever its own `id` says. One that is
+/// only an `id` says no other datum; one that can't be read isn't known to be on this one.
+pub(crate) fn projjson_on_datum_of(system: &serde_json::Value, crs: Crs) -> bool {
+    /// `system` in two dimensions, as terrio-crs reads PROJJSON.
+    fn flat(system: &mut serde_json::Value) {
+        if let Some(axes) = system.pointer_mut("/coordinate_system/axis").and_then(|axes| axes.as_array_mut()) {
+            axes.truncate(2);
+        }
+    }
+    let mut system = crate::crs_block::unbound(system).clone();
+    if !["datum", "datum_ensemble", "base_crs"].iter().any(|key| system.get(key).is_some()) {
+        return true;
+    }
+    flat(&mut system);
+    if let Some(system) = system.as_object_mut() {
+        system.remove("id");
+        if let Some(base) = system.get_mut("base_crs") {
+            flat(base);
+        }
+    }
+    let wkt = terrio_crs::SpatialRef::from_projjson(&system.to_string()).ok().and_then(|system| system.to_wkt());
+    wkt.is_some_and(|wkt| on_datum_of(&wkt, crs))
 }
 
 /// Whether two datums are on one ellipsoid, to a centimetre in height.
@@ -2781,16 +2808,12 @@ fn wgs84_like(datum: Option<&Node>) -> Option<&'static str> {
     })
 }
 
-/// A national datum's bundled EPSG definition. Match the datum, never just the projected
-/// system's title, and require the published ellipsoid so a locally modified grid is not
-/// silently assigned a different datum. These are the same Helmert approximations used when
-/// the file supplies an EPSG code; regional grid transformations are not inferred. Datums not
-/// named here are looked up by their Esri name ([`esri_datum_code`]).
-fn national_datum(datum: Option<&Node>) -> Option<&'static str> {
-    let datum = datum?;
+/// The EPSG geographic system a datum is, by its name in EPSG's spelling or in Esri's
+/// ([`esri_datum_code`]).
+fn named_datum(datum: &Node) -> Option<u32> {
     let base = split_epsg_id_suffix(datum.title()).0;
     let name = norm(base);
-    let code = match name.strip_prefix("D_").unwrap_or(&name) {
+    Some(match name.strip_prefix("D_").unwrap_or(&name) {
         // Monte Mario (Rome), EPSG:6806, is the same datum measured from the Rome meridian: it
         // takes Monte Mario's shift, and `earth` keeps the file's prime meridian as `+pm`.
         "MONTE_MARIO" | "MONTE_MARIO_ROME" => 4265,
@@ -2799,17 +2822,20 @@ fn national_datum(datum: Option<&Node>) -> Option<&'static str> {
         "DEUTSCHES_HAUPTDREIECKSNETZ" | "DHDN" => 4314,
         "AMERSFOORT" => 4289,
         "GGRS_1987" | "GGRS87" | "GREEK_GEODETIC_REFERENCE_SYSTEM_1987" => 4121,
-        "CH1903" => {
-            if base.contains('+') {
-                4150
-            } else {
-                4149
-            }
-        }
+        "CH1903" if base.contains('+') => 4150,
+        "CH1903" => 4149,
         "S_JTSK" | "SYSTEM_JEDNOTNE_TRIGONOMETRICKE_SITE_KATASTRALNI" | "SYSTEM_OF_THE_UNIFIED_TRIGONOMETRICAL_CADASTRAL_NETWORK" => 4156,
-        _ => u16::try_from(esri_datum_code(datum, None)?).ok()?,
-    };
-    let def = epsg_proj4(code)?;
+        _ => return esri_datum_code(datum, None),
+    })
+}
+
+/// A national datum's bundled EPSG definition. Match the datum, never just the projected
+/// system's title, and require the published ellipsoid so a locally modified grid is not
+/// silently assigned a different datum. These are the same Helmert approximations used when
+/// the file supplies an EPSG code; regional grid transformations are not inferred.
+fn national_datum(datum: Option<&Node>) -> Option<&'static str> {
+    let datum = datum?;
+    let def = epsg_proj4(u16::try_from(named_datum(datum)?).ok()?)?;
     ellipsoid_matches(datum, def).then_some(def)
 }
 
