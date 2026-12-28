@@ -2159,7 +2159,8 @@ impl SourceLayer {
                 }
             }
             // The name of a GeoParquet of one geometry column, chosen for the repair as Add Data's
-            // `"layer"` takes it, is its main column, which nothing needs saying of. The column the
+            // `"layer"` takes it, is its main column, which nothing needs saying of; unless it is also
+            // the name of a geometry column that can't be read, which is then refused. The column the
             // layer kept is a column alone: the opening below refuses a file without it.
             if (lower.ends_with(".parquet") || lower.ends_with(".geoparquet"))
                 && let Some(t) = table.filter(|t| self.table.as_deref() != Some(*t))
@@ -2167,6 +2168,7 @@ impl SourceLayer {
                 && let Ok(columns) = rustgis_data::source::parquet::geometry_columns(std::path::Path::new(path))
                 && columns.main
                 && columns.names.len() == 1
+                && !columns.unread.iter().any(|u| u == t)
             {
                 new.table = None;
             }

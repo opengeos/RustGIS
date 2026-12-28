@@ -241,8 +241,13 @@ fn a_geoarrow_main_column_leaves_the_others_to_read() {
     // What it lists opens it.
     let listed = t.run("info.fileLayers", &json!({"path": named})).unwrap();
     assert_eq!(listed["layers"], json!(["centroid"]), "{listed}");
-    t.run("layer.addData", &json!({"path": named, "layer": "centroid"})).unwrap();
+    t.run("layer.addData", &json!({"path": named, "layer": "centroid", "stream": true})).unwrap();
     assert_eq!(first_point(&t.map().layers[0].load_all().unwrap()), (10.0, 20.0));
+    // Repair refuses it by that name too, rather than read the main column for it.
+    let id = t.map().layers[0].id;
+    let e = t.run("layer.repairSource", &json!({"layer": id, "path": named, "table": "geometry"})).unwrap_err();
+    assert!(e.contains("the GeoArrow encoding 'point'"), "{e}");
+    assert_eq!(first_point(&t.map().layers[0].load_all().unwrap()), (10.0, 20.0), "the layer is as it was");
     let mut t = Session::new(Project::default());
     t.run("layer.addData", &json!({"path": named})).unwrap();
     assert_eq!(first_point(&t.map().layers[0].load_all().unwrap()), (10.0, 20.0));
