@@ -47,21 +47,6 @@ fn block_by_code(crs: Crs) -> Option<CrsBlock> {
     })
 }
 
-/// Whether two vertical axes share unit and direction, within [`stated`]'s unit tolerance.
-fn same_axis(a: &terrio_crs::VerticalAxis, b: &terrio_crs::VerticalAxis) -> bool {
-    a.down == b.down && (a.to_meter - b.to_meter).abs() <= b.to_meter.abs() * 1e-9
-}
-
-/// Whether two vertical blocks name the same system and agree on axis unit and direction.
-fn same_vertical(a: &CrsBlock, b: &CrsBlock) -> bool {
-    a.same_system(b)
-        && match (a.vertical_axis(), b.vertical_axis()) {
-            (Some(a), Some(b)) => same_axis(&a, &b),
-            (None, None) => true,
-            _ => false,
-        }
-}
-
 /// `block` as [`vertical_of`] gives it.
 fn said(block: &CrsBlock) -> Json {
     if block.is_ellipsoidal() {
@@ -73,9 +58,7 @@ fn said(block: &CrsBlock) -> Json {
         "unitToMetre": axis.to_meter,
         "direction": if axis.down { "down" } else { "up" },
     });
-    let code =
-        block.epsg().filter(|code| CrsBlock::of_epsg(*code).and_then(|reg| reg.vertical_axis()).is_some_and(|reg| same_axis(&axis, &reg)));
-    match code {
+    match block.epsg() {
         Some(code) => out["code"] = format!("EPSG:{code}").into(),
         None => out["projjson"] = block.projjson().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default(),
     }
@@ -111,7 +94,7 @@ pub fn add(gj: &mut Json, sent: &Dataset, layer: &Dataset, given: Crs, asked: As
             own != given && (own.geographic_code().is_none() || own.geographic_code() != given.geographic_code())
         };
         let vertical = block_of(layer).filter(|v| !(unconverted && v.is_ellipsoidal())).unwrap_or_else(CrsBlock::unknown);
-        if asked.vertical || by_crs.as_ref().is_some_and(|by_crs| !same_vertical(&vertical, by_crs)) {
+        if asked.vertical || by_crs.as_ref().is_some_and(|by_crs| !vertical.same_system(by_crs)) {
             object.insert("verticalCrs".into(), said(&vertical));
         }
     }
