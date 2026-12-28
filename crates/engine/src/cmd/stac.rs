@@ -2903,10 +2903,11 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             // when probed and drawn (#5906): the whole layer where every date is, else date by date
             // beside those a login is for (#5922), one of which the layer is added by, so it takes
             // that login.
-            let public = |&&(d, _): &&(f64, String)| by_day.iter().any(|(day, (_, s3))| *s3 && *day as f64 * 86_400_000.0 == d);
-            let tile_anonymous = anonymous || urls.iter().all(|u| public(&u));
-            let time_public: Vec<f64> = if tile_anonymous { Vec::new() } else { urls.iter().filter(public).map(|(d, _)| *d).collect() };
-            let Some((_, first)) = urls.iter().find(|u| tile_anonymous || !public(u)) else { continue };
+            let time_public: Vec<f64> = by_day.iter().filter(|(_, (_, pub_s3))| *pub_s3).map(|(d, _)| *d as f64 * 86_400_000.0).collect();
+            let tile_anonymous = anonymous || time_public.len() == urls.len();
+            // (`urls` is a day each, in the days' order.)
+            let first = urls.iter().zip(by_day.values()).find(|(_, (_, pub_s3))| tile_anonymous || !*pub_s3);
+            let Some(((_, first), _)) = first else { continue };
             let name = if many { format!("{base} {tile}") } else { base.clone() };
             let mut add = json!({"url": first, "name": name, "cube": true});
             if tile_anonymous {
@@ -2944,6 +2945,7 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
                         t.anonymous = true;
                         t.connection.clear();
                     }
+                    t.settle_public_dates();
                     if let Some(a) = &attribution {
                         t.attribution = a.clone();
                     }
@@ -3460,11 +3462,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(mixed["layers"], 1, "{mixed}");
-        let reads = std::mem::take(&mut *bucket_reads.lock().unwrap());
-        for (file, signed) in [("/pub.tif", false), ("/priv.tif", true)] {
-            assert!(reads.iter().filter(|(u, _)| u.contains(file)).all(|(_, s)| *s == signed), "{file}: {reads:?}");
-        }
-        assert!(reads.iter().any(|(u, _)| u.contains("/priv.tif")), "{reads:?}");
         let text = serde_json::to_string(&mixed_session.project).unwrap();
         assert!(
             serde_json::from_str::<serde_json::Value>(&text).unwrap()["requires"].as_array().unwrap().contains(&"tile-public-dates".into())
@@ -3478,7 +3475,14 @@ mod tests {
                 assert!(!tile.anonymous && tile.url.contains(file), "{date}: {}", tile.url);
                 let prepared = s3::prepare(&crate::render::tile_spec(tile).url).unwrap();
                 assert_eq!((prepared.signed, prepared.anonymous), (signed, !signed), "{file}");
+                super::values_header(&crate::render::tile_spec(tile).url, &super::uncancelled()).unwrap();
             }
+        }
+        // Each date's file was read, as it is.
+        let reads = std::mem::take(&mut *bucket_reads.lock().unwrap());
+        for (file, signed) in [("/pub.tif", false), ("/priv.tif", true)] {
+            let of: Vec<bool> = reads.iter().filter(|(u, _)| u.contains(file)).map(|(_, s)| *s).collect();
+            assert!(!of.is_empty() && of.iter().all(|s| *s == signed), "{file}: {reads:?}");
         }
         let mixed_anon = mixed_session
             .run(
@@ -3497,6 +3501,9 @@ mod tests {
         mixed_server.join().unwrap();
         assert_eq!(mixed_anon["layers"], 1, "{mixed_anon}");
         assert!(mixed_session.map().tiles[0].anonymous);
+        // (The public date's file was read above, as this cube reads it.)
+        mixed_session.run("time.set", &serde_json::json!({"date": "2024-06-02"})).unwrap();
+        super::values_header(&crate::render::tile_spec(&mixed_session.map().tiles[0]).url, &super::uncancelled()).unwrap();
         let mixed_reads = std::mem::take(&mut *bucket_reads.lock().unwrap());
         assert!(!mixed_reads.is_empty());
         assert!(mixed_reads.iter().all(|(_, signed)| !*signed), "anonymous mixed cube reads must be unsigned: {mixed_reads:?}");

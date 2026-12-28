@@ -6046,10 +6046,22 @@ mod tests {
         assert_eq!(tile.login_url(), tile.time_urls[1].1);
         let reopened = Project::from_json(&saved.to_string()).unwrap();
         assert_eq!(serde_json::to_value(&reopened).unwrap(), saved);
-        let mut plain = fixture.clone();
-        plain.maps[0].tiles[0].time_public = vec![5.0];
-        plain.maps[0].tiles[0].repair().unwrap();
-        assert!(serde_json::to_value(&plain).unwrap().get("requires").is_none());
+        // What a file may hold comes to one form, which names nothing where no date differs.
+        let [a, b] = [tile.time_urls[0].0, tile.time_urls[1].0];
+        let settled = |public: Vec<f64>, same_file: bool| {
+            let mut p = fixture.clone();
+            let t = &mut p.maps[0].tiles[0];
+            t.time_public = public;
+            if same_file {
+                t.time_urls[1].1 = t.time_urls[0].1.clone();
+            }
+            t.repair().unwrap();
+            (t.anonymous, t.time_public.clone(), serde_json::to_value(&p).unwrap().get("requires").is_some())
+        };
+        assert_eq!(settled(vec![a, 5.0, f64::NAN, a], false), (false, vec![a], true));
+        assert_eq!(settled(vec![5.0], false), (false, vec![], false));
+        assert_eq!(settled(vec![b, a], false), (true, vec![], false), "public throughout");
+        assert_eq!(settled(vec![a], true), (false, vec![], false), "a file the other date reads with a login");
     }
 
     /// A data cube drawn in physical units (#3955) reads back with its look and saving names

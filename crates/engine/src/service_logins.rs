@@ -1152,7 +1152,7 @@ fn rebind_connection(s: &mut Session, c: &Connection) -> usize {
             if let Some(url) = &mut t.time_url {
                 rewrite(url);
             }
-            for (_, url) in t.time_urls.iter_mut().filter(|(d, _)| !t.time_public.contains(d)) {
+            for (_, url) in t.time_urls.iter_mut().filter(|(d, _)| !rustgis_map::TileLayer::is_public_date(&t.time_public, *d)) {
                 rewrite(url);
             }
             for legend in &mut t.legends {
@@ -1254,7 +1254,12 @@ fn reads(s: &Session) -> BTreeMap<(String, String), Reads> {
             let origin = if let Some(recorded) = recorded_origin {
                 std::iter::once(t.login_url())
                     .chain(t.time_url.as_deref())
-                    .chain(t.time_urls.iter().filter(|(d, _)| !t.time_public.contains(d)).map(|(_, url)| url.as_str()))
+                    .chain(
+                        t.time_urls
+                            .iter()
+                            .filter(|(d, _)| !rustgis_map::TileLayer::is_public_date(&t.time_public, *d))
+                            .map(|(_, url)| url.as_str()),
+                    )
                     .any(|url| logins::origin(tile_address(url)).as_deref() == Some(recorded.as_str()))
                     .then_some(recorded)
                     .or_else(|| logins::origin(tile_address(t.login_url())))
