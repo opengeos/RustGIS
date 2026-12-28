@@ -327,9 +327,9 @@ pub fn is_web(url: &str) -> bool {
     scheme.starts_with("https://") || scheme.starts_with("http://")
 }
 
-/// An address without the look at its end (`#bands=…`).
+/// The file an address is of: without the look at its end (`#bands=…`), nor the login it is bound to.
 pub fn file_of(url: &str) -> &str {
-    url.rsplit_once('#').map_or(url, |(file, _)| file)
+    rustgis_data::login_address::inner(url).rsplit_once('#').map_or_else(|| rustgis_data::login_address::inner(url), |(file, _)| file)
 }
 
 /// Whether coverage is a finite, ordered geographic rectangle (west, south, east, north).
@@ -657,15 +657,14 @@ impl TileLayer {
         }
         public.iter_mut().for_each(|d| *d += 0.0);
         public.sort_by(f64::total_cmp);
-        let bare = |u| file_of(rustgis_data::login_address::inner(u));
         let private: std::collections::HashSet<&str> =
-            self.time_urls.iter().filter(|(d, _)| !Self::is_public_date(&public, *d)).map(|(_, u)| bare(u)).collect();
+            self.time_urls.iter().filter(|(d, _)| !Self::is_public_date(&public, *d)).map(|(_, u)| file_of(u)).collect();
         if private.is_empty() {
             self.anonymous = true;
             self.connection.clear();
             return;
         }
-        let kept = self.time_urls.iter().filter(|(d, u)| Self::is_public_date(&public, *d) && !private.contains(bare(u)));
+        let kept = self.time_urls.iter().filter(|(d, u)| Self::is_public_date(&public, *d) && !private.contains(file_of(u)));
         self.time_public = kept.map(|(d, _)| *d + 0.0).collect();
     }
 

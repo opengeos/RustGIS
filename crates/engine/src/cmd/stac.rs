@@ -2757,11 +2757,8 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             asset,
             ..
         } = cube_files(s, p, MAX_CUBE_ITEMS, None, &[])?;
-        // A file another date gives by its web address is read with a login at both, so it isn't
-        // public (`TileLayer::settle_public_dates`), for the sample below too.
         for by_day in tiles.values_mut() {
-            let private: std::collections::HashSet<String> = by_day.values().filter(|(_, s3)| !*s3).map(|(u, _)| u.clone()).collect();
-            by_day.values_mut().for_each(|(u, s3)| *s3 &= !private.contains(u));
+            read_shared_files_one_way(by_day);
         }
         // A tile layer's look has no way to name them, so on the map they are values.
         if coded > 0 {
@@ -3060,6 +3057,21 @@ const SAMPLE_FILES: usize = 4;
 #[cfg(not(target_arch = "wasm32"))]
 const SAMPLE_SIDE: u32 = 512;
 
+/// A file another date gives by its web address is read with that date's login at both, so it isn't
+/// public ([`rustgis_map::TileLayer::settle_public_dates`]), nor for the sample of the cube's range.
+/// `by_day` holds each date's address and whether it is public.
+fn read_shared_files_one_way(by_day: &mut std::collections::BTreeMap<i64, (String, bool)>) {
+    use rustgis_map::tiles::file_of;
+    let private: std::collections::HashMap<String, String> =
+        by_day.values().filter(|(_, s3)| !*s3).map(|(u, _)| (file_of(u).to_string(), u.clone())).collect();
+    for file in by_day.values_mut().filter(|(_, s3)| *s3) {
+        // (By that date's own address, which holds the login it is bound to.)
+        if let Some(bound) = private.get(file_of(&file.0)) {
+            *file = (bound.clone(), false);
+        }
+    }
+}
+
 /// A band's range from a sample of a cube's files (`"range": "auto"`), as GeoLibre's JAXA Earth
 /// panel sets one: the newest file of up to four of its tiles (spread over them), each read at its
 /// finest overview no larger than 512 pixels a side (the middle of its coarsest one otherwise),
@@ -3254,6 +3266,17 @@ mod tests {
         s3::disconnect(bucket);
         assert_eq!(region, Ok(Some("af-south-1".to_string())));
         assert_eq!(*signed.lock().unwrap(), [false, false]);
+    }
+
+    /// A public date whose file another date reads with a login is read as that one is, by the
+    /// address its login is bound to; the others stay public.
+    #[test]
+    fn a_file_shared_with_a_private_date_is_read_with_its_login() {
+        let (file, own) = ("https://b.s3.amazonaws.com/a.tif", "https://b.s3.amazonaws.com/b.tif");
+        let bound = rustgis_data::login_address::bind("0123456789abcdef", "https://b.s3.amazonaws.com", file).unwrap();
+        let mut by_day = [(1, (bound.clone(), false)), (2, (file.to_string(), true)), (3, (own.to_string(), true))].into();
+        super::read_shared_files_one_way(&mut by_day);
+        assert_eq!(by_day.into_values().collect::<Vec<_>>(), [(bound.clone(), false), (bound, false), (own.to_string(), true)]);
     }
 
     /// A connection given a public bucket doesn't sign `stac.addCube` or `StacCube` file reads for
