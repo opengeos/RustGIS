@@ -214,6 +214,11 @@ pub struct TileLayer {
     /// address), in order. The time slider shows the last date in its window; `url` is it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub time_urls: Vec<(f64, String)>,
+    /// The dates of `time_urls` whose files are public (a STAC item's `s3://` assets, #5922): read
+    /// anonymously, whatever login the other dates' take. Unused when the whole layer is
+    /// `anonymous`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_public: Vec<f64>,
     /// No date of `time_urls` falls in the slider's window: the layer draws nothing for now.
     #[serde(skip)]
     pub time_hidden: bool,
@@ -501,6 +506,7 @@ impl TileLayer {
             time_url: None,
             time_at: 0.0,
             time_urls: Vec::new(),
+            time_public: Vec::new(),
             time_hidden: false,
             error: None,
             feature_info: None,
@@ -599,6 +605,25 @@ impl TileLayer {
         }
     }
 
+    /// Whether `url`, the layer's address or one of its dates', is read anonymously: no saved login
+    /// or connection may go with it. A file both a public date and another give is not.
+    pub fn reads_anonymously(&self, url: &str) -> bool {
+        // By its file: the look at the address's end can have changed since.
+        let file = |u: &str| u.rsplit_once('#').map_or(u.len(), |(file, _)| file.len());
+        let same = |u: &str| u.get(..file(u)) == url.get(..file(url));
+        let mut dates = self.time_urls.iter().filter(|(_, u)| same(u)).peekable();
+        self.anonymous || (dates.peek().is_some() && dates.all(|(d, _)| self.time_public.contains(d)))
+    }
+
+    /// The address whose origin says which login the layer takes: the one it shows, or while that
+    /// is a public date's, the first of its other dates'.
+    pub fn login_url(&self) -> &str {
+        if self.time_public.is_empty() || !self.reads_anonymously(&self.url) {
+            return &self.url;
+        }
+        self.time_urls.iter().map(|(_, u)| u.as_str()).find(|u| !self.reads_anonymously(u)).unwrap_or(&self.url)
+    }
+
     /// Keeps the address it now shows among those a dated series has shown ([`TileLayer::headers_shown`]):
     /// a cloud-optimised GeoTIFF's only, whose header's losses are said once it lands, and only
     /// while they haven't been (a date whose file was said, its look at the address's end or
@@ -639,6 +664,7 @@ impl TileLayer {
         self.time_urls.sort_by(|a, b| a.0.total_cmp(&b.0));
         self.time_urls.dedup_by(|a, b| a.0 == b.0);
         self.time_urls.truncate(MAX_TIME_URLS);
+        self.time_public.retain(|d| self.time_urls.iter().any(|(at, _)| at == d));
         repairs.addresses = dated - self.time_urls.len() - usize::from(self.time_url.is_some());
         let style_file = self.kind == TileKind::Style && is_local_archive(&self.url);
         let local = style_file || (matches!(self.kind, TileKind::PmTiles | TileKind::MbTiles) && is_local_archive(&self.url));
@@ -856,6 +882,7 @@ impl TileLayer {
             time_url,
             time_at: _,
             time_urls,
+            time_public: _,
             time_hidden: _,
             error: _,
             feature_info: _,

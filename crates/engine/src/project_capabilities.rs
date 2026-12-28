@@ -4142,6 +4142,12 @@ fn tile_scaled(t: &rustgis_map::TileLayer) -> bool {
     t.kind == rustgis_map::tiles::TileKind::Cog && addresses.any(|u| address_scaled(u))
 }
 
+/// Whether some of a dated tile layer's files are public (#5922): an older reader would send the
+/// other dates' login with them, and save the layer without saying which they are.
+fn tile_public_dates(t: &rustgis_map::TileLayer) -> bool {
+    !t.time_public.is_empty()
+}
+
 /// A COG address whose look draws in physical units: embeddings, dequantised from their stored
 /// values, never are.
 fn address_scaled(url: &str) -> bool {
@@ -4510,6 +4516,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let mut scaled = false;
+    let mut public_dates = false;
     let mut oriented = false;
     let mut fitted = false;
     let mut turned = false;
@@ -4669,6 +4676,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
         exclusions |= map.layers.iter().any(|layer| !layer.exclusions.is_empty());
         scaled |= map.layers.iter().any(raster_scaled) || map.tiles.iter().any(tile_scaled);
+        public_dates |= map.tiles.iter().any(tile_public_dates);
         oriented |= map.layers.iter().any(scan_exif);
         fitted |= map.layers.iter().any(scan_fit);
         turned |= map.layers.iter().any(scan_turn);
@@ -4727,6 +4735,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (credit, "layer-credit"),
         (exclusions, super::ATTENTION_EXCLUSIONS),
         (scaled, "raster-scaled"),
+        (public_dates, "tile-public-dates"),
         (oriented, "scan-exif"),
         (fitted, "scan-fit"),
         (turned, "scan-turn"),
@@ -6020,6 +6029,27 @@ mod tests {
         let plain = serde_json::to_value(&plain).unwrap();
         assert!(plain.get("requires").is_none());
         assert!(plain["maps"][0]["tiles"][0].get("mask").is_none(), "no mask, no key");
+    }
+
+    /// A data cube with a public date beside one a login is for (#5922) reads back saying which it
+    /// is, and saving names `tile-public-dates`; one without names nothing. A date the layer has no
+    /// file for isn't kept.
+    #[test]
+    fn tile_public_dates_fixture_reads_its_dates() {
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/tile_public_dates.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["tile-public-dates"]));
+        assert_eq!(map_file_requires(&fixture.maps[0]), ["tile-public-dates"]);
+        let tile = &fixture.maps[0].tiles[0];
+        let read: Vec<_> = tile.time_urls.iter().map(|(_, u)| tile.reads_anonymously(u)).collect();
+        assert!(!tile.anonymous && read == [true, false], "{read:?}");
+        assert_eq!(tile.login_url(), tile.time_urls[1].1);
+        let reopened = Project::from_json(&saved.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&reopened).unwrap(), saved);
+        let mut plain = fixture.clone();
+        plain.maps[0].tiles[0].time_public = vec![5.0];
+        plain.maps[0].tiles[0].repair().unwrap();
+        assert!(serde_json::to_value(&plain).unwrap().get("requires").is_none());
     }
 
     /// A data cube drawn in physical units (#3955) reads back with its look and saving names

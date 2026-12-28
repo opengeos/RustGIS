@@ -2793,16 +2793,6 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             ));
         }
         let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
-        // One TileLayer carries a single anonymous flag: refuse a tile that mixes public `s3://`
-        // dates with other web addresses unless the cube is read anonymously (#5906).
-        if !anonymous
-            && let Some((tile, _)) =
-                tiles.iter().find(|(_, by_day)| by_day.values().any(|(_, pub_s3)| *pub_s3) && by_day.values().any(|(_, pub_s3)| !*pub_s3))
-        {
-            return Err(format!(
-                "{collection}: tile {tile} mixes public s3:// and other web addresses across dates; pass \"anonymous\": true to read the cube anonymously"
-            ));
-        }
         // The cube's dates, all its tiles' (as the slider will step through them), within the
         // slider's steps, its own dates included when it has them: refused before the sample too.
         let mut dates: Vec<f64> = tiles.values().flat_map(|by_day| by_day.keys()).map(|d| *d as f64 * 86_400_000.0).collect();
@@ -2909,11 +2899,15 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
                     (*d as f64 * 86_400_000.0, crate::render::rustgis_tiles::cog::with_look(&file, &cube))
                 })
                 .collect();
-            let Some((_, first)) = urls.first() else { continue };
+            // Public `s3://` dates keep clean https:// URLs on the tile layer while staying anonymous
+            // when probed and drawn (#5906): the whole layer where every date is, else date by date
+            // beside those a login is for (#5922), one of which the layer is added by, so it takes
+            // that login.
+            let public = |&&(d, _): &&(f64, String)| by_day.iter().any(|(day, (_, s3))| *s3 && *day as f64 * 86_400_000.0 == d);
+            let tile_anonymous = anonymous || urls.iter().all(|u| public(&u));
+            let time_public: Vec<f64> = if tile_anonymous { Vec::new() } else { urls.iter().filter(public).map(|(d, _)| *d).collect() };
+            let Some((_, first)) = urls.iter().find(|u| tile_anonymous || !public(u)) else { continue };
             let name = if many { format!("{base} {tile}") } else { base.clone() };
-            // Public `s3://` cube assets keep clean https:// URLs on the tile layer while staying
-            // anonymous when probed and drawn (#5906).
-            let tile_anonymous = anonymous || by_day.values().all(|(_, pub_s3)| *pub_s3);
             let mut add = json!({"url": first, "name": name, "cube": true});
             if tile_anonymous {
                 add["anonymous"] = json!(true);
@@ -2944,6 +2938,7 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             match at.and_then(|i| m.tiles.get_mut(i)).filter(|t| t.url.split('#').next() == Some(file)) {
                 Some(t) => {
                     t.time_urls = urls;
+                    t.time_public = time_public;
                     t.name = name;
                     if tile_anonymous {
                         t.anonymous = true;
@@ -3406,9 +3401,8 @@ mod tests {
         assert!(!add_cube_reads.is_empty(), "stac.addCube must read bucket files during sample/probe");
         assert!(add_cube_reads.iter().all(|(_, signed)| !*signed), "addCube reads must be unsigned: {add_cube_reads:?}");
 
-        // A tile mixing a public `s3://` date with a non-public HTTPS date is refused unless the
-        // cube is explicitly read anonymously, so private credentials are never silently dropped
-        // and no duplicate overlapping tile layers are created.
+        // A tile mixing a public `s3://` date with a non-public HTTPS date is one layer reading each
+        // as it is (#5922), or anonymous throughout when the cube is asked for so.
         let mixed_body = serde_json::json!({
             "type": "FeatureCollection",
             "features": [
@@ -3452,7 +3446,7 @@ mod tests {
             })
             .unwrap();
         let mut mixed_session = crate::Session::new(crate::Project::default());
-        let mixed_err = mixed_session
+        let mixed = mixed_session
             .run(
                 "stac.addCube",
                 &serde_json::json!({
@@ -3464,8 +3458,28 @@ mod tests {
                     "end": "2024-06-03"
                 }),
             )
-            .unwrap_err();
-        assert!(mixed_err.contains("mixes public s3://"), "{mixed_err}");
+            .unwrap();
+        assert_eq!(mixed["layers"], 1, "{mixed}");
+        let reads = std::mem::take(&mut *bucket_reads.lock().unwrap());
+        for (file, signed) in [("/pub.tif", false), ("/priv.tif", true)] {
+            assert!(reads.iter().filter(|(u, _)| u.contains(file)).all(|(_, s)| *s == signed), "{file}: {reads:?}");
+        }
+        assert!(reads.iter().any(|(u, _)| u.contains("/priv.tif")), "{reads:?}");
+        let text = serde_json::to_string(&mixed_session.project).unwrap();
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["requires"].as_array().unwrap().contains(&"tile-public-dates".into())
+        );
+        let mut again = crate::Session::new(crate::Project::default());
+        again.run("project.openText", &serde_json::json!({"text": text})).unwrap();
+        for s in [&mut mixed_session, &mut again] {
+            for (date, file, signed) in [("2024-06-01", "/pub.tif", false), ("2024-06-02", "/priv.tif", true)] {
+                s.run("time.set", &serde_json::json!({"date": date})).unwrap();
+                let tile = &s.map().tiles[0];
+                assert!(!tile.anonymous && tile.url.contains(file), "{date}: {}", tile.url);
+                let prepared = s3::prepare(&crate::render::tile_spec(tile).url).unwrap();
+                assert_eq!((prepared.signed, prepared.anonymous), (signed, !signed), "{file}");
+            }
+        }
         let mixed_anon = mixed_session
             .run(
                 "stac.addCube",

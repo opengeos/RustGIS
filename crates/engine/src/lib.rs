@@ -4845,8 +4845,14 @@ impl Session {
         self.cog_headers_seen = landed;
         for m in &mut self.project.maps {
             for t in m.tiles.iter_mut().filter(|t| t.kind == rustgis_map::tiles::TileKind::Cog) {
+                // What each address is read as, looked up before the layer is changed below.
+                let public: Vec<String> = if t.time_public.is_empty() {
+                    Vec::new()
+                } else {
+                    t.headers_shown.iter().chain([&t.url]).filter(|u| t.reads_anonymously(u)).cloned().collect()
+                };
                 let anonymous = t.anonymous;
-                let fetch = |u: &str| crate::service_logins::fetch_url(anonymous, u);
+                let fetch = |u: &str| crate::service_logins::fetch_url(anonymous || public.iter().any(|p| p == u), u);
                 // The address shown now, while its header is being read, is kept among those shown,
                 // whatever showed it (a dated series added, its project opened).
                 let dated = t.time_url.is_some() || !t.time_urls.is_empty();
