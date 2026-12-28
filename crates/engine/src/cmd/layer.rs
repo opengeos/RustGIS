@@ -18645,6 +18645,72 @@ mod geodatabase_tests {
         Ok(zip)
     }
 
+    /// One add holding a local engineering drawing and layers with a place on the globe (#1971)
+    /// lands them on two maps, whatever order they go in: the drawing's on one map of its own, the
+    /// rest on the map in view when the add began, never a third map each time the kind changes.
+    /// The result names each layer on the map it is on.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_drawing_and_the_rest_of_one_add_land_on_two_maps_whatever_the_order() {
+        use rustgis_data::GeometryType::{Point, Polygon};
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-drawing-maps-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let existing = dir.0.join("existing.geojson");
+        std::fs::write(&existing, br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#).unwrap();
+        let site = Some(SITE_PRJ);
+        // Polygons go in before points: the drawing first, last, and on both sides of the rest.
+        let first = padded_zip(&dir.0, "first.zip", &[("pts", Point, None), ("site", Polygon, site)], Vec::new()).unwrap();
+        let last = padded_zip(&dir.0, "last.zip", &[("area", Polygon, None), ("marks", Point, site)], Vec::new()).unwrap();
+        let both =
+            padded_zip(&dir.0, "both.zip", &[("a_site", Polygon, site), ("b_area", Polygon, None), ("c_marks", Point, site)], Vec::new())
+                .unwrap();
+        let alone = padded_zip(&dir.0, "alone.zip", &[("plan", Polygon, site)], Vec::new()).unwrap();
+        // Every map's layers, top first, and the names the result gives: `layers` on the map in
+        // view, each of `onOtherMaps` on the map it names.
+        let maps = |s: &crate::Session| -> Vec<Vec<String>> {
+            s.project.maps.iter().map(|m| m.layers.iter().map(|l| l.name.clone()).collect()).collect()
+        };
+        let said = |s: &crate::Session, out: &serde_json::Value| -> Vec<String> {
+            let name = |m: &rustgis_map::Map, id: &serde_json::Value| {
+                let id = u32::try_from(id.as_u64().unwrap()).unwrap();
+                m.layer(id).map(|l| l.name.clone()).unwrap_or_else(|| panic!("no layer {id} on '{}': {out}", m.name))
+            };
+            let mut names: Vec<String> = out["layers"].as_array().unwrap().iter().map(|id| name(s.map(), id)).collect();
+            for e in out["onOtherMaps"].as_array().into_iter().flatten() {
+                let map = s.project.maps.iter().find(|m| e["map"] == m.name.as_str()).unwrap();
+                assert_ne!(map.name, s.map().name, "{out}");
+                names.push(name(map, &e["layer"]));
+            }
+            names.sort();
+            names
+        };
+        let add = |start: &std::path::Path, zip: &std::path::Path| {
+            let mut s = crate::Session::new(crate::Project::default());
+            s.run("layer.addData", &serde_json::json!({"path": start, "stream": false})).unwrap();
+            let out = s.run("layer.addData", &serde_json::json!({"path": zip, "stream": false, "zoom": false})).unwrap();
+            let landed = said(&s, &out);
+            (maps(&s), landed)
+        };
+        let names = |v: &[&[&str]]| -> Vec<Vec<String>> { v.iter().map(|m| m.iter().map(|n| n.to_string()).collect()).collect() };
+        let sorted = |v: &[&str]| -> Vec<String> {
+            let mut v: Vec<String> = v.iter().map(|n| n.to_string()).collect();
+            v.sort();
+            v
+        };
+        rustgis_data::source::shp::with_index_dir(dir.0.join("idx"), || {
+            assert_eq!(add(&existing, &first), (names(&[&["pts", "existing"], &["site"]]), sorted(&["pts", "site"])), "drawing first");
+            assert_eq!(add(&existing, &last), (names(&[&["area", "existing"], &["marks"]]), sorted(&["area", "marks"])), "drawing last");
+            assert_eq!(
+                add(&existing, &both),
+                (names(&[&["b_area", "existing"], &["c_marks", "a_site"]]), sorted(&["a_site", "b_area", "c_marks"])),
+                "drawing on both sides"
+            );
+            // Begun on a drawing's map: the drawing's layers go on it, the rest on one map of their own.
+            assert_eq!(add(&alone, &last), (names(&[&["marks", "plan"], &["area"]]), sorted(&["area", "marks"])), "begun on a drawing");
+        });
+    }
+
     /// A zip's layer that can't be added is said and the others still go in; none going in is the
     /// command's error; one Undo step takes out all that went in.
     #[cfg(not(target_arch = "wasm32"))]

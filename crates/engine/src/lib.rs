@@ -1584,6 +1584,8 @@ pub struct Session {
     /// The top-level command running, as the messages it says remember it, and how many have run.
     run: Option<rustgis_data::diagnostics::Run>,
     runs: u64,
+    /// Where this command's layers went, a local engineering drawing's and the others (#1971).
+    pub(crate) landing: cmd::navigate::Landing,
     #[cfg(not(target_arch = "wasm32"))]
     pub on_journal: Option<journal::Observe>,
     /// Enabled by the native recovery owner while autosave is on.
@@ -2334,6 +2336,7 @@ impl Session {
             diagnostic_source: None,
             run: None,
             runs: 0,
+            landing: Default::default(),
             on_run: None,
             #[cfg(not(target_arch = "wasm32"))]
             on_journal: None,
