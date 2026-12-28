@@ -5750,6 +5750,10 @@ impl RustGisApp {
             if let Some(command) = ["data.profile", "data.explore"].into_iter().find(|command| *command == id) {
                 return readjob::run(self, command, params);
             }
+            // A volume scans its cells, and a layer read in place has its file read (#5183).
+            if id == "raster.measure" {
+                return readjob::run(self, "raster.measure", params);
+            }
             if id == "layer.sizeBy" {
                 return readjob::run(self, "layer.sizeBy", params);
             }
