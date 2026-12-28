@@ -383,6 +383,11 @@ impl Geometry {
             Geometry::MultiPoint(points) if reproject => projection = buffer(points),
             _ => {}
         }
+        // A ring around a pole is measured with more points ([`crate::Dataset::converted_for_measure`]).
+        if reproject && largest_ring > 0 {
+            largest_ring = largest_ring.saturating_add(crate::MAX_LOOP_POINTS);
+            projection = projection.saturating_add(allocation_block(largest_ring.saturating_mul(std::mem::size_of::<Coord>())));
+        }
         Ok(projection.saturating_add(rustgis_geom::wgs84_ring_scratch_bytes(largest_ring, allocation_block)))
     }
 

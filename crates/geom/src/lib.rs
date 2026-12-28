@@ -356,7 +356,7 @@ pub fn fold_lon(x: f64) -> f64 {
 }
 
 /// A longitude difference (degrees) folded into −180..180.
-fn wrap_lon(d: f64) -> f64 {
+pub fn wrap_lon(d: f64) -> f64 {
     let w = (d + 180.0).rem_euclid(360.0) - 180.0;
     if w.is_finite() { w } else { 0.0 }
 }

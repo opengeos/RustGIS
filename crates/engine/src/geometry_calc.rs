@@ -288,7 +288,7 @@ fn measure(plan: &Plan, ds: &rustgis_data::Dataset) -> Result<Measured, String> 
             }
         });
         let message = rustgis_data::ambiguous_area_message(
-            rows.filter_map(|r| rustgis_data::Dataset::converted_to_lonlat(to, ds.features.geometry(r)?)),
+            rows.filter_map(|r| rustgis_data::Dataset::converted_for_measure(to, ds.features.geometry(r)?)),
         );
         if let Some(e) = stopped {
             return Err(e);
@@ -329,7 +329,7 @@ fn measure(plan: &Plan, ds: &rustgis_data::Dataset) -> Result<Measured, String> 
                 Some(Err(e)) => return Err(format!("feature {}: {e}", f.id())),
                 None => return Err("no way into longitude/latitude".into()),
             };
-            let Some(g) = rustgis_data::Dataset::converted_to_lonlat(to, g) else {
+            let Some(g) = rustgis_data::Dataset::converted_for_measure(to, g) else {
                 unplaced += 1;
                 nulls += 1;
                 values.push((*row, Value::Null));

@@ -1667,8 +1667,7 @@ impl Dataset {
     /// many geometries: refused, naming its system, when one of the geometry's places can't be
     /// converted.
     pub fn geometry_to_lonlat_by<'a>(to: &raster::Reprojection, g: &'a Geometry) -> std::result::Result<Cow<'a, Geometry>, String> {
-        Self::converted_to_lonlat(to, g)
-            .ok_or_else(|| format!("a place of this feature in {} can't be given in longitude/latitude", to.source().label()))
+        Self::converted_to_lonlat(to, g).ok_or_else(|| unplaced_in_lonlat(to))
     }
 
     /// One of its geometries in longitude/latitude by `to`, its [`Dataset::lonlat_conversion`]
@@ -1680,6 +1679,38 @@ impl Dataset {
             return Some(Cow::Borrowed(g));
         }
         convert_keeping_missing(to, g, &HeldPlaces::default()).map(Cow::Owned)
+    }
+
+    /// [`Dataset::converted_to_lonlat`] of a geometry to be measured there. A ring that loops around
+    /// a pole is measured with its edges straight in longitude and latitude ([`rustgis_geom::pole_loop`]),
+    /// so one from a projected system gets more points along the straight edges it has there: a
+    /// square centred on the pole of EPSG:3413 would otherwise measure half as much again (#5280).
+    /// Any other geometry is as that gives it.
+    pub fn converted_for_measure<'a>(to: &raster::Reprojection, g: &'a Geometry) -> Option<Cow<'a, Geometry>> {
+        let mut out = Self::converted_to_lonlat(to, g)?;
+        // Straight in longitude and latitude already, and across ±180° the short way.
+        if to.is_identity() || to.source().is_geographic() {
+            return Some(out);
+        }
+        let Geometry::Polygon(own) = g else { return Some(out) };
+        for (i, rings) in own.iter().enumerate() {
+            for (k, own) in rings.iter().enumerate() {
+                let Geometry::Polygon(polys) = out.as_ref() else { break };
+                let Some(ring) = polys.get(i).and_then(|rings| rings.get(k)) else { continue };
+                let kept_off = off_the_pole(ring);
+                let ring = kept_off.as_deref().unwrap_or(ring);
+                if rustgis_geom::ring_pole_turns(ring) == 0 {
+                    continue;
+                }
+                let edged = pole_loop_with_edges(to, own, ring);
+                if let Geometry::Polygon(polys) = out.to_mut()
+                    && let Some(ring) = polys.get_mut(i).and_then(|rings| rings.get_mut(k))
+                {
+                    *ring = edged;
+                }
+            }
+        }
+        Some(out)
     }
 
     /// An edited geometry in longitude/latitude, written back in its own coordinates
@@ -3227,7 +3258,9 @@ impl Dataset {
         if self.coord_crs() == raster::Crs::Engineering {
             return Ok(g.planar_measure(m));
         }
-        Ok(Self::geometry_to_lonlat_by(&self.lonlat_conversion()?, g)?.wgs84_measure_sided(m, self.polygon_on_left))
+        let to = self.lonlat_conversion()?;
+        let measured = Self::converted_for_measure(&to, g).ok_or_else(|| unplaced_in_lonlat(&to))?;
+        Ok(measured.wgs84_measure_sided(m, self.polygon_on_left))
     }
 
     /// [`ambiguous_area_message`] for these of its geometries, read in longitude/latitude, where a
@@ -3758,6 +3791,70 @@ impl<'a> HeightsBack<'a> {
     }
 }
 
+/// Why a geometry with a place that `to` can't convert is refused.
+fn unplaced_in_lonlat(to: &raster::Reprojection) -> String {
+    format!("a place of this feature in {} can't be given in longitude/latitude", to.source().label())
+}
+
+/// The nearest a vertex comes to a pole (degrees, about 22 m) in a ring measured as going round it:
+/// one within about 11 m reads as the pole itself, where a ring in longitude and latitude ends.
+const NEAREST_POLE: f64 = 2e-4;
+
+/// `ring`, from a projected system, with its vertices nearer a pole than [`NEAREST_POLE`] moved out
+/// to it: a corner 5 m from the pole would otherwise keep the ring from being read as going round
+/// it, and measure as the whole Earth. `None` with none there, or with one at the pole itself, whose
+/// longitude says nothing.
+fn off_the_pole(ring: &[Coord]) -> Option<Vec<Coord>> {
+    let near = |c: &Coord| c.y.abs() > 90.0 - NEAREST_POLE;
+    if !ring.iter().any(near) || ring.iter().any(|c| c.y.abs() >= 90.0 - 1e-9) {
+        return None;
+    }
+    Some(ring.iter().map(|c| if near(c) { Coord::new(c.x, (90.0 - NEAREST_POLE).copysign(c.y)) } else { *c }).collect())
+}
+
+/// The longitude (degrees) between the points [`pole_loop_with_edges`] puts along an edge: the
+/// area of a polar square then comes within a millionth of its edges' own.
+const LOOP_EDGE_STEP: f64 = 0.1;
+
+/// The most points [`pole_loop_with_edges`] adds to a ring of few vertices, whose steps are longer
+/// where it turns back and forth so often that they would take more.
+pub(crate) const MAX_LOOP_POINTS: usize = 1 << 14;
+
+/// `ring`, which loops around a pole in longitude/latitude, with points along the straight edges it
+/// has in its own system (`own`, vertex for vertex): at most [`MAX_LOOP_POINTS`] more. An edge
+/// stays as it is where they go round the other way than its ends do, as they do across the edge
+/// of a map (from 180° to -180° in Web Mercator), or where one can't be converted.
+fn pole_loop_with_edges(to: &raster::Reprojection, own: &[Coord], ring: &[Coord]) -> Vec<Coord> {
+    let turned: f64 = rustgis_geom::pole_loop_steps(ring).map(f64::abs).sum();
+    let step = LOOP_EDGE_STEP.max(turned / MAX_LOOP_POINTS as f64);
+    let mut out = Vec::with_capacity(ring.len() + ((turned / step) as usize).min(MAX_LOOP_POINTS));
+    let ends = own.iter().zip(own.iter().cycle().skip(1));
+    let held = ring.iter().zip(ring.iter().cycle().skip(1));
+    for (((a, b), (from, end)), dlon) in ends.zip(held).zip(rustgis_geom::pole_loop_steps(ring)) {
+        out.push(*from);
+        let pieces = (dlon.abs() / step) as usize;
+        let kept = out.len();
+        let (mut last, mut along) = (*from, 0.0);
+        for i in 1..pieces {
+            let t = i as f64 / pieces as f64;
+            let Some(c) = to.point(Coord::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)) else {
+                along = f64::NAN;
+                break;
+            };
+            along += rustgis_geom::wrap_lon(c.x - last.x);
+            last = c;
+            if c.y.abs() <= 90.0 - NEAREST_POLE {
+                out.push(c);
+            }
+        }
+        along += rustgis_geom::wrap_lon(end.x - last.x);
+        if pieces > 1 && (along.is_nan() || (along - dlon).abs() >= 1.0) {
+            out.truncate(kept);
+        }
+    }
+    out
+}
+
 /// `g` in longitude/latitude by `to`, or `None` when a place of it can't be given there: what
 /// [`Dataset::in_lonlat_leaving_out`] makes of each feature's geometry.
 fn lonlat_or_left_out(g: &Geometry, to: &raster::Reprojection) -> Option<Geometry> {
@@ -3804,7 +3901,8 @@ impl AreaAmbiguity {
     /// Counts one geometry.
     pub(crate) fn add(&mut self, g: &Geometry) {
         let Some(to) = &self.to else { return };
-        match to.as_ref().map_err(String::clone).and_then(|to| Dataset::geometry_to_lonlat_by(to, g)) {
+        match to.as_ref().map_err(String::clone).and_then(|to| Dataset::converted_for_measure(to, g).ok_or_else(|| unplaced_in_lonlat(to)))
+        {
             Ok(g) => {
                 let rings = g.ambiguous_area_rings();
                 if rings > 0 {
@@ -4455,6 +4553,65 @@ mod tests {
         assert_eq!(d.ambiguous_area_message(std::iter::once(&g)), None);
         let results = d.clone();
         assert_eq!(d.results_from_lonlat(results.clone()).map(|r| r.features), Ok(results.features));
+    }
+
+    /// A ring around a pole in a projected system is measured with the straight edges it has there,
+    /// however few its vertices (#5280); one in longitude/latitude, or across the edge of a map,
+    /// with those between its vertices, as before.
+    #[test]
+    fn a_projected_ring_around_a_pole_is_measured_by_its_own_edges() {
+        let square = |around: (f64, f64), pieces: usize| {
+            let corners = [(-1e5, -1e5), (1e5, -1e5), (1e5, 1e5), (-1e5, 1e5), (-1e5, -1e5)].map(|(x, y)| (x + around.0, y + around.1));
+            let mut ring: Vec<Coord> = corners
+                .windows(2)
+                .flat_map(|w| (0..pieces).map(|i| (w[0], w[1], i as f64 / pieces as f64)))
+                .map(|(a, b, t)| Coord::new(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+                .collect();
+            ring.push(Coord::new(corners[4].0, corners[4].1));
+            Geometry::Polygon(vec![vec![ring]])
+        };
+        let mut d = Dataset::new("polar", GeometryType::Polygon, Vec::new());
+        // The pole at the square's middle, near a side, and on the other side's own hemisphere.
+        for (epsg, around) in
+            [(3413, (0.0, 0.0)), (3413, (90_000.0, 0.0)), (3413, (99_900.0, 40_000.0)), (3413, (99_995.0, 0.0)), (3031, (0.0, 0.0))]
+        {
+            d.crs = raster::Crs::from_epsg(epsg);
+            d.held_in = d.crs.unwrap();
+            let measure = |g: &Geometry, m| d.wgs84_measure(g, m).unwrap().unwrap();
+            let (few, many) = (square(around, 1), square(around, 5000));
+            for m in [Measure::Area, Measure::Perimeter] {
+                let (few, many) = (measure(&few, m), measure(&many, m));
+                assert!((few / many - 1.0).abs() < 1e-4, "{epsg} {around:?} {m:?}: {few} for {many}");
+            }
+            // About 200 km by 200 km on the ground, not half as much again.
+            assert!((4.0e10..4.4e10).contains(&measure(&few, Measure::Area)), "{epsg} {around:?}");
+        }
+        // A corner at the pole, or a few metres past it: the same triangle, not the whole Earth.
+        (d.crs, d.held_in) = (raster::Crs::from_epsg(3413), raster::Crs::from_epsg(3413).unwrap());
+        let triangle = |x: f64| {
+            let ring = [(x, 0.0), (-1e5, 1e5), (-1e5, -1e5)].map(|(x, y)| Coord::new(x, y));
+            d.wgs84_measure(&Geometry::Polygon(vec![vec![ring.to_vec()]]), Measure::Area).unwrap().unwrap()
+        };
+        for x in [0.02, 5.0, 15.0, 30.0] {
+            assert!((triangle(x) / triangle(0.0) - 1.0).abs() < 1e-3, "{x}: {} for {}", triangle(x), triangle(0.0));
+        }
+        // Across the edge of the map, and in degrees of another datum: between the vertices.
+        for (crs, own) in [
+            (raster::Crs::WebMercator, [-120.0f64, 0.0, 120.0].map(|x| Coord::new(x * 111_319.490_793, 1.8e7))),
+            (raster::Crs::from_epsg(4267).unwrap(), [-120.0, 0.0, 120.0].map(|x| Coord::new(x, 80.0))),
+        ] {
+            let to = crs.to(raster::Crs::LonLat).unwrap();
+            let g = Geometry::Polygon(vec![vec![own.to_vec()]]);
+            let (plain, measured) = (Dataset::converted_to_lonlat(&to, &g).unwrap(), Dataset::converted_for_measure(&to, &g).unwrap());
+            assert_eq!(plain.pole_loop_rings(), 1);
+            let area = |g: &Geometry| g.wgs84_measure(Measure::Area).unwrap();
+            assert!((area(&measured) / area(&plain) - 1.0).abs() < 1e-9);
+        }
+        // Turning back and forth: the points added are bounded.
+        let to = raster::Crs::from_epsg(3413).unwrap().to(raster::Crs::LonLat).unwrap();
+        let ring: Vec<Coord> = (0..30_001).map(|i| f64::from(i) * 2.5).map(|a: f64| Coord::new(1e5 * a.cos(), 1e5 * a.sin())).collect();
+        let held: Vec<Coord> = ring.iter().map(|&c| to.point(c).unwrap()).collect();
+        assert!(pole_loop_with_edges(&to, &ring, &held).len() <= ring.len() + MAX_LOOP_POINTS);
     }
 
     /// An edit's conversion keeps a missing coordinate (NaN) as it is, as edits in

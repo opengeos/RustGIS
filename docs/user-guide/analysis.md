@@ -508,7 +508,8 @@ in the plane (the overlays, joins, containment, zone, buffer and distance tools,
 To Point, Count Points and Tabulate Intersection) read it instead as the same polygon cut at ±180°
 and closed along the pole, so they give what they give for that polygon. Its inside is the smaller
 of its two sides, with its edges straight in longitude and latitude: a ring along 80° N, written
-either way round, is the Arctic cap north of it. Where the source says each polygon lies on the
+either way round, is the Arctic cap north of it. Its area and perimeter on the ground, from a
+layer in a projected system, follow the edges straight in that system instead. Where the source says each polygon lies on the
 left of its rings (a GeoParquet file whose `geo` metadata gives `"orientation": "counterclockwise"`,
 or a SQL Server `geography` column, by its left-hand rule), the side on the ring's left is inside
 (the side on a hole's right is cut out), so a ring running west along 80° N is everything south of
