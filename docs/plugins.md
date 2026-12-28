@@ -1145,6 +1145,7 @@ parameter with the same two members in `plugin.json`:
 ```json
 {
   "type": "FeatureCollection",
+  "crs": {"type": "name", "properties": {"name": "EPSG:32637"}},
   "verticalCrs": {"code": "EPSG:5773", "name": "EGM96 height", "unitToMetre": 1.0, "direction": "up"},
   "features": [{
     "type": "Feature", "properties": {},
