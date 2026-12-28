@@ -421,6 +421,38 @@ pub(crate) fn moments_as_currency(dbf: &mut [u8]) -> Vec<usize> {
     columns
 }
 
+/// What a `.dbf` column holds that is never read, by its type letter and length: a memo or binary
+/// data, kept in another file (`.dbt`, `.fpt`) by its place there.
+pub(crate) fn unread_kind(ty: u8, len: usize) -> Option<&'static str> {
+    match ty.to_ascii_uppercase() {
+        b'M' => Some("memo"),
+        b'G' | b'P' => Some("binary"),
+        // (Eight bytes are Visual FoxPro's double.)
+        b'B' if len != 8 => Some("binary"),
+        b'T' | b'@' if len != 8 => Some("date and time"),
+        _ => None,
+    }
+}
+
+/// Says the columns [`unread_kind`] leaves empty, each with its kind.
+pub(crate) fn unread_columns_note(columns: &[(String, String)]) -> Option<crate::loss::Note> {
+    crate::source::columns_note(columns, ["isn't read: its values are empty", "aren't read: their values are empty"])
+}
+
+/// Marks the columns that are never read ([`unread_kind`]) as logical in the header, and returns
+/// their positions and kinds: dBASE's reader would refuse the file for them, or every record.
+pub(crate) fn unread_as_logical(dbf: &mut [u8]) -> Vec<(usize, &'static str)> {
+    let mut changed = Vec::new();
+    each_column(dbf, |k, column| {
+        let (Some(ty), Some(len)) = (column.get(11).copied(), column.get(16).copied()) else { return };
+        if let (Some(kind), Some(ty)) = (unread_kind(ty, usize::from(len)), column.get_mut(11)) {
+            *ty = b'L';
+            changed.push((k, kind));
+        }
+    });
+    changed
+}
+
 /// A currency (`Y`) field's value: a whole number of ten-thousandths. `None` when it's blank.
 pub(crate) fn currency(field: [u8; 8]) -> Option<f64> {
     (field != [b' '; 8]).then(|| i64::from_le_bytes(field) as f64 / 10_000.0)
@@ -447,20 +479,30 @@ pub(crate) fn moment(field: [u8; 8]) -> std::result::Result<Option<crate::date::
 /// Changes the type of the `.dbf` columns whose type letter is `from` (either case) to `to` in the
 /// header, and returns their positions among the columns.
 fn retype_columns(dbf: &mut [u8], from: u8, to: u8) -> Vec<usize> {
-    let header_len = usize::from(u16::from_le_bytes([dbf.get(8).copied().unwrap_or(0), dbf.get(9).copied().unwrap_or(0)]));
     let mut changed = Vec::new();
-    for (k, start) in (32..header_len.min(dbf.len())).step_by(32).enumerate() {
-        if dbf.get(start).is_none_or(|b| *b == 0x0D) {
-            break;
-        }
-        if let Some(ty) = dbf.get_mut(start + 11)
+    each_column(dbf, |k, column| {
+        if let Some(ty) = column.get_mut(11)
             && ty.eq_ignore_ascii_case(&from)
         {
             *ty = to;
             changed.push(k);
         }
-    }
+    });
     changed
+}
+
+/// Gives `each` column's description in a `.dbf`'s header, by its position.
+fn each_column(dbf: &mut [u8], mut each: impl FnMut(usize, &mut [u8])) {
+    let header_len = usize::from(u16::from_le_bytes([dbf.get(8).copied().unwrap_or(0), dbf.get(9).copied().unwrap_or(0)]));
+    let end = header_len.min(dbf.len());
+    for (k, start) in (32..end).step_by(32).enumerate() {
+        if dbf.get(start).is_none_or(|b| *b == 0x0D) {
+            break;
+        }
+        if let Some(column) = dbf.get_mut(start..) {
+            each(k, column);
+        }
+    }
 }
 
 /// The records of a `.dbf` marked deleted (`*`), by their position, with their marks cleared so

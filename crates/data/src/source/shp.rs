@@ -416,7 +416,9 @@ impl ShpSource {
         }
         let (names, not_utf8) = read_names(&dbf, table.columns.len(), &encoding)?;
         notes.extend(crate::dbf::not_utf8_names_note(&not_utf8, encoding.name()));
-        notes.extend(unread_columns_note(&table.columns, &names));
+        let unread = table.columns.iter().zip(&names);
+        let unread = unread.filter_map(|(c, name)| Some((name.clone(), crate::dbf::unread_kind(c.ty, c.len)?.to_string())));
+        notes.extend(crate::dbf::unread_columns_note(&unread.collect::<Vec<_>>()));
         let fields = table.columns.iter().zip(names).map(|(c, n)| Field::new(n, c.out)).collect();
         let info = SourceInfo {
             name: name.to_string(),
@@ -1654,7 +1656,7 @@ fn value(c: &Column, b: &[u8], encoding: &dyn shapefile::dbase::Encoding, nonfin
             _ => Value::Null,
         },
         b'B' if c.out == FieldType::Double => finite_value(b.try_into().ok().map(f64::from_le_bytes), nonfinite, Value::Float),
-        // Memos (in a `.dbt` beside the file) and binary fields aren't read ([`unread_columns_note`]).
+        // Memos (in a `.dbt` beside the file) and binary fields aren't read ([`crate::dbf::unread_kind`]).
         b'M' | b'T' | b'@' | b'B' | b'G' | b'P' => Value::Null,
         _ => {
             let b = trimmed(b);
@@ -1662,22 +1664,6 @@ fn value(c: &Column, b: &[u8], encoding: &dyn shapefile::dbase::Encoding, nonfin
             if t.is_empty() { Value::Null } else { Value::Text(t.into_owned()) }
         }
     }
-}
-
-/// Says the columns whose values [`value`] leaves empty for their type.
-fn unread_columns_note(columns: &[Column], names: &[String]) -> Option<crate::loss::Note> {
-    let unread = columns.iter().zip(names).filter(|(c, _)| c.out == FieldType::Text).filter_map(|(c, name)| {
-        let kind = match c.ty {
-            b'M' => "memo",
-            b'B' | b'G' | b'P' => "binary",
-            b'T' | b'@' => "date and time",
-            _ => return None,
-        };
-        Some((name.clone(), kind.to_string()))
-    });
-    let what =
-        ["isn't read from a file read in place: its values are empty", "aren't read from a file read in place: their values are empty"];
-    super::columns_note(&unread.collect::<Vec<_>>(), what)
 }
 
 /// The coordinate system in a `.prj`, with what couldn't be understood said in the notes. Another

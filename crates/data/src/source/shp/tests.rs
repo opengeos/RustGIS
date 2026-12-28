@@ -2838,8 +2838,26 @@ fn binary_columns_are_read_alike_or_said() {
     };
     assert!(dropped(&source.info().notes).is_empty() && dropped(&report.messages).is_empty());
 
-    table(&[("PHOTO", b'G'), ("PRICE", b'Y')], &[vec![[1; 8], [0; 8]], vec![[1; 8], [0; 8]], vec![[1; 8], [0; 8]]]);
+    // Both readers leave a memo or picture empty and say so, and still read the rest.
+    let memo = [*b"       1", *b"        "];
+    let price = 15_000i64.to_le_bytes();
+    table(
+        &[("NOTE", b'M'), ("PHOTO", b'G'), ("PRICE", b'Y')],
+        &[vec![memo[0], [1; 8], price], vec![memo[1], [1; 8], price], vec![memo[0], [1; 8], price]],
+    );
     let source = ShpSource::open_path(&path, "fox").unwrap();
-    let said = dropped(&source.info().notes);
-    assert!(matches!(said.as_slice(), [one] if one.contains("1 column isn't read") && one.contains("PHOTO (binary)")), "{said:?}");
+    let (whole, report) = crate::io::read_path(&path).unwrap();
+    let in_place = source.read(&Request::all()).unwrap().features;
+    assert_eq!((in_place.len(), whole.features.len()), (3, 3));
+    let row = vec![Value::Null, Value::Null, Value::Float(1.5)];
+    for k in 0..3 {
+        assert_eq!((&in_place[k].attrs, &whole.features[k].attrs), (&row, &row), "row {k}");
+        assert!(whole.features[k].geometry.is_some());
+    }
+    for said in [dropped(&source.info().notes), dropped(&report.messages)] {
+        assert!(
+            matches!(said.as_slice(), [one] if one.contains("2 columns aren't read") && one.contains("NOTE (memo), PHOTO (binary)")),
+            "{said:?}"
+        );
+    }
 }
