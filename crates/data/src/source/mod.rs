@@ -3164,7 +3164,8 @@ pub(crate) struct Lost {
     pub(crate) rounded_dates: Vec<usize>,
     pub(crate) null_text: Vec<usize>,
     pub(crate) not_utf8: Vec<usize>,
-    /// Numbers that aren't finite, read as null.
+    /// Numbers that aren't finite, read as null. [`Lost::say`] leaves these to the reader that
+    /// counts them.
     pub(crate) nonfinite: Vec<usize>,
 }
 

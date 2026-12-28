@@ -5190,6 +5190,46 @@ fn a_view_sampled_as_it_is_read_counts_only_its_features_losses() {
     }
 }
 
+/// Rows of a GeoPackage that share the key its index names can be more than a view's limit: what
+/// those past it lost isn't said (#5938).
+#[test]
+fn a_geopackage_view_says_nothing_of_the_rows_past_its_limit() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("pts.gpkg");
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("day", FieldType::Date)]);
+    let place = Geometry::Point(Coord::new(1.0, 1.0));
+    for _ in 0..3 {
+        ds.push(Some(place.clone()), vec![Value::Date(crate::Date::parse("2026-03-05").unwrap())]);
+        let shape = crate::Shape::with_zm(place.clone(), crate::Zm::new(Some(vec![1234.5]), None).unwrap()).unwrap();
+        ds.features.set_shape(ds.features.len() - 1, Some(shape), &mut crate::ZmDrops::default());
+    }
+    crate::io::write_path(&ds, &path).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE rows AS SELECT * FROM pts;
+         DROP TABLE pts;
+         CREATE TABLE pts (fid INTEGER, n INTEGER, geom POINT, day DATE, PRIMARY KEY (fid, n));
+         INSERT INTO pts SELECT 1, fid, geom, day FROM rows ORDER BY fid;
+         DELETE FROM rtree_pts_geom WHERE id > 1;
+         UPDATE pts SET day = '2026-xx-05' WHERE n > 1;",
+    )
+    .unwrap();
+    let mut blob: Vec<u8> = db.query_row("SELECT geom FROM pts WHERE n = 2", [], |r| r.get(0)).unwrap();
+    let at = blob.windows(8).rposition(|w| w == 1234.5f64.to_le_bytes()).unwrap();
+    blob[at..at + 8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+    db.execute("UPDATE pts SET geom = ?1 WHERE n > 1", [blob]).unwrap();
+    drop(db);
+    let source = open_path(&path, None).unwrap();
+    for (limit, lost) in [(1, 0), (3, 2)] {
+        let read = source.read(&Request { extent: Some(Extent::new(0.0, 0.0, 2.0, 2.0)), limit, own: None }).unwrap();
+        assert_eq!((read.features.len(), read.complete), (limit, false));
+        assert_eq!(read.unread_dates.iter().sum::<usize>(), lost, "{limit}");
+        let heights: Vec<_> = read.notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).collect();
+        assert_eq!(heights.len(), usize::from(lost > 0), "{limit}: {heights:?}");
+        assert!(heights.iter().all(|n| n.starts_with("2 features had infinite Z or M values")), "{heights:?}");
+    }
+}
+
 /// A GeoParquet whose columns RustGIS has no field type for (binary, a list, a struct, a leaf
 /// beside the bbox covering's box) are said and left out, while dates and timestamps become native
 /// values and a decimal stored as bytes a number; the box's

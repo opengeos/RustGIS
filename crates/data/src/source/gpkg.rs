@@ -1077,11 +1077,14 @@ impl FeatureSource for GpkgSource {
                     let sql = format!("SELECT {} FROM {table} WHERE {by} IN ({marks}) ORDER BY {by}", self.select_list());
                     let mut st = conn.prepare(&sql).map_err(err)?;
                     let mut rows = st.query(params_from_iter(chunk.iter())).map_err(err)?;
-                    while let Some(r) = rows.next().map_err(err)? {
+                    // Rows that share a key can be more than the limit. The rest aren't read, so what
+                    // they lose isn't counted.
+                    while out.features.len() < limit
+                        && let Some(r) = rows.next().map_err(err)?
+                    {
                         match self.feature(r, &self.info.fields, true, false, native.as_ref(), req, &mut out)? {
-                            // Past the limit, the features are cut off below.
                             Row::Feature(f, GeometryLost { part, infinite }) => {
-                                part_kept += usize::from(part && out.features.len() < limit);
+                                part_kept += usize::from(part);
                                 out.notes.count_infinite_zm(infinite.into());
                                 out.features.push(f);
                             }
@@ -1090,7 +1093,6 @@ impl FeatureSource for GpkgSource {
                         }
                     }
                     if out.features.len() >= limit {
-                        out.features.truncate(limit);
                         out.complete = false;
                         break;
                     }
