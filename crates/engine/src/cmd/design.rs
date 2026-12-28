@@ -2227,6 +2227,17 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
         l.dataset.edit_from_lonlat(merged, &held)?
     };
     let keep = sel.first().copied().ok_or_else(|| rustgis_data::error::ErrorCode::NothingSelected.message(super::NOTHING_SELECTED))?;
+    // Lines and points merged are the features' own parts, one after another, so each vertex keeps
+    // its height and measure where every feature has them. A union of polygons has vertices of its
+    // own, in x and y alone.
+    let joined = match merged {
+        Geometry::Polygon(_) => None,
+        _ => GeometryZ::joined(sel.iter().filter_map(|r| l.dataset.features.row(*r)?.shape()).map(|shape| GeometryZ::of(&shape)).collect()),
+    };
+    let merged = match joined.and_then(|g| g.placed(&merged)) {
+        Some(g) => shape_of(g)?,
+        None => rustgis_data::Shape::flat(merged),
+    };
     let mut changes = Vec::new();
     for r in sel.iter().skip(1).rev() {
         if let Some(before) = l.dataset.features.remove_row(*r) {
@@ -2234,11 +2245,17 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
         }
     }
     let before = l.dataset.features.row(keep).map(RowRef::to_feature).ok_or("no such row")?;
-    // The merged shape is no row's own vertices: the heights and measures of the rows merged
-    // are dropped, the removed rows' as the kept one's, and said.
+    // The heights and measures the merged shape hasn't are said as dropped: the removed rows' here,
+    // the kept one's by its write.
     let mut drops = rustgis_data::ZmDrops::default();
-    changes.iter().filter(|c| c.before.as_ref().is_some_and(|f| f.zm().is_some())).for_each(|_| drops.add_row());
-    l.dataset.features.set_geometry(keep, Some(merged), &mut drops);
+    let has = |zm: Option<&rustgis_data::Zm>| (zm.is_some_and(|zm| zm.z().is_some()), zm.is_some_and(|zm| zm.m().is_some()));
+    let (z, m) = has(merged.zm());
+    for (had_z, had_m) in changes.iter().filter_map(|c| c.before.as_ref()).map(|f| has(f.zm())) {
+        if (had_z && !z) || (had_m && !m) {
+            drops.add_row();
+        }
+    }
+    l.dataset.features.set_shape(keep, Some(merged), &mut drops);
     changes.push(Change { before: Some(before), row: Some(keep) });
     l.selection = vec![keep];
     l.touch_geometry();
@@ -2264,18 +2281,20 @@ fn explode(s: &mut Session, _: &Json) -> CmdResult {
     sel.dedup();
     for r in sel {
         let Some(f) = l.dataset.features.row(r) else { continue };
-        let parts = f.geometry().map(rustgis_analysis::topology::explode).unwrap_or_default();
+        // Each part's vertices with their heights and measures (#726).
+        let parts = f.shape().map(|shape| GeometryZ::of(&shape).into_parts()).unwrap_or_default();
         if parts.len() < 2 {
             continue;
         }
+        let parts = parts.into_iter().map(shape_of).collect::<Result<Vec<_>, _>>()?;
         let f = f.to_feature();
         let mut it = parts.into_iter();
         if let Some(first) = it.next() {
-            l.dataset.features.set_geometry(r, Some(first), &mut drops);
+            l.dataset.features.set_shape(r, Some(first), &mut drops);
             changes.push(Change { before: Some(f.clone()), row: Some(r) });
         }
         for g in it {
-            l.dataset.push(Some(g), f.as_row().values().map(|v| v.to_value()).collect());
+            l.dataset.push_shape(Some(g), f.as_row().values().map(|v| v.to_value()).collect());
             let nr = l.dataset.features.len() - 1;
             new_rows.push(nr);
             changes.push(Change { before: None, row: Some(nr) });
@@ -2324,6 +2343,7 @@ fn split(s: &mut Session, p: &Json) -> CmdResult {
         return Err("a selected line has a latitude past ±90°, which is no place".into());
     }
     let mut drops = rustgis_data::ZmDrops::default();
+    let mut cuts = Cuts::default();
     let mut changes = Vec::new();
     let mut steps = SplitSteps { left: SPLIT_STEPS_TOTAL, floor: f64::INFINITY };
     // Lines the search, past its steps, couldn't search in full where a nearer point might lie:
@@ -2415,38 +2435,37 @@ fn split(s: &mut Session, p: &Json) -> CmdResult {
             clippy::disallowed_methods,
             reason = "finds the point of a line nearest the cut, a comparison, not a measurement; polar edits wait on #2032 step C2f-6"
         )]
-        let at_end = [part.get(si), part.get(si + 1)].into_iter().flatten().find(|v| rustgis_geom::haversine_m(**v, q) < 0.001);
-        let q = at_end.copied().unwrap_or(q);
-        let mut first: Vec<Coord> = part.iter().take(si + 1).copied().collect();
-        if first.last() != Some(&q) {
-            first.push(q);
-        }
-        let mut second = vec![q];
-        second.extend(part.iter().skip(si + 1).copied().skip_while(|c| *c == q));
+        let vertex = [si, si + 1].into_iter().find(|i| part.get(*i).is_some_and(|v| rustgis_geom::haversine_m(*v, q) < 0.001));
+        let q = vertex.and_then(|i| part.get(i)).copied().unwrap_or(q);
         // At (or within a centimetre of) the line's ends isn't a split.
         #[expect(
             clippy::disallowed_methods,
             reason = "finds the point of a line nearest the cut, a comparison, not a measurement; polar edits wait on #2032 step C2f-6"
         )]
         let near = |a: Option<&Coord>| a.is_some_and(|a| rustgis_geom::haversine_m(*a, q) < 0.01);
-        if first.len() < 2 || second.len() < 2 || near(first.first()) || near(second.last()) {
+        if near(part.first()) || near(part.last()) {
             whole += usize::from(unsure);
             continue;
         }
-        let mut a_parts: Vec<Vec<Coord>> = parts.iter().take(pi).cloned().collect();
-        a_parts.push(first);
-        let mut b_parts = vec![second];
-        b_parts.extend(parts.iter().skip(pi + 1).cloned());
+        // Each vertex with its height and measure, so the pieces take them along (#726). (Were the
+        // line not converted vertex for vertex, it is cut in x and y, and the write says so.)
+        let line = f.shape().and_then(|shape| GeometryZ::of(&shape).placed(&lonlat));
+        let line = line.unwrap_or_else(|| GeometryZ::of(&rustgis_data::Shape::flat(lonlat.clone().into_owned())));
+        let Some((a, b, given)) = line.cut_line(rustgis_data::VertexId::new(pi, 0, si), q, vertex) else { continue };
         // The line's places stay as stored in both pieces; only the place it is split at is new.
         let mut held = rustgis_data::HeldPlaces::default();
         l.dataset.hold_places(own, None, &mut held);
-        let (a, b) =
-            (l.dataset.edit_from_lonlat(Geometry::Line(a_parts), &held)?, l.dataset.edit_from_lonlat(Geometry::Line(b_parts), &held)?);
+        let own = |piece: GeometryZ| -> Result<rustgis_data::Shape, String> {
+            let own = l.dataset.edit_from_lonlat(piece.geometry(), &held)?;
+            piece.placed(&own).map_or_else(|| Ok(rustgis_data::Shape::flat(own)), shape_of)
+        };
+        let (a, b) = (own(a)?, own(b)?);
+        cuts.add(given);
         let before = f.to_feature();
         let attrs = f.values().map(|v| v.to_value()).collect();
-        l.dataset.features.set_geometry(r, Some(a), &mut drops);
+        l.dataset.features.set_shape(r, Some(a), &mut drops);
         changes.push(Change { before: Some(before), row: Some(r) });
-        l.dataset.push(Some(b), attrs);
+        l.dataset.push_shape(Some(b), attrs);
         changes.push(Change { before: None, row: Some(l.dataset.features.len() - 1) });
         rough += usize::from(unsure);
     }
@@ -2469,6 +2488,7 @@ fn split(s: &mut Session, p: &Json) -> CmdResult {
     }
     l.touch_geometry();
     super::edit::say_zm_drops(s, &drops, "Split");
+    cuts.say(s);
     apply(s, id, changes)?;
     if let Some(said) = unplaced_lines {
         s.warn(format!("{said}, so they weren't split"));
@@ -2485,6 +2505,41 @@ fn split(s: &mut Session, p: &Json) -> CmdResult {
     Ok(json!({"split": true}))
 }
 
+/// The lines a split gave a vertex whose height or measure it worked out, or left without one.
+#[derive(Default)]
+struct Cuts {
+    interpolated: usize,
+    missing: usize,
+}
+
+const CUT_INTERPOLATED: &str =
+    "Split: {n} line(s) were cut between two vertices, where the Z or M value (height or measure) was interpolated between theirs";
+const CUT_MISSING: &str =
+    "Split: {n} line(s) have no Z or M value (height or measure) where they were cut, as a vertex beside the cut has none";
+
+impl Cuts {
+    fn add(&mut self, given: rustgis_data::Inserted) {
+        self.interpolated += usize::from(given.interpolated);
+        self.missing += usize::from(given.missing);
+    }
+
+    /// Says both counts in one notice, which the edit's rollback takes back with it.
+    fn say(&self, s: &mut Session) {
+        use crate::notice_text::NoticeText;
+        let counted = |text: &'static str, n: usize| NoticeText::format(text, [("n", n.to_string().into())]);
+        let text = match (self.interpolated, self.missing) {
+            (0, 0) => return,
+            (n, 0) => counted(CUT_INTERPOLATED, n),
+            (0, n) => counted(CUT_MISSING, n),
+            (n, without) => NoticeText::format(
+                "{interpolated}. {missing}",
+                [("interpolated", counted(CUT_INTERPOLATED, n)), ("missing", counted(CUT_MISSING, without))],
+            ),
+        };
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedZm, text);
+    }
+}
+
 /// [`split`] of the selected lines of layer `id`, held in `grid`'s projected system, in its own
 /// coordinates (#2032 C2f-7): at the point nearest `at` (longitude/latitude) on its segments as
 /// they run straight there, measured flat in its grid. Every place of the line stays as stored;
@@ -2498,6 +2553,7 @@ fn split_own(s: &mut Session, id: u32, grid: OwnGrid, at: Coord) -> CmdResult {
     let (mm, cm) = (0.001 / grid.unit_m, 0.01 / grid.unit_m);
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     let mut drops = rustgis_data::ZmDrops::default();
+    let mut cuts = Cuts::default();
     let (mut changes, mut unmeasured) = (Vec::new(), 0usize);
     for r in l.selection.clone() {
         let Some(Geometry::Line(parts)) = l.dataset.features.geometry(r) else { continue };
@@ -2527,27 +2583,24 @@ fn split_own(s: &mut Session, id: u32, grid: OwnGrid, at: Coord) -> CmdResult {
         let Some(part) = parts.get(pi) else { continue };
         let apart = |a: &Coord, b: Coord| (a.x - b.x).hypot(a.y - b.y);
         // At a vertex (to within a millimetre), the parts meet there, without it repeated.
-        let q = [part.get(si), part.get(si + 1)].into_iter().flatten().find(|v| apart(v, q) < mm).copied().unwrap_or(q);
-        let mut first: Vec<Coord> = part.iter().take(si + 1).copied().collect();
-        if first.last() != Some(&q) {
-            first.push(q);
-        }
-        let mut second = vec![q];
-        second.extend(part.iter().skip(si + 1).copied().skip_while(|c| *c == q));
+        let vertex = [si, si + 1].into_iter().find(|i| part.get(*i).is_some_and(|v| apart(v, q) < mm));
+        let q = vertex.and_then(|i| part.get(i)).copied().unwrap_or(q);
         // At (or within a centimetre of) the line's ends isn't a split.
         let near = |a: Option<&Coord>| a.is_some_and(|a| apart(a, q) < cm);
-        if first.len() < 2 || second.len() < 2 || near(first.first()) || near(second.last()) {
+        if near(part.first()) || near(part.last()) {
             continue;
         }
-        let mut a_parts: Vec<Vec<Coord>> = parts.iter().take(pi).cloned().collect();
-        a_parts.push(first);
-        let mut b_parts = vec![second];
-        b_parts.extend(parts.iter().skip(pi + 1).cloned());
         let Some(f) = l.dataset.features.row(r) else { continue };
+        // Each vertex with its height and measure, so the pieces take them along (#726).
+        let Some(shape) = f.shape() else { continue };
+        let cut = GeometryZ::of(&shape).cut_line(rustgis_data::VertexId::new(pi, 0, si), q, vertex);
+        let Some((a, b, given)) = cut else { continue };
+        let (a, b) = (shape_of(a)?, shape_of(b)?);
+        cuts.add(given);
         let before = f.to_feature();
         let attrs = f.values().map(|v| v.to_value()).collect();
-        l.dataset.features.set_geometry(r, Some(Geometry::Line(a_parts)), &mut drops);
-        l.dataset.push(Some(Geometry::Line(b_parts)), attrs);
+        l.dataset.features.set_shape(r, Some(a), &mut drops);
+        l.dataset.push_shape(Some(b), attrs);
         changes.push(Change { before: Some(before), row: Some(r) });
         changes.push(Change { before: None, row: Some(l.dataset.features.len() - 1) });
     }
@@ -2561,6 +2614,7 @@ fn split_own(s: &mut Session, id: u32, grid: OwnGrid, at: Coord) -> CmdResult {
     }
     l.touch_geometry();
     super::edit::say_zm_drops(s, &drops, "Split");
+    cuts.say(s);
     apply(s, id, changes)?;
     if unmeasured > 0 {
         s.warn(format!("{unmeasured} segment(s) of the selected lines could not be measured because of invalid coordinates; the split search skipped them, so the point found may not be the nearest"));
