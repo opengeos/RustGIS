@@ -645,6 +645,9 @@ pub(super) fn unsplit(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
     let edge_count = count_unsplit_edges(ds, &row_ids, &mut pace)?;
     crate::control::begin(row_ids.len().saturating_add(edge_count));
     crate::control::check()?;
+    // One entry per line part, counted above: reserved once, so a layer too big for memory is
+    // refused here rather than ending the program while the list grows.
+    edges.try_reserve_exact(edge_count).map_err(|e| format!("Unsplit Line: not enough memory for {edge_count} line parts: {e}"))?;
     for row in row_ids {
         crate::control::check()?;
         unsplit_collect_row(ds, row, &mut edges, &mut nodes, &mut skipped, &mut pace)?;
@@ -657,7 +660,9 @@ pub(super) fn unsplit(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
         let (a, b) = (edges.get(*a)?.row, edges.get(*b)?.row);
         (0..ds.fields.len()).all(|i| a.value(i) == b.value(i)).then_some(incident)
     };
-    let mut used = vec![false; edges.len()];
+    let mut used = Vec::new();
+    used.try_reserve_exact(edges.len()).map_err(|e| format!("Unsplit Line: not enough memory for {} line parts: {e}", edges.len()))?;
+    used.resize(edges.len(), false);
     // The lines of the one being joined, in order, and which run backwards.
     let mut chain: Vec<(&Edge<'_>, bool)> = Vec::new();
     let mut joined = Joined::default();

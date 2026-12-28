@@ -5071,9 +5071,10 @@ fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker], held: us
     out
 }
 
-/// A feature waiting to be drawn in symbol levels: its geometry, its marker's turn, its row, and
-/// whether one of its levels left marks out.
-type LevelEntry<'g> = (Cow<'g, Geometry>, f32, usize, bool);
+/// A feature waiting to be drawn in symbol levels: where its geometry is read (borrowed, or its
+/// row's built again at each level rather than kept built while it waits), its marker's turn,
+/// its row, and whether one of its levels left marks out.
+type LevelEntry<'g> = (mesh_tiles::Shape<'g>, f32, usize, bool);
 
 /// What a feature waiting to be drawn in symbol levels holds at most: its entry, and a turn for
 /// each of up to [`rustgis_map::symbology::MAX_STROKES`] levels, twice over for the lists' growth.
@@ -8074,17 +8075,23 @@ fn draw_frame_attempt(
                 // layer apart, unsaid, once there is room.
                 shadow_left_out = true;
             }
-            // The layer's points beside the merged polygons, borrowed where they are kept.
-            let merged_points: Vec<Option<Cow<'_, Geometry>>> = match &merged {
-                // (Its other rows' kind is read, not their geometry built.)
+            // The layer's points beside the merged polygons, by row, borrowed where they are kept:
+            // only those rows, its other rows' kind read and their geometry not built.
+            let merged_points: Vec<(usize, Cow<'_, Geometry>)> = match &merged {
                 Some(_) => (0..unmerged.len())
-                    .map(|r| (unmerged.kind(r) == Some(GeometryType::Point)).then(|| unmerged.get(r)).flatten())
+                    .filter(|&r| unmerged.kind(r) == Some(GeometryType::Point))
+                    .filter_map(|r| Some((r, unmerged.get(r)?)))
                     .collect(),
                 None => Vec::new(),
             };
             let (merged_drawn, merged_extents): (Vec<Option<&Geometry>>, Vec<Extent>) = match &merged {
                 Some(shapes) => {
-                    let mut d: Vec<Option<&Geometry>> = merged_points.iter().map(Option::as_deref).collect();
+                    let mut d: Vec<Option<&Geometry>> = vec![None; unmerged.len()];
+                    for (r, g) in &merged_points {
+                        if let Some(slot) = d.get_mut(*r) {
+                            *slot = Some(&**g);
+                        }
+                    }
                     let mut e: Vec<Extent> = (0..unmerged.len())
                         .map(|r| extents.get(r).copied().unwrap_or_else(|| d[r].map_or(Extent::EMPTY, Geometry::extent)))
                         .collect();
@@ -8142,18 +8149,24 @@ fn draw_frame_attempt(
                 .flatten();
             // A row of another kind (a point or line in a layer of polygons) draws as it is, after
             // the fills: drawn in `in_order` after the hosts.
-            // Those rows, borrowed where they are kept.
-            let inverted_others: Vec<Option<Cow<'_, Geometry>>> = match &inverted {
-                // (Its polygons' kind is read, not their geometry built.)
+            // Those rows, by row, borrowed where they are kept: only those, its polygons' kind read
+            // and their geometry not built.
+            let inverted_others: Vec<(usize, Cow<'_, Geometry>)> = match &inverted {
                 Some(_) => (0..drawn.len())
-                    .map(|r| drawn.kind(r).is_some_and(|k| k != GeometryType::Polygon).then(|| drawn.get(r)).flatten())
+                    .filter(|&r| drawn.kind(r).is_some_and(|k| k != GeometryType::Polygon))
+                    .filter_map(|r| Some((r, drawn.get(r)?)))
                     .collect(),
                 None => Vec::new(),
             };
             let (inverted_drawn, inverted_extents, others): (Vec<Option<&Geometry>>, Vec<Extent>, Vec<usize>) = match &inverted {
                 Some(inv) => {
-                    let others: Vec<usize> = inverted_others.iter().enumerate().filter_map(|(r, g)| g.as_ref().map(|_| r)).collect();
-                    let mut d: Vec<Option<&Geometry>> = inverted_others.iter().map(Option::as_deref).collect();
+                    let others: Vec<usize> = inverted_others.iter().map(|(r, _)| *r).collect();
+                    let mut d: Vec<Option<&Geometry>> = vec![None; drawn.len()];
+                    for (r, g) in &inverted_others {
+                        if let Some(slot) = d.get_mut(*r) {
+                            *slot = Some(&**g);
+                        }
+                    }
                     let mut e = vec![Extent::EMPTY; drawn.len()];
                     for &r in &others {
                         e[r] = drawn_extents.get(r).copied().unwrap_or_else(|| d[r].map_or(Extent::EMPTY, Geometry::extent));
@@ -8604,12 +8617,16 @@ fn draw_frame_attempt(
                             turns.extend(its.iter().map(|l| (*l, f)));
                         }
                         match g {
-                            Geometry::Point(_) | Geometry::MultiPoint(_) if waits && room => stacked.push((shape, turn, row, false)),
+                            Geometry::Point(_) | Geometry::MultiPoint(_) if waits && room => {
+                                stacked.push((mesh_tiles::Shape::of(&shape, drawn, row), turn, row, false))
+                            }
                             Geometry::Point(c) if !point_marks::plain(&marks, turn) => ctx.marks(dest, *c, &sym, &marks, turn, None),
                             Geometry::MultiPoint(v) if !point_marks::plain(&marks, turn) => {
                                 v.iter().for_each(|c| ctx.marks(dest, *c, &sym, &marks, turn, None))
                             }
-                            Geometry::Line(_) | Geometry::Polygon(_) if waits && room => stacked.push((shape, 0.0, row, false)),
+                            Geometry::Line(_) | Geometry::Polygon(_) if waits && room => {
+                                stacked.push((mesh_tiles::Shape::of(&shape, drawn, row), 0.0, row, false))
+                            }
                             Geometry::Line(parts) if !strokes.is_empty() => {
                                 if stroke_paths.draw(ctx, dest, parts, &sym, strokes) && marks_show(row) {
                                     approximations::marks_capped();
@@ -8653,8 +8670,9 @@ fn draw_frame_attempt(
                         if since_look >= cancel::EVERY_VERTICES {
                             since_look = 0;
                         }
-                        let Some((g, turn, row, capped)) = stacked.get_mut(f) else { continue };
-                        let g: &Geometry = g;
+                        let Some((shape, turn, row, capped)) = stacked.get_mut(f) else { continue };
+                        let Some(g) = shape.get() else { continue };
+                        let g: &Geometry = &g;
                         since_look += rustgis_map::lod::vertices(g);
                         let e = drawn_extents.get(*row).copied().unwrap_or_else(|| g.extent());
                         let splat =
