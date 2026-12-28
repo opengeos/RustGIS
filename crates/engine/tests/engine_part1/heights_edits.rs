@@ -300,3 +300,57 @@ fn edits_that_give_another_shape_say_the_heights_they_drop() {
     s.run("edit.undo", &serde_json::Value::Null).unwrap();
     assert_eq!((z(&s, 0), z(&s, 2)), (Some(vec![10.0, 20.0, 40.0]), Some(vec![10.0, 20.0, 40.0])), "undone");
 }
+
+/// Splitting a Web Mercator line spanning latitudes interpolates Z/M with the analysis-plane
+/// search parameter (0.5 at its Mercator midpoint), not a recomputed lon/lat ratio.
+#[test]
+fn split_interpolates_with_analysis_plane_parameter_across_latitudes() {
+    let mut s = crate::common::new_session(rustgis_engine::Project::default());
+    let mut ds = Dataset::new("lines", GeometryType::Polyline, vec![]);
+    ds.push(Some(line(&[(0.0, 0.0), (60.0, 60.0)])), vec![]);
+    ds.hold_in(Crs::from_epsg(3857).unwrap()).unwrap();
+    let geometry = ds.features.geometry(0).unwrap().clone();
+    let zm = Zm::new(Some(vec![0.0, 100.0]), Some(vec![10.0, 110.0])).unwrap();
+    ds.features.set_shape(0, Some(Shape::with_zm(geometry, zm).unwrap()), &mut ZmDrops::default());
+    rustgis_engine::cmd::layer::add_dataset(&mut s, ds);
+    select(&mut s, &[0]);
+    // Mercator midpoint of (0, 0)..(60, 60): lat = atan(sinh(asinh(tan(60°)) / 2)) ≈ 35.264389683°.
+    let mid_lat = (60f64.to_radians().tan().asinh() / 2.0).sinh().atan().to_degrees();
+    let (_, said) = run(&mut s, "edit.split", json!({"lon": 30.0, "lat": mid_lat}));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0].0, Some(LossCode::ApproximatedZm));
+    let (za, zb) = (z(&s, 0).unwrap(), z(&s, 1).unwrap());
+    let (ma, mb) = (m(&s, 0).unwrap(), m(&s, 1).unwrap());
+    assert!((za[1] - 50.0).abs() < 1e-4 && (zb[0] - 50.0).abs() < 1e-4, "za={za:?} zb={zb:?}");
+    assert!((ma[1] - 60.0).abs() < 1e-4 && (mb[0] - 60.0).abs() < 1e-4, "ma={ma:?} mb={mb:?}");
+}
+
+/// Merging points keeps their heights and measures when all have them, and exploding splits them
+/// back with each vertex's own values.
+#[test]
+fn merged_and_exploded_points_keep_their_heights() {
+    let mut s = crate::common::new_session(rustgis_engine::Project::default());
+    let mut ds = Dataset::new("lines", GeometryType::Point, vec![]);
+    ds.push_shape(
+        Some(Shape::with_zm(Geometry::Point(Coord::new(10.0, 45.0)), Zm::new(Some(vec![7.0]), Some(vec![1.0])).unwrap()).unwrap()),
+        vec![],
+    );
+    ds.push_shape(
+        Some(
+            Shape::with_zm(
+                Geometry::MultiPoint(vec![Coord::new(11.0, 45.0), Coord::new(12.0, 45.0)]),
+                Zm::new(Some(vec![8.0, 9.0]), Some(vec![2.0, 3.0])).unwrap(),
+            )
+            .unwrap(),
+        ),
+        vec![],
+    );
+    rustgis_engine::cmd::layer::add_dataset(&mut s, ds);
+    select(&mut s, &[0, 1]);
+    let (_, said) = run(&mut s, "edit.merge", json!({}));
+    assert!(said.is_empty(), "{said:?}");
+    assert_eq!((z(&s, 0), m(&s, 0)), (Some(vec![7.0, 8.0, 9.0]), Some(vec![1.0, 2.0, 3.0])));
+    let (_, said) = run(&mut s, "edit.explode", json!({}));
+    assert!(said.is_empty(), "{said:?}");
+    assert_eq!(all(&s), vec![(Some(vec![7.0]), Some(vec![1.0])), (Some(vec![8.0]), Some(vec![2.0])), (Some(vec![9.0]), Some(vec![3.0]))]);
+}
