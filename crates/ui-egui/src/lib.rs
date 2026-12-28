@@ -5751,7 +5751,7 @@ impl RustGisApp {
                 return readjob::run(self, command, params);
             }
             // A volume scans its cells, and a layer read in place has its file read (#5183).
-            if id == "raster.measure" {
+            if id == "raster.measure" && rustgis_engine::cmd::imagery::measure_reads_ahead(&self.session, &params) {
                 return readjob::run(self, "raster.measure", params);
             }
             if id == "layer.sizeBy" {

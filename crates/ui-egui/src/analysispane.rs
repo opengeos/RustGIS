@@ -2048,12 +2048,16 @@ fn run(app: &mut RustGisApp, id: &str, p: Value) {
     // A volume scans its cells and a layer read in place has its file read: neither here.
     #[cfg(not(target_arch = "wasm32"))]
     if id == "raster.measure" {
+        // Counted also when it is made here at once: an older one still under way doesn't replace it.
         let request = app.workflow.measure_request.0.wrapping_add(1);
-        app.workflow.measure_request = (request, true);
-        (app.workflow.result, app.workflow.error) = (None, None);
-        // As above; one with nothing to read lands here at once.
-        let _ = crate::readjob::run_workflow_measure(app, p, request);
-        return;
+        app.workflow.measure_request = (request, false);
+        if rustgis_engine::cmd::imagery::measure_reads_ahead(&app.session, &p) {
+            app.workflow.measure_request.1 = true;
+            (app.workflow.result, app.workflow.error) = (None, None);
+            // As above.
+            let _ = crate::readjob::run_workflow_measure(app, p, request);
+            return;
+        }
     }
     run_now(app, id, p);
 }
@@ -8186,7 +8190,12 @@ mod tests {
         assert_eq!((app.workflow.measure_request.1, &app.workflow.result), (false, &Some(here)));
         assert_eq!(app.session.measurements.len(), 2);
 
-        // Nothing to read: made at once. A refusal is shown too.
+        // Nothing to read: made at once, behind no read under way. A refusal is shown too.
+        run(&mut app, "raster.measure", asked("volume"));
+        run(&mut app, "raster.measure", asked("area"));
+        assert!(!app.workflow.measure_request.1 && app.workflow.result.as_ref().is_some_and(|r| r["kind"] == "area"));
+        landed(&mut app);
+        assert_eq!(app.workflow.result.as_ref().unwrap()["kind"], "area", "the older one doesn't replace it");
         run(&mut app, "raster.measure", asked("distance"));
         assert_eq!(crate::readjob::under_way(&app), None);
         assert!(!app.workflow.measure_request.1 && app.workflow.result.as_ref().is_some_and(|r| r["kind"] == "distance"));

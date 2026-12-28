@@ -4817,6 +4817,13 @@ fn measure_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
     }))
 }
 
+/// Whether `raster.measure` with `p` has something to work out before it runs on the desktop app's
+/// window thread ([`measure_ahead`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn measure_reads_ahead(s: &Session, p: &Value) -> bool {
+    measure_ahead(s, p).is_some()
+}
+
 /// The volume of the ground of `d` above and below `base` (its lowest cell in the polygon, when not
 /// given) in the polygon of `pts`: `d` is `whole`, the raster the layer holds, or a part of its file.
 fn volume(d: &Raster, whole: &Raster, pts: &[Coord], base: Option<f64>, body: &rustgis_geom::Body) -> Result<Volume, String> {

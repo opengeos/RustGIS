@@ -3819,6 +3819,7 @@ mod tests {
                 "profile.autoComplete" | "profile.create" | "profile.crossSection" => {
                     json!({"layer": dem_id, "points": [[0.5, 0.5], [1.5, 1.5]]})
                 }
+                "raster.measure" => json!({"layer": dem_id, "kind": "volume", "points": [[0.5, 0.5], [1.5, 0.5], [1.5, 1.5]]}),
                 "raster.moveScan" => json!({"turn": 30}),
                 "raster.spectral" => json!({"layer": dem_id}),
                 "select.all" | "select.switch" => json!({"layer": 1}),
