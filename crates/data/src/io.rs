@@ -3496,24 +3496,18 @@ impl FeatureMembers {
     }
 
     pub(crate) fn report(&self, skipped: usize, notes: &mut crate::loss::Notes) {
-        use std::fmt::Write as _;
-
         use crate::loss::{LossCode, Note};
 
         let dropped = self.dropped;
-        if dropped == 0 {
-            if skipped > 0 {
-                notes.push(unreadable_geometry(skipped));
-            }
-            return;
+        if dropped > 0 {
+            let suffix = if dropped == 1 { "" } else { "s" };
+            let message = format!("Repeated GeoJSON \"features\" member: dropped {dropped} earlier feature{suffix}");
+            notes.push(Note::loss(LossCode::DroppedFeature, message));
         }
-        let suffix = if dropped == 1 { "" } else { "s" };
-        let mut message = format!("Repeated GeoJSON \"features\" member: dropped {dropped} earlier feature{suffix}");
+        // On its own, as a whole read says these another way.
         if skipped > 0 {
-            let suffix = if skipped == 1 { "" } else { "s" };
-            let _ = write!(message, ". {skipped} feature{suffix} had unreadable geometry");
+            notes.push(unreadable_geometry(skipped));
         }
-        notes.push(Note::loss(LossCode::DroppedFeature, message));
     }
 }
 
@@ -14967,7 +14961,7 @@ mod tests {
             let losses = notes.iter().filter(|note| note.loss == Some(crate::loss::LossCode::DroppedFeature));
             assert_eq!(
                 losses.map(|note| note.as_str()).collect::<Vec<_>>(),
-                ["Repeated GeoJSON \"features\" member: dropped 2 earlier features. 1 feature had unreadable geometry"]
+                ["Repeated GeoJSON \"features\" member: dropped 2 earlier features", "1 features had unreadable geometry"]
             );
         }
     }

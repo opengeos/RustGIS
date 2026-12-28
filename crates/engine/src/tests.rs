@@ -39854,10 +39854,10 @@ fn postgis_edits_live() {
     assert_eq!(n, 1);
 }
 
-/// Add Data and its upload command keep mixed collections, and clean files keep one layer.
+/// Load All fills the layer there is, so it leaves a mixed collection out, and says so once, where
+/// a copy splits it into layers (#4971).
 #[test]
 fn load_all_keeps_a_mixed_collection_out_where_a_copy_splits_it() {
-    // Load All fills the layer there is, so it says what it leaves out rather than add layers (#4971).
     let path = std::env::temp_dir().join(format!("rustgis-4971-{}.geojson", std::process::id()));
     let point = json!({"type": "Point", "coordinates": [1.0, 2.0]});
     let line = json!({"type": "LineString", "coordinates": [[0.0, 0.0], [1.0, 1.0]]});
@@ -39878,6 +39878,7 @@ fn load_all_keeps_a_mixed_collection_out_where_a_copy_splits_it() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Add Data and its upload command keep mixed collections, and clean files keep one layer.
 #[test]
 fn json_collection_imports_keep_each_geometry_type() {
     use base64::Engine;

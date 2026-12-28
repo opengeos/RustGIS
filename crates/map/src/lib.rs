@@ -1659,7 +1659,7 @@ impl Layer {
         // materialize also puts the typed date diagnostics in messages. Existing consumers
         // give them their own export wording, so preserve only the other messages here.
         let date_notes: Vec<_> = report.unread_dates.iter().chain(&report.rounded_dates).map(|n| format!(": {}", n.as_str())).collect();
-        // `rows` says these.
+        // The features left out for their geometry are counted in `rows`, so they aren't said again.
         let left_out = format!(": {}", rustgis_data::io::unreadable_geometry(report.skipped).as_str());
         let mut seen = std::collections::HashSet::new();
         let messages: rustgis_data::loss::Notes = report
