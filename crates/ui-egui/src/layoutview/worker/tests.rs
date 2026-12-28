@@ -930,3 +930,62 @@ fn a_bug_beside_a_check_loses_neither_it_nor_the_page() {
     settle(&mut h);
     assert_eq!((said(&h, "failed unexpectedly"), said(&h, UNSHAPED)), (1, 0), "said once, not made again");
 }
+
+/// Why profiles aren't drawn is said once, by the page, drawn on the thread or, the thread refused,
+/// on the interface's.
+#[test]
+fn a_command_and_its_page_say_once_which_profiles_are_not_drawn() {
+    use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+    for refuse in [false, true] {
+        let mut app = app();
+        app.layout.worker.refuse = refuse;
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let raster = Raster::new("DEM", 4, 4, vec![vec![1.0; 16]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        app.session.map_mut().add_raster("DEM", rustgis_engine::map::RasterLayer::from_path(raster, "dem.tif"));
+        let frame = app.session.project.layouts[app.session.active_layout.unwrap()].elements[0].id;
+        app.run("layout.update", json!({"element": frame, "center": [120, -40], "scale": 5e6})).unwrap();
+        app.run("layout.addElement", json!({"kind": "section", "at": [120, -40]})).unwrap();
+        for _ in 0..2 {
+            app.run("layout.addElement", json!({"kind": "profile"})).unwrap();
+        }
+        let mut h = view(app);
+        settle(&mut h);
+        assert_eq!((said(&h, "profile(s) not drawn"), said(&h, "2 profile(s) not drawn")), (1, 1), "refused: {refuse}");
+    }
+}
+
+/// Runs `then` on the view once its first drawing is done, before a frame takes it.
+fn once_drawn(app: RustGisApp, then: impl FnOnce(&mut View)) -> View {
+    let (mut h, go, _) = view_held(app);
+    go.send(()).unwrap();
+    let flight = h.state_mut().layout.worker.flight.as_mut().unwrap();
+    let done = flight.done.recv().unwrap();
+    let (reply, landing) = mpsc::channel();
+    reply.send(done).unwrap();
+    flight.done = landing;
+    then(&mut h);
+    settle(&mut h);
+    h
+}
+
+/// A drawing let go after its checks were made: a bug in one is still said, and what one found on
+/// cells replaced since is left to the next drawing.
+#[test]
+fn checks_made_before_a_drawing_was_let_go_are_not_lost() {
+    const UNSHAPED: &str = "Map Frame: the map frame is drawn as its rectangle";
+    let asked = |panic: bool| {
+        let mut app = app();
+        app.layout.worker.panic_checks = panic;
+        let frame = app.session.project.layouts[app.session.active_layout.unwrap()].elements[0].id;
+        app.run("layout.update", json!({"element": frame, "shape": {"layer": "Nowhere"}})).unwrap();
+        app
+    };
+    let h = once_drawn(asked(true), |h| h.state().layout.worker.flight.as_ref().unwrap().stop.store(true, Ordering::Relaxed));
+    assert_eq!((said(&h, "failed unexpectedly"), said(&h, UNSHAPED)), (1, 0));
+    // Were the first drawing's taken, the second would have none to fail in.
+    let h = once_drawn(asked(false), |h| {
+        h.state_mut().layout.worker.panic_checks = true;
+        h.state_mut().layout.redraw();
+    });
+    assert_eq!((said(&h, "failed unexpectedly"), said(&h, UNSHAPED)), (1, 0));
+}

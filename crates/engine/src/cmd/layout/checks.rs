@@ -36,8 +36,6 @@ pub(crate) struct ElementChecks {
 #[derive(Default)]
 pub struct Said {
     notes: Vec<(Option<LossCode>, String)>,
-    /// Those of `notes` of profiles.
-    profiles: Vec<String>,
 }
 
 impl Said {
@@ -47,11 +45,6 @@ impl Said {
 
     pub(in crate::cmd::layout) fn loss(&mut self, code: LossCode, text: String) {
         self.notes.push((Some(code), text));
-    }
-
-    /// What is said of profiles, worded as the page's own ([`super::ViewPage::profiles`]).
-    pub fn profiles(&self) -> &[String] {
-        &self.profiles
     }
 }
 
@@ -64,11 +57,7 @@ pub fn check_elements(layout: &Layout, maps: &mut [Map], checks: &[(u32, Element
             ElementCheck::LegendFit => super::legend::check_legend(layout, maps, id, true, &mut said),
             ElementCheck::LegendHeadings => super::legend::check_legend(layout, maps, id, false, &mut said),
             ElementCheck::FrameShape => super::frame::check_frame_shape(layout, maps, id, &mut said),
-            ElementCheck::Profile => {
-                let before = said.notes.len();
-                super::profile::check_profile(layout, maps, id, &mut said);
-                said.profiles.extend(said.notes.iter().skip(before).map(|(_, text)| text.clone()));
-            }
+            ElementCheck::Profile => super::profile::check_profile(layout, maps, id, &mut said),
         }
     }
     said
@@ -80,8 +69,12 @@ pub(in crate::cmd::layout) fn say(s: &mut Session, li: usize, id: u32, check: El
     let Some(layout) = s.project.layouts.get(li) else { return };
     let of = layout.instance_id();
     if s.element_checks.drawn_off_frame == Some(of) && s.policy_caller_is_user() {
-        s.element_checks.waiting.push((of, id, check));
-        s.element_checks.once_each();
+        // (The page says why each profile isn't drawn from what its own drawing read, so asking
+        // again would only say it twice: [`super::ViewPage::profiles`].)
+        if check != ElementCheck::Profile {
+            s.element_checks.waiting.push((of, id, check));
+            s.element_checks.once_each();
+        }
         return;
     }
     // On this thread, which is the interface's for a command of the desktop's while it draws no

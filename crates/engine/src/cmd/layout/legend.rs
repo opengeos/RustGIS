@@ -168,7 +168,7 @@ fn shows_layer_in_place(s: &Session, l: &rustgis_map::layout::Layout, frame: u32
 }
 
 /// Says what a legend's headings name that it doesn't show under them (#5196), the first ten.
-fn say_unshown(s: &mut Said, unshown: &[String]) {
+fn say_unshown(say: &mut Said, unshown: &[String]) {
     if unshown.is_empty() {
         return;
     }
@@ -177,7 +177,7 @@ fn say_unshown(s: &mut Said, unshown: &[String]) {
     if more > 0 {
         said.push_str(&format!("; and {more} more"));
     }
-    s.warn(format!("the legend's headings name what it doesn't show under them, so they leave it out: {said}"));
+    say.warn(format!("the legend's headings name what it doesn't show under them, so they leave it out: {said}"));
 }
 
 /// Says what a legend loses in its box, as `layout.publication` does for its own, or that it can't
@@ -215,7 +215,7 @@ pub(in crate::cmd::layout) fn check_legend(l: &Layout, maps: &mut [Map], id: u32
     crate::render::layout::held_pictures(|| check_legend_held(l, maps, id, whole, say));
 }
 
-fn check_legend_held(l: &Layout, maps: &mut [Map], id: u32, whole: bool, s: &mut Said) {
+fn check_legend_held(l: &Layout, maps: &mut [Map], id: u32, whole: bool, say: &mut Said) {
     let Some(e) = l.element(id) else { return };
     let ElementKind::Legend {
         frame,
@@ -285,10 +285,10 @@ fn check_legend_held(l: &Layout, maps: &mut [Map], id: u32, whole: bool, s: &mut
         shown.and_then(|(name, center, scale)| Some((maps.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&name))?, center, scale)));
     let Some((map, center, scale)) = found else {
         if whole {
-            s.warn("the legend's frame shows no map of this project, so the legend lists nothing");
+            say.warn("the legend's frame shows no map of this project, so the legend lists nothing");
         }
         // Listing nothing, it shows nothing its headings name.
-        say_unshown(s, &crate::render::layout::legend_headings_named(&headings));
+        say_unshown(say, &crate::render::layout::legend_headings_named(&headings));
         return;
     };
     let at = crate::render::layout::frame_render_scale(map, center, scale);
@@ -322,8 +322,8 @@ fn check_legend_held(l: &Layout, maps: &mut [Map], id: u32, whole: bool, s: &mut
     // Its headings' notice alone comes from its rows: nothing measured or fitted (#5196).
     if !whole {
         match crate::render::layout::legend_headings_unshown(map, at, &asked) {
-            Some(unshown) => say_unshown(s, &unshown),
-            None => s.warn(UNCHECKED),
+            Some(unshown) => say_unshown(say, &unshown),
+            None => say.warn(UNCHECKED),
         }
         return;
     }
@@ -339,13 +339,13 @@ fn check_legend_held(l: &Layout, maps: &mut [Map], id: u32, whole: bool, s: &mut
     };
     // What the headings name and the legend doesn't show, from the same pass (#5196).
     let (measured, unshown) = measured.map_or((None, Vec::new()), |(m, unshown)| (Some(m), unshown));
-    say_unshown(s, &unshown);
+    say_unshown(say, &unshown);
     let Some((drawn, verdict)) = measured else {
-        s.warn(UNCHECKED);
+        say.warn(UNCHECKED);
         return;
     };
     for said in legend_fit_warnings(fit, drawn, verdict) {
-        s.warn(said);
+        say.warn(said);
     }
 }
 

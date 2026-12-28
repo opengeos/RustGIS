@@ -565,7 +565,10 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
         // The systems it asked for are still noted: a transformer it built may be kept, and the
         // next drawing not ask for it again.
         app.session.crs_used_elsewhere.extend(done.crs_used);
-        check_again(app, &mut flight);
+        match done.said {
+            Some(Err(bug)) => app.session.notify(bug, true),
+            _ => check_again(app, &mut flight),
+        }
         // Out of date: its page isn't shown, what it noted doesn't land and its copy is let go,
         // so the next drawing starts from the layers as they are. Nor is a failure of it that isn't
         // a bug said: a real one is repeated by the next drawing, of the same layers, which says it,
@@ -591,13 +594,8 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
     // Of the project as it is, whether or not the page is in front; else, or after a bug in the
     // drawing, the next drawing's to say. A bug in a check is said, and the check not made again.
     match done.said {
-        Some(Ok(said)) if flight.opened == app.session.opened && flight.key.0 == app.session.revision => {
-            // Said here, whatever comes of the page, so not again with it.
-            for note in said.profiles() {
-                if !app.layout.profile_warning.contains(note) {
-                    app.layout.profile_warning.push(note.clone());
-                }
-            }
+        // (One to draw again may have read cells replaced since, which count as no edit.)
+        Some(Ok(said)) if !flight.again && flight.opened == app.session.opened && flight.key.0 == app.session.revision => {
             app.session.say_element_checks(said);
         }
         Some(Err(bug)) => app.session.notify(bug, true),
@@ -654,7 +652,7 @@ pub(crate) fn checks_with(app: &RustGisApp) -> Option<u64> {
     app.session.active_layout.filter(|_| shown).and_then(|li| app.session.project.layouts.get(li)).map(Layout::instance_id)
 }
 
-/// Says here what waits for the page of the project's layout `li`, which isn't drawn on the thread.
+/// Says here what waits for the page of `layout`, which isn't drawn on the thread.
 pub(super) fn say_checks_here(app: &mut RustGisApp, layout: &Layout) {
     let checks = app.session.take_element_checks(layout.instance_id());
     if !checks.is_empty() {
