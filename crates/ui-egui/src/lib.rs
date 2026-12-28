@@ -1180,7 +1180,7 @@ fn print_dir() -> Result<std::path::PathBuf, String> {
 
 #[cfg(target_arch = "wasm32")]
 fn print_dir() -> Result<std::path::PathBuf, String> {
-    Err("printing needs the desktop app".into())
+    Err(tl!("printing needs the desktop app").into())
 }
 
 #[cfg(test)]
@@ -1210,7 +1210,7 @@ pub(crate) fn open_with_system(path: &std::path::Path) -> Result<(), String> {
 
 #[cfg(all(target_arch = "wasm32", not(test)))]
 fn open_with_system(_: &std::path::Path) -> Result<(), String> {
-    Err("printing needs the desktop app".into())
+    Err(tl!("printing needs the desktop app").into())
 }
 
 /// A map or feature service Add From Service connects to: its capabilities arrive in the
@@ -8094,7 +8094,7 @@ impl RustGisApp {
                     return self.run_offering("layout.export", &file, params, None);
                 } else if print {
                     #[cfg(target_arch = "wasm32")]
-                    return Err("printing needs the desktop app".into());
+                    return Err(tl!("printing needs the desktop app").into());
                     #[cfg(not(target_arch = "wasm32"))]
                     return exportjob::print_layout(self, li, &name);
                 } else {

@@ -135,12 +135,15 @@ pub(crate) fn wrap_ranges(s: &str, w: f64, width: impl Fn(&[Range<usize>]) -> f6
     // Where `piece`, which starts at `start`, is in `s`.
     let at = |start: usize, piece: &str| start..start + piece.len();
     let mut next = 0;
+    let mut looked = 0_usize;
     'text: for para in s.split_inclusive('\n') {
         let from = next;
         next += para.len();
         let mut line: Vec<Range<usize>> = Vec::new();
         for (offset, word) in words(para) {
-            if past(&out) {
+            looked += 1;
+            // (A cancelled run drops what it wraps.)
+            if past(&out) || (looked % 1024 == 0 && rustgis_data::progress::check().is_err()) {
                 break 'text;
             }
             // A word wider than the line (a long URL…) is broken across lines: the most of its
@@ -319,7 +322,7 @@ pub fn paginate(doc: &Doc) -> Vec<Page> {
         if let Some(all) = line_block {
             let (_, _, lh) = style(b);
             let mut lines = all.into_iter().peekable();
-            while lines.peek().is_some() && pages.len() < MAX_PAGES {
+            while lines.peek().is_some() && pages.len() < MAX_PAGES && rustgis_data::progress::check().is_ok() {
                 let room = ((bottom - y) / lh).floor().max(0.0) as usize;
                 if room == 0 {
                     flush(&mut pages, &mut cur, &mut y);
@@ -826,6 +829,8 @@ mod tests {
         let _stopped = rustgis_data::progress::install(Some(std::sync::Arc::new(Stopped)));
         // (A report always has a page.)
         assert!(matches!(paginate(&d).as_slice(), [Page::Flow(placed)] if placed.is_empty()));
+        // One long text stops too, in the words it is wrapped by.
+        assert_eq!(wrap(&"word ".repeat(1 << 20), 100.0, 10.0).len(), wrap(&"word ".repeat(1023), 100.0, 10.0).len() - 1);
     }
 
     #[test]
