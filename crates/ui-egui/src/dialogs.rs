@@ -1454,6 +1454,9 @@ fn closed(app: &mut RustGisApp, which: &str) {
     // And so is a count still on its way (dropping it stops the worker).
     app.dialogs.matching = Default::default();
     app.dialogs.calculation = Default::default();
+    // The forms their own modules keep, as their Cancel drops them (a listing on its way with it).
+    app.dialogs.geometry = None;
+    app.dialogs.repair = None;
     if which == "addDatabase" {
         app.dialogs.b.clear();
     }
@@ -1555,7 +1558,7 @@ fn save_project(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
 /// Whether Escape cancels the dialog `which` as its Cancel does (`chrome::shortcuts`). The ones
 /// drawn by their own modules in [`show`] handle their own keys, or none.
 pub(crate) fn escape_cancels(which: &str) -> bool {
-    !matches!(which, "calculateGeometry" | "reloadData" | "publicationWizard" | "repairSource" | "offlineConflicts")
+    !matches!(which, "reloadData" | "publicationWizard" | "offlineConflicts")
 }
 
 /// The dialogs that rename something.
@@ -1750,7 +1753,9 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
             if !matches!(app.dialogs.gpkg_mode, "" | "newFile") {
                 // Export Table's first row is already labelled "Table".
                 let table_label = ui.label(if table { tl!("Table name") } else { tl!("Table") });
-                ui.add(egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(220.0)).labelled_by(table_label.id);
+                let name = ui.add(egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(220.0)).labelled_by(table_label.id);
+                // The dialog's box, so a refused export gives it the focus back, not the button.
+                focus_dialog_box(app, ui, name.id);
                 ui.end_row();
             }
         }
@@ -3727,6 +3732,9 @@ pub(crate) fn text_box(text: &mut String) -> egui::TextEdit<'_> {
     egui::TextEdit::multiline(text).return_key(new_line)
 }
 
+/// The dialogs whose OK button takes the focus as they open, as they have no box for it.
+const NO_BOX: [&str; 6] = ["exportLayer", "exportTable", "pgSave", "pgDiscard", "gpkgSave", "gpkgDiscard"];
+
 /// OK/Cancel row; returns true when the dialog should close.
 pub(crate) fn buttons(app: &mut RustGisApp, ui: &mut egui::Ui, ok: &str, f: impl FnOnce(&mut RustGisApp) -> Result<(), String>) -> bool {
     buttons_enabled(app, ui, ok, true, f)
@@ -3759,6 +3767,16 @@ fn buttons_with_enter(
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
         let t = Tokens::get(ui.ctx());
         let submit = ui.add_enabled_ui(enabled, |ui| crate::widgets::dialog_button(ui, tl!(ok), Some(t.accent), vec2(84.0, 28.0))).inner;
+        // These open with no box to type in: their button takes the focus, or Backspace and
+        // Delete would remove the layer picked in the list behind (#6053).
+        // Not one of them while it shows a box (Export's table name in an existing GeoPackage).
+        let export_table_name = matches!(app.dialogs.open, Some("exportLayer" | "exportTable"))
+            && app.services.download.is_none()
+            && app.dialogs.mode == "gpkg"
+            && !matches!(app.dialogs.gpkg_mode, "" | "newFile");
+        if enabled && !export_table_name && app.dialogs.open.is_some_and(|which| NO_BOX.contains(&which)) {
+            focus_dialog_box(app, ui, submit.id);
+        }
         if enabled && (submit.clicked() || enter) {
             match f(app) {
                 Ok(()) => close = true,

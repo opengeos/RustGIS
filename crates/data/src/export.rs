@@ -405,7 +405,18 @@ fn write_chunks_as(
     };
     // From the system the source gives its features in.
     let held = src.coord_crs();
-    let t = if crs == held { None } else { Some(held.to(crs).map_err(DataError::Format)?) };
+    // Heights that can't be converted with their places refuse the export once a feature has one.
+    let (t, heights_refused) = if crs == held {
+        (None, None)
+    } else {
+        let to = held.to(crs).map_err(DataError::Format)?;
+        let rows =
+            Dataset { held_in: held, crs_block: layer.crs_block.clone(), ..Dataset::new(layer.name.clone(), layer.geometry_type, vec![]) };
+        match rows.height_conversion_of_rows(crs) {
+            Ok(heights) => (Some(to.at_heights(heights)), None),
+            Err(e) => (Some(to), Some(e)),
+        }
+    };
     // The longitude/latitude of a place, for the count of those Web Mercator can't hold.
     // Counts and an extent only, not the data written: not the missing-grid loss of the export.
     let to_lonlat = if held == Crs::LonLat { None } else { Some(held.to(Crs::LonLat).map_err(DataError::Format)?.unnoted()) };
@@ -450,6 +461,8 @@ fn write_chunks_as(
         input.polygon_on_left = layer.polygon_on_left;
         (expr, Cow::<Dataset>::Owned(input))
     });
+    // Which side of a ring is inside isn't in the file: counted of the rings written (#1354).
+    let mut ring_sides = crate::RingSideCount::new(layer, held, crs);
     let mut feed_owned = |writing: bool, add: &mut dyn FnMut(Vec<Feature>) -> Result<()>| -> Result<()> {
         // A pass that only measures the rows needn't place them.
         let (count_read_places, count_extent, count_mercator) =
@@ -470,6 +483,9 @@ fn write_chunks_as(
         text_in_dates.clear();
         unheld_yes_no.clear();
         written_values.clear();
+        if let Some(count) = &mut ring_sides {
+            count.reset();
+        }
         // The source counts scanned rows; nested writers only check Cancel, so rows count once.
         crate::progress::begin(src.info().count.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)));
         // Read-place notices describe the source before filtering. The export statistics
@@ -533,8 +549,17 @@ fn write_chunks_as(
                     stats(g, true, &mut lonlat_extent);
                 }
             }
+            if writing && let Some(count) = &mut ring_sides {
+                count.add(&chunk);
+                crate::progress::check()?;
+            }
             // Before the places are converted: a feature without one in `crs` loses its heights with it.
             zm_left_out = zm_left_out.saturating_add(zm_held.left_out(chunk.iter().map(Feature::as_row)));
+            if let Some(e) = &heights_refused
+                && chunk.iter().map(Feature::as_row).any(crate::has_height)
+            {
+                return Err(DataError::Format(e.clone()));
+            }
             if let Some(t) = &t {
                 // The source already counts progress. Leave out a geometry that can't be placed.
                 let (lost, placed) = project_each_leaving_out(&mut chunk, t, false)?;
@@ -657,6 +682,7 @@ fn write_chunks_as(
     if matches!(ext, "geojson" | "json") {
         format_notes.extend(crate::io::geojson_written_names_note(&layer.fields, written, &path.to_string_lossy()));
     }
+    format_notes.extend(ring_sides.and_then(|count| count.note(&path.to_string_lossy())));
     format_notes.extend(crate::zm_left_out_of(&layer.name, zm_left_out, &path.to_string_lossy(), zm_held));
     format_notes.extend(crate::heights_in_part_of(&layer.name, in_part, &path.to_string_lossy()));
     format_notes.extend(crate::vertical_left_out_of(layer, usize::from(heights), &path.to_string_lossy(), crs, zm_held));

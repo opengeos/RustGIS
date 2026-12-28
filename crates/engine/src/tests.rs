@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 
 use crate::{Project, RunResult, Session, sample};
 
+#[path = "tests/checkpoints.rs"]
+mod checkpoints;
 #[path = "tests/layout_page_noted.rs"]
 mod layout_page_noted;
 
@@ -147,6 +149,8 @@ mod label_report;
 mod label_shrink;
 mod label_stack;
 mod line_arrows;
+#[path = "tests/map_themes.rs"]
+mod map_themes;
 mod merged_features;
 #[path = "tests/point_clusters.rs"]
 mod point_clusters;
@@ -37653,6 +37657,30 @@ fn dem_tiles_mosaic_clip_by_polygon_share_a_stretch_and_report_overviews() {
     assert_eq!((m.value(0, 0, 0), m.value(0, 9, 9), m.value(0, 19, 9)), (Some(100.0), Some(909.0), None));
     let written = rustgis_data::raster::read_path(std::path::Path::new(&path)).unwrap();
     assert_eq!((written.width, written.height, written.crs), (20, 10, utm));
+    // The file is the one the layer keeps, a plain GeoTIFF.
+    let kept = s.map().layer(v["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().written_file().unwrap();
+    let file = std::fs::read(&path).unwrap();
+    assert!(**kept == file && file == rustgis_data::raster::geotiff::write(&m, 0).unwrap());
+    // So is a colour mosaic's, of whole numbers and not, with alpha and without.
+    for (bands, data_type, half) in [(3, "UInt8", 0.0), (4, "UInt8", 0.0), (3, "Float32", 0.5), (4, "UInt16", 0.0)] {
+        let name = format!("rgb{bands}{data_type}");
+        for (side, x0) in [("a", 360_000.0), ("b", 361_000.0)] {
+            let gt = GeoTransform { origin_x: x0, origin_y: 5_700_000.0, pixel_width: 100.0, pixel_height: -100.0 };
+            let band =
+                |b: usize| (0..100).map(|i| if b == 3 && i % 7 == 0 { 0.0 } else { (i + b * 20) as f32 + half }).collect::<Vec<f32>>();
+            let colour = ColorHint::Rgb { alpha: bands == 4 };
+            let r = Raster::new(format!("{name}{side}"), 10, 10, (0..bands).map(band).collect(), gt, utm, None, colour, data_type).unwrap();
+            let bytes = geotiff::write_all(&r).unwrap();
+            let layer = rustgis_map::RasterLayer::from_bytes(r, format!("{name}{side}.tif"), bytes);
+            crate::cmd::raster::add_raster(&mut s, &format!("{name}{side}"), layer).unwrap();
+        }
+        let path = dir.join(format!("{name}.tif")).display().to_string();
+        let inputs = [format!("{name}a"), format!("{name}b")];
+        let v = s.run("raster.mosaic", &json!({"inputs": inputs, "name": name, "path": path})).unwrap();
+        let m = raster(&s, &v);
+        assert_eq!(m.bands.len(), bands, "{name}");
+        assert!(std::fs::read(&path).unwrap() == geotiff::write(&m, 0).unwrap(), "{name}");
+    }
     // An input naming its band otherwise than the first is said; the mosaic keeps the first's.
     let over = s.map().layer_by_name("over").unwrap().id;
     let named = |s: &mut Session, band: &str| {
@@ -41760,6 +41788,7 @@ fn a_duckdb_files_tables_converted_ahead_land_as_the_inline_add() {
         stamp: None,
         total: 66,
         skipped: vec!["late1".into(), "late2".into()],
+        non_spatial: 2,
         converted: vec![
             (table("cities"), Ok(out)),
             (table("blank"), Err(rustgis_data::DataError::Format(duckdb::NO_ROWS.into()))),
@@ -41777,9 +41806,14 @@ fn a_duckdb_files_tables_converted_ahead_land_as_the_inline_add() {
     assert!(said.iter().any(|t| t.contains(&format!("{path}: broken")) && t.contains("bad geometry")), "{said:?}");
     assert!(said.iter().any(|t| t == &format!("{path}: 1 empty tables were left out")), "{said:?}");
     assert!(said.iter().any(|t| t.contains("added the first 64 of 66 tables")), "{said:?}");
+    let others = format!("{path}: 2 table(s) or view(s) not added: no geometry column");
+    assert!(
+        s.notices[notices..].iter().any(|n| n.text == others && n.loss() == Some(rustgis_data::loss::LossCode::DroppedTable)),
+        "{said:?}"
+    );
     assert!(!said.iter().any(|t| t.contains("blank")), "an empty table isn't named: {said:?}");
     // A file changed between converting its tables and adding them: refused, nothing added.
-    let changed = ConvertedFile { stamp: Some([None, None]), total: 1, skipped: Vec::new(), converted: Vec::new() };
+    let changed = ConvertedFile { stamp: Some([None, None]), total: 1, skipped: Vec::new(), non_spatial: 0, converted: Vec::new() };
     let layers = s.map().layers.len();
     let e = land_file_tables(&mut s, &json!({"database": database}), &db, changed).unwrap_err();
     assert_eq!(e, format!("{path} changed while its tables were converted: add it again"));
@@ -41816,7 +41850,7 @@ fn add_data_lands_a_duckdb_files_tables_converted_ahead() {
     };
     let table = duckdb::Table { schema: "main".into(), name: "cities".into() };
     let converted: Result<ConvertedFile, String> =
-        Ok(ConvertedFile { stamp: None, total: 1, skipped: Vec::new(), converted: vec![(table, Ok(out))] });
+        Ok(ConvertedFile { stamp: None, total: 1, skipped: Vec::new(), non_spatial: 0, converted: vec![(table, Ok(out))] });
     let before = s.map().layers.len();
     let r = crate::cmd::reads::taking(&mut s, &duckdb_data_key(&path, &p), converted, |s| s.run("layer.addData", &p)).unwrap();
     assert_eq!(s.map().layers.len(), before + 1, "{r}");

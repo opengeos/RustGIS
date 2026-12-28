@@ -143,6 +143,12 @@ loss_codes! {
         "Some unsaved changes couldn't be restored after RustGIS closed unexpectedly. Copies skipped because they are damaged or need a newer version stay on disk.",
         "Do the step the message names, and any after it, again. If no step is named, do your last changes again. If the copy needs a newer version, update RustGIS to restore it.",
     ),
+    DroppedCheckpoints => (
+        "dropped.checkpoints",
+        Dropped,
+        "The oldest checkpoints of the project were dropped, past the number or the memory kept for them.",
+        "Save a copy of the project for any state you need to keep longer.",
+    ),
     DroppedSessionCommands => (
         "dropped.session-commands",
         Dropped,
@@ -526,6 +532,12 @@ loss_codes! {
         Dropped,
         "A layer or a basemap was left out of a map published to a server, because the server can't show it, doesn't host its tiles or has no matching basemap.",
         "Publish the layer's data on its own, add the tiles to the map on the server, or pick a basemap the server offers there.",
+    ),
+    DroppedTable => (
+        "dropped.table",
+        Dropped,
+        "Tables or views of a database file were left out because they have no geometry column.",
+        "Join the table to one with a geometry column in an SQL query (`layer.addSql`), or export it to CSV and add that as a table.",
     ),
     ChangedRepaired => (
         "changed.repaired",
