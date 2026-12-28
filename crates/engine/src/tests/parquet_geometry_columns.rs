@@ -150,17 +150,22 @@ fn a_lost_geometry_column_isnt_the_file_named_like_it() {
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": path, "layer": "centroid", "stream": true})).unwrap();
     let saved = serde_json::to_value(&s.project).unwrap().to_string();
-    let reopened = || {
-        let mut t = Session::new(Project::default());
-        t.run("project.openText", &json!({"text": saved})).unwrap();
-        let layer = t.map().layers.first().unwrap();
-        assert_eq!(layer.source.as_ref().unwrap().table.as_deref(), Some("centroid"));
-        layer.load_all().map(|ds| first_point(&ds))
-    };
-    assert_eq!(reopened().unwrap(), (10.0, 20.0));
-    std::fs::write(&path, buildings(true)).unwrap();
-    let e = reopened().unwrap_err();
-    assert!(e.contains("no geometry column 'centroid'"), "{e}");
+    let kept = include_str!("../../../../schema/fixtures/parquet_geometry_column_named_like_file.rgis");
+    let kept = kept.replace("\"/data/centroid.parquet\"", &json!(path).to_string());
+    for saved in [saved, kept] {
+        std::fs::write(&path, buildings(false)).unwrap();
+        let reopened = || {
+            let mut t = Session::new(Project::default());
+            t.run("project.openText", &json!({"text": saved})).unwrap();
+            let layer = t.map().layers.first().unwrap();
+            assert_eq!(layer.source.as_ref().unwrap().table.as_deref(), Some("centroid"));
+            layer.load_all().map(|ds| first_point(&ds))
+        };
+        assert_eq!(reopened().unwrap(), (10.0, 20.0));
+        std::fs::write(&path, buildings(true)).unwrap();
+        let e = reopened().unwrap_err();
+        assert!(e.contains("no geometry column 'centroid'"), "{e}");
+    }
     // Added anew, the name is the file's, as `info.fileLayers` lists it.
     let mut n = Session::new(Project::default());
     n.run("layer.addData", &json!({"path": path, "layer": "centroid", "stream": true})).unwrap();

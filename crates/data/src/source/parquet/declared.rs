@@ -775,7 +775,8 @@ pub(super) fn geometry_columns(md: &ParquetMetaData) -> GeometryColumns {
     let is_main = main.is_some();
     let mut names: Vec<String> = main.into_iter().collect();
     for (_, c) in listed(md, geo.as_ref()) {
-        if !names.contains(&c) && check_encoding(declared.and_then(|d| d.get(&c))).is_ok() {
+        // (Beside a main one that is read, one that can't be is still a column: naming it says why.)
+        if !names.contains(&c) && (is_main || check_encoding(declared.and_then(|d| d.get(&c))).is_ok()) {
             names.push(c);
         }
     }
@@ -784,13 +785,17 @@ pub(super) fn geometry_columns(md: &ParquetMetaData) -> GeometryColumns {
 
 /// `error`, why the main geometry column can't be read, with the file's other ones that can be.
 fn with_other_columns(error: DataError, md: &ParquetMetaData) -> DataError {
-    let DataError::Unsupported(text) = error else { return error };
     let columns = geometry_columns(md);
     if columns.main || columns.names.is_empty() {
-        return DataError::Unsupported(text);
+        return error;
     }
     let names: Vec<String> = columns.names.iter().map(|c| format!("'{}'", clip(c))).collect();
-    DataError::Unsupported(format!("{text}, or name another of its geometry columns as the \"layer\" of Add Data: {}", names.join(", ")))
+    let with = |text: String| format!("{text}, or name another of its geometry columns as the \"layer\" of Add Data: {}", names.join(", "));
+    match error {
+        DataError::Unsupported(text) => DataError::Unsupported(with(text)),
+        DataError::Format(text) => DataError::Format(with(text)),
+        error => error,
+    }
 }
 
 /// The column with the first of the usual names, among columns with their leaf index.
@@ -995,6 +1000,21 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(e.contains("no geometry column 'nope': its geometry columns are 'geometry'"), "{e}");
+        // A column the file has is never taken for its name, though its encoding isn't read.
+        let declared = |primary: &str, encoding: &str| {
+            let point = |encoding: &str| json!({"encoding": encoding, "geometry_types": ["Point"]});
+            let columns = json!({"geometry": point("WKB"), "centroid": point(encoding)});
+            let geo = json!({"version": "1.1.0", "primary_column": primary, "columns": columns}).to_string();
+            file(&[("geometry", None), ("centroid", None)], DEGREES, &[("geo", geo)])
+        };
+        let named = |bytes: Vec<u8>, layer: Option<Layer>| {
+            super::super::open_any_shared(crate::source::Shared(Arc::new(bytes)), "centroid", layer, None).err().unwrap().to_string()
+        };
+        let e = named(declared("geometry", "WKT"), Some(Layer::Listed("centroid")));
+        assert!(e.contains("WKT"), "{e}");
+        // Nor is one that isn't there the end of a file that has others: they are named.
+        let e = named(declared("shape", "WKB"), None);
+        assert!(e.contains("'shape'") && e.contains("\"layer\" of Add Data: 'geometry', 'centroid'"), "{e}");
         // Saved, a name is a column alone, never the file's.
         let one = file(&[("geometry", geometry(None))], DEGREES, &[]);
         let saved = |stem: &str, layer: &str| {
