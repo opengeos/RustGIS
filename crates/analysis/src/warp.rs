@@ -623,9 +623,12 @@ pub fn mode_samples_per_pixel(bands: usize) -> usize {
 /// buckets/entry, ~58.3 bytes/entry <= 15 `f32` samples).
 const MODE_TABLE_SAMPLES_PER_VALUE: usize = 15;
 
-/// The most threads whose scratch for `mode`, `cell` pixels in the largest cell, fits the budget.
-fn mode_threads(cell: usize, bands: usize) -> usize {
-    crate::parallel::threads_for_scratch(usize::MAX, 1, cell.saturating_mul(mode_samples_per_pixel(bands)).saturating_mul(4))
+/// The most threads whose scratch for `mode` — `ow` output columns of corner edges plus `cell`
+/// pixels in the largest cell — fits the budget.
+fn mode_threads(cell: usize, bands: usize, ow: usize) -> usize {
+    let edges = ow.saturating_add(1).saturating_mul(56);
+    let mode = cell.saturating_mul(mode_samples_per_pixel(bands)).saturating_mul(4);
+    crate::parallel::threads_for_scratch(usize::MAX, 1, edges.saturating_add(mode))
 }
 
 /// Source pixels inside the bounding box of one output cell's corners `quad` (matching
@@ -1354,7 +1357,7 @@ fn aggregated(
             return threads;
         }
         let cell = mode_max_covered_pixels(r.width, r.height, r.transform, r.crs, g).unwrap_or(w.saturating_mul(h));
-        threads.min(mode_threads(cell, canvas.nb))
+        threads.min(mode_threads(cell, canvas.nb, ow))
     });
     crate::control::begin(oh);
     crate::parallel::for_each_row(
@@ -2652,11 +2655,11 @@ mod tests {
     #[test]
     fn mode_threads_follow_the_largest_cell() {
         let all = rustgis_data::threads::max();
-        assert_eq!(mode_threads(4, 1), all, "small cells keep every thread");
+        assert_eq!(mode_threads(4, 1, 0), all, "small cells keep every thread");
         let cell = rustgis_data::memory::thread_scratch() / (4 * mode_samples_per_pixel(3));
-        assert_eq!(mode_threads(cell / 2 + 9, 3), 2.min(all), "one beside the first");
-        assert_eq!(mode_threads(cell * 4, 3), 1, "one thread always runs");
-        assert_eq!(mode_threads(usize::MAX, usize::MAX), 1);
+        assert_eq!(mode_threads(cell / 2 + 9, 3, 0), 2.min(all), "one beside the first");
+        assert_eq!(mode_threads(cell * 4, 3, 0), 1, "one thread always runs");
+        assert_eq!(mode_threads(usize::MAX, usize::MAX, usize::MAX), 1);
     }
 
     #[test]

@@ -1767,9 +1767,16 @@ fn tile_archive_tools_stop_when_cancelled() {
     let mut fixture = world();
     fixture.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
     let dem = fixture.map().layers.iter().find(|l| l.is_raster()).unwrap().name.clone();
-    let dir = std::env::temp_dir().join(format!("rustgis-cancel-archives-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("out.pmtiles");
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-cancel-archives-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("out.pmtiles");
     for (tool, input) in [("vectorToPmtiles", "Rivers"), ("rasterToPmtiles", dem.as_str())] {
         let p = json!({"input": input, "minZoom": 6, "maxZoom": 8, "output": path.display().to_string()});
         let count = Control::cancelled_at_look(u64::MAX);
@@ -1782,8 +1789,7 @@ fn tile_archive_tools_stop_when_cancelled() {
             let error = Kind::Tool.run(&mut s, tool, &p, &Control::cancelled_at_look(n)).unwrap_err();
             assert!(error.contains("was cancelled"), "{tool}, check {n}: {error}");
             assert!(s.file_outputs.is_empty(), "{tool}, check {n}: a file was handed over");
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{tool}, check {n}: a file was left");
+            assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0, "{tool}, check {n}: a file was left");
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }

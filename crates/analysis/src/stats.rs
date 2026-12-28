@@ -223,13 +223,39 @@ pub(crate) fn key_part<'a>(v: impl Into<ValueRef<'a>>, zone: Option<Zone>) -> Ke
     }
 }
 
+/// [`Dataset::mixed_zone`], checking Cancel every 4096 rows so a homogeneously zoned or unzoned
+/// column with a configured field time zone still stops promptly.
+fn checked_mixed_zone(ds: &Dataset, field: usize, rows: &[usize]) -> Result<Option<Zone>, String> {
+    let mut cancelled = false;
+    let zone = ds.mixed_zone(
+        field,
+        rows.iter()
+            .enumerate()
+            .take_while(|&(i, _)| {
+                if i % 4096 == 0 && crate::control::check().is_err() {
+                    cancelled = true;
+                    return false;
+                }
+                true
+            })
+            .map(|(_, &r)| r),
+    );
+    if cancelled {
+        return Err(crate::control::Cancelled.into());
+    }
+    Ok(zone)
+}
+
 /// Groups `rows` by the values of the `keys` fields, sorted by those values (nulls first). Null
 /// values form their own group, and −0 is 0. With no key fields, every row is one group, and no
 /// rows are no groups. Looks at Cancel between bounded groups of rows.
 pub(crate) fn group_rows(ds: &Dataset, rows: &[usize], keys: &[usize]) -> Result<Vec<Group>, String> {
     let mut index: HashMap<Vec<KeyPart<'_>>, usize> = HashMap::new();
     let mut groups: Vec<Group> = Vec::new();
-    let zones: Vec<Option<Zone>> = keys.iter().map(|&k| ds.mixed_zone(k, rows.iter().copied())).collect();
+    let mut zones: Vec<Option<Zone>> = Vec::with_capacity(keys.len());
+    for &k in keys {
+        zones.push(checked_mixed_zone(ds, k, rows)?);
+    }
     for (n, &r) in rows.iter().enumerate() {
         if n % 4096 == 0 {
             crate::control::check()?;
@@ -257,15 +283,36 @@ pub(crate) fn group_rows(ds: &Dataset, rows: &[usize], keys: &[usize]) -> Result
             g.rows.push(r);
         }
     }
-    if zones.iter().all(Option::is_none) {
-        groups.sort_by(|a, b| cmp_keys(&a.key, &b.key, &[], &[]));
-        return Ok(groups);
+    let order = if zones.iter().all(Option::is_none) {
+        checked_sort_order(groups.len(), |a, b| {
+            groups.get(a).zip(groups.get(b)).map_or_else(|| a.cmp(&b), |(x, y)| cmp_keys(&x.key, &y.key, &[], &[]).then_with(|| a.cmp(&b)))
+        })?
+    } else {
+        // Each key's moments are found once, not at every comparison: a zone's offset takes a lookup.
+        let mut moments: Vec<Vec<Option<i64>>> = Vec::with_capacity(groups.len());
+        for (n, g) in groups.iter().enumerate() {
+            if n % 4096 == 0 {
+                crate::control::check()?;
+            }
+            moments.push(g.key.iter().zip(&zones).map(|(v, zone)| zone.and_then(|z| v.view().moment_key(Some(z)))).collect());
+        }
+        checked_sort_order(groups.len(), |a, b| match (groups.get(a), groups.get(b), moments.get(a), moments.get(b)) {
+            (Some(x), Some(y), Some(xm), Some(ym)) => cmp_keys(&x.key, &y.key, xm, ym).then_with(|| a.cmp(&b)),
+            _ => a.cmp(&b),
+        })?
+    };
+    let mut slots: Vec<Option<Group>> = groups.into_iter().map(Some).collect();
+    let mut sorted = Vec::with_capacity(order.len());
+    for (n, idx) in order.into_iter().enumerate() {
+        if n % 4096 == 0 {
+            crate::control::check()?;
+        }
+        if let Some(group) = slots.get_mut(idx).and_then(Option::take) {
+            sorted.push(group);
+        }
     }
-    // Each key's moments are found once, not at every comparison: a zone's offset takes a lookup.
-    let moments = |g: &Group| g.key.iter().zip(&zones).map(|(v, zone)| zone.and_then(|z| v.view().moment_key(Some(z)))).collect();
-    let mut keyed: Vec<(Vec<Option<i64>>, Group)> = groups.into_iter().map(|g| (moments(&g), g)).collect();
-    keyed.sort_by(|(am, a), (bm, b)| cmp_keys(&a.key, &b.key, am, bm));
-    Ok(keyed.into_iter().map(|(_, g)| g).collect())
+    crate::control::check()?;
+    Ok(sorted)
 }
 
 /// Orders group keys value by value ([`cmp_values`]): nulls, then numbers (true and false as 1 and 0) by value,
@@ -459,31 +506,26 @@ pub(crate) fn checked_column(ds: &Dataset, rows: &[usize], field: usize, as_numb
         // Only when every value is a date, so the two lists line up.
         if dates.len() == column_len(&column) {
             column.dates = dates;
-            column.zone = ds.mixed_zone(field, rows.iter().copied());
+            column.zone = checked_mixed_zone(ds, field, rows)?;
         }
         crate::control::check()?;
         Ok(column)
     }
 }
 
-/// A stable sort with Cancel between small sorts, merge runs and final copies. Indices are
-/// merged instead of cloned strings, so each output value is copied only once. The two index
-/// buffers cost two `usize`s per value (16 bytes on a 64-bit host), in addition to the output;
-/// this trades scratch space for cancellation without cloning text at each merge pass.
-fn checked_sorted<T: Clone>(values: &[T], compare: impl Fn(&T, &T) -> Ordering) -> Result<Vec<T>, String> {
+/// Indices `0..len` ordered by `compare`, checking Cancel between small sorts and merge runs.
+fn checked_sort_order(len: usize, compare: impl Fn(usize, usize) -> Ordering) -> Result<Vec<usize>, String> {
     const BLOCK: usize = 4096;
-    let mut order = Vec::with_capacity(values.len());
-    for position in 0..values.len() {
+    let mut order = Vec::with_capacity(len);
+    for position in 0..len {
         if position % BLOCK == 0 {
             crate::control::check()?;
         }
         order.push(position);
     }
-    let by_index =
-        |a: &usize, b: &usize| values.get(*a).zip(values.get(*b)).map_or_else(|| a.cmp(b), |(x, y)| compare(x, y).then_with(|| a.cmp(b)));
     for block in order.chunks_mut(BLOCK) {
         crate::control::check()?;
-        block.sort_unstable_by(&by_index);
+        block.sort_unstable_by(|a, b| compare(*a, *b));
     }
     let mut scratch = Vec::with_capacity(order.len());
     let mut width = BLOCK;
@@ -498,7 +540,7 @@ fn checked_sorted<T: Clone>(values: &[T], compare: impl Fn(&T, &T) -> Ordering) 
                     crate::control::check()?;
                 }
                 let take_left =
-                    right == end || (left < middle && order.get(left).zip(order.get(right)).is_some_and(|(a, b)| by_index(a, b).is_le()));
+                    right == end || (left < middle && order.get(left).zip(order.get(right)).is_some_and(|(a, b)| compare(*a, *b).is_le()));
                 let at = if take_left {
                     let at = left;
                     left += 1;
@@ -514,6 +556,18 @@ fn checked_sorted<T: Clone>(values: &[T], compare: impl Fn(&T, &T) -> Ordering) 
         std::mem::swap(&mut order, &mut scratch);
         width = width.saturating_mul(2);
     }
+    Ok(order)
+}
+
+/// A stable sort with Cancel between small sorts, merge runs and final copies. Indices are
+/// merged instead of cloned strings, so each output value is copied only once. The two index
+/// buffers cost two `usize`s per value (16 bytes on a 64-bit host), in addition to the output;
+/// this trades scratch space for cancellation without cloning text at each merge pass.
+fn checked_sorted<T: Clone>(values: &[T], compare: impl Fn(&T, &T) -> Ordering) -> Result<Vec<T>, String> {
+    const BLOCK: usize = 4096;
+    let order = checked_sort_order(values.len(), |a, b| {
+        values.get(a).zip(values.get(b)).map_or_else(|| a.cmp(&b), |(x, y)| compare(x, y).then_with(|| a.cmp(&b)))
+    })?;
     let mut sorted = Vec::with_capacity(order.len());
     for (position, index) in order.into_iter().enumerate() {
         if position % BLOCK == 0 {
@@ -968,6 +1022,31 @@ mod tests {
 
     fn group_rows(ds: &Dataset, rows: &[usize], keys: &[usize]) -> Vec<Group> {
         super::group_rows(ds, rows, keys).unwrap()
+    }
+
+    #[test]
+    fn mixed_zone_checks_cancel_on_homogeneously_zoned_field() {
+        let field = Field { zone: Zone::find("America/Chicago"), ..Field::new("ts", FieldType::DateTime) };
+        let mut ds = Dataset::new("zoned", GeometryType::None, vec![field]);
+        let ts = Value::parse("2026-03-05T14:00:00Z", FieldType::DateTime);
+        for _ in 0..10_000 {
+            ds.push(None, vec![ts.clone()]);
+        }
+        let rows: Vec<usize> = (0..ds.features.len()).collect();
+        let cancelled = crate::control::Control::cancelled_at_look(2);
+        {
+            let _installed = crate::control::install(Some(cancelled.clone()));
+            assert!(super::group_rows(&ds, &rows, &[0]).is_err());
+        }
+        assert_eq!(cancelled.looked(), 2);
+        // `checked_column` looks 3 times in its 10_000-row loop (0, 4096, 8192) before scanning
+        // `checked_mixed_zone` (looks 4, 5, 6); cancelling at look 5 stops inside the zone scan.
+        let cancelled = crate::control::Control::cancelled_at_look(5);
+        {
+            let _installed = crate::control::install(Some(cancelled.clone()));
+            assert!(checked_column(&ds, &rows, 0, false).is_err());
+        }
+        assert_eq!(cancelled.looked(), 5);
     }
 
     #[test]
