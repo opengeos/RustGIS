@@ -1981,6 +1981,8 @@ pub fn heights_and_measures(layer: &rustgis_map::Layer) -> (Option<&'static str>
     if layer.is_raster() || (layer.is_streamed() && rows.is_empty()) {
         return (None, None);
     }
+    // The first look after a geometry change scans every row on the calling thread, without Cancel:
+    // about 15 ms per million rows, once, then kept (see `panes.rs`, which says the same).
     let held = rows.layer_zm();
     (Some(held.z.code()), Some(held.m.code()))
 }

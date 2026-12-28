@@ -1085,8 +1085,9 @@ impl Features {
         (t, copy)
     }
 
-    /// A new geometry identity, and what was found of the whole geometry ([`WholeLayer`]) to be found again. The identity is replaced only
-    /// when something could tell: a cache's key or a copy holds it.
+    /// A new geometry identity, and what was found of the whole geometry ([`WholeLayer`]) to be
+    /// found again. The identity is replaced only when something could tell: a cache's key or a
+    /// copy holds it.
     fn shapes_changed(&mut self) {
         if std::sync::Arc::get_mut(&mut self.shapes).is_none() {
             self.shapes = std::sync::Arc::new(());

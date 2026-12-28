@@ -1883,7 +1883,7 @@ pub fn context(s: &Session) -> String {
         let (heights, measures) = rustgis_engine::cmd::project::heights_and_measures(l);
         for (what, held) in [("heights (Z)", heights), ("measures (M)", measures)] {
             if let Some(held @ ("some" | "all")) = held {
-                line.push_str(&format!(", {what} on {held}{}", if l.is_streamed() { " loaded" } else { "" }));
+                line.push_str(&format!(", {what} on {held}{}", if l.is_streamed() { " of those loaded" } else { "" }));
             }
         }
         if !l.visible {
