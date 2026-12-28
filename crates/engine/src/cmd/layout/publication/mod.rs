@@ -503,8 +503,13 @@ fn publication_inner(
     let wrap_as = |t: &str, w: f64, pt: f64, bold: bool| broken(t, w, pt, bold, TextAlign::Left, FontFamily::Sans);
     let wrap = |t: &str, w: f64, pt: f64| wrap_as(t, w, pt, false);
     // A layer's credit, not the author's text: drawn as written, whatever braces it holds (#5303).
-    // Only a text with some needs saying so, so that other layouts open in an older reader.
-    let literal_sources = sources_auto && sources.iter().any(|t| t.contains('{'));
+    // Only a text with dynamic text in it needs saying so, so that other layouts open in an older
+    // reader.
+    let dynamic = |t: &String| {
+        let tokens = rustgis_map::graphics::TOKENS.iter().chain(rustgis_map::layout::PAGE_TOKENS);
+        tokens.into_iter().any(|(token, _)| t.contains(token)) || !rustgis_map::layout::stat_tokens(t).is_empty()
+    };
+    let literal_sources = sources_auto && sources.iter().any(dynamic);
     let section_text = |name: &str, lines: Broken, pt: f64, color: Rgba| {
         let mut kind = pub_text(lines, pt, color, false, TextAlign::Left);
         if let ElementKind::Text { literal, .. } = &mut kind {

@@ -64,4 +64,24 @@ fn collected_credits_are_literal_and_given_sources_are_not() {
     assert!(requires_literal(&s));
     s.run("layout.publication", &json!({"profile": "a4-portrait", "extent": AREA, "sources": ["Agency {map}"]})).unwrap();
     assert!(!literal(s.project.layouts.last().unwrap(), "Sources").unwrap().1);
+    // Braces that aren't dynamic text are drawn as written by any reader, so nothing is required.
+    let mut s = world();
+    s.run("layer.credit", &json!({"layer": "Countries", "credit": "Fonte {IBGE}"})).unwrap();
+    s.run("layout.publication", &json!({"profile": "a4-portrait", "extent": AREA})).unwrap();
+    let (text, on) = literal(s.project.layouts.last().unwrap(), "Sources").unwrap();
+    assert!(text.contains("Fonte {IBGE}") && !on && !requires_literal(&s), "{text}");
+}
+
+/// Dynamic text turned on again says what of it can't be filled in, as when it is typed.
+#[test]
+fn dynamic_text_turned_on_says_what_it_cant_fill_in() {
+    let mut s = world();
+    s.run("layout.new", &json!({"name": "S"})).unwrap();
+    let r = s.run("layout.addElement", &json!({"kind": "text", "text": "{count:Nowhere}", "literal": true})).unwrap();
+    let said = |s: &Session, mark| s.notices_since(mark).iter().any(|n| n.text.contains("Nowhere"));
+    for (on, expected) in [(true, false), (false, true)] {
+        let mark = s.notice_mark();
+        s.run("layout.update", &json!({"element": r["element"], "literal": on})).unwrap();
+        assert_eq!(said(&s, mark), expected, "literal {on}");
+    }
 }
