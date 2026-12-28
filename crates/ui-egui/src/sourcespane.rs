@@ -436,17 +436,16 @@ fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-/// What Elevation From Tiles is run with for a saved source of tiles that hold heights.
+/// What Elevation From Tiles is run with for a saved source of tiles that hold heights. What is
+/// saved goes on as it is, for the command to refuse what it can't read; a number saved as text, as
+/// the sources keep them, goes as a number.
 fn elevation_params(s: &Source) -> Value {
     let mut p = json!({"tiles": s.address, "name": s.name});
-    for k in ["encoding", "attribution"] {
-        if let Some(v) = text(&s.extra, k) {
-            p[k] = json!(v);
+    for k in ["encoding", "attribution", "maxZoom"] {
+        if let Some(v) = s.extra.get(k) {
+            let number = v.as_str().filter(|_| k == "maxZoom").and_then(|z| z.trim().parse::<u64>().ok());
+            p[k] = number.map_or_else(|| v.clone(), |z| json!(z));
         }
-    }
-    if let Some(z) = text(&s.extra, "maxZoom") {
-        // One that isn't a number goes on as it is, and the command says so.
-        p["maxZoom"] = z.trim().parse::<u32>().map_or_else(|_| json!(z), |z| json!(z));
     }
     p
 }
@@ -1181,9 +1180,18 @@ mod tests {
         app.session.run("sources.save", &saved).unwrap();
         let source = app.session.sources.saved.first().cloned().unwrap();
         assert_eq!(elevation_params(&source)["attribution"], "A survey");
-        let mut odd = source.clone();
-        odd.extra["maxZoom"] = json!("nine");
-        assert!(app.session.run("raster.elevationFromTiles", &elevation_params(&odd)).unwrap_err().contains("maxZoom"));
+        let with = |k: &str, v: Value| {
+            let mut other = source.clone();
+            other.extra[k] = v;
+            elevation_params(&other)
+        };
+        for (k, v) in [("maxZoom", json!("nine")), ("maxZoom", json!("")), ("maxZoom", json!(9.5)), ("attribution", json!(1))] {
+            assert!(app.session.run("raster.elevationFromTiles", &with(k, v.clone())).unwrap_err().contains(k), "{k} {v}");
+        }
+        assert_eq!(
+            (&with("maxZoom", json!(9))["maxZoom"], &with("maxZoom", json!("4294967296"))["maxZoom"]),
+            (&json!(9), &json!(4_294_967_296_u64))
+        );
         open(&mut app, &source).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while crate::analysispane::land_job(&mut app) {
