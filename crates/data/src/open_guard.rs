@@ -84,11 +84,15 @@ enum Part {
     Extension(String),
 }
 
-/// The part of `file` that `path` is named as, if it is.
+/// The part of `file` that `path` is named as, if it is. One named as `file` is but for the case is
+/// no part of it: where the two aren't one file, it is another.
 fn part_of(path: &Path, file: &Path) -> Option<Part> {
     let folded = |name: &std::ffi::OsStr| name.to_string_lossy().chars().flat_map(char::to_lowercase).collect::<String>();
     let (name, whole, stem) = (folded(path.file_name()?), folded(file.file_name()?), folded(file.file_stem()?));
-    if let Some(rest) = name.strip_prefix(&whole).filter(|rest| rest.is_empty() || SQLITE_COMPANIONS.contains(rest)) {
+    if name == whole {
+        return (path.file_name() == file.file_name()).then(|| Part::Added(String::new()));
+    }
+    if let Some(rest) = name.strip_prefix(&whole).filter(|rest| SQLITE_COMPANIONS.contains(rest)) {
         return Some(Part::Added(rest.to_string()));
     }
     name.strip_prefix(&stem).filter(|rest| rest.starts_with('.')).map(|rest| Part::Extension(rest.to_string()))
@@ -121,7 +125,11 @@ impl Guard {
     /// link), nothing is let through.
     pub fn approving(mut self, named: &Path, parts: &[PathBuf], others: &[PathBuf]) -> Self {
         let leads = resolved(named);
-        let added = |other: &Path, file: &Path| other.parent() == file.parent() && matches!(part_of(other, file), Some(Part::Added(_)));
+        // In the same case, as the admission lists them.
+        let added = |other: &Path, file: &Path| {
+            let rest = other.as_os_str().as_encoded_bytes().strip_prefix(file.as_os_str().as_encoded_bytes());
+            rest.is_some_and(|rest| rest.is_empty() || SQLITE_COMPANIONS.iter().any(|companion| rest == companion.as_bytes()))
+        };
         let its_own = |other: &PathBuf| added(other, named) || leads.as_deref().is_some_and(|real| added(other, real));
         // (A source that leads nowhere has no parts to keep out, and is refused itself.)
         let others = others
@@ -586,7 +594,7 @@ mod tests {
         let part = |path: &str, file: &str| part_of(Path::new(path), Path::new(file));
         assert_eq!(part("a/ROADS.dbf", "b/roads.shp"), Some(Part::Extension(".dbf".into())));
         assert_eq!(part("Roads.GPKG-WAL", "roads.gpkg"), Some(Part::Added("-wal".into())));
-        assert_eq!(part("roads.shp", "Roads.SHP"), Some(Part::Added(String::new())));
+        assert_eq!((part("roads.shp", "a/roads.shp"), part("roads.shp", "Roads.SHP")), (Some(Part::Added(String::new())), None));
         assert_eq!(
             (part("roads2.dbf", "roads.shp"), part("roads.gpkg-wal", "roads.shp")),
             (None, Some(Part::Extension(".gpkg-wal".into())))
@@ -652,6 +660,17 @@ mod tests {
             assert!(check(&data_out).is_ok());
             assert!(check_sqlite(&source_gpkg).is_err());
         });
+        // A source whose name differs from the destination's in case only is another file, where the
+        // disk tells them apart.
+        let (upper, lower) = (protected.join("PRIVATE.GPKG"), protected.join("private.gpkg"));
+        std::fs::write(&upper, "").unwrap();
+        if !lower.exists() {
+            let listed = [upper.clone(), protected.join("PRIVATE.GPKG-wal"), lower.clone(), protected.join("private.gpkg-wal")];
+            for others in [&listed[..], &[]] {
+                let export = Guard::new(vec![protected.clone()], &listed, YOURSELF).approving(&lower, &[], others);
+                with_guard(Some(export), || assert!(check(&lower).is_ok() && check(&upper).is_err()));
+            }
+        }
         // A destination that is a link keeps the companions of the database it leads to.
         let (linked, database) = (ordinary.join("export.gpkg"), protected.join("database.gpkg"));
         let journal = protected.join("database.gpkg-journal");
