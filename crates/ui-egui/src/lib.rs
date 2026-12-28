@@ -8093,18 +8093,10 @@ impl RustGisApp {
                     let file = format!("{name}.{}", format.unwrap_or("pdf"));
                     return self.run_offering("layout.export", &file, params, None);
                 } else if print {
-                    // Printing goes through the system's PDF viewer, which owns the printers. Refused
-                    // before an earlier print's folder, which may still be written, is removed.
-                    if let Err(e) = exportjob::idle(self) {
-                        self.session.notify(e.clone(), true);
-                        return Err(e);
-                    }
-                    let safe: String =
-                        name.chars().map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '_' }).collect();
-                    let path = print_dir()?.join(format!("{safe}.pdf"));
-                    let params = json!({"layout": li, "path": path, "dpi": 300, "georeference": self.ui.pdf_georeference});
-                    self.run("layout.export", params)?;
-                    return exportjob::print_after_export(self, path);
+                    #[cfg(target_arch = "wasm32")]
+                    return Err("printing needs the desktop app".into());
+                    #[cfg(not(target_arch = "wasm32"))]
+                    return exportjob::print_layout(self, li, &name);
                 } else {
                     let (exts, kinds): (&[&str], _) = match format {
                         Some("png") => (&["png"], tl!("PNG")),

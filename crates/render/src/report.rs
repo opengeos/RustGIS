@@ -263,7 +263,7 @@ fn height(b: &Block, content_w: f64, content_h: f64) -> f64 {
 
 /// Flows the blocks onto pages.
 ///
-/// Stops early once its run is cancelled: a caller that can be looks for that after it.
+/// Stops early once its run is cancelled: a caller that can be cancelled checks for that after it.
 pub fn paginate(doc: &Doc) -> Vec<Page> {
     let content_w = (doc.width - 2.0 * MARGIN).max(10.0);
     let bottom = (doc.height - MARGIN - FOOTER).max(MARGIN + 20.0);
@@ -824,7 +824,8 @@ mod tests {
         let d = doc(5000);
         assert!(paginate(&d).len() > 10);
         let _stopped = rustgis_data::progress::install(Some(std::sync::Arc::new(Stopped)));
-        assert!(paginate(&d).len() <= 1);
+        // (A report always has a page.)
+        assert!(matches!(paginate(&d).as_slice(), [Page::Flow(placed)] if placed.is_empty()));
     }
 
     #[test]

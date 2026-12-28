@@ -94,7 +94,7 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
     }
     // Of the lines alone: a feature left out doesn't change how their values compare.
     let zone = match fi {
-        Some(fi) => crate::stats::checked_mixed_zone(ds, fi, lines.iter().copied())?,
+        Some(fi) => crate::stats::checked_mixed_zone(ds, fi, lines.iter().copied(), |_| true)?,
         None => None,
     };
     for r in lines {

@@ -252,9 +252,25 @@ pub(crate) fn add_list_after_download(app: &mut RustGisApp, answer: &Value, to: 
     }
 }
 
+/// Prints layout `li`, called `name`: its PDF is written on another thread, then opened in the
+/// system's viewer, which owns the printers.
+pub(crate) fn print_layout(app: &mut RustGisApp, li: usize, name: &str) -> Result<Value, String> {
+    // Before an earlier print's folder, which may still be written, is removed.
+    if let Err(e) = idle(app) {
+        app.session.notify(e.clone(), true);
+        return Err(e);
+    }
+    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '_' }).collect();
+    let path = crate::print_dir()?.join(format!("{safe}.pdf"));
+    // As text: a path that isn't can't be a command's parameter.
+    let text = path.to_str().ok_or_else(|| crate::i18n::fmt("Couldn't open {file}.", &[("file", &path.display().to_string())]))?;
+    app.run("layout.export", json!({"layout": li, "path": text, "dpi": 300, "georeference": app.ui.pdf_georeference}))?;
+    print_after_export(app, path)
+}
+
 /// Opens the PDF at `path`, which `layout.export` was just run for, in the system's viewer to be
 /// printed: once it is written, or now when that command ran here.
-pub(crate) fn print_after_export(app: &mut RustGisApp, path: std::path::PathBuf) -> Result<Value, String> {
+fn print_after_export(app: &mut RustGisApp, path: std::path::PathBuf) -> Result<Value, String> {
     match &mut app.export_job {
         Some(job) if job.command == "layout.export" => {
             job.print = Some(path);
