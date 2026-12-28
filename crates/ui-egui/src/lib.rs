@@ -8419,6 +8419,14 @@ impl RustGisApp {
                 }
             }
             "ui.printMap" => {
+                // Before an earlier print's folder, which may still be written, is removed.
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.services.download.is_none()
+                    && let Err(e) = exportjob::idle(self)
+                {
+                    self.session.notify(e.clone(), true);
+                    return Err(e);
+                }
                 let session = &mut self.session;
                 let pdf = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rustgis_engine::cmd::share::map_pdf(session, 300.0)))
                     .unwrap_or_else(|payload| Err(crate::bug("printing", payload.as_ref())))

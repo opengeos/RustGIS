@@ -744,8 +744,10 @@ mod tests {
         let opened = || crate::OPENED.with(|o| o.borrow().clone());
         app.run("ui.printLayout", json!({})).unwrap();
         assert!(app.export_job.is_some() && opened().is_empty(), "drawn on the window's thread");
-        let e = app.run("ui.printLayout", json!({})).unwrap_err();
-        assert!(e.contains("still running"), "{e}");
+        for print in ["ui.printLayout", "ui.printMap"] {
+            let e = app.run(print, json!({})).unwrap_err();
+            assert!(e.contains("still running"), "{print}: {e}");
+        }
         let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while land(&mut app) {
             assert!(std::time::Instant::now() < end, "the page never landed");
