@@ -929,12 +929,89 @@ mod tests {
         assert_own(&before, [a, b, a]);
     }
 
+    /// Rows of three parts, with and without geometry, heights and measures, and a row with
+    /// heights too big to keep flat in the second part.
+    fn runs_layer() -> Features {
+        let mut rows: Vec<Feature> = (0..2 * PART + 5).map(row).collect();
+        let n = 70_000;
+        let big = Geometry::Line(vec![(0..n).map(|i| Coord::new(i as f64, 1.0)).collect()]);
+        let zm = Zm::new(Some((0..n).map(|i| i as f64).collect()), None).unwrap();
+        rows.insert(PART + 3, Feature::with_shape(1_000_000, Some(Shape::with_zm(big, zm).unwrap()), vec![Value::Int(-1)]));
+        rows.into_iter().collect()
+    }
+
+    /// Each place moved a kilometre east, as a change of system moves it.
+    fn moved_east(rows: &mut [Feature]) {
+        for f in rows {
+            if let Some(g) = &mut f.geometry {
+                g.for_each_coord_mut(|c| c.x += 1000.0);
+            }
+        }
+    }
+
+    fn shapes(features: &Features) -> Vec<Option<Shape>> {
+        features.rows().map(RowRef::shape).collect()
+    }
+
+    #[test]
+    fn geometry_changed_in_runs_is_the_same_whatever_their_size() {
+        // Every row moved, one at a time.
+        let whole: Features = runs_layer()
+            .rows()
+            .map(|r| {
+                let mut f = r.to_feature();
+                moved_east(std::slice::from_mut(&mut f));
+                f
+            })
+            .collect();
+        let ids: Vec<u64> = whole.rows().map(|r| r.id()).collect();
+        // A byte a run takes a part at a time (three); a mebibyte takes the first two parts
+        // together (the second holds the big row) and then the last; no bound takes all three.
+        for (budget, least, most) in [(1, 3, 3), (1 << 20, 2, 3), (usize::MAX, 1, 1)] {
+            let mut features = runs_layer();
+            let before = features.clone();
+            let (mut next, mut runs) = (0, 0);
+            features
+                .try_geometry_runs_within(budget, |rows, start| {
+                    assert_eq!(start, next, "each run starts where the last ended");
+                    (next, runs) = (next + rows.len(), runs + 1);
+                    moved_east(rows);
+                    Ok::<(), ()>(())
+                })
+                .unwrap();
+            assert_eq!(next, features.len());
+            assert!((least..=most).contains(&runs), "{runs} runs of {budget} bytes");
+            assert_eq!(shapes(&features), shapes(&whole), "runs of {budget} bytes");
+            assert_eq!(features.rows().map(|r| r.id()).collect::<Vec<_>>(), ids);
+            // The copy it was made from keeps its own rows.
+            assert_eq!(shapes(&before), shapes(&runs_layer()));
+        }
+    }
+
+    #[test]
+    fn an_error_in_a_later_run_leaves_every_row_as_it_was() {
+        let mut features = runs_layer();
+        let want = shapes(&features);
+        let mut runs = 0;
+        let refused = features.try_geometry_runs_within(1, |rows, _| {
+            runs += 1;
+            moved_east(rows);
+            if runs == 2 {
+                rows[0].geometry = None;
+                return Err("refused");
+            }
+            Ok(())
+        });
+        assert_eq!((refused, runs), (Err("refused"), 2));
+        assert_eq!(shapes(&features), want, "not one row converted");
+    }
+
     #[test]
     fn geometry_rewritten_in_place_keeps_the_heights_of_its_vertices() {
         let (a, b) = (tall(1, true), tall(1, false));
         let mut features = layer([a, b, a, b, a, b]);
         let before = features.clone();
-        features.with_geometry_rows(|rows| {
+        let Ok(()) = features.try_geometry_runs(|rows, _| {
             // A change of coordinate system moves each place where it lies.
             rows[0].geometry.as_mut().unwrap().for_each_coord_mut(|c| c.x += 1000.0);
             // A place the new system can't hold leaves the row without geometry.
@@ -945,6 +1022,7 @@ mod tests {
             rows[3].set_shape(shape_of(a)); // As many vertices of another kind, or in other parts, aren't these heights' either.
             rows[4].geometry = Some(Geometry::MultiPoint(vec![Coord::new(0.0, 0.0); 3]));
             rows[5].geometry = Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0); 2], vec![Coord::new(1.0, 1.0)]]));
+            Ok::<(), std::convert::Infallible>(())
         });
         let moved = shape_of(a).unwrap().geometry().map_coords(&|c| Coord::new(c.x + 1000.0, c.y));
         let rows: Vec<Option<Shape>> = features.rows().map(RowRef::shape).collect();

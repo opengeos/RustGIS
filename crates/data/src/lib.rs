@@ -1626,15 +1626,18 @@ impl Dataset {
                 });
             }
             let mut converted = converted.into_iter();
-            self.features.with_geometry_rows(|rows| {
+            // By row, in order: each run takes the heights of its own rows.
+            let mut moved = moved.into_iter().peekable();
+            let Ok(()) = self.features.try_geometry_runs(|rows, start| {
                 for f in rows.iter_mut() {
                     f.geometry = converted.next().flatten();
                 }
-                for (i, zm) in moved {
-                    if let Some(f) = rows.get_mut(i) {
+                while let Some((i, zm)) = moved.next_if(|(i, _)| *i < start.saturating_add(rows.len())) {
+                    if let Some(f) = i.checked_sub(start).and_then(|i| rows.get_mut(i)) {
                         f.zm = Some(Box::new(zm));
                     }
                 }
+                Ok::<(), std::convert::Infallible>(())
             });
         }
         self.held_in = crs;
@@ -3376,9 +3379,10 @@ impl Dataset {
         let moved = if self.heights_move_to(raster::Crs::LonLat) { self.height_conversion_to(raster::Crs::LonLat)? } else { None };
         let mut out = self.clone();
         out.held_in = raster::Crs::LonLat;
-        out.features.with_geometry_rows(|rows| {
+        // A run of rows at a time, so the copy holds one run built beside its geometry.
+        out.features.try_geometry_runs(|rows, start| {
             for (i, f) in rows.iter_mut().enumerate() {
-                stop_when_asked(i)?;
+                stop_when_asked(start.saturating_add(i))?;
                 if let Some(g) = &mut f.geometry {
                     let refused = || {
                         let what = if moved.is_some() { "place or a height" } else { "place" };
@@ -3414,9 +3418,9 @@ impl Dataset {
         let mut out = self.clone();
         out.held_in = raster::Crs::LonLat;
         let mut unplaced = 0usize;
-        out.features.with_geometry_rows(|rows| {
+        out.features.try_geometry_runs(|rows, start| {
             for (i, f) in rows.iter_mut().enumerate() {
-                stop_when_asked(i)?;
+                stop_when_asked(start.saturating_add(i))?;
                 if let Some(g) = f.geometry.take() {
                     let zm = moved_heights(moved.as_ref(), &g, f.zm.as_deref());
                     f.geometry = zm.is_some().then(|| lonlat_or_left_out(&g, &to)).flatten();
@@ -3528,8 +3532,9 @@ impl Dataset {
         stop_when_asked(0)?;
         // The stored rows put back, by position: their values are set after the geometry.
         let mut restored = Vec::new();
-        results.features.with_geometry_rows(|rows| {
+        results.features.try_geometry_runs(|rows, start| {
             for (i, f) in rows.iter_mut().enumerate() {
+                let i = start.saturating_add(i);
                 stop_when_asked(i)?;
                 match f.geometry.take() {
                     Some(g) => {
@@ -3602,9 +3607,9 @@ impl Dataset {
         let heights = HeightsBack::of(self, is_changed)?;
         // Before the rows are copied out of what shares them.
         stop_when_asked(0)?;
-        merged.features.with_geometry_rows(|rows| {
+        merged.features.try_geometry_runs(|rows, start| {
             for (i, f) in rows.iter_mut().enumerate() {
-                stop_when_asked(i)?;
+                stop_when_asked(start.saturating_add(i))?;
                 if is_changed(f.id) {
                     if let Some(g) = f.geometry.take() {
                         let back = heights.as_ref().map(|heights| heights.back(f.id, &g, f.zm.as_deref())).transpose()?.flatten();

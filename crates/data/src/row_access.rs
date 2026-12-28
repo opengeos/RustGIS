@@ -10,6 +10,10 @@ use crate::{CopyStop, Feature, Features, Geometry, Shape, Table, Value, ValueRef
 use std::borrow::Cow;
 use std::sync::Arc;
 
+/// About how much geometry, as stored, [`Features::try_geometry_runs`] builds at a time: enough
+/// rows of a usual layer to convert on several threads, a small share of a large layer.
+pub(crate) const GEOMETRY_RUN_BYTES: usize = 32 << 20;
+
 /// One row of a layer, read where it is stored: its id, geometry and values.
 #[derive(Clone, Copy, Debug)]
 pub struct RowRef<'a> {
@@ -1215,21 +1219,28 @@ impl Features {
     }
 
     /// Runs `f` on every row's id and geometry, as features without values, for work that rewrites
-    /// geometry in place (a change of coordinate system); the geometry and ids are put back by
-    /// position afterwards, the values untouched. A row's heights and measures go out and back
-    /// with its feature: `f` moves a geometry's vertices where they are, keeping their number and
-    /// order, takes a row's geometry away, or gives it another with `Feature::set_shape`. A
-    /// geometry put back with another number of vertices is left without heights or measures,
-    /// which is a last check and not a way to replace one. Geometry is moved, not
-    /// copied, except out of parts a copy of the layer (an Undo snapshot) holds. The slice keeps
-    /// row positions and count.
-    /// Changes made by `f` are put back even when it returns an error. Callers doing fallible work
-    /// use a copy and discard it on error, since taking a geometry before failing can leave it empty.
-    pub(crate) fn with_geometry_rows<R>(&mut self, f: impl FnOnce(&mut [Feature]) -> R) -> R {
+    /// geometry in place (a change of coordinate system), a run of parts at a time within about
+    /// [`GEOMETRY_RUN_BYTES`] of geometry as stored, with the position of the run's first row: a
+    /// conversion of the whole layer builds one run of rows at a time, not every row at once. The
+    /// geometry and ids are put back by position afterwards, the values untouched. A row's heights
+    /// and measures go out and back with its feature: `f` moves a geometry's vertices where they
+    /// are, keeping their number and order, takes a row's geometry away, or gives it another with
+    /// `Feature::set_shape`. A geometry put back with another number of vertices is left without
+    /// heights or measures, which is a last check and not a way to replace one. The slice keeps
+    /// row positions and count. All or nothing: an error from `f` (a refusal or a Cancel) leaves
+    /// every row as it was.
+    pub(crate) fn try_geometry_runs<E>(&mut self, f: impl FnMut(&mut [Feature], usize) -> Result<(), E>) -> Result<(), E> {
+        self.try_geometry_runs_within(GEOMETRY_RUN_BYTES, f)
+    }
+
+    /// [`Features::try_geometry_runs`] with runs of about `budget` bytes.
+    pub(crate) fn try_geometry_runs_within<E>(
+        &mut self,
+        budget: usize,
+        f: impl FnMut(&mut [Feature], usize) -> Result<(), E>,
+    ) -> Result<(), E> {
         let (t, mut copy) = self.table_mut(true);
-        let mut rows = t.take_geometry(&mut copy);
-        let r = f(&mut rows);
-        t.put_geometry(rows);
+        let r = t.try_geometry_runs(&mut copy, budget, f);
         self.max_id = None;
         r
     }

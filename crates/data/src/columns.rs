@@ -2853,46 +2853,68 @@ impl Table {
         self.restart();
     }
 
-    /// Every row's id and geometry as a feature without values, the geometry built with its
-    /// heights and measures, and each part left without it; [`Table::put_geometry`] puts it back.
-    /// A part's geometry another owner holds stays with it, and `copy` is told what is built of it.
-    pub(crate) fn take_geometry(&mut self, copy: &mut dyn FnMut(usize)) -> Vec<Feature> {
-        let mut out = Vec::with_capacity(self.len());
-        for p in &mut self.parts {
+    /// Gives `f` every row's id and geometry, built with its heights and measures, as features
+    /// without values, a run of parts at a time, a run holding about `budget` bytes of geometry as
+    /// stored (one part at least), with the position of the run's first row; puts back the
+    /// geometry and ids it leaves, row by row, its heights and measures with a geometry of as many
+    /// vertices ([`Shape::of_feature`]). A part's geometry another owner holds stays with it, and
+    /// `copy` is told what is made in its place. Each part's new
+    /// geometry is kept aside until every run is done, then put in its place, so an error from
+    /// `f` (a refusal or a Cancel) leaves the table as it was. What is held meanwhile is the
+    /// geometry as stored, the geometry made from it, and one run of rows built.
+    pub(crate) fn try_geometry_runs<E>(
+        &mut self,
+        copy: &mut dyn FnMut(usize),
+        budget: usize,
+        mut f: impl FnMut(&mut [Feature], usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        // Each part's new geometry, and its ids where `f` gave others.
+        let mut made: Vec<(Shapes, Option<Vec<u64>>)> = Vec::with_capacity(self.parts.len());
+        let (mut first, mut row) = (0usize, 0usize);
+        while first < self.parts.len() {
+            let (mut end, mut bytes) = (first, 0usize);
+            while let Some(p) = self.parts.get(end) {
+                if end > first && bytes >= budget {
+                    break;
+                }
+                bytes = bytes.saturating_add(p.geoms.heap_bytes(&allocation_block));
+                end += 1;
+            }
+            let run = self.parts.get(first..end).unwrap_or(&[]);
+            let mut rows = Vec::with_capacity(run.iter().map(Part::len).fold(0, usize::saturating_add));
+            for p in run {
+                rows.extend(p.ids.iter().zip(p.geoms.iter()).map(|(id, shape)| {
+                    let (geometry, zm) = Shape::into_feature(shape);
+                    Feature { id: *id, geometry, attrs: Vec::new(), zm }
+                }));
+            }
+            f(&mut rows, row)?;
+            row = row.saturating_add(rows.len());
+            let mut rows = rows.into_iter();
+            for p in run {
+                let n = p.len();
+                let mut ids = Vec::with_capacity(n);
+                let mut geoms = Shapes::default();
+                for f in rows.by_ref().take(n) {
+                    ids.push(f.id);
+                    geoms.push(Shape::of_feature(f.geometry, f.zm));
+                }
+                geoms.fit();
+                let ids = (ids.as_slice() != p.ids.as_slice()).then_some(ids);
+                made.push((geoms, ids));
+            }
+            first = end;
+        }
+        for (p, (geoms, ids)) in self.parts.iter_mut().zip(made) {
             if Arc::strong_count(&p.geoms) > 1 {
                 copy(p.geoms.heap_bytes(&allocation_block));
             }
-            out.extend(p.ids.iter().zip(p.geoms.iter()).map(|(id, shape)| {
-                let (geometry, zm) = Shape::into_feature(shape);
-                Feature { id: *id, geometry, attrs: Vec::new(), zm }
-            }));
-            p.geoms = Arc::new(Shapes::of(std::iter::repeat_n(None, p.len())));
-        }
-        out
-    }
-
-    /// Puts back the geometry [`Table::take_geometry`] took, row by row, and the ids with it. A
-    /// row's heights and measures go back with a geometry of as many vertices ([`Shape`]).
-    pub(crate) fn put_geometry(&mut self, rows: Vec<Feature>) {
-        let mut rows = rows.into_iter();
-        for p in &mut self.parts {
-            let n = p.len();
-            let mut ids = Vec::with_capacity(n);
-            let mut geoms = Shapes::default();
-            for f in rows.by_ref().take(n) {
-                ids.push(f.id);
-                geoms.push(Shape::of_feature(f.geometry, f.zm));
-            }
-            if geoms.len() < n {
-                return;
-            }
-            geoms.fit();
             p.geoms = Arc::new(geoms);
-            if ids.as_slice() != p.ids.as_slice() {
-                ids.resize(n, 0);
+            if let Some(ids) = ids {
                 p.ids = Arc::new(ids);
             }
         }
+        Ok(())
     }
 
     /// Calls `f` on field `field`'s value in each row, in order, to change it in place, copying
