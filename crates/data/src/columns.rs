@@ -2628,7 +2628,9 @@ impl Table {
                     rows.get(from..at).unwrap_or(&[])
                 }
                 None => {
-                    part_rows = (start..end).collect();
+                    let mut all = reserved(end.saturating_sub(start))?;
+                    all.extend(start..end);
+                    part_rows = all;
                     &part_rows
                 }
             };

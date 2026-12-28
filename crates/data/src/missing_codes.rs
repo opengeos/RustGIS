@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 /// The fewest rows of a field that hold a number before it is taken for a code.
 const MIN_ROWS: usize = 3;
 
-/// Cells read between looks at Cancel.
+/// Rows of a field read between looks at Cancel.
 const CHECK_EVERY: usize = 1 << 16;
 
 #[cfg(any(test, feature = "row-slice"))]
@@ -138,7 +138,7 @@ mod tests {
         assert_eq!(rows(&copy), before + 1);
         copy.features.try_push_row(crate::Feature::new(99, None, vec![Value::Null, Value::Int(-99_997)])).unwrap();
         assert_eq!(rows(&copy), before + 2);
-        // Other fields are numeric than those looked through.
+        // The numeric fields are not those looked through.
         ds.fields.swap(0, 1);
         assert!(ds.missing_codes().unwrap().is_empty());
     }
