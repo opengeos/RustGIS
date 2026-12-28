@@ -3145,20 +3145,80 @@ impl<T> Sampler<T> {
     }
 }
 
-impl Sampler<(Feature, bool)> {
-    /// The features kept, each given with whether its geometry kept only some of its parts, and
-    /// what is said of those that did ([`part_kept_note`]): none a full sample left out again.
-    pub(crate) fn features(self) -> (Vec<Feature>, Option<crate::loss::Note>) {
-        let mut part_kept = 0;
+/// What reading a feature's geometry lost.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GeometryLost {
+    /// Whether it kept only some of its parts ([`crate::wkb::drops_members`]).
+    pub(crate) part: bool,
+    /// Whether it had an infinite height or measure, read as missing.
+    pub(crate) infinite: bool,
+}
+
+/// What reading one feature lost, or several: how many of each, those of a field counted as
+/// [`Batch`] counts them.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Lost {
+    part_kept: usize,
+    infinite_zm: u64,
+    pub(crate) unread_dates: Vec<usize>,
+    pub(crate) rounded_dates: Vec<usize>,
+    pub(crate) null_text: Vec<usize>,
+    pub(crate) not_utf8: Vec<usize>,
+    /// Numbers that aren't finite, read as null.
+    pub(crate) nonfinite: Vec<usize>,
+}
+
+impl Lost {
+    pub(crate) fn geometry(&mut self, lost: GeometryLost) {
+        self.part_kept += usize::from(lost.part);
+        self.infinite_zm += u64::from(lost.infinite);
+    }
+
+    /// For a [`Sampler`] to keep with the feature: nothing, and no memory, when it lost nothing.
+    pub(crate) fn of_feature(self) -> Option<Box<Lost>> {
+        (self != Lost::default()).then(|| Box::new(self))
+    }
+
+    pub(crate) fn add(&mut self, more: &Lost) {
+        self.part_kept = self.part_kept.saturating_add(more.part_kept);
+        self.infinite_zm = self.infinite_zm.saturating_add(more.infinite_zm);
+        for (counts, more) in [
+            (&mut self.unread_dates, &more.unread_dates),
+            (&mut self.rounded_dates, &more.rounded_dates),
+            (&mut self.null_text, &more.null_text),
+            (&mut self.not_utf8, &more.not_utf8),
+            (&mut self.nonfinite, &more.nonfinite),
+        ] {
+            add_unread_dates(counts, more);
+        }
+    }
+
+    /// Adds it to what `out` says, but for `nonfinite`, which its reader says.
+    pub(crate) fn say(&self, out: &mut Batch) {
+        out.notes.extend(part_kept_note(self.part_kept));
+        out.notes.count_infinite_zm(self.infinite_zm);
+        add_unread_dates(&mut out.unread_dates, &self.unread_dates);
+        add_unread_dates(&mut out.rounded_dates, &self.rounded_dates);
+        add_unread_dates(&mut out.null_text, &self.null_text);
+        add_unread_dates(&mut out.not_utf8, &self.not_utf8);
+    }
+}
+
+impl Sampler<(Feature, Option<Box<Lost>>)> {
+    /// The features kept, and what those lost: nothing of one a full sample left out again.
+    pub(crate) fn features(self) -> (Vec<Feature>, Lost) {
+        let mut lost = Lost::default();
         let features = self
             .items
             .into_iter()
-            .map(|(feature, part)| {
-                part_kept += usize::from(part);
+            .map(|(feature, own)| {
+                if let Some(own) = own {
+                    lost.add(&own);
+                }
                 feature
             })
             .collect();
-        (features, part_kept_note(part_kept))
+        (features, lost)
     }
 }
 
