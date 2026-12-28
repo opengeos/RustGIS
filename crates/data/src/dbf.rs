@@ -459,14 +459,18 @@ pub(crate) fn currency(field: [u8; 8]) -> Option<f64> {
 }
 
 /// A date-time (`T`, `@`) field's value: the Julian day, then the milliseconds since midnight.
-/// `Ok(None)` when it's blank or zeros, and `Err(())` when it isn't a date and time.
+/// `Ok(None)` when it's blank or all zeros, and `Err(())` when it isn't a date and time.
 pub(crate) fn moment(field: [u8; 8]) -> std::result::Result<Option<crate::date::DateTime>, ()> {
     /// The Julian day of 1970-01-01.
     const EPOCH: i64 = 2_440_588;
     let [d0, d1, d2, d3, t0, t1, t2, t3] = field;
     let (day, ms) = (i32::from_le_bytes([d0, d1, d2, d3]), i32::from_le_bytes([t0, t1, t2, t3]));
-    if day == 0 || field == [b' '; 8] {
+    if field == [0; 8] || field == [b' '; 8] {
         return Ok(None);
+    }
+    // (A time with no day isn't a moment, and isn't blank.)
+    if day == 0 {
+        return Err(());
     }
     // (A day may end on its last moment, written as 24:00.)
     if !(0..=86_400_000).contains(&ms) {
@@ -991,6 +995,7 @@ mod tests {
         }
         assert!(matches!(field(2_440_588, 0), Ok(Some(_))));
         assert_eq!(field(0, 0), Ok(None));
+        assert_eq!(field(0, 1), Err(()), "a time with no day is said, not taken as blank");
     }
 
     /// A cancelled lease wait ends the import; ordinary optional-file failures keep their notice.

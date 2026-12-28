@@ -932,7 +932,7 @@ fn build_noting(s: &Session, i: usize) -> Result<(Doc, Cut), String> {
         blocks: Vec::new(),
     };
     let mut seen = vec![i];
-    let mut cut = Cut::default();
+    let mut cut = Cut { bars: rustgis_render::report::bars_drawn(&doc, usize::MAX), ..Cut::default() };
     blocks(s, i, &mut doc.blocks, &mut seen, 0, &mut cut)?;
     Ok((doc, cut))
 }
@@ -946,6 +946,12 @@ struct Cut {
     categories: usize,
     attachments: usize,
     pictures: usize,
+    /// How many bars a chart has room for on the pages of the report being made, which hold the
+    /// charts of those it appends too.
+    bars: usize,
+    /// The picture files looked for once the picture budget is spent, and whether each is there:
+    /// one look for each, however many records name it.
+    files: HashMap<String, bool>,
 }
 
 impl Cut {
@@ -1135,7 +1141,18 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
         // Once the picture budget is spent, no more picture files are read.
         let mut picture = |out: &mut Vec<Block>, text: &str| {
             if pictures >= MAX_PICTURES || picture_bytes >= PICTURE_BUDGET {
-                pictures_cut += usize::from(names_picture(text, folder));
+                let named = match cut.files.get(text) {
+                    Some(&named) => named,
+                    None => {
+                        let named = names_picture(text, folder);
+                        // (Only a path takes a look at the disk; picture data isn't kept.)
+                        if is_picture_path(text.trim()) {
+                            cut.files.insert(text.to_string(), named);
+                        }
+                        named
+                    }
+                };
+                pictures_cut += usize::from(named);
             } else if let Some((image, width, height)) = picture_of(text, folder) {
                 if picture_bytes.saturating_add(image.len()) > PICTURE_BUDGET {
                     pictures_cut += 1;
@@ -1210,10 +1227,7 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
         bars.sort_by(|a, b| b.1.total_cmp(&a.1));
         let categories = bars.len();
         // As many as a page of this height draws.
-        let drawn = rustgis_render::report::bars_drawn(
-            &Doc { title: String::new(), width: r.width, height: r.height, blocks: Vec::new() },
-            categories,
-        );
+        let drawn = categories.min(cut.bars);
         bars.truncate(drawn);
         let mut title = match &c.value {
             Some(v) => format!("{v} by {}", c.category),

@@ -25635,6 +25635,19 @@ fn a_report_says_what_its_limits_leave_out() {
             doc.blocks.iter().find_map(|b| if let Block::Chart { title, bars } = b { Some((title.as_str(), bars.len())) } else { None });
         let (title, bars) = short.unwrap();
         assert!(bars < 25 && title == format!("Records by site (the {bars} largest of 30)"), "{title} {bars}");
+        // Appended to a tall report, its chart is drawn on that one's pages, with room for 25; and a
+        // report that matches no record has no bars, and says nothing.
+        s.run("report.new", &json!({"layer": "sites", "name": "Whole"})).unwrap();
+        s.project.reports[1].where_clause = "site = 'nowhere'".into();
+        s.project.reports[1].sections.push(rustgis_map::report::Section::Related { report: "Sites".into() });
+        s.project.reports[1].chart = s.project.reports[0].chart.clone();
+        let doc = crate::cmd::report::build(&s, 1).unwrap();
+        let charts: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| if let Block::Chart { title, bars } = b { Some((title.as_str(), bars.len())) } else { None })
+            .collect();
+        assert_eq!(charts, [("Records by site", 0), ("Records by site (the 25 largest of 30)", 25)]);
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
