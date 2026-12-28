@@ -5,7 +5,8 @@ use serde_json::json;
 
 use crate::{Project, Session};
 
-/// [`buildings`], with its main column `geometry` declared in a GeoArrow encoding, which isn't read.
+/// [`buildings`], with its main column `geometry` in a GeoArrow encoding (a struct of coordinates),
+/// which isn't read.
 fn geoarrow_buildings() -> Vec<u8> {
     let columns = json!({"geometry": {"encoding": "point", "geometry_types": ["Point"]}, "centroid": {"encoding": "WKB", "geometry_types": ["Point"]}});
     buildings_with(false, columns)
@@ -22,8 +23,11 @@ pub(super) fn buildings(one: bool) -> Vec<u8> {
 /// [`buildings`], its `geo` metadata declaring `columns`.
 fn buildings_with(one: bool, columns: serde_json::Value) -> Vec<u8> {
     use parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
+    let geoarrow = columns["geometry"]["encoding"] == "point";
     let message = if one {
         "message schema { required binary geometry; optional int32 n; }"
+    } else if geoarrow {
+        "message schema { required group geometry { required double x; required double y; } required binary centroid; optional int32 n; }"
     } else {
         "message schema { required binary geometry; required binary centroid; optional int32 n; }"
     };
@@ -42,6 +46,14 @@ fn buildings_with(one: bool, columns: serde_json::Value) -> Vec<u8> {
         ByteArray::from(b)
     };
     let mut points = vec![[(1.0, 2.0), (3.0, 4.0)]];
+    if geoarrow {
+        points.clear();
+        for values in [[1.0, 3.0], [2.0, 4.0]] {
+            let mut col = rg.next_column().unwrap().unwrap();
+            col.typed::<parquet::data_type::DoubleType>().write_batch(&values, None, None).unwrap();
+            col.close().unwrap();
+        }
+    }
     if !one {
         points.push([(10.0, 20.0), (30.0, 40.0)]);
     }
@@ -185,8 +197,13 @@ fn a_geoarrow_main_column_leaves_the_others_to_read() {
     let listed = s.run("info.fileLayers", &json!({"path": path, "link": true})).unwrap();
     assert_eq!((&listed["layers"], &listed["named"]), (&json!(["centroid"]), &json!(true)), "{listed}");
     assert!(listed["link"].is_object(), "{listed}");
-    let e = s.run("layer.addData", &json!({"path": path})).unwrap_err();
-    assert!(e.contains("the GeoArrow encoding 'point'") && e.contains("not by a web address): 'centroid'"), "{e}");
+    // Left out or named, it says why it isn't read.
+    for params in [json!({"path": path}), json!({"path": path, "layer": "geometry"})] {
+        let e = s.run("layer.addData", &params).unwrap_err();
+        assert!(e.contains("the GeoArrow encoding 'point'") && e.contains("not by a web address): 'centroid'"), "{e}");
+    }
+    let e = s.run("layer.addData", &json!({"path": path, "layer": "nowhere"})).unwrap_err();
+    assert!(e.contains("no geometry column 'nowhere'"), "{e}");
     for stream in [true, false] {
         let mut s = Session::new(Project::default());
         let mark = s.notice_mark();

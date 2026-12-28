@@ -179,6 +179,9 @@ impl Column {
                         {
                             return Err(other.err().unwrap_or_else(|| DataError::Format(NO_GEOMETRY.into())));
                         }
+                        // One it has, in an encoding that isn't read (a struct, so not among them).
+                        let meta = geo.as_ref().and_then(|g| g.get("columns")).and_then(|c| c.get(chosen));
+                        check_encoding(meta).map_err(|e| with_other_columns(e, md))?;
                         let names: Vec<String> = geometry_columns(md).names.iter().map(|c| format!("'{}'", clip(c))).collect();
                         if let Err(e) = other
                             && names.is_empty()
@@ -216,7 +219,7 @@ impl Column {
             is_secondary,
             given: given.is_some(),
         };
-        check_encoding(column.meta())?;
+        check_encoding(column.meta()).map_err(|e| with_other_columns(e, md))?;
         if !binary(leaf) {
             return Err(DataError::Format(format!("geometry column '{}' is not binary", column.name)));
         }
