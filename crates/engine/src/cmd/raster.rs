@@ -5144,6 +5144,8 @@ fn color_table_note(r: &Raster, bi: usize, every: bool) -> Option<rustgis_data::
         "it holds several bands"
     } else if bi != 0 {
         "the table is of band 1"
+    } else if r.data_type != "UInt8" {
+        "RustGIS writes one only for 8-bit rasters"
     } else {
         "its values aren't all whole numbers from 0 to 255"
     };

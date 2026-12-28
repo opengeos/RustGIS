@@ -473,7 +473,8 @@ pub(crate) fn moment(field: [u8; 8]) -> std::result::Result<Option<crate::date::
         return Err(());
     }
     let ms = (i64::from(day) - EPOCH) * 86_400_000 + i64::from(ms);
-    crate::date::DateTime::local(ms * 1000).map(Some).ok_or(())
+    // (A day millions of years away passes what the microseconds hold.)
+    ms.checked_mul(1000).and_then(crate::date::DateTime::local).map(Some).ok_or(())
 }
 
 /// Changes the type of the `.dbf` columns whose type letter is `from` (either case) to `to` in the
@@ -974,6 +975,23 @@ pub(crate) fn open_regular_file(path: &std::path::Path) -> std::io::Result<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A day so far off that its microseconds pass an `i64` isn't a date, rather than a crash or
+    /// another date.
+    #[test]
+    fn a_moment_past_any_calendar_is_not_a_date() {
+        let field = |day: i32, ms: i32| {
+            let mut field = [0; 8];
+            field[..4].copy_from_slice(&day.to_le_bytes());
+            field[4..].copy_from_slice(&ms.to_le_bytes());
+            super::moment(field)
+        };
+        for day in [216_000_000, i32::MAX, i32::MIN] {
+            assert_eq!(field(day, 0), Err(()), "{day}");
+        }
+        assert!(matches!(field(2_440_588, 0), Ok(Some(_))));
+        assert_eq!(field(0, 0), Ok(None));
+    }
 
     /// A cancelled lease wait ends the import; ordinary optional-file failures keep their notice.
     #[test]

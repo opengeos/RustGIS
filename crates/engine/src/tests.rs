@@ -25555,8 +25555,12 @@ fn a_plain_geotiff_keeps_the_colour_table_or_says_so() {
     let mut s = Session::new(Project::default());
     let gt = GeoTransform { origin_x: 10.0, origin_y: 42.0, pixel_width: 1.0, pixel_height: -1.0 };
     let colors: Vec<[u8; 4]> = (0..256u32).map(|i| [i as u8, 9, 9, 255]).collect();
-    for (name, bands, band, kept) in [("one", vec![vec![1.0; 4]], 1, true), ("two", vec![vec![1.0; 4]; 2], 2, false)] {
-        let r = Raster::new(name, 2, 2, bands, gt, Crs::LonLat, None, ColorHint::Palette(colors.clone()), "UInt8").unwrap();
+    for (name, bands, band, data_type, kept) in [
+        ("one", vec![vec![1.0; 4]], 1, "UInt8", true),
+        ("two", vec![vec![1.0; 4]; 2], 2, "UInt8", false),
+        ("wide", vec![vec![1.0; 4]], 1, "UInt16", false),
+    ] {
+        let r = Raster::new(name, 2, 2, bands, gt, Crs::LonLat, None, ColorHint::Palette(colors.clone()), data_type).unwrap();
         let bytes = geotiff::write_all(&r).unwrap();
         crate::cmd::raster::add_raster(&mut s, name, rustgis_map::RasterLayer::from_bytes(r, "r.tif", bytes)).unwrap();
         let mark = s.notice_mark();

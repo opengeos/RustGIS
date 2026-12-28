@@ -872,6 +872,17 @@ fn stat_lines(r: &Report, ds: &rustgis_data::Dataset, rows: &[usize]) -> Vec<Str
     out
 }
 
+/// Whether a picture's value is the path of a PNG or JPEG, not its data.
+fn is_picture_path(t: &str) -> bool {
+    let lower = t.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e))
+}
+
+/// Whether a relative path never climbs out of the folder it is taken in.
+fn stays_inside(rel: &Path) -> bool {
+    rel.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+}
+
 /// A picture field's value as base64 and pixel size: base64 image data, or the path of a PNG or
 /// JPEG relative to the project's folder. Attribute values come from data files, so paths may
 /// not be absolute or climb out of that folder (with `..`), and an unsaved project reads none.
@@ -880,14 +891,11 @@ fn picture_of(text: &str, folder: Option<&Path>) -> Option<(String, u32, u32)> {
     if t.is_empty() {
         return None;
     }
-    let lower = t.to_ascii_lowercase();
-    let is_path = [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e));
-    let b64 = if is_path {
+    let b64 = if is_picture_path(t) {
         let rel = Path::new(t);
-        let safe = rel.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir));
         // `folder` is canonical already; the picture is resolved through links too, so a link
         // inside the folder can't point outside it.
-        let folder = folder.filter(|_| safe)?;
+        let folder = folder.filter(|_| stays_inside(rel))?;
         let full = folder.join(rel).canonicalize().ok()?;
         if !full.starts_with(folder) {
             return None;
@@ -902,11 +910,13 @@ fn picture_of(text: &str, folder: Option<&Path>) -> Option<(String, u32, u32)> {
 
 /// Whether a picture field's or attachment's value is one [`picture_of`] would look for: said as
 /// left out where the budget is spent, without reading it.
-fn names_picture(text: &str) -> bool {
+fn names_picture(text: &str, folder: Option<&Path>) -> bool {
     let t = text.trim();
-    let is_file = Path::new(t).extension().is_some_and(|e| ["png", "jpg", "jpeg"].iter().any(|p| e.eq_ignore_ascii_case(p)));
+    if is_picture_path(t) {
+        return folder.is_some() && stays_inside(Path::new(t));
+    }
     // (Base64 data of a PNG or JPEG, as itself or as a data address.)
-    is_file || t.starts_with("iVBOR") || t.starts_with("/9j/") || t.starts_with("data:image/")
+    t.starts_with("iVBOR") || t.starts_with("/9j/") || t.starts_with("data:image/")
 }
 
 /// Turns a report into blocks for the renderer.
@@ -1127,7 +1137,7 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
         // Once the picture budget is spent, no more picture files are read.
         let mut picture = |out: &mut Vec<Block>, text: &str| {
             if pictures >= MAX_PICTURES || picture_bytes >= PICTURE_BUDGET {
-                pictures_cut += usize::from(names_picture(text));
+                pictures_cut += usize::from(names_picture(text, folder));
             } else if let Some((image, width, height)) = picture_of(text, folder) {
                 if picture_bytes.saturating_add(image.len()) > PICTURE_BUDGET {
                     pictures_cut += 1;
@@ -1143,9 +1153,9 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
         }
         if let Some(af) = att {
             let listed = cell(ds, row, Some(af));
-            let mut items: Vec<&str> = listed.split(';').map(str::trim).filter(|x| !x.is_empty()).collect();
-            let more = items.len().saturating_sub(MAX_ATTACHMENTS);
-            items.truncate(MAX_ATTACHMENTS);
+            let mut each = listed.split(';').map(str::trim).filter(|x| !x.is_empty());
+            let items: Vec<&str> = each.by_ref().take(MAX_ATTACHMENTS).collect();
+            let more = each.count();
             if !items.is_empty() {
                 let mut names: Vec<String> = items
                     .iter()
@@ -2015,6 +2025,25 @@ pub fn layer_of(s: &Session, i: usize) -> Result<&Layer, String> {
 mod tests {
     use rustgis_map::layout::LegendFit;
     use rustgis_render::layout::UnfittedLegend;
+
+    /// Only a picture that could have been drawn counts as left out by the budget: not a path an
+    /// unsaved project, or one outside its folder, never reads.
+    #[test]
+    fn only_pictures_the_report_could_draw_count_as_left_out() {
+        let folder = Some(std::path::Path::new("/project"));
+        for (text, folder, counts) in [
+            ("a.png", folder, true),
+            ("sub/b.JPG", folder, true),
+            ("a.png", None, false),
+            ("../a.png", folder, false),
+            ("/etc/a.png", folder, false),
+            ("notes.txt", folder, false),
+            ("", folder, false),
+            ("iVBORw0KGgo=", None, true),
+        ] {
+            assert_eq!(super::names_picture(text, folder), counts, "{text} {folder:?}");
+        }
+    }
 
     /// A page drawn again as a picture, or a layout shown on two pages, lists its legends again:
     /// kept once. Two layouts' legends sharing an id, or one legend cut otherwise, are kept apart;
