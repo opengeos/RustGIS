@@ -3485,6 +3485,11 @@ pub(crate) struct FeatureMembers {
     dropped: u64,
 }
 
+/// What a read says of `n` GeoJSON features left out for their geometry.
+pub fn unreadable_geometry(n: usize) -> crate::loss::Note {
+    crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{n} features had unreadable geometry"))
+}
+
 impl FeatureMembers {
     pub(crate) fn record(&mut self, count: u64) {
         self.dropped = self.dropped.saturating_add(std::mem::replace(&mut self.last, count));
@@ -3498,7 +3503,7 @@ impl FeatureMembers {
         let dropped = self.dropped;
         if dropped == 0 {
             if skipped > 0 {
-                notes.push(Note::loss(LossCode::DroppedFeature, format!("{skipped} features had unreadable geometry")));
+                notes.push(unreadable_geometry(skipped));
             }
             return;
         }
