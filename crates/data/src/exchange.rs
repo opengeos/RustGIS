@@ -19,7 +19,7 @@ const ELLIPSOIDAL: &str = "ellipsoidal";
 pub struct Asked {
     /// Each feature's `measures`.
     pub measures: bool,
-    /// The collection's `verticalCrs`.
+    /// The collection's `verticalCrs`, given unasked where its `crs` alone would say another.
     pub vertical: bool,
 }
 
@@ -28,17 +28,26 @@ pub struct Asked {
 /// `"down"` for depths), and its `projjson` when no code gives it; `"ellipsoidal"`; `"unknown"`; or
 /// `None` when it says nothing.
 pub fn vertical_of(ds: &Dataset) -> Option<Json> {
-    let block = match &ds.crs_block {
-        Some(block) => block.clone(),
-        None => match HeightsIn::of_epsg(u32::from(ds.crs.unwrap_or(ds.held_in).epsg()))? {
-            HeightsIn::System(block) => block,
-            HeightsIn::Ellipsoid(_) | HeightsIn::OwnEllipsoid(_) => return Some(ELLIPSOIDAL.into()),
-        },
-    };
-    if block.is_ellipsoidal() {
-        return Some(ELLIPSOIDAL.into());
+    match &ds.crs_block {
+        Some(block) => Some(said(block)),
+        None => said_by_code(ds.crs.unwrap_or(ds.held_in)),
     }
-    let Some(axis) = block.vertical_axis() else { return Some(UNKNOWN.into()) };
+}
+
+/// What the code of `crs` says heights in it are in, as [`vertical_of`] gives it.
+fn said_by_code(crs: Crs) -> Option<Json> {
+    Some(match HeightsIn::of_epsg(u32::from(crs.epsg()))? {
+        HeightsIn::System(block) => said(&block),
+        HeightsIn::Ellipsoid(_) | HeightsIn::OwnEllipsoid(_) => ELLIPSOIDAL.into(),
+    })
+}
+
+/// `block` as [`vertical_of`] gives it.
+fn said(block: &CrsBlock) -> Json {
+    if block.is_ellipsoidal() {
+        return ELLIPSOIDAL.into();
+    }
+    let Some(axis) = block.vertical_axis() else { return UNKNOWN.into() };
     let mut out = json!({
         "name": block.name(),
         "unitToMetre": axis.to_meter,
@@ -49,13 +58,15 @@ pub fn vertical_of(ds: &Dataset) -> Option<Json> {
         Some(code) => out["code"] = format!("EPSG:{code}").into(),
         None => out["projjson"] = block.projjson().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default(),
     }
-    Some(out)
+    out
 }
 
 /// Adds what is `asked` of `sent` to `gj`, its GeoJSON ([`crate::io::to_geojson`]), whose
 /// coordinates are in `given`. `layer` is the layer `sent` was taken from, which says what the heights
 /// are in: those in a vertical system keep their numbers in `given`, and those recorded as above the
-/// ellipsoid are above that of its datum ([`Dataset::heights_to`]).
+/// ellipsoid are above that of its datum ([`Dataset::heights_to`]). Where the code of `given` says
+/// another system than theirs (`EPSG:7415`, `EPSG:4979`), it is added unasked: a plugin that gives the
+/// features back as they are would otherwise put the heights in that one ([`read`]).
 pub fn add(gj: &mut Json, sent: &Dataset, layer: &Dataset, given: Crs, asked: Asked) {
     if asked.measures
         && let Some(features) = gj.get_mut("features").and_then(Json::as_array_mut)
@@ -67,7 +78,8 @@ pub fn add(gj: &mut Json, sent: &Dataset, layer: &Dataset, given: Crs, asked: As
             }
         }
     }
-    if asked.vertical
+    let by_crs = said_by_code(given);
+    if (asked.vertical || by_crs.is_some())
         && sent.features.rows().any(crate::has_height)
         && let Some(object) = gj.as_object_mut()
     {
@@ -77,8 +89,10 @@ pub fn add(gj: &mut Json, sent: &Dataset, layer: &Dataset, given: Crs, asked: As
             let own = layer.crs.unwrap_or(layer.held_in);
             own != given && (own.geographic_code().is_none() || own.geographic_code() != given.geographic_code())
         };
-        let vertical = vertical_of(layer).filter(|v| !(unconverted && *v == ELLIPSOIDAL));
-        object.insert("verticalCrs".into(), vertical.unwrap_or_else(|| UNKNOWN.into()));
+        let vertical = vertical_of(layer).filter(|v| !(unconverted && *v == ELLIPSOIDAL)).unwrap_or_else(|| UNKNOWN.into());
+        if asked.vertical || by_crs.is_some_and(|by_crs| by_crs != vertical) {
+            object.insert("verticalCrs".into(), vertical);
+        }
     }
 }
 
@@ -201,6 +215,39 @@ mod tests {
     fn neither_is_given_unasked() {
         let ds = layer(Zm::new(Some(vec![0.0, 105.0]), Some(vec![1.0, 2.0])).unwrap(), CrsBlock::of_epsg(5773));
         assert_eq!(sent(&ds, Asked::default()), crate::io::to_geojson(&ds));
+    }
+
+    /// Unasked, a plugin is told what heights are in where the `crs` it is given would say another, so
+    /// that a layer it gives back as it was keeps its vertical system.
+    #[test]
+    fn a_crs_that_says_another_vertical_system_gives_the_layers_beside_it() {
+        let zm = || Zm::new(Some(vec![0.0, 105.0]), None).unwrap();
+        let (egm96, nap) = (CrsBlock::of_epsg(5773), CrsBlock::of_epsg(5709));
+        assert!(egm96.is_some() && nap.is_some());
+        let (rd_nap, wgs84_3d) = (Crs::Epsg(7415), Crs::Epsg(4979));
+        for (block, given, added) in [
+            (egm96.clone(), wgs84_3d, true),
+            (egm96.clone(), rd_nap, true),
+            (Some(CrsBlock::unknown()), wgs84_3d, true),
+            (Some(CrsBlock::ellipsoidal()), rd_nap, true),
+            (nap, rd_nap, false),
+            (Some(CrsBlock::ellipsoidal()), wgs84_3d, false),
+            (egm96, Crs::Epsg(32631), false),
+        ] {
+            let mut ds = layer(zm(), block.clone());
+            ds.crs = Some(Crs::Epsg(32631));
+            let mut gj = crate::io::to_geojson(&ds);
+            add(&mut gj, &ds, &ds, given, Asked::default());
+            gj["crs"] = crate::asked_crs::member(given);
+            assert_eq!(gj.get("verticalCrs").is_some(), added, "{block:?} {given:?}");
+            if given != Crs::Epsg(32631) {
+                assert_eq!(read(&gj, "back").unwrap().0.crs_block, block, "{given:?}");
+            }
+        }
+        let flat = layer(Zm::new(None, Some(vec![1.0, 2.0])).unwrap(), None);
+        let mut gj = crate::io::to_geojson(&flat);
+        add(&mut gj, &flat, &flat, wgs84_3d, Asked::default());
+        assert!(gj.get("verticalCrs").is_none());
     }
 
     #[test]

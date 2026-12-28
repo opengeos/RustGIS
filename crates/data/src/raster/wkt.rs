@@ -313,23 +313,29 @@ pub(crate) fn vertical_dropped(title: &str) -> Note {
 /// ([`crate::Dataset::crs_block`]), taken out of `notes`, which said it isn't kept
 /// ([`vertical_note`]): its vertical system, or above the ellipsoid of its own datum, by a third axis
 /// ([`own_height_axis`]) or as Esri writes it ([`above_own_ellipsoid`]). One that can't be recorded
-/// (terrio-crs writes those EPSG has) stays said, and is recorded as unknown. `None` when the text
-/// says nothing of heights.
-pub(crate) fn vertical_recorded(text: &str, notes: &mut crate::loss::Notes) -> Option<crate::crs_block::CrsBlock> {
+/// (terrio-crs writes those EPSG has) stays said, and is recorded as unknown; so are heights above the
+/// ellipsoid of another datum than that of `crs`, the system the coordinates are read in, which a code
+/// may name in place of the text's ([`on_datum_of`]). `None` when the text says nothing of heights.
+pub(crate) fn vertical_recorded(text: &str, crs: Option<Crs>, notes: &mut crate::loss::Notes) -> Option<crate::crs_block::CrsBlock> {
     use crate::crs_block::CrsBlock;
+    let same_datum = || crs.is_none_or(|crs| on_datum_of(text, crs));
     let Some(vertical) = vertical_node(text) else {
         return own_height_axis(text).map(|metres| {
-            if !metres {
-                notes.push(vertical_dropped("heights above the ellipsoid that aren't in metres, up"));
-                return CrsBlock::unknown();
-            }
-            CrsBlock::ellipsoidal()
+            let why = if !metres {
+                "heights above the ellipsoid that aren't in metres, up"
+            } else if !same_datum() {
+                "heights above the ellipsoid of another datum than the coordinates'"
+            } else {
+                return CrsBlock::ellipsoidal();
+            };
+            notes.push(vertical_dropped(why));
+            CrsBlock::unknown()
         });
     };
     let mut wkt = String::new();
     write_node(&vertical, &mut wkt);
     let system = || spatial_ref_of_wkt(&wkt).to_projjson().ok().and_then(|text| CrsBlock::vertical(&text).ok());
-    let Some(block) = above_own_ellipsoid(text, &vertical).then(CrsBlock::ellipsoidal).or_else(system) else {
+    let Some(block) = (above_own_ellipsoid(text, &vertical) && same_datum()).then(CrsBlock::ellipsoidal).or_else(system) else {
         return Some(CrsBlock::unknown());
     };
     notes.retain(|n| n.loss != Some(LossCode::DroppedVerticalCrs));
@@ -351,35 +357,69 @@ fn own_height_axis(text: &str) -> Option<bool> {
 
 /// Whether `vertical`, the vertical system `text` gives, is heights above the ellipsoid of the text's
 /// own datum as Esri writes them: a `VERTCS` on a horizontal `DATUM`, not a `VDATUM`. One on another
-/// datum than the text's isn't, nor one that is shifted, down or not in metres; nor on another
-/// ellipsoid than that of the system the text is read as, which its EPSG code may name in place of it.
+/// datum or ellipsoid than the text's isn't, nor one that is shifted, down or not in metres.
 fn above_own_ellipsoid(text: &str, vertical: &Node) -> bool {
-    /// The datum of a system in WKT1's terms ([`wkt1`]).
-    fn datum(system: &Node) -> Option<&Node> {
-        system.child("DATUM").or_else(|| system.child("GEOGCS")?.child("DATUM"))
-    }
     let name = |datum: &Node| norm(datum.title()).trim_start_matches("D_").to_string();
     let parameter = |key: &str, plain: f64| {
         let given = vertical.nodes().find(|n| n.name.eq_ignore_ascii_case("PARAMETER") && norm(n.title()) == key);
         given.is_none_or(|p| p.num(0) == Some(plain))
     };
-    /// The semi-major axis and inverse flattening of a datum's ellipsoid.
-    fn ellipsoid(datum: &Node) -> Option<(f64, f64)> {
-        let e = datum.child_of(&["SPHEROID", "ELLIPSOID"])?;
-        Some((e.num(0)?, e.num(1)?))
-    }
     let own = parse_to(text).ok().and_then(|(root, _)| wkt1(root, 0).ok());
-    let (Some(own), Some(theirs)) = (own.as_ref().and_then(datum), vertical.child("DATUM")) else { return false };
+    let (Some(own), Some(theirs)) = (own.as_ref().and_then(datum_in), vertical.child("DATUM")) else { return false };
     // By its ellipsoid too, as a name may be put on another; to a centimetre in height.
-    let theirs_is = |e: Option<(f64, f64)>| matches!((e, ellipsoid(theirs)), (Some((a, rf)), Some((b, sf))) if (a - b).abs() < 0.01 && (rf - sf).abs() < 1e-4);
-    let read_as = read_wkt(horizontal_text(text)).ok().and_then(|(crs, _)| parse(&to_wkt(crs)?).ok());
-    theirs_is(ellipsoid(own))
-        && read_as.as_ref().is_none_or(|system| theirs_is(datum(system).and_then(ellipsoid)))
+    same_ellipsoid(own, theirs)
         && !name(theirs).is_empty()
         && name(own) == name(theirs)
         && parameter("VERTICAL_SHIFT", 0.0)
         && parameter("DIRECTION", 1.0)
         && factor(vertical.child_of(&LENGTH_UNIT)).is_some_and(|f| (f - 1.0).abs() < 1e-9)
+}
+
+/// The datum of a system in WKT1's terms ([`wkt1`]).
+fn datum_in(system: &Node) -> Option<&Node> {
+    system.child("DATUM").or_else(|| system.child("GEOGCS")?.child("DATUM"))
+}
+
+/// Whether the horizontal system in `text` can be on the datum of `crs`, the system its coordinates
+/// are read in: its datum has the name or the EPSG code of `crs`'s, or is read as WGS 84's as `crs`'s
+/// is ([`near_wgs84`]). A datum EPSG has under another code isn't, but for ETRS89 and a country's
+/// realization of it, centimetres apart; one that isn't known by its name is by its ellipsoid. A
+/// system without a code is always read from the text.
+fn on_datum_of(text: &str, crs: Crs) -> bool {
+    if crs.custom_def().is_some() {
+        return true;
+    }
+    let datum = |text: &str| parse_to(text).ok().and_then(|(root, _)| wkt1(root, 0).ok()).as_ref().and_then(datum_in).cloned();
+    let Some(own) = datum(text) else { return false };
+    let name = |datum: &Node| {
+        let name = norm(split_epsg_id_suffix(datum.title()).0);
+        name.trim_start_matches("D_").trim_end_matches("_ENSEMBLE").to_string()
+    };
+    let code = crs.geographic_code();
+    // (A geographic 3D system's code may have no 2D one, and its text no name for its datum.)
+    let catalog = terrio_crs::SpatialRef::from_epsg(u32::from(crs.epsg())).ok();
+    let theirs: Vec<Node> =
+        [to_wkt(crs), catalog.as_ref().and_then(|sr| sr.to_wkt())].into_iter().flatten().filter_map(|wkt| datum(&wkt)).collect();
+    if (code == Some(4326) && near_wgs84(&own)) || theirs.iter().any(|theirs| name(theirs) == name(&own)) {
+        return true;
+    }
+    let on = |code: u32| terrio_crs::geographic_datum(code).unwrap_or(code);
+    match esri_datum_code(&own, None) {
+        Some(known) => {
+            let etrs89 = || catalog.and_then(|sr| sr.name()).is_some_and(|name| name.contains("ETRS89"));
+            code.is_some_and(|code| on(code) == on(known)) || (known == 4258 && etrs89())
+        }
+        None => theirs.iter().any(|theirs| same_ellipsoid(theirs, &own)),
+    }
+}
+
+/// Whether two datums are on one ellipsoid, to a centimetre in height.
+fn same_ellipsoid(a: &Node, b: &Node) -> bool {
+    let ellipsoid = |datum: &Node| {
+        let e = datum.child_of(&["SPHEROID", "ELLIPSOID"])?;
+        Some((e.num(0)?, e.num(1)?))
+    };
+    matches!((ellipsoid(a), ellipsoid(b)), (Some((a, rf)), Some((b, sf))) if (a - b).abs() < 0.01 && (rf - sf).abs() < 1e-4)
 }
 
 /// `n` as WKT text, after `out`'s.
@@ -6160,7 +6200,7 @@ pub(crate) mod tests {
         use crate::crs_block::CrsBlock;
         let recorded = |text: &str| {
             let mut notes: crate::loss::Notes = vertical_note(text).into_iter().collect();
-            (vertical_recorded(text, &mut notes), notes.len())
+            (vertical_recorded(text, read_wkt(horizontal_text(text)).ok().map(|(crs, _)| crs), &mut notes), notes.len())
         };
         let (ellipsoidal, unknown) = ((Some(CrsBlock::ellipsoidal()), 0), (Some(CrsBlock::unknown()), 1));
         let utm = r#"PROJCS["WGS_1984_UTM_Zone_31N",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",500000.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",3.0],PARAMETER["Scale_Factor",0.9996],PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]]"#;
@@ -6189,8 +6229,45 @@ pub(crate) mod tests {
         let coded = nad27.replace("33]]", r#"33],AUTHORITY["EPSG","4326"]]"#);
         assert_eq!(read_wkt(&coded).unwrap().0, Crs::LonLat);
         assert_eq!(recorded(&format!("{coded},{above}")), unknown);
+        // On the same ellipsoid too: ED50 and the datum of Italy's Monte Mario are both on Hayford's.
+        let hayford = |text: &str, datum: &str| {
+            text.replace("D_North_American_1927", datum)
+                .replace(r#""Clarke_1866",6378206.4,294.9786982"#, r#""International_1924",6378388.0,297.0"#)
+        };
+        let ed50 = hayford(nad27, "D_European_1950").replace("GCS_North_American_1927", "GCS_European_1950");
+        let above = hayford(&above, "D_European_1950");
+        assert_eq!(recorded(&format!("{ed50},{above}")), ellipsoidal);
+        for (code, read) in [("4230", ellipsoidal.clone()), ("4265", unknown.clone())] {
+            let coded = ed50.replace("33]]", &format!(r#"33],AUTHORITY["EPSG","{code}"]]"#));
+            assert_eq!(recorded(&format!("{coded},{above}")), read, "{code}");
+        }
+        // A name nobody knows contradicts no code, on its ellipsoid; nor is a country's ETRS89 another datum.
+        let on = |datum: &str, ellipsoid: &str, code: u16| {
+            let geogcs = r#"GEOGCS["g",DATUM["name",SPHEROID["s",axes]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]]"#;
+            on_datum_of(&geogcs.replace("name", datum).replace("axes", ellipsoid), Crs::Epsg(code))
+        };
+        let (hayford, grs80, wgs84) = ("6378388,297", "6378137,298.257222101", "6378137,298.257223563");
+        for (datum, ellipsoid, code, same) in [
+            ("D_Local", hayford, 4265, true),
+            ("D_Local", grs80, 4265, false),
+            ("D_RRAF_1991", wgs84, 4973, true),
+            ("D_ETRS_1989", grs80, 5121, true),
+            ("D_ETRS_1989", grs80, 4937, true),
+            ("D_ETRS_1989", grs80, 4269, false),
+            ("D_North_American_1983", grs80, 4937, false),
+        ] {
+            assert_eq!(on(datum, ellipsoid, code), same, "{datum} on {ellipsoid}, {code}");
+        }
         let wgs84_3d = r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,3],AXIS["geodetic latitude (Lat)",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["geodetic longitude (Lon)",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]],AXIS["ellipsoidal height (h)",up,ORDER[3],LENGTHUNIT["metre",1]]]"#;
         assert_eq!(recorded(wgs84_3d), ellipsoidal);
+        let read_in = |crs| {
+            let mut notes = crate::loss::Notes::new();
+            (vertical_recorded(wgs84_3d, Some(crs), &mut notes), notes.len())
+        };
+        assert_eq!(
+            [Crs::Epsg(4979), Crs::Epsg(32631), Crs::Epsg(4937)].map(read_in),
+            [ellipsoidal.clone(), ellipsoidal.clone(), unknown.clone()]
+        );
         assert_eq!(recorded(&wgs84_3d.replace(r#"ORDER[3],LENGTHUNIT["metre",1]"#, r#"ORDER[3],LENGTHUNIT["foot",0.3048]"#)), unknown);
         let geocentric = terrio_crs::SpatialRef::from_epsg(4978).unwrap().to_wkt().unwrap();
         for flat in [utm, GEOG_4326, WGS84_WKT2, &geocentric] {
