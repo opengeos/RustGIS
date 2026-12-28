@@ -436,6 +436,20 @@ fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
+/// What Elevation From Tiles is run with for a saved source of tiles that hold heights.
+fn elevation_params(s: &Source) -> Value {
+    let mut p = json!({"tiles": s.address, "name": s.name});
+    for k in ["encoding", "attribution"] {
+        if let Some(v) = text(&s.extra, k) {
+            p[k] = json!(v);
+        }
+    }
+    if let Some(z) = text(&s.extra, "maxZoom").and_then(|z| z.parse::<u32>().ok()) {
+        p["maxZoom"] = json!(z);
+    }
+    p
+}
+
 /// Adds a source, or opens the dialog that browses it (a service's layers, a database's tables,
 /// a STAC API's collections), connected.
 pub fn open(app: &mut RustGisApp, s: &Source) -> Result<(), String> {
@@ -477,11 +491,7 @@ pub fn open(app: &mut RustGisApp, s: &Source) -> Result<(), String> {
             app.run("ui.addUrl", p).map(|_| ())
         }
         "tiles" if text(x, "encoding").is_some() => {
-            let mut p = json!({"tiles": s.address, "name": s.name});
-            if let Some(encoding) = text(x, "encoding") {
-                p["encoding"] = json!(encoding);
-            }
-            crate::analysispane::run_elsewhere(app, "rasterFunctions", "raster.elevationFromTiles", p);
+            crate::analysispane::run_elsewhere(app, "rasterFunctions", "raster.elevationFromTiles", elevation_params(s));
             Ok(())
         }
         "tiles" => {
@@ -1150,5 +1160,9 @@ mod tests {
             "expected elevation tile error, got {:?}",
             app.workflow.error
         );
+        // With the tiles' own limit and credits (#5183).
+        let p = elevation_params(&elevation);
+        assert_eq!((&p["maxZoom"], &p["encoding"]), (&json!(15), &json!("terrarium")));
+        assert!(p["attribution"].as_str().is_some_and(|credits| credits.contains("USGS")), "{p}");
     }
 }
