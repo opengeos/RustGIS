@@ -931,27 +931,36 @@ fn a_bug_beside_a_check_loses_neither_it_nor_the_page() {
     assert_eq!((said(&h, "failed unexpectedly"), said(&h, UNSHAPED)), (1, 0), "said once, not made again");
 }
 
-/// Why profiles aren't drawn is said once, by the page, drawn on the thread or, the thread refused,
-/// on the interface's.
+/// Why a profile isn't drawn is said once by the check its command left and the page beside it,
+/// drawn on the thread or, the thread refused, on the interface's; and said though Project is open
+/// when the drawing lands.
 #[test]
-fn a_command_and_its_page_say_once_which_profiles_are_not_drawn() {
+fn a_command_and_its_page_say_once_that_a_profile_is_not_drawn() {
     use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
-    for refuse in [false, true] {
+    let with_profile = || {
         let mut app = app();
-        app.layout.worker.refuse = refuse;
         let gt = GeoTransform { origin_x: 0.0, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
         let raster = Raster::new("DEM", 4, 4, vec![vec![1.0; 16]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
         app.session.map_mut().add_raster("DEM", rustgis_engine::map::RasterLayer::from_path(raster, "dem.tif"));
         let frame = app.session.project.layouts[app.session.active_layout.unwrap()].elements[0].id;
         app.run("layout.update", json!({"element": frame, "center": [120, -40], "scale": 5e6})).unwrap();
         app.run("layout.addElement", json!({"kind": "section", "at": [120, -40]})).unwrap();
-        for _ in 0..2 {
-            app.run("layout.addElement", json!({"kind": "profile"})).unwrap();
-        }
+        app.run("layout.addElement", json!({"kind": "profile"})).unwrap();
+        app
+    };
+    const UNDRAWN: &str = "1 profile(s) not drawn";
+    for refuse in [false, true] {
+        let mut app = with_profile();
+        app.layout.worker.refuse = refuse;
         let mut h = view(app);
         settle(&mut h);
-        assert_eq!((said(&h, "profile(s) not drawn"), said(&h, "2 profile(s) not drawn")), (1, 1), "refused: {refuse}");
+        assert_eq!(said(&h, UNDRAWN), 1, "refused: {refuse}");
     }
+    let mut h = once_drawn(with_profile(), |h| h.state_mut().ui.backstage = true);
+    assert_eq!(said(&h, UNDRAWN), 1, "behind Project");
+    h.state_mut().ui.backstage = false;
+    settle(&mut h);
+    assert!(h.state().layout.texture.is_some());
 }
 
 /// Runs `then` on the view once its first drawing is done, before a frame takes it.

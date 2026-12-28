@@ -700,12 +700,12 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         let pictures = app.layout.pictures_checked != Some((li, key.0));
         // The thread wakes the interface when it is done; without one it is drawn here.
         if !worker::start(app, ui.ctx(), &layout, key, dpi, &info, pictures) {
+            worker::say_checks_here(app, &layout);
             let started = web_time::Instant::now();
             match rustgis_engine::cmd::layout::draw_view_page(&layout, &mut app.session.project.maps, dpi, &info, pictures) {
                 Ok(drawn) => show_page(app, ui.ctx(), li, key, landed, started, drawn),
                 Err(failed) => page_failed(app, ui.ctx(), (layout.instance_id(), &layout.name), key, landed, started.elapsed(), failed),
             }
-            worker::say_checks_here(app, &layout);
         }
     }
     // A series with no page to draw has nothing else to say them.

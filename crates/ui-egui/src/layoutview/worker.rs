@@ -652,7 +652,8 @@ pub(crate) fn checks_with(app: &RustGisApp) -> Option<u64> {
     app.session.active_layout.filter(|_| shown).and_then(|li| app.session.project.layouts.get(li)).map(Layout::instance_id)
 }
 
-/// Says here what waits for the page of `layout`, which isn't drawn on the thread.
+/// Says here what waits for the page of `layout`, which isn't drawn on the thread:
+/// before the page is, if it is, as a command says them.
 pub(super) fn say_checks_here(app: &mut RustGisApp, layout: &Layout) {
     let checks = app.session.take_element_checks(layout.instance_id());
     if !checks.is_empty() {

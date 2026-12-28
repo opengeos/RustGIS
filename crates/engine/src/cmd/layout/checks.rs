@@ -69,12 +69,8 @@ pub(in crate::cmd::layout) fn say(s: &mut Session, li: usize, id: u32, check: El
     let Some(layout) = s.project.layouts.get(li) else { return };
     let of = layout.instance_id();
     if s.element_checks.drawn_off_frame == Some(of) && s.policy_caller_is_user() {
-        // (The page says why each profile isn't drawn from what its own drawing read, so asking
-        // again would only say it twice: [`super::ViewPage::profiles`].)
-        if check != ElementCheck::Profile {
-            s.element_checks.waiting.push((of, id, check));
-            s.element_checks.once_each();
-        }
+        s.element_checks.waiting.push((of, id, check));
+        s.element_checks.once_each();
         return;
     }
     // On this thread, which is the interface's for a command of the desktop's while it draws no

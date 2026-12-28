@@ -351,23 +351,27 @@ fn a_profile_takes_a_turn_added_and_updated() {
     assert_eq!(turn(&s), 45.0);
 }
 
-/// Why a profile isn't drawn is the page's to say where it is drawn off the interface's thread, as
-/// it does of every profile on it, so the command leaves it nothing to check (#6128).
+/// Why a profile isn't drawn waits for a page drawn off the interface's thread, then is said in the
+/// command's own words; one that is drawn says nothing (#6128).
 #[test]
-fn a_profile_drawn_with_its_page_is_left_to_it() {
+fn a_profile_left_to_its_page_says_why_it_is_not_drawn() {
+    use rustgis_engine::cmd::layout::{ElementCheck, check_elements};
     let (mut s, frame) = with_dem();
     s.run("layout.update", &json!({"element": frame, "scale": 5e6})).unwrap();
     s.run("layout.addElement", &json!({"kind": "section", "at": [10, 50]})).unwrap();
-    // Away from the raster, there is nothing to draw it from.
-    s.run("layout.update", &json!({"element": frame, "center": [120, -40]})).unwrap();
     let of = s.project.layouts[0].instance_id();
     s.check_elements_with_page(Some(of));
     let mark = s.notice_mark();
-    s.run("layout.addElement", &json!({"kind": "profile"})).unwrap();
-    assert!(said(&s, mark).iter().all(|t| !t.contains("not drawn")), "{:?}", said(&s, mark));
-    assert!(s.take_element_checks(of).is_empty());
-    s.check_elements_with_page(None);
-    // With no such page, the command says it.
-    s.run("layout.addElement", &json!({"kind": "profile"})).unwrap();
-    assert_eq!(said(&s, mark).iter().filter(|t| t.starts_with("1 profile(s) not drawn")).count(), 1, "{:?}", said(&s, mark));
+    let id = s.run("layout.addElement", &json!({"kind": "profile"})).unwrap()["element"].as_u64().unwrap() as u32;
+    let checked = |s: &mut Session| {
+        let page = s.project.layouts[0].clone();
+        let found = check_elements(&page, &mut s.project.maps, &[(id, ElementCheck::Profile)]);
+        s.say_element_checks(found);
+        said(s, mark).iter().filter(|t| t.starts_with("1 profile(s) not drawn")).count()
+    };
+    assert_eq!(s.take_element_checks(of), [(id, ElementCheck::Profile)]);
+    assert_eq!(checked(&mut s), 0);
+    // Away from the raster, there is nothing to draw it from.
+    s.run("layout.update", &json!({"element": frame, "center": [120, -40]})).unwrap();
+    assert_eq!(checked(&mut s), 1, "{:?}", said(&s, mark));
 }
