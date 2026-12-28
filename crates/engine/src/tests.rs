@@ -25769,6 +25769,15 @@ fn raster_resampling_class_names_follow_the_values_and_report_losses() {
             }
         }
     }
+    // A file that can't be written gives what the projection lost with its error, and nothing of a
+    // projection that lost nothing.
+    for (method, loses) in [("bilinear", true), ("nearest", false)] {
+        let mut p = params("raster.project", "Classes");
+        p["resampling"] = json!(method);
+        p["path"] = json!(dir.join("no such folder").join("out.tif"));
+        let e = s.run("raster.project", &p).unwrap_err();
+        assert_eq!(e.contains("class names of 1 band(s) (1) not kept under bilinear"), loses, "{e}");
+    }
     // Palette requests use value-preserving methods, and report the effective method.
     for (cmd, requested, effective) in
         [("raster.georeference", "bilinear", "nearest"), ("raster.project", "bilinear", "nearest"), ("raster.project", "average", "mode")]

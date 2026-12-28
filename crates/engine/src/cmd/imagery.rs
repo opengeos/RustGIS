@@ -1432,6 +1432,8 @@ pub(crate) fn project_work(s: &Session, p: &Value) -> Result<super::workflows::W
     let out_name = name(p, format!("{} projected", r.name))?;
     Ok(Box::new(move || {
         let mut notes = notes;
+        // Kept apart from the other notes: their texts are translated where they are shown.
+        let mut losses = Vec::new();
         // What a run that fails had to say goes with its error.
         let made = (|| -> Result<super::workflows::Made, String> {
             let grid = spec.finish(&mut notes, |crs| warp::footprint_in(&r, crs).map(|(bounds, pixel)| (bounds, Some(pixel))))?;
@@ -1442,11 +1444,7 @@ pub(crate) fn project_work(s: &Session, p: &Value) -> Result<super::workflows::W
                 "name": out_name, "crs": grid.crs.label(), "resampling": used.id(), "width": out.width, "height": out.height, "bands": out.band_count(),
                 "cellSize": [grid.cell_x, grid.cell_y], "corner": [grid.min_x, grid.max_y], "extent": [e.min_x, e.min_y, e.max_x, e.max_y],
             });
-            // Kept apart from the other notes: their texts are translated where they are shown.
-            let mut losses: Vec<_> = resampled_classes(&r, &out, used.id())
-                .map(|text| (rustgis_data::loss::LossCode::DroppedClassNames, text))
-                .into_iter()
-                .collect();
+            losses.extend(resampled_classes(&r, &out, used.id()).map(|text| (rustgis_data::loss::LossCode::DroppedClassNames, text)));
             if let Some((fw, fh)) = r.overview {
                 losses.push((
                     rustgis_data::loss::LossCode::ApproximatedOverview,
@@ -1478,7 +1476,7 @@ pub(crate) fn project_work(s: &Session, p: &Value) -> Result<super::workflows::W
                 }
                 None => layer_of(out)?,
             };
-            let notes = std::mem::take(&mut notes);
+            let (notes, losses) = (std::mem::take(&mut notes), std::mem::take(&mut losses));
             // Said with the error should its file not go in place.
             let said: Vec<String> = notes
                 .iter()
@@ -1505,6 +1503,7 @@ pub(crate) fn project_work(s: &Session, p: &Value) -> Result<super::workflows::W
                 None => made,
             })
         })();
+        notes.extend(losses.into_iter().map(|(code, text)| (rustgis_data::loss::Note::loss(code, text.english()), false)));
         made.map_err(|e| with_notes(e, &notes))
     }))
 }
