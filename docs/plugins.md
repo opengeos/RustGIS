@@ -1162,8 +1162,10 @@ parameter with the same two members in `plugin.json`:
 - `verticalCrs` is there when a feature given has a height. It is an object with the vertical
   system's `code`, `name`, `unitToMetre` (metres per unit) and `direction` (`"up"`, or `"down"` for
   depths), with its `projjson` instead of a `code` when it has none; `"ellipsoidal"` for heights
-  above the ellipsoid of the layer's own datum; or `"unknown"`. `crs` changes neither the heights
-  nor their system.
+  above the ellipsoid of the collection's datum (the datum of its `crs`, or WGS 84 when no `crs`
+  is given; the layer's own datum in `host.layers`); or `"unknown"`. Converting to another `crs`
+  leaves heights in a named vertical system as they are, while ellipsoidal heights move onto the
+  target datum's ellipsoid.
 
 `host.addLayer` and the layers a tool returns take the same two members:
 

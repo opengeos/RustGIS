@@ -10,7 +10,7 @@ use crate::{DataError, Dataset, HeightsIn, ReadReport, Result, Zm};
 
 /// Heights in a vertical system nobody gave.
 const UNKNOWN: &str = "unknown";
-/// Heights above the ellipsoid of the layer's own datum.
+/// Heights above the ellipsoid of the horizontal coordinate system's datum.
 const ELLIPSOIDAL: &str = "ellipsoidal";
 
 /// What a plugin asks for beside a layer's GeoJSON.
@@ -52,8 +52,9 @@ pub fn vertical_of(ds: &Dataset) -> Option<Json> {
 }
 
 /// Adds what is `asked` of `sent` to `gj`, its GeoJSON ([`crate::io::to_geojson`]). `layer` is the
-/// layer `sent` was taken from, which says what the heights are in: no conversion in x and y
-/// changes them.
+/// layer `sent` was taken from, which says what the heights are in: heights in a named vertical
+/// system keep their system across a conversion in x and y, while ellipsoidal heights move onto
+/// the ellipsoid of the sent coordinates' datum.
 pub fn add(gj: &mut Json, sent: &Dataset, layer: &Dataset, asked: Asked) {
     if asked.measures
         && let Some(features) = gj.get_mut("features").and_then(Json::as_array_mut)
