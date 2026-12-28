@@ -2625,9 +2625,13 @@ fn open_guard_refuses_a_linked_part_of_an_approved_protected_file() {
     std::fs::write(swap.protected.join("token.json"), "secret").unwrap();
     // The same file, reached by links with a name of their own.
     let linked = swap.folder.join("towns.shp");
-    for part in ["shp", "shx", "dbf", "prj"] {
+    for part in ["shp", "shx", "dbf"] {
         symlink(own.with_extension(part), linked.with_extension(part)).unwrap();
     }
+    // One of its parts is kept in a folder below.
+    std::fs::create_dir_all(swap.protected.join("below")).unwrap();
+    std::fs::copy(own.with_extension("prj"), swap.protected.join("below/cities.prj")).unwrap();
+    symlink(swap.protected.join("below/cities.prj"), linked.with_extension("prj")).unwrap();
     let add = |path: &Path| Call::command("layer.addData", json!({"path": path, "qgisStyle": false}));
     for path in [&own, &linked] {
         let before = s.map().layers.len();
@@ -2645,7 +2649,7 @@ fn open_guard_refuses_a_linked_part_of_an_approved_protected_file() {
 }
 
 /// The approval of a file that links into RustGIS's own folders is for where it led then: led to
-/// another file of theirs before the run, it is refused.
+/// another file of theirs before the run, of whatever name and place, it is refused.
 #[cfg(unix)]
 #[test]
 fn open_guard_refuses_an_approved_protected_file_led_elsewhere_since() {
@@ -2654,18 +2658,43 @@ fn open_guard_refuses_an_approved_protected_file_led_elsewhere_since() {
     }
     let mut s = world();
     let swap = Swap::fresh("approved-protected-moved", "roads.geojson", GEOJSON.as_bytes());
-    std::fs::write(swap.protected.join("other.geojson"), GEOJSON).unwrap();
+    std::fs::create_dir_all(swap.protected.join("below")).unwrap();
+    for other in ["other.geojson", "roads.json", "below/roads.geojson"] {
+        std::fs::write(swap.protected.join(other), GEOJSON).unwrap();
+    }
     let lead = |to: &str| {
         std::fs::remove_file(&swap.file).unwrap();
         std::os::unix::fs::symlink(swap.protected.join(to), &swap.file).unwrap();
     };
-    lead("roads.geojson");
     let (scope, before) = (assistant(AssistantAccess::Full), s.map().layers.len());
-    let Outcome::NeedsApproval(approved) = s.review(&scope, &swap.add()) else { panic!("a protected file asks at Full access") };
-    lead("other.geojson");
-    let error = s.run_permitted(scope, approved.allow(), &swap.add()).map_err(String::from).unwrap_err();
-    assert!(error.contains(&swap.refusal(YOURSELF)), "{error}");
-    assert_eq!(s.map().layers.len(), before);
+    for (approved_at, then) in
+        [("roads.geojson", "other.geojson"), ("roads.geojson", "roads.json"), ("roads.geojson", "below/roads.geojson")]
+    {
+        lead(approved_at);
+        let Outcome::NeedsApproval(approved) = s.review(&scope, &swap.add()) else { panic!("{approved_at} asks at Full access") };
+        lead(then);
+        let error = s.run_permitted(scope.clone(), approved.allow(), &swap.add()).map_err(String::from).unwrap_err();
+        assert!(error.contains(&swap.refusal(YOURSELF)), "{approved_at} to {then}: {error}");
+        assert_eq!(s.map().layers.len(), before);
+    }
+}
+
+/// Approving a protected destination of an export doesn't let through the protected file it reads,
+/// though the two are in one folder.
+#[cfg(unix)]
+#[test]
+fn open_guard_refuses_a_protected_source_beside_an_approved_destination() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_protected_source_beside_an_approved_destination") {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("protected-both", "sites.geojson", GEOJSON.as_bytes());
+    let source = swap.protected.join("private.shp");
+    add_streamed_shapefile(&mut s, &source, "Private");
+    let out = swap.protected.join("out.shp");
+    let error = run_approved(&mut s, &Call::command("share.exportLayer", json!({"layer": "Private", "path": out}))).unwrap_err();
+    assert!(error.contains(&refusal_at(&source, YOURSELF)), "{error}");
+    assert!(!out.exists());
 }
 
 /// Export Features leaves its destination as the named file, so an approved protected destination

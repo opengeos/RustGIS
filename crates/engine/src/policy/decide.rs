@@ -107,7 +107,7 @@ pub(super) fn open_guard(
             let guard = rustgis_data::open_guard::Guard::new(roots.clone(), &files, way_out(&scope.kind).0);
             let guard = match (&approved, named) {
                 (Some(approved), _) => guard.approving_as(approved),
-                (None, Some(named)) => guard.approving(named),
+                (None, Some(named)) => guard.approving(named, node.file_places.as_deref().unwrap_or_default()),
                 (None, None) => guard,
             };
             Some(match inside {

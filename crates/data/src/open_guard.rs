@@ -37,21 +37,25 @@ struct Approved {
     named: PathBuf,
     /// Where it led when it was approved, if that could be told.
     real: Option<PathBuf>,
+    /// The files its reader opens with it, whatever their names (absolute).
+    parts: Vec<PathBuf>,
 }
 
 impl Approved {
-    /// Whether the approval covers `path`: it leads to the file approved, into it (a grid's folder),
-    /// or to a part of it, which is in that file's folder or one below it and is named after it
-    /// ([`named_after`]) or as `path` is. A part's name that leads to some other file isn't covered.
+    /// Whether the approval covers `path`: the file approved, while it leads where it did then; a
+    /// file in it (a grid's folder); or a part of it, which is in its folder or one below it, and is
+    /// named after it there ([`named_after`]), or is one of `parts` under its own name. A part's
+    /// name that leads to some other file isn't covered, nor another file the run opens.
     fn covers(&self, path: &Path) -> bool {
         let Ok(absolute) = std::path::absolute(path) else { return false };
-        let (Some(real), Some(place)) = (&self.real, resolved(&absolute)) else {
-            return absolute == self.named && self.real.is_none();
-        };
+        let place = resolved(&absolute);
+        if absolute == self.named {
+            return place == self.real;
+        }
+        let (Some(real), Some(place)) = (&self.real, place) else { return false };
         let (Some(folder), Some(own), Some(name)) = (real.parent(), real.file_name(), place.file_name()) else { return false };
-        place.starts_with(real)
-            || (place.starts_with(folder) && absolute.file_name() == Some(name))
-            || (place.parent() == Some(folder) && named_after(name, own))
+        let part = named_after(name, own) || (absolute.file_name() == Some(name) && self.parts.contains(&absolute));
+        place.starts_with(real) || (place.starts_with(folder) && part)
     }
 }
 
@@ -84,11 +88,13 @@ impl Guard {
     }
 
     /// The same guard, letting through the file `named`, which is in one of the folders and which the
-    /// user is asked about by that name, where it leads now; and its own parts there. Another file
+    /// user is asked about by that name, where it leads now; and its own parts there, `parts` being
+    /// those its reader opens that may not be named after it. Another file
     /// the run opens with it, such as a part that is a link to one of the app's settings, is still
     /// refused: the user wasn't told of it (#5119).
-    pub fn approving(mut self, named: &Path) -> Self {
-        self.approved = std::path::absolute(named).ok().map(|named| Arc::new(Approved { real: resolved(&named), named }));
+    pub fn approving(mut self, named: &Path, parts: &[PathBuf]) -> Self {
+        let parts = parts.iter().filter_map(|part| std::path::absolute(part).ok()).collect();
+        self.approved = std::path::absolute(named).ok().map(|named| Arc::new(Approved { real: resolved(&named), named, parts }));
         self
     }
 
@@ -342,24 +348,25 @@ pub fn check_sqlite(path: &Path) -> std::io::Result<()> {
 pub const SQLITE_COMPANIONS: [&str; 3] = ["-journal", "-wal", "-shm"];
 
 /// The guard a source read in place was opened under, kept for the reads that open its file
-/// again later: on threads of their own and after the run, where no guard is in place.
+/// again later: on threads of their own and after the run, where no guard is in place. Behind a
+/// pointer, as every layer and what draws it holds one.
 #[derive(Clone, Debug, Default)]
-pub struct Kept(Option<Guard>);
+pub struct Kept(Option<Arc<Guard>>);
 
 impl Kept {
     /// The guard of the run on this thread, as a source is opened.
     pub fn now() -> Self {
-        Self(current())
+        Self(current().map(Arc::new))
     }
 
     /// [`check`] under the kept guard, just before the file is opened again.
     pub fn check(&self, path: &Path) -> std::io::Result<()> {
-        with_guard(self.0.clone(), || check(path))
+        with_guard(self.0.as_deref().cloned(), || check(path))
     }
 
     /// [`check_sqlite`] under the kept guard, just before the database is opened again.
     pub fn check_sqlite(&self, path: &Path) -> std::io::Result<()> {
-        with_guard(self.0.clone(), || check_sqlite(path))
+        with_guard(self.0.as_deref().cloned(), || check_sqlite(path))
     }
 
     /// [`Kept::with`] for the rest of a scope: the kept guard, when one was kept, is this thread's
@@ -368,7 +375,7 @@ impl Kept {
     /// from a [`with_guard`], or forgotten), it leaves its guard on the thread.
     #[must_use = "the guard is in place only until this is dropped"]
     pub fn enter(&self) -> Entered {
-        Entered(self.0.as_ref().map(|guard| GUARD.with(|g| g.replace(Some(guard.clone())))), std::marker::PhantomData)
+        Entered(self.0.as_ref().map(|guard| GUARD.with(|g| g.replace(Some(Guard::clone(guard))))), std::marker::PhantomData)
     }
 
     /// Runs `f` under the kept guard, in place of this thread's, when one was kept: a later read
@@ -376,7 +383,7 @@ impl Kept {
     /// none kept, this thread's stays: a run that names the file is checked by its own.
     pub fn with<T>(&self, f: impl FnOnce() -> T) -> T {
         match &self.0 {
-            Some(guard) => with_guard(Some(guard.clone()), f),
+            Some(guard) => with_guard(Some(Guard::clone(guard)), f),
             None => f(),
         }
     }
@@ -527,6 +534,35 @@ mod tests {
             assert!(crate::photo::file_lacks_position(&b), "an ordinary one is");
         });
         assert!(!crate::photo::file_lacks_position(&c), "a folder isn't read");
+    }
+
+    /// An approval covers a file by where it led then: one that led nowhere isn't covered once it
+    /// leads into a protected folder, and another file the run opens isn't for being beside it.
+    #[cfg(unix)]
+    #[test]
+    fn an_approval_covers_only_what_its_file_led_to_and_its_parts() {
+        use std::os::unix::fs::symlink;
+        let (_dir, protected, ordinary) = folders("approved").unwrap();
+        let (named, own) = (ordinary.join("roads.shp"), protected.join("roads.shp"));
+        let guard = |named: &Path, bound: &[PathBuf], parts: &[PathBuf]| {
+            Guard::new(vec![protected.clone()], bound, YOURSELF).approving(named, parts)
+        };
+        symlink(protected.join("no such folder/../roads.shp"), &named).unwrap();
+        let dangling = guard(&named, std::slice::from_ref(&named), &[]);
+        std::fs::remove_file(&named).unwrap();
+        for part in ["roads.shp", "roads.dbf", "terms.txt", "private.shp"] {
+            std::fs::write(protected.join(part), "").unwrap();
+        }
+        symlink(&own, &named).unwrap();
+        with_guard(Some(dangling), || assert!(check(&named).is_err()));
+        let (terms, private) = (protected.join("terms.txt"), protected.join("private.shp"));
+        let bound = [own.clone(), terms.clone(), private.clone()];
+        with_guard(Some(guard(&own, &bound, std::slice::from_ref(&terms))), || {
+            for covered in [&own, &protected.join("roads.dbf"), &terms] {
+                assert!(check(covered).is_ok(), "{}", covered.display());
+            }
+            assert!(check(&private).is_err());
+        });
     }
 
     /// Without a guard every path passes; with one, a file it binds in a protected folder is
