@@ -1405,8 +1405,10 @@ impl ParquetSource {
             .try_into()
             .unwrap_or(usize::MAX);
         let mut notes = crate::loss::Notes::default();
-        // What the features lost: summed in a complete read, which keeps every one, and by id for
-        // those a sample holds, as it may leave some out again.
+        // What the features lost: by id for those a late sample holds, as it may leave some out
+        // again. Summed otherwise: a complete read keeps every one, and a sample whose matches were
+        // counted first (`takes`) has a step that fits them, so it never thins.
+        let by_id = late && !complete_extent;
         let mut lost = Lost::default();
         let mut lost_by: std::collections::HashMap<u64, Lost> = std::collections::HashMap::new();
         let mut starts = Vec::with_capacity(md.num_row_groups());
@@ -1452,10 +1454,10 @@ impl ParquetSource {
         // those it left out go with them, so no more are held than features.
         let mut note_lost = |own: Lost, id: u64, items: &[Feature], thinned: bool| {
             if own != Lost::default() {
-                if complete_extent {
-                    lost.add(&own);
-                } else {
+                if by_id {
                     lost_by.entry(id).or_default().add(&own);
+                } else {
+                    lost.add(&own);
                 }
             }
             if thinned {
@@ -1703,14 +1705,12 @@ impl ParquetSource {
                     .enumerate()
                     .map(|(field, col)| col.value(k, field, &mut own.unread_dates, &mut own.rounded_dates))
                     .collect();
-                let id = base.saturating_add(r as u64 + 1);
-                let feature = Feature::with_shape(id, geometry, values);
+                let feature = Feature::with_shape(base.saturating_add(r as u64 + 1), geometry, values);
                 let (added, before) = (super::memory::feature_bytes(&feature) as u64, sample.items.len());
                 own.geometry(GeometryLost { part: drops(k, &feature), infinite });
+                note_lost(own, feature.id, &[], false);
                 sample.keep(feature);
-                let thins = sample.items.len() <= before;
-                note_lost(own, id, &sample.items, thins);
-                charge(&sample.items, added, thins, g)?;
+                charge(&sample.items, added, sample.items.len() <= before, g)?;
             }
         }
         let matched = (if late { sample.seen() } else { matched }).saturating_mul(thinned as u64);
