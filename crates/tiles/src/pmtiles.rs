@@ -994,16 +994,16 @@ fn find(archive: String, info: Arc<Info>, id: u64, dir: Arc<Vec<Entry>>, depth: 
     );
 }
 
-/// Lets go of ready leaves, but not `kept`, until the rest are within [`MAX_LEAVES`] and
-/// [`MAX_LEAF_BYTES`]. Those on their way stay: tiles wait for them.
-fn make_room(all: &mut HashMap<(String, u64), Leaf>, kept: &(String, u64)) {
+/// Lets go of ready leaves, but not `kept`, until the rest are at most `most` and `most_bytes`
+/// together. Those on their way stay: tiles wait for them.
+fn make_room(all: &mut HashMap<(String, u64), Leaf>, kept: &(String, u64), most: usize, most_bytes: usize) {
     let size = |l: &Leaf| match l {
         Leaf::Ready(leaf) => std::mem::size_of_val(leaf.as_slice()),
         Leaf::Loading(_) => 0,
     };
     let (mut count, mut bytes) = (all.len(), all.values().map(size).sum::<usize>());
     all.retain(|key, leaf| {
-        if (count <= MAX_LEAVES && bytes <= MAX_LEAF_BYTES) || key == kept || matches!(leaf, Leaf::Loading(_)) {
+        if (count <= most && bytes <= most_bytes) || key == kept || matches!(leaf, Leaf::Loading(_)) {
             return true;
         }
         count -= 1;
@@ -1023,7 +1023,7 @@ fn finish_leaf(key: (String, u64), leaf: Result<Arc<Vec<Entry>>, String>, epoch:
         let old = match &leaf {
             Ok(leaf) => {
                 let old = all.insert(key.clone(), Leaf::Ready(leaf.clone()));
-                make_room(&mut all, &key);
+                make_room(&mut all, &key, MAX_LEAVES, MAX_LEAF_BYTES);
                 old
             }
             Err(_) => all.remove(&key),
@@ -1702,18 +1702,18 @@ pub(crate) mod tests {
     fn leaves_are_kept_within_their_count_and_memory() {
         let key = |i: usize| ("a".to_string(), i as u64);
         let leaf = |entries: usize| Leaf::Ready(Arc::new(vec![Entry { tile_id: 0, offset: 0, length: 1, run_length: 1 }; entries]));
-        let large = MAX_LEAF_BYTES / std::mem::size_of::<Entry>() / 2;
-        let mut all: HashMap<_, _> = (0..5).map(|i| (key(i), leaf(large))).collect();
+        let bytes = 20 * std::mem::size_of::<Entry>();
+        let mut all: HashMap<_, _> = (0..5).map(|i| (key(i), leaf(10))).collect();
         all.insert(key(5), Leaf::Loading(Vec::new()));
-        make_room(&mut all, &key(3));
+        make_room(&mut all, &key(3), 9, bytes);
         assert_eq!(all.values().filter(|l| matches!(l, Leaf::Ready(_))).count(), 2);
         assert!(all.contains_key(&key(3)) && all.contains_key(&key(5)));
         // More than the count, as after many were on their way at once.
-        let mut all: HashMap<_, _> = (0..MAX_LEAVES + 9).map(|i| (key(i), leaf(1))).collect();
-        make_room(&mut all, &key(0));
-        assert!(all.len() == MAX_LEAVES && all.contains_key(&key(0)));
-        make_room(&mut all, &key(0));
-        assert_eq!(all.len(), MAX_LEAVES, "within them, all are kept");
+        let mut all: HashMap<_, _> = (0..15).map(|i| (key(i), leaf(1))).collect();
+        make_room(&mut all, &key(0), 9, bytes);
+        assert!(all.len() == 9 && all.contains_key(&key(0)));
+        make_room(&mut all, &key(0), 9, bytes);
+        assert_eq!(all.len(), 9, "within them, all are kept");
     }
 
     #[test]

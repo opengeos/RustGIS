@@ -1785,11 +1785,11 @@ fn row_offsets(t: &[u8], x: &[u8]) -> Result<Vec<(u64, usize)>> {
     if out.windows(2).any(|w| matches!(w, [(_, a), (_, b)] if a == b)) {
         return Err(bad("duplicate row offset"));
     }
-    // Nor may rows overlap: each in the next, a small file's would take the square of its size once
-    // read. Rows apart take no more than the file, whatever order they are in.
+    // Nor may rows take more than the file together, as only ones that overlap do: each in the
+    // next, a small file's would take the square of its size once read.
     let taken = out.iter().fold(0usize, |sum, &(_, offset)| sum.saturating_add(row_size(t, offset).unwrap_or(0)));
     if taken > t.len() {
-        return Err(bad("rows that overlap"));
+        return Err(bad("rows that overlap, larger together than the file"));
     }
     out.sort_unstable_by_key(|&(row, _)| row);
     Ok(out)

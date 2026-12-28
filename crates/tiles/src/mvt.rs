@@ -22,6 +22,9 @@ const SHAPE_BUDGET: usize = if cfg!(target_arch = "wasm32") { 128 << 20 } else {
 const FEATURE_BYTES: usize = 2 * std::mem::size_of::<Feature>() + 32;
 const PART_BYTES: usize = 2 * std::mem::size_of::<Vec<[f32; 2]>>() + 32;
 
+/// What a vertex takes in its part's list, which grows by doubling too.
+const VERTEX_BYTES: usize = 2 * std::mem::size_of::<[f32; 2]>();
+
 /// What of a tile's memory is left to take.
 struct Budget {
     props: usize,
@@ -484,10 +487,16 @@ fn parse_layer<const SAMPLE: bool>(buf: &[u8], budget: &mut Budget) -> Result<La
     }
     let mut features = Vec::new();
     for f in raw {
-        features.extend(parse_feature(f, &keys, &values, budget));
+        let left = budget.shapes;
+        let feature = parse_feature(f, &keys, &values, budget);
         if budget.shapes.is_none() {
             return Err(format!("its features would take more than {} MB of memory", SHAPE_BUDGET >> 20));
         }
+        // (A malformed one is left out, and holds nothing.)
+        if feature.is_none() {
+            budget.shapes = left;
+        }
+        features.extend(feature);
     }
     Ok(Layer { name, extent, features })
 }
@@ -607,7 +616,7 @@ fn decode_geometry(kind: GeomKind, cmds: &[u32], budget: &mut Budget) -> Option<
                         budget.take_shapes(PART_BYTES)?;
                         out.push(vec![p]);
                     } else {
-                        budget.take_shapes(std::mem::size_of_val(&p))?;
+                        budget.take_shapes(VERTEX_BYTES)?;
                         cur.push(p);
                     }
                 }
@@ -989,6 +998,12 @@ mod tests {
         assert_eq!(small.layers[0].features[0].geometry.len(), points / 4);
         let two = tile(&[layer(points / 3 * 2), layer(points / 3 * 2)]);
         assert!(two.len() < MAX_INFLATE, "{}", two.len());
+        // Malformed ones are left out, and take nothing from the rest.
+        let bad = feature(None, 1, &[], &[vec![cmd(1, 1000)], vec![0; 2000], vec![cmd(6, 1)]].concat());
+        let good = feature(None, 1, &[], &[cmd(1, 1), 0, 0]);
+        let mut many = vec![bad; points / 1000 + 9];
+        many.push(good);
+        assert_eq!(decode(&tile(&[self::layer("points", None, &[], &[], &many)])).unwrap().layers[0].features.len(), 1);
         let err = decode(&two).unwrap_err();
         assert!(err.contains("256 MB"), "{err}");
     }
