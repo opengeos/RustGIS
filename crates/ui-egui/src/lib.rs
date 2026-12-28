@@ -5670,7 +5670,7 @@ impl RustGisApp {
             if id == "notebook.run" && rustgis_engine::cmd::notebook::notebook_reads_ahead(&self.session, &params) {
                 return readjob::run(self, "notebook.run", params);
             }
-            // Parquet files and point clouds are decoded, opened and read off the frame.
+            // Parquet and HDF4 files, ASCII grids and point clouds are decoded, opened and read off the frame.
             if id == "layer.addDataBytes" && rustgis_engine::cmd::raster::reads_bytes_ahead(&params) {
                 return readjob::run(self, "layer.addDataBytes", params);
             }

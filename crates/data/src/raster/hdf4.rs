@@ -7,8 +7,8 @@
 //! one it reads, as one GDAL converts does, so projects saved either way open the same raster.
 //!
 //! Memory: the grid it gives, 4 bytes a cell kept (`f32`), and beside it one strip of rows
-//! ([`STRIP_SAMPLES`]). A file held in memory (an upload, the browser) is copied once for the
-//! reader; a file on disk is read by range.
+//! ([`STRIP_SAMPLES`]), or of a chunk of the file ([`CHUNK_SAMPLES`]). A file held in memory (an
+//! upload, the browser) is copied once for the reader; a file on disk is read by range.
 
 use std::path::Path;
 
@@ -23,6 +23,11 @@ use crate::{DataError, Result};
 const SIGNATURE: [u8; 4] = [0x0e, 0x03, 0x13, 0x01];
 /// Samples read at a time, unless one row of the file's chunks holds more.
 const STRIP_SAMPLES: usize = 4 << 20;
+/// Most samples read at a time for the sake of whole chunks: a field compressed whole is one chunk.
+/// Past it a chunk is decoded once for each strip of it.
+const CHUNK_SAMPLES: usize = 64 << 20;
+/// The first bytes of an HDF5 file.
+const HDF5_SIGNATURE: &[u8] = b"\x89HDF\r\n\x1a\n";
 /// Most names listed in a message.
 const NAMED: usize = 20;
 /// Where a band's scale, offset and name come from, for what is said of them.
@@ -74,10 +79,13 @@ pub fn read_path(path: &Path, layer: Option<&str>, crs: Option<&str>) -> Result<
 
 /// [`read_path`] for a file held in memory, `file_name` its name.
 pub fn read_bytes(file_name: &str, bytes: &[u8], layer: Option<&str>, crs: Option<&str>) -> Result<Read> {
-    if !is_hdf4(bytes) {
+    if bytes.starts_with(HDF5_SIGNATURE) {
         return Err(DataError::Unsupported(
-            "an HDF5 file is read on the desktop, with GDAL installed: only HDF4 files are read here".into(),
+            "an HDF5 file isn't read from an upload or a link: add it by its path on the desktop, with GDAL installed".into(),
         ));
+    }
+    if !is_hdf4(bytes) {
+        return Err(bad("this isn't an HDF4 file"));
     }
     read(stem_of(file_name), layer, crs, |name| terrio::hdf4::open_bytes(bytes.to_vec(), name.unwrap_or(file_name)).map_err(bad))
 }
@@ -139,6 +147,21 @@ fn read(stem: &str, layer: Option<&str>, crs: Option<&str>, open: impl Fn(Option
         raster.name = format!("{stem} {s}");
     }
     let others = names.len().saturating_sub(1);
+    // Projects saved when GDAL read these files keep the short name alone, and GDAL took the first too.
+    if let (Some(l), Some(read)) = (layer, picked)
+        && *read != l
+        && tail(read) != l
+        && names.iter().filter(|n| short(n).eq_ignore_ascii_case(l)).count() > 1
+    {
+        let mut same = names.iter().filter(|n| *n != read && short(n).eq_ignore_ascii_case(l));
+        let count = same.clone().count();
+        raster.lost.push(format!(
+            "{} variables are named '{l}': read {}, the first; for another give its grid's name too ({})",
+            count + 1,
+            label(read),
+            listed(&mut same, count)
+        ));
+    }
     if layer.is_none() && others > 0 {
         let mut rest = names.iter().filter(|n| Some(*n) != picked);
         raster.lost.push(format!("it has {others} more variables ({}): add one with \"layer\"", listed(&mut rest, others)));
@@ -182,6 +205,9 @@ fn system(source: &LazyRaster, given: Option<&str>, extent: [f64; 4]) -> Result<
 /// Reads the raster `source` opened, every `step`-th row and column of one too large to hold.
 fn grid(stem: &str, source: &mut LazyRaster, crs: Option<&str>) -> Result<Raster> {
     let (cols, rows, bands) = (source.width(), source.height(), source.band_count());
+    if cols == 0 || rows == 0 || bands == 0 {
+        return Err(bad("the raster has no cells"));
+    }
     if !source.has_geo_transform() {
         return Err(bad("the raster isn't georeferenced: it has no grid (a swath, or a plain array)"));
     }
@@ -195,7 +221,7 @@ fn grid(stem: &str, source: &mut LazyRaster, crs: Option<&str>) -> Result<Raster
     if crs.is_geographic() && wraps(extent, Some(dx.abs())) {
         return Err(bad("the raster's longitudes run from 0 to 360, which isn't read"));
     }
-    let step = step_within(cols.saturating_mul(bands), rows, max_samples()).ok_or_else(|| bad("the raster is too large to open"))?;
+    let step = step_for(cols, rows, bands, max_samples()).ok_or_else(|| bad("the raster is too large to open"))?;
     let (width, height) = (cols.div_ceil(step), rows.div_ceil(step));
     let size = |n: usize| u32::try_from(n).map_err(|_| bad("the raster is too large to open"));
     let nodata = source.nodata();
@@ -206,7 +232,7 @@ fn grid(stem: &str, source: &mut LazyRaster, crs: Option<&str>) -> Result<Raster
     let mut rounded = vec![0u64; bands];
     // Whole rows of the file's chunks at a time, so none is decoded twice.
     let chunk = source.block_size().map_or(1, |b| b.1).clamp(1, rows.max(1));
-    let strip = (STRIP_SAMPLES / cols.saturating_mul(bands).max(1) / chunk).max(1) * chunk;
+    let strip = strip_rows(cols.saturating_mul(bands), chunk);
     crate::progress::begin(rows);
     let mut top = 0;
     while top < rows {
@@ -269,6 +295,17 @@ fn type_name(source: &LazyRaster) -> &'static str {
     }
 }
 
+/// The step at which `bands` bands of `cols` × `rows` samples fit in `max` samples between them.
+fn step_for(cols: usize, rows: usize, bands: usize, max: usize) -> Option<usize> {
+    step_within(cols, rows, max / bands.max(1))
+}
+
+/// The rows read at a time, of `width` samples each, from a file whose chunks have `chunk` rows.
+fn strip_rows(width: usize, chunk: usize) -> usize {
+    let (width, chunk) = (width.max(1), chunk.max(1));
+    ((STRIP_SAMPLES / width / chunk).max(1) * chunk).min((CHUNK_SAMPLES / width).max(1))
+}
+
 /// Which samples of a strip a band keeps: the strip's `rows` rows start at the file's row `top`,
 /// and the band's samples at `from`.
 struct Kept {
@@ -300,7 +337,7 @@ impl Kept {
         let short = || bad("the raster holds fewer cells than its size says");
         let band = all.get(self.from..).and_then(|v| v.get(..self.cols * self.rows)).ok_or_else(short)?;
         let mut rounded = 0;
-        for (row, line) in (self.top..).zip(band.chunks_exact(self.cols)) {
+        for (row, line) in (self.top..).zip(band.chunks_exact(self.cols.max(1))) {
             if row % self.step == 0 {
                 out.extend(line.iter().step_by(self.step).map(|v| {
                     let (v, held) = value(*v);
@@ -356,7 +393,12 @@ mod tests {
             let read = read_bytes("grids.hdf", GRIDS, Some(name), None).unwrap();
             assert_eq!(read.subdataset.as_deref(), Some(name));
             assert_eq!(Some(read.raster.crs) == Crs::from_epsg(32618), utm, "{name}");
+            assert!(!texts(&read.raster).iter().any(|t| t.contains("are named")), "{name}");
         }
+        let either = read_bytes("grids.hdf", GRIDS, Some("u"), None).unwrap();
+        let said = texts(&either.raster);
+        assert!(said.iter().any(|t| t.starts_with("2 variables are named 'u': read \"")), "{said:?}");
+        assert!(!texts(&bands).iter().any(|t| t.contains("are named")));
         assert_eq!(grid("ll").crs, Crs::LonLat);
         let e = read_bytes("grids.hdf", GRIDS, Some("ndvi"), None).err().unwrap().to_string();
         assert!(e.contains("no subdataset 'ndvi'") && e.contains("yx, xy"), "{e}");
@@ -401,11 +443,38 @@ mod tests {
     #[test]
     fn a_file_that_is_cut_or_is_not_hdf4_is_refused() {
         for end in [0, 4, 100, GRIDS.len() / 2] {
-            let _ = read_bytes("grids.hdf", &GRIDS[..end], None, None);
+            assert!(read_bytes("grids.hdf", &GRIDS[..end], None, None).is_err(), "cut at {end} bytes");
         }
-        assert!(read_bytes("a.hdf", &GRIDS[..4], None, None).is_err());
         let e = read_bytes("a.hdf", b"\x89HDF\r\n\x1a\n", None, None).err().unwrap().to_string();
         assert!(e.contains("HDF5"), "{e}");
+        let e = read_bytes("a.hdf", b"some text", None, None).err().unwrap().to_string();
+        assert!(e.contains("isn't an HDF4 file") && !e.contains("HDF5"), "{e}");
+    }
+
+    /// Whole chunks at a time, but not a whole field that is one chunk, however large.
+    #[test]
+    fn strips_are_bounded_whatever_the_chunks() {
+        assert_eq!(strip_rows(1200, 100), 3400);
+        assert_eq!(strip_rows(4800, 4800), 4800);
+        assert_eq!(strip_rows(40_000, 40_000), 1677);
+        assert_eq!((strip_rows(0, 0), strip_rows(usize::MAX, usize::MAX)), (STRIP_SAMPLES, 1));
+    }
+
+    /// Every band is kept at the same step, so narrow rows of many bands count each band whole.
+    #[test]
+    fn the_bands_kept_fit_the_budget_between_them() {
+        for (cols, rows, bands, max) in [(1, 1000, 1000, 10_000), (3, 100, 7, 500), (100, 100, 1, 10_000), (100, 100, 3, 10_000)] {
+            let k = step_for(cols, rows, bands, max).unwrap();
+            assert!(cols.div_ceil(k) * rows.div_ceil(k) * bands <= max, "{cols} x {rows} x {bands}: {k}");
+        }
+        assert_eq!((step_for(100, 100, 1, 10_000), step_for(1, 1, 5, 4)), (Some(1), None));
+    }
+
+    #[test]
+    fn a_strip_without_columns_is_no_crash() {
+        let mut out = Vec::new();
+        let kept = Kept { from: 0, cols: 0, top: 0, rows: 3, step: 1 };
+        assert_eq!((kept.push(&RasterData::U8(Vec::new()), None, &mut out).unwrap(), out.len()), (0, 0));
     }
 
     #[test]

@@ -2454,7 +2454,7 @@ pub(crate) fn add_gdal_path(s: &mut Session, p: &Value, path: &str) -> CmdResult
 
 /// Adds an uploaded or downloaded HDF4 file's raster (`"layer"` names it, `"crs"` a coordinate
 /// system it doesn't say), as [`add_gdal_path`] does by path. The project keeps the file. `drawn`:
-/// the raster, when it was read off the frame ([`download_page`]).
+/// the raster, when it was read off the frame ([`download_page`], [`add_bytes_ahead`]).
 fn add_hdf4_bytes(
     s: &mut Session,
     p: &Value,
@@ -2551,8 +2551,8 @@ fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
         return Err(rustgis_data::io::file_too_large(&name, decoded_len(data) as u64, LIMIT as u64));
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if raster::is_ascii_name(&name)
-        && let Some(read) = super::reads::take::<AsciiBytes>(s, &ascii_bytes_key(&name, ps(p, "crs")))
+    if let Some(key) = grid_bytes_key(&name, p)
+        && let Some(read) = super::reads::take::<GridBytes>(s, &key)
     {
         let (bytes, raster) = read?;
         return add_named_bytes_read(
@@ -2590,12 +2590,23 @@ fn decoded_len(data: &str) -> usize {
 #[cfg(not(target_arch = "wasm32"))]
 type SourceBytes = Result<(Arc<Vec<u8>>, Result<super::layer::OpenedRead, String>), String>;
 
+/// What is read of an ASCII grid or HDF4 file ahead: its bytes and its raster.
 #[cfg(not(target_arch = "wasm32"))]
-type AsciiBytes = Result<(Vec<u8>, Raster), String>;
+type GridBytes = Result<(Vec<u8>, Raster), String>;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn ascii_bytes_key(name: &str, crs: Option<&str>) -> String {
     format!("ascii-bytes:{}", json!([name, crs.map(str::trim).filter(|c| !c.is_empty())]))
+}
+
+/// The key of `layer.addDataBytes`'s read of an ASCII grid or HDF4 file made ahead: what its raster
+/// depends on. `None` for other files.
+#[cfg(not(target_arch = "wasm32"))]
+fn grid_bytes_key(name: &str, p: &Value) -> Option<String> {
+    if raster::hdf4::is_hdf_name(name) {
+        return Some(format!("hdf4-bytes:{}", json!([name, text(p, "layer"), text(p, "crs"), super::layer::scaled(p)])));
+    }
+    raster::is_ascii_name(name).then(|| ascii_bytes_key(name, ps(p, "crs")))
 }
 
 /// The key of `layer.addDataBytes`'s read of `name` made ahead (see [`super::reads`]).
@@ -2612,7 +2623,7 @@ fn bytes_key(name: &str, p: &Value) -> String {
     format!("bytes:{name}")
 }
 
-/// `layer.addDataBytes`'s read of an ASCII grid, Parquet file or point cloud, made ahead on a thread of its own in the desktop
+/// `layer.addDataBytes`'s read of an ASCII grid, HDF4 file, Parquet file or point cloud, made ahead on a thread of its own in the desktop
 /// app (#3539): its contents decoded and opened, and read whole when they are a standalone table
 /// or a GeoParquet the command loads rather than reads in place. Other files, files past the
 /// upload limit and a "fields" that isn't a list are left to the command, which reads or refuses
@@ -2628,7 +2639,7 @@ pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
     {
         let (data, crs) = (data.to_string(), ascii_crs(p, &name).ok()?.map(str::to_string));
         let key = ascii_bytes_key(&name, crs.as_deref());
-        return Some(super::reads::ahead("Add Data", key, move || -> AsciiBytes {
+        return Some(super::reads::ahead("Add Data", key, move || -> GridBytes {
             use base64::Engine;
             let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| format!("data: {e}"))?;
             drop(data);
@@ -2636,8 +2647,23 @@ pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
             Ok((bytes, raster))
         }));
     }
+    if raster::hdf4::is_hdf_name(&name) && decoded_len(data) <= MAX_UPLOAD_BYTES && wants_scan(p, &name).is_ok() {
+        let key = grid_bytes_key(&name, p)?;
+        let given = |key| text(p, key).map(str::to_string);
+        let (data, layer, crs, scaled) = (data.to_string(), given("layer"), given("crs"), super::layer::scaled(p));
+        return Some(super::reads::ahead("Add Data", key, move || -> GridBytes {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| format!("data: {e}"))?;
+            drop(data);
+            let read = raster::hdf4::read_bytes(&name, &bytes, layer.as_deref(), crs.as_deref()).map_err(|e| e.with_context(&name))?;
+            let mut raster = read.raster;
+            // Scaled here, as its cells are gone over: as it lands, there is nothing left to scale.
+            rustgis_map::raster::physical_units(&mut raster, scaled);
+            Ok((bytes, raster))
+        }));
+    }
     // An ASCII grid the branch above left (one given "fields") is read where the command runs.
-    if !reads_bytes_ahead(p) || raster::is_ascii_name(&name) || decoded_len(data) > MAX_UPLOAD_BYTES {
+    if !reads_bytes_ahead(p) || grid_bytes_key(&name, p).is_some() || decoded_len(data) > MAX_UPLOAD_BYTES {
         return None;
     }
     if (super::layer::fields_given(p).is_some() || super::layer::columns_asked(p)) && !super::layer::is_parquet_name(&name) {
@@ -2682,12 +2708,15 @@ fn open_cloud(
 }
 
 /// Whether the desktop app sends `layer.addDataBytes` with `p` to its read queue: a Parquet,
-/// FlatGeobuf, ASCII grid or point cloud, unless the command refuses them at once (a scan). The
+/// FlatGeobuf, HDF4, ASCII grid or point cloud, unless the command refuses them at once (a scan). The
 /// queue reads them ahead ([`add_bytes_ahead`]) unless they pass the upload limit or "fields" isn't
 /// a list, which the command then refuses as it runs.
 pub fn reads_bytes_ahead(p: &Value) -> bool {
     ps(p, "fileName").and_then(bytes_file_name).is_some_and(|name| {
-        (super::layer::is_opened_ahead(name) || rustgis_data::lidar::is_lidar_name(name) || raster::is_ascii_name(name))
+        (super::layer::is_opened_ahead(name)
+            || rustgis_data::lidar::is_lidar_name(name)
+            || raster::is_ascii_name(name)
+            || raster::hdf4::is_hdf_name(name))
             && wants_scan(p, name).is_ok()
     })
 }
@@ -2717,7 +2746,7 @@ pub(crate) fn ascii_text_key(name: &str, crs: Option<&str>) -> String {
 /// The ASCII grid `layer.addDataText` reads ahead with `p`, taken where the command runs.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn take_ascii_text(s: &mut Session, p: &Value, name: &str) -> Option<Result<(Vec<u8>, Raster), String>> {
-    super::reads::take::<AsciiBytes>(s, &ascii_text_key(name, ps(p, "crs")))
+    super::reads::take::<GridBytes>(s, &ascii_text_key(name, ps(p, "crs")))
 }
 
 /// Whether the desktop app sends `layer.addDataText` with `p` to its read queue: an ASCII grid's
@@ -2739,7 +2768,7 @@ pub(crate) fn add_text_ahead(p: &Value) -> Option<super::reads::ReadWork> {
     let crs = ascii_crs(p, &name).ok()?.map(str::to_string);
     let text = ps(p, "text")?.to_string();
     let key = ascii_text_key(&name, crs.as_deref());
-    Some(super::reads::ahead("Add Data", key, move || -> AsciiBytes {
+    Some(super::reads::ahead("Add Data", key, move || -> GridBytes {
         let bytes = text.into_bytes();
         let raster = raster::read_ascii_bytes(&name, &bytes, crs.as_deref()).map_err(|e| e.with_context(&name))?;
         Ok((bytes, raster))

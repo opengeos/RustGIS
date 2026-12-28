@@ -3269,12 +3269,13 @@ pub fn elevation_ignores_path(path: &str, subdataset: Option<&str>, crs: Option<
 }
 
 /// Reads an HDF4 file and the short name of the raster read ([`hdf4::read_path`]). One that reader
-/// refuses goes through GDAL where it is installed, as every `.hdf` file did.
+/// refuses goes through GDAL, as every `.hdf` file did: one GDAL converted before opens from that
+/// copy, even where GDAL isn't installed any more.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_hdf4(path: &Path, subdataset: Option<&str>, crs: Option<&str>) -> Result<(Raster, Option<String>)> {
     match hdf4::read_path(path, subdataset, crs) {
         Ok(read) => Ok((read.raster, read.subdataset)),
-        Err(e) if matches!(e, DataError::Cancelled) || !gdal::available() => Err(e),
+        Err(DataError::Cancelled) => Err(DataError::Cancelled),
         // GDAL's own refusal says less of the file than the first.
         Err(e) => match gdal::convert(path, subdataset, crs) {
             Ok(c) => read_converted(path, &c).map(|r| (r, c.subdataset)),

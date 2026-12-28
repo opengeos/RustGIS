@@ -73,9 +73,16 @@ fn an_hdf4_upload_that_cannot_be_read_is_refused() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_hdf4_file_added_by_path_is_as_its_upload() {
-    let dir = std::env::temp_dir().join(format!("rustgis-hdf4-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("grids.hdf");
+    /// A folder removed however the test ends.
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-hdf4-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("grids.hdf");
     std::fs::write(&path, GRIDS).unwrap();
     for layer in [Value::Null, json!("ybx")] {
         let mut s = crate::common::new_session(Project::default());
@@ -89,7 +96,39 @@ fn an_hdf4_file_added_by_path_is_as_its_upload() {
         let t = reopened(&s);
         assert_eq!((only(&t), others_named(&t)), (only(&s), 0));
     }
-    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The desktop app reads an upload on its read queue: what lands is what the command adds by itself,
+/// scaled or as stored, and what can't be read is refused there.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_hdf4_upload_is_read_ahead() {
+    use base64::Engine;
+    use rustgis_engine::cmd::{raster::reads_bytes_ahead, reads};
+    let control = rustgis_analysis::control::Control::new();
+    let given = |bytes: &[u8], more: Value| {
+        let mut p = json!({"fileName": "grids.hdf", "data": base64::engine::general_purpose::STANDARD.encode(bytes)});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        p
+    };
+    for more in [json!({}), json!({"scaled": false}), json!({"layer": " \"Zone 18\":u ", "name": "Zone"})] {
+        let p = given(GRIDS, more.clone());
+        assert!(reads_bytes_ahead(&p));
+        let mut s = crate::common::new_session(Project::default());
+        let ahead = reads::read_ahead(&mut s, "layer.addDataBytes", &p).unwrap();
+        assert!(ahead.reads(), "{more}");
+        let read = ahead.run(&control).unwrap();
+        reads::read_land(&mut s, read).unwrap();
+        let mut here = crate::common::new_session(Project::default());
+        upload(&mut here, more.clone()).unwrap();
+        assert_eq!(only(&s), only(&here), "{more}");
+        let said = |s: &Session| s.notices.iter().map(|n| n.text.to_string()).collect::<Vec<_>>();
+        assert_eq!(said(&s), said(&here), "{more}");
+    }
+    let mut s = crate::common::new_session(Project::default());
+    let ahead = reads::read_ahead(&mut s, "layer.addDataBytes", &given(&GRIDS[..200], json!({}))).unwrap();
+    let e = ahead.run(&control).and_then(|read| reads::read_land(&mut s, read).map(|_| ())).unwrap_err();
+    assert!(e.contains("HDF4") && s.map().layers.is_empty(), "{e}");
 }
 
 /// A download is read off the frame: by its name, or by its first bytes when the address has none.
