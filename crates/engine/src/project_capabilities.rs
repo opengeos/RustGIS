@@ -6059,6 +6059,10 @@ mod tests {
             (t.anonymous, t.time_public.clone(), serde_json::to_value(&p).unwrap().get("requires").is_some())
         };
         assert_eq!(settled(vec![a, 5.0, f64::NAN, a], false), (false, vec![a], true));
+        let mut zero = tile.clone();
+        (zero.time_urls[0].0, zero.time_public) = (0.0, vec![-0.0]);
+        zero.repair().unwrap();
+        assert!(zero.reads_anonymously(&zero.time_urls[0].1), "either zero is the same date");
         assert_eq!(settled(vec![5.0], false), (false, vec![], false));
         assert_eq!(settled(vec![b, a], false), (true, vec![], false), "public throughout");
         assert_eq!(settled(vec![a], true), (false, vec![], false), "a file the other date reads with a login");

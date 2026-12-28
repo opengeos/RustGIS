@@ -328,7 +328,7 @@ pub fn is_web(url: &str) -> bool {
 }
 
 /// An address without the look at its end (`#bands=…`).
-fn file_of(url: &str) -> &str {
+pub fn file_of(url: &str) -> &str {
     url.rsplit_once('#').map_or(url, |(file, _)| file)
 }
 
@@ -612,20 +612,27 @@ impl TileLayer {
 
     /// Whether the date `d` of `time_urls` is one of `public` ([`TileLayer::time_public`], in order).
     pub fn is_public_date(public: &[f64], d: f64) -> bool {
-        public.binary_search_by(|p| p.total_cmp(&d)).is_ok()
+        // (`+ 0.0` makes the other zero the one the list holds.)
+        public.binary_search_by(|p| p.total_cmp(&(d + 0.0))).is_ok()
     }
 
     /// The files read anonymously though the layer isn't: its public dates', without the look at
     /// the address's end, which can change.
     pub fn public_files(&self) -> std::collections::HashSet<&str> {
+        if self.time_public.is_empty() {
+            return Default::default();
+        }
         self.time_urls.iter().filter(|(d, _)| Self::is_public_date(&self.time_public, *d)).map(|(_, u)| file_of(u)).collect()
     }
 
     /// Whether `url`, the layer's address or one of its dates', is read anonymously: no saved login
     /// or connection may go with it. For many addresses, look in [`TileLayer::public_files`].
     pub fn reads_anonymously(&self, url: &str) -> bool {
-        let mut dates = self.time_urls.iter().filter(|_| !self.time_public.is_empty());
-        self.anonymous || dates.any(|(d, u)| file_of(u) == file_of(url) && Self::is_public_date(&self.time_public, *d))
+        if self.anonymous || self.time_public.is_empty() {
+            return self.anonymous;
+        }
+        let file = file_of(url);
+        self.time_urls.iter().any(|(d, u)| file_of(u) == file && Self::is_public_date(&self.time_public, *d))
     }
 
     /// The address whose origin says which login the layer takes: the one it shows, or while that
@@ -640,12 +647,15 @@ impl TileLayer {
 
     /// Brings `time_public` to its one form: in order, each a date of `time_urls` (in order too)
     /// whose file no other date reads with a login, as one file is read one way. A layer whose
-    /// every date is public is anonymous instead, and an anonymous one lists none.
+    /// every date is public is anonymous instead, and an anonymous one lists none. Only a file
+    /// edited by hand holds another form, and nothing of it is lost: a layer public throughout
+    /// sent no login, and a file read with one still is.
     pub fn settle_public_dates(&mut self) {
         let mut public = std::mem::take(&mut self.time_public);
         if self.anonymous || public.is_empty() || self.time_urls.is_empty() {
             return;
         }
+        public.iter_mut().for_each(|d| *d += 0.0);
         public.sort_by(f64::total_cmp);
         let bare = |u| file_of(rustgis_data::login_address::inner(u));
         let private: std::collections::HashSet<&str> =
@@ -656,7 +666,7 @@ impl TileLayer {
             return;
         }
         let kept = self.time_urls.iter().filter(|(d, u)| Self::is_public_date(&public, *d) && !private.contains(bare(u)));
-        self.time_public = kept.map(|(d, _)| *d).collect();
+        self.time_public = kept.map(|(d, _)| *d + 0.0).collect();
     }
 
     /// Keeps the address it now shows among those a dated series has shown ([`TileLayer::headers_shown`]):

@@ -90,7 +90,7 @@ fn digest(time_urls: &[(f64, String)], public: &[f64]) -> u64 {
     for (date, url) in time_urls {
         date.to_bits().hash(&mut h);
         url.hash(&mut h);
-        public.contains(date).hash(&mut h);
+        rustgis_map::TileLayer::is_public_date(public, *date).hash(&mut h);
     }
     h.finish()
 }

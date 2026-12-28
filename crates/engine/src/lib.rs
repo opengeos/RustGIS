@@ -4847,7 +4847,7 @@ impl Session {
             for t in m.tiles.iter_mut().filter(|t| t.kind == rustgis_map::tiles::TileKind::Cog) {
                 // How each address is read, looked up before the layer is changed below.
                 let files = t.public_files();
-                let shown = t.headers_shown.iter().chain([&t.url]).filter(|u| files.contains(cog::split(u).0));
+                let shown = t.headers_shown.iter().chain([&t.url]).filter(|u| files.contains(rustgis_map::tiles::file_of(u)));
                 let public: std::collections::HashSet<String> = shown.cloned().collect();
                 let anonymous = t.anonymous;
                 let fetch = |u: &str| crate::service_logins::fetch_url(anonymous || public.contains(u), u);

@@ -2743,7 +2743,7 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             return Err(format!("attribution is {n} characters; a tile layer's credit is at most 500"));
         }
         let CubeFiles {
-            tiles,
+            mut tiles,
             scale,
             scales,
             nodata,
@@ -2757,6 +2757,12 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             asset,
             ..
         } = cube_files(s, p, MAX_CUBE_ITEMS, None, &[])?;
+        // A file another date gives by its web address is read with a login at both, so it isn't
+        // public (`TileLayer::settle_public_dates`), for the sample below too.
+        for by_day in tiles.values_mut() {
+            let private: std::collections::HashSet<String> = by_day.values().filter(|(_, s3)| !*s3).map(|(u, _)| u.clone()).collect();
+            by_day.values_mut().for_each(|(u, s3)| *s3 &= !private.contains(u));
+        }
         // A tile layer's look has no way to name them, so on the map they are values.
         if coded > 0 {
             s.warn(format!(
