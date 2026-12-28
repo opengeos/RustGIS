@@ -294,7 +294,8 @@ fn run(jobs: mpsc::Receiver<Option<Work>>) {
         let _ = rustgis_engine::data::raster::crs::take_converted();
         let stopped = stop.load(Ordering::Relaxed);
         let done = match drawn {
-            Ok(drawn) => Done { drawn, copy: Some(copy).filter(|_| !matches!(said, Some(Err(_)))), said, crs_used, stopped },
+            // (A bug in a check may leave the copy half read.)
+            Ok(drawn) => Done { drawn, copy: (!matches!(said, Some(Err(_)))).then_some(copy), said, crs_used, stopped },
             Err(payload) => {
                 // In the interface's language, and in logical order: [`say_not_drawn`] puts the
                 // message it is said in into display form.
