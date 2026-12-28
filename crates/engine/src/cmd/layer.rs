@@ -2392,8 +2392,15 @@ pub(crate) fn say_unread_label_fields(s: &mut Session, id: u32, was_on: bool) {
     }
 }
 
-/// Adds a dataset to the active map, selects it and returns its id.
-pub fn add_dataset(s: &mut Session, mut ds: rustgis_data::Dataset) -> u32 {
+/// Adds a dataset to the active map, selects it and returns its id. A map made ready for it is
+/// framed on it.
+pub fn add_dataset(s: &mut Session, ds: rustgis_data::Dataset) -> u32 {
+    add_dataset_framed(s, ds, true)
+}
+
+/// As [`add_dataset`]; without `frame`, a map made ready for it keeps its view, or is framed by
+/// the caller.
+fn add_dataset_framed(s: &mut Session, mut ds: rustgis_data::Dataset, frame: bool) -> u32 {
     // A local engineering drawing and a layer with a place on the globe never share a map (#1971).
     let has_geometry = ds.geometry_type != rustgis_data::GeometryType::None || ds.features.rows().any(|f| f.has_geometry());
     let moved = has_geometry && super::navigate::map_for_system(s, ds.coord_crs(), &ds.name);
@@ -2406,10 +2413,30 @@ pub fn add_dataset(s: &mut Session, mut ds: rustgis_data::Dataset) -> u32 {
     }
     let id = s.map_mut().add_dataset(ds);
     s.active_layer = Some(id);
-    if moved && let Some(e) = s.map().layer(id).map(rustgis_map::Layer::extent) {
+    if moved
+        && frame
+        && let Some(e) = s.map().layer(id).map(rustgis_map::Layer::extent)
+    {
         s.zoom_to(&e);
     }
     id
+}
+
+/// Frames each map an add of several layers made (those past the `maps_before` it began with), on
+/// all its layers, which are all the add's: a later one can come back to a map framed on the first
+/// alone (#1971). `"zoom": false` leaves them as made.
+pub(crate) fn frame_made_maps(s: &mut Session, maps_before: usize, zoom: Option<bool>) {
+    if zoom == Some(false) {
+        return;
+    }
+    for at in maps_before..s.project.maps.len() {
+        let ids: Vec<u32> = s.project.maps.get(at).into_iter().flat_map(|m| m.layers.iter().map(|l| l.id)).collect();
+        s.frame_map_layers(at, &ids, rustgis_map::ExtentOf::All);
+        // It had no view before the add: none to go back to, not one of its first layer alone.
+        if at == s.project.active_map {
+            s.back.clear();
+        }
+    }
 }
 
 /// The photo layer single photos join (added by Add Data, dropped or uploaded one at a time).
@@ -2905,10 +2932,12 @@ pub(crate) fn landed_layers(s: &Session, began: usize, result: &Value) -> Vec<(u
     };
     let elsewhere = result.get("onOtherMaps").and_then(Value::as_array).into_iter().flatten().filter_map(|other| {
         let map = other.get("map")?.as_str()?;
-        // An add puts layers only on the map it began on and on maps it makes, whose names no
-        // other map has. A file can hold two maps of one name, so the first of it isn't taken.
-        let named = |m: &rustgis_map::Map| m.name == map;
-        let at = if s.project.maps.get(began).is_some_and(named) { began } else { s.project.maps.iter().position(named)? };
+        // A file can hold two maps of one name, so the first of it isn't taken: an add puts layers
+        // only on the map it began on and on those its command's layers went to.
+        let named = |at: &usize| *at != here && s.project.maps.get(*at).is_some_and(|m| m.name == map);
+        let went = |at: &usize| s.landing.zip(s.project.maps.get(*at)).is_some_and(|(l, m)| l.went_to(m));
+        let all = 0..s.project.maps.len();
+        let at = Some(began).filter(named).or_else(|| all.clone().filter(named).find(went)).or_else(|| all.clone().find(named))?;
         Some((at, id(other.get("layer")?)?))
     });
     in_view.into_iter().filter_map(id).map(|id| (here, id)).chain(elsewhere).collect()
@@ -3070,6 +3099,7 @@ pub(crate) fn add_geodatabase_with(
     let mut grouped: Vec<DatasetLayers> = Vec::new();
     // Every layer added, with its map: the parts below can land on different ones.
     let mut added: Vec<(usize, u32)> = Vec::new();
+    let maps_before = s.project.maps.len();
     // The tables read, then those it couldn't read (compressed, standalone raster fields), through
     // GDAL's vector route when installed; else, or if GDAL can't either, said. Raster datasets go
     // through GDAL 3.7+'s raster route (`OpenFileGDB`), or give one notice when unavailable.
@@ -3221,6 +3251,7 @@ pub(crate) fn add_geodatabase_with(
     if let Some(text) = gdb_raster_failed_notice(path, &raster_failed) {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, text.into());
     }
+    frame_made_maps(s, maps_before, None);
     let groups = group_feature_datasets(s, path, grouped);
     // One result, as adding a single file gives it: every layer, the first, and the features. The
     // ids are each map's: those on the map in view are `layers`, the rest named by map (#1971).
@@ -5620,6 +5651,7 @@ fn add_picked_zip(
     // A layer that can't be added is skipped and said, the others still added, as [`add_reads`]
     // adds them; Cancel stops them all, and the command's rollback takes out what went in.
     let (mut results, mut failed) = (Vec::new(), Vec::new());
+    let maps_before = s.project.maps.len();
     // Layer ids are each map's: a local engineering drawing lands on a map of its own (#1971).
     let before: std::collections::HashSet<(usize, u32)> =
         s.project.maps.iter().enumerate().flat_map(|(m, map)| map.layers.iter().map(move |l| (m, l.id))).collect();
@@ -5662,6 +5694,7 @@ fn add_picked_zip(
     if results.is_empty() {
         return Err(failed.join("; "));
     }
+    frame_made_maps(s, maps_before, zoom);
     for f in &failed {
         s.notify(format!("{file_name}: {f}"), true);
     }
@@ -5745,6 +5778,7 @@ fn add_reads(
     overlays: Vec<(String, rustgis_data::raster::Raster)>,
     zoom: Option<bool>,
 ) -> CmdResult {
+    let maps_before = s.project.maps.len();
     let mut q = p.clone();
     let expanded = reads.iter().any(|read| !read.report.split.is_empty());
     if expanded {
@@ -5873,6 +5907,7 @@ fn add_reads(
     {
         zoom_to_added(s, first);
     }
+    frame_made_maps(s, maps_before, zoom);
     added.extend(images);
     if added.is_empty() {
         return Err(failed.join("; "));
@@ -7024,13 +7059,8 @@ fn add_source_prepared(
             None => format!("{label}: {noun}"),
         });
     }
-    let start_map = s.project.active_map;
+    let (start_map, maps_before) = (s.project.active_map, s.project.maps.len());
     let empty_before = super::map_is_empty(s);
-    // Maps this add made or took from empty, to be framed once all of their layers land (#1971).
-    let mut ready_maps: Vec<usize> = Vec::new();
-    if empty_before {
-        ready_maps.push(start_map);
-    }
     let mut ids = Vec::new();
     // The map each of `ids` landed on (#1971).
     let mut landed: Vec<usize> = Vec::new();
@@ -7170,10 +7200,8 @@ fn add_source_prepared(
                     ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(rustgis_data::raster::Crs::parse_coded).transpose()?;
             }
             // Read in place, it has a place on the globe (a drawing is read whole, above): never
-            // on a drawing's map (#1971), and framed on a map made for it.
-            if super::navigate::map_for_system(s, rustgis_data::raster::Crs::LonLat, &name) && !ready_maps.contains(&s.project.active_map) {
-                ready_maps.push(s.project.active_map);
-            }
+            // on a drawing's map (#1971).
+            super::navigate::map_for_system(s, rustgis_data::raster::Crs::LonLat, &name);
             let unique = unique_name(s, &name);
             for n in &info.notes {
                 s.say(n.clone().prefixed(&unique));
@@ -7238,7 +7266,8 @@ fn add_source_prepared(
                     ds.dbf_encoding = dbf_encoding(p)?.map(std::borrow::Cow::into_owned);
                 }
                 features = features.saturating_add(ds.features.len() as u64);
-                let id = add_dataset(s, ds);
+                // Framed below, with the add's other layers on its map.
+                let id = add_dataset_framed(s, ds, false);
                 if let Some(l) = s.map_mut().layer_mut(id) {
                     if let Some(r) = style.clone() {
                         l.renderer = r;
@@ -7311,16 +7340,10 @@ fn add_source_prepared(
                         _ => return Ok(()),
                     };
                     rl.subdataset = Some(table_name);
-                    let maps_before = s.project.maps.len();
-                    let empty_here = super::map_is_empty(s);
                     let added = super::raster::add_file_raster(s, &title, rl, Some(false), None)?;
                     if let Some(id) = added["layer"].as_u64().and_then(|v| u32::try_from(v).ok()) {
                         ids.push(id);
                         landed.push(s.project.active_map);
-                        // Gone to a map made or taken from empty for it (#1971): framed once all of its layers land.
-                        if (s.project.maps.len() > maps_before || empty_here) && !ready_maps.contains(&s.project.active_map) {
-                            ready_maps.push(s.project.active_map);
-                        }
                     }
                     tables_added += 1;
                     if data_type == RasterDataType::GriddedCoverage {
@@ -7379,17 +7402,13 @@ fn add_source_prepared(
         .map(|(id, m)| json!({"map": s.project.maps.get(*m).map(|m| m.name.as_str()), "layer": id}))
         .collect();
     let shown: Vec<u32> = ids.iter().zip(&landed).filter(|(_, m)| **m == here).map(|(id, _)| *id).collect();
-    if zoom.unwrap_or(ready_maps.contains(&here)) {
-        s.zoom_to_layers(&shown, rustgis_map::ExtentOf::All);
+    // Each map is framed once, now that all of its layers are on it (#1971): the one the add began
+    // on when it was empty (it keeps its view otherwise), and each it made.
+    if zoom.unwrap_or(empty_before) {
+        let on_start: Vec<u32> = ids.iter().zip(&landed).filter(|(_, m)| **m == start_map).map(|(id, _)| *id).collect();
+        s.frame_map_layers(start_map, &on_start, rustgis_map::ExtentOf::All);
     }
-    if zoom != Some(false) {
-        for &m in &ready_maps {
-            if m != here {
-                let on_m: Vec<u32> = ids.iter().zip(&landed).filter(|(_, at)| **at == m).map(|(id, _)| *id).collect();
-                s.frame_map_layers(m, &on_m, rustgis_map::ExtentOf::All);
-            }
-        }
-    }
+    frame_made_maps(s, maps_before, zoom);
     if let Some(note) = attribute_note {
         s.notify(format!("{label}: {note}"), false);
     }
@@ -13864,7 +13883,7 @@ pub(crate) fn add_read(
         for mut ds in layers {
             ds.name = rustgis_data::source::split::layer_name(&name, ds.geometry_type);
             features = features.saturating_add(ds.features.len());
-            ids.push(add_dataset(s, ds));
+            ids.push(add_dataset_framed(s, ds, zoom != Some(false)));
             say_missing_codes(s, ids.last().copied());
         }
         if zoom.unwrap_or(empty_before) {
@@ -13883,7 +13902,7 @@ pub(crate) fn add_read(
     let n = ds.features.len();
     let empty_before = super::map_is_empty(s);
     let synced = report.synced;
-    let id = add_dataset(s, ds);
+    let id = add_dataset_framed(s, ds, zoom != Some(false));
     if let Some(l) = s.map_mut().layer_mut(id) {
         l.synced = synced;
         if let Some(x) = report.extrusion {
@@ -18935,6 +18954,9 @@ mod geodatabase_tests {
             })
             .collect();
         assert_eq!(sorted, names(&[&["existing", "roads"], &["pipes", "yard"]]), "a geodatabase");
+        // The map made for the drawing is framed on both of its layers, (10, 20) and (30, 40).
+        let center = s.project.maps[1].camera.center;
+        assert!((center.x - 20.0).abs() < 1.0 && (center.y - 30.0).abs() < 1.0, "{center:?}");
 
         // Layers added outside a command (a download that lands) are adds of their own too.
         let mut s = crate::Session::new(crate::Project::default());

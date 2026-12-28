@@ -1940,7 +1940,7 @@ pub(crate) fn map_for_system(s: &mut Session, system: rustgis_data::raster::Crs,
     let went = s.landing.and_then(|l| if engineering { l.drawing } else { l.globe });
     if !super::map_is_empty(s)
         && let Some(at) =
-            went.filter(|&at| s.project.maps.get(at).is_some_and(|m| (m.projection == Projection::Engineering) == engineering))
+            s.project.maps.iter().position(|m| Some(m.instance_id()) == went && (m.projection == Projection::Engineering) == engineering)
     {
         s.project.active_map = at;
         s.active_layer = None;
@@ -1954,19 +1954,28 @@ pub(crate) fn map_for_system(s: &mut Session, system: rustgis_data::raster::Crs,
 
 /// Records the map in view as the one the running command's drawings, or its other layers, go on.
 fn note_landing(s: &mut Session, engineering: bool) {
-    let at = Some(s.project.active_map);
+    let map = Some(s.map().instance_id());
     if let Some(landing) = &mut s.landing {
-        *(if engineering { &mut landing.drawing } else { &mut landing.globe }) = at;
+        *(if engineering { &mut landing.drawing } else { &mut landing.globe }) = map;
     }
 }
 
 /// Where one add's layers went when a local engineering drawing and layers with a place on the
-/// globe come in together (#1971): the map each kind is on. Each command starts with neither, and
-/// the one around it gets its own back after it (`Session::invoke`).
+/// globe come in together (#1971): the map each kind is on, by its [`Map::instance_id`], as a
+/// command can move, remove or roll back maps between two layers. Each command starts with neither,
+/// and the one around it gets its own back after it (`Session::invoke`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Landing {
-    globe: Option<usize>,
-    drawing: Option<usize>,
+    globe: Option<u64>,
+    drawing: Option<u64>,
+}
+
+impl Landing {
+    /// Whether it is on `map` that the command's layers of either kind went.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn went_to(&self, map: &Map) -> bool {
+        [self.globe, self.drawing].contains(&Some(map.instance_id()))
+    }
 }
 
 /// Makes the map in view ready for a layer of the other kind than it shows, or adds a map for it
