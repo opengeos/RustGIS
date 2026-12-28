@@ -2394,7 +2394,23 @@ fn a_picked_layer_is_the_only_shapefile_unpacked() {
             })
             .collect()
     };
+    // `zip` with the checksum it gives for the member holding `bytes` wrong.
+    let damage = |mut zip: Vec<u8>, bytes: &[u8]| {
+        let crc = crate::zip::crc32(bytes).to_le_bytes();
+        let at: Vec<usize> = (0..zip.len() - 4).filter(|&i| zip[i..i + 4] == crc).collect();
+        assert_eq!(at.len(), 2);
+        for i in at {
+            zip[i] ^= 0x01;
+        }
+        zip
+    };
     cache::with_index_dir(idx.clone(), || {
+        // The archive's allowance holds either Shapefile, not both: the one picked has it first.
+        let sizes = [a_shp.len(), part(&a, "dbf").len(), part(&b, "shp").len(), part(&b, "shx").len(), part(&b, "dbf").len()];
+        let allowance = crate::io::ZIP_BUDGET.replace(sizes.iter().sum::<usize>() - 1);
+        let picked = read(Some("B"), Some(true)).map(|r| said(&r));
+        crate::io::ZIP_BUDGET.set(allowance);
+        assert_eq!(picked.unwrap(), ["unpicked a", "unpacked walk b"]);
         // Room for one copy, not two.
         unpack::with_limits(3 << 19, u64::MAX, || {
             let both = read(None, Some(true)).unwrap();
@@ -2449,26 +2465,24 @@ fn a_picked_layer_is_the_only_shapefile_unpacked() {
             ]),
         )
         .unwrap();
-        // 5 entries: 5 `wanted` + 1 post-entries + 5 ambiguity checks = 11 before `check(&big_shp)`;
-        // 13 lets `check` start `big.shp` (check 12) and its first window (13), cancelling on window 2 (14).
-        let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(13), ..Default::default() });
-        let cancelled = {
+        // `big.shp` damaged, so the last look at Cancel before the refusal is its own check's.
+        let damaged = damage(std::fs::read(&zip_path).unwrap(), &big_shp);
+        std::fs::write(&zip_path, damaged).unwrap();
+        let counted = |after_checks: Option<u64>| {
+            let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks, ..Default::default() });
             let _probe = crate::progress::install(Some(probe.clone()));
-            read(Some("B"), Some(true))
+            let ended = read(Some("B"), Some(true)).map(|r| r.len());
+            (ended, probe.checks.load(std::sync::atomic::Ordering::Relaxed))
         };
-        assert!(matches!(cancelled, Err(crate::DataError::Cancelled)), "{:?}", cancelled.map(|r| r.len()));
-        assert_eq!(probe.checks.load(std::sync::atomic::Ordering::Relaxed), 14);
+        let (refused, looks) = counted(None);
+        let refused = refused.expect_err("damaged").to_string();
+        assert!(refused.contains("big.shp") && refused.contains("checksum"), "{refused}");
+        let (cancelled, _) = counted(Some(looks - 1));
+        assert!(matches!(cancelled, Err(crate::DataError::Cancelled)), "{cancelled:?}");
         assert_eq!(unpacked(&idx), 0);
 
         // A member of one not picked fails its checksum: refused, as when it was unpacked.
-        let crc = crate::zip::crc32(&a_shp).to_le_bytes();
-        let mut damaged = members(&a_shp);
-        let at: Vec<usize> = (0..damaged.len() - 4).filter(|&i| damaged[i..i + 4] == crc).collect();
-        assert_eq!(at.len(), 2);
-        for i in at {
-            damaged[i] ^= 0x01;
-        }
-        std::fs::write(&zip_path, damaged).unwrap();
+        std::fs::write(&zip_path, damage(members(&a_shp), &a_shp)).unwrap();
         let err = read(Some("walk b"), Some(true)).map(|_| ()).expect_err("damaged").to_string();
         assert!(err.contains("checksum"), "{err}");
     });

@@ -8997,9 +8997,10 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     // Members whose expanded size passes the member, archive or per-file limit, reported with
     // `LossCode::DroppedOverLimit` while the other members still open (#5515).
     let mut over_limit: Vec<String> = Vec::new();
-    // In-limit members of groups skipped for another oversized member, CRC-checked once at least
-    // one layer opens so damaged core or sidecar members still refuse the archive without
-    // inflating forged central-directory sizes on an archive with no readable layers (#5515).
+    // Members of Shapefiles that aren't the layer picked, and in-limit members of groups skipped
+    // for another oversized member, CRC-checked once at least one layer opens or is named, so
+    // damaged core or sidecar members still refuse the archive without inflating forged
+    // central-directory sizes on an archive with no readable layers (#5515).
     let mut deferred_checks: Vec<crate::zip::Entry> = Vec::new();
     // When any member of a group exceeds its limit, skip the whole group without consuming budget
     // for the oversized member(s), record every over-limit reason, and defer CRC checks for each
@@ -9057,23 +9058,22 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         let shx = take(&mut entries, &base, "shx");
         let prj_entry = take(&mut entries, &base, "prj");
         let cpg_entry = take(&mut entries, &base, "cpg");
+        // One that isn't the layer picked is never unpacked or read, only named, for the error a
+        // pick that matches none gives. Its members are checked after the layers are read, so they
+        // take none of the archive's allowance from the layer picked.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ctx) = in_place
+            && ctx.stream_opts.pick.is_some_and(|want| !picks_layer(&name, want))
+        {
+            deferred_checks.extend([Some(shp), Some(dbf), shx, prj_entry, cpg_entry].into_iter().flatten());
+            out.push(ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() });
+            continue;
+        }
         if skip_over_limit_group(
             &[prj_entry.as_ref(), cpg_entry.as_ref(), shx.as_ref(), Some(&shp), Some(&dbf)],
             &mut over_limit,
             &mut deferred_checks,
         ) {
-            continue;
-        }
-        // One another layer is picked over is checked, as a member the read leaves unused is, and
-        // never unpacked or read.
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(ctx) = in_place
-            && ctx.stream_opts.pick.is_some_and(|want| !picks_layer(&name, want))
-        {
-            for part in [Some(&shp), Some(&dbf), shx.as_ref(), prj_entry.as_ref(), cpg_entry.as_ref()].into_iter().flatten() {
-                check(part)?;
-            }
-            out.push(ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() });
             continue;
         }
         // One picked to be read in place is unpacked into a private folder and opened there; one
