@@ -1585,8 +1585,9 @@ pub struct Session {
     run: Option<rustgis_data::diagnostics::Run>,
     runs: u64,
     /// Where this command's layers went, a local engineering drawing's and the others (#1971):
-    /// each command's own, the enclosing one's put back after it.
-    pub(crate) landing: cmd::navigate::Landing,
+    /// each command's own, the enclosing one's put back after it. `None` outside a command: what
+    /// a download or a finished run adds by itself is never sent to an earlier one's map.
+    pub(crate) landing: Option<cmd::navigate::Landing>,
     #[cfg(not(target_arch = "wasm32"))]
     pub on_journal: Option<journal::Observe>,
     /// Enabled by the native recovery owner while autosave is on.
@@ -2337,7 +2338,7 @@ impl Session {
             diagnostic_source: None,
             run: None,
             runs: 0,
-            landing: Default::default(),
+            landing: None,
             on_run: None,
             #[cfg(not(target_arch = "wasm32"))]
             on_journal: None,

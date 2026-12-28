@@ -18714,7 +18714,8 @@ mod geodatabase_tests {
     /// Each command's layers are its own add: in a script, a drawing after New Map goes on the new
     /// empty map, one after another map is shown lands as it would alone, and one line adding a
     /// zip of a drawing and the rest still gives two maps. A geodatabase of root classes with a
-    /// place on the globe and a drawing's classes lands on two maps too (#1971).
+    /// place on the globe and a drawing's classes lands on two maps too, and layers added outside a
+    /// command are each an add of their own (#1971).
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn each_command_of_a_script_lands_its_drawing_as_an_add_of_its_own() {
@@ -18790,6 +18791,22 @@ mod geodatabase_tests {
             })
             .collect();
         assert_eq!(sorted, names(&[&["existing", "roads"], &["pipes", "yard"]]), "a geodatabase");
+
+        // Layers added outside a command (a download that lands) are adds of their own too.
+        let mut s = crate::Session::new(crate::Project::default());
+        s.run("layer.addData", &serde_json::json!({"path": existing})).unwrap();
+        let first = s.map().name.clone();
+        let drawing = |s: &mut crate::Session| {
+            let mut ds = rustgis_data::Dataset::new("plan", Point, vec![]);
+            ds.held_in = rustgis_data::raster::Crs::Engineering;
+            ds.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), vec![]);
+            super::add_dataset(s, ds);
+        };
+        drawing(&mut s);
+        s.run("map.activate", &serde_json::json!({"name": first})).unwrap();
+        drawing(&mut s);
+        let landed: Vec<Vec<String>> = maps(&s).into_iter().map(|(_, layers)| layers).collect();
+        assert_eq!(landed, names(&[&["existing"], &["plan"], &["plan"]]), "outside a command");
     }
 
     /// A zip's layer that can't be added is said and the others still go in; none going in is the

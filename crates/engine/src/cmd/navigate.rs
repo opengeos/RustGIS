@@ -1930,19 +1930,14 @@ pub(crate) fn projection_refused(map: &Map, next: &Projection) -> Option<String>
 pub(crate) fn map_for_system(s: &mut Session, system: rustgis_data::raster::Crs, name: &str) -> bool {
     let engineering = system == rustgis_data::raster::Crs::Engineering;
     // The map in view is its kind's map for the rest of this add.
-    let here = Some(s.project.active_map);
     let shown = s.map().projection == Projection::Engineering;
-    if shown {
-        s.landing.drawing = here;
-    } else {
-        s.landing.globe = here;
-    }
+    note_landing(s, shown);
     if engineering == shown {
         return false;
     }
     // Back to the map this add already put this kind on, still of that kind; an empty map in view
     // takes the layer first, as it does for the first layer.
-    let went = if engineering { s.landing.drawing } else { s.landing.globe };
+    let went = s.landing.and_then(|l| if engineering { l.drawing } else { l.globe });
     if !super::map_is_empty(s)
         && let Some(at) =
             went.filter(|&at| s.project.maps.get(at).is_some_and(|m| (m.projection == Projection::Engineering) == engineering))
@@ -1953,18 +1948,21 @@ pub(crate) fn map_for_system(s: &mut Session, system: rustgis_data::raster::Crs,
         return false;
     }
     let moved = map_for_kind(s, engineering, name);
-    let at = Some(s.project.active_map);
-    if engineering {
-        s.landing.drawing = at;
-    } else {
-        s.landing.globe = at;
-    }
+    note_landing(s, engineering);
     moved
 }
 
+/// Records the map in view as the one the running command's drawings, or its other layers, go on.
+fn note_landing(s: &mut Session, engineering: bool) {
+    let at = Some(s.project.active_map);
+    if let Some(landing) = &mut s.landing {
+        *(if engineering { &mut landing.drawing } else { &mut landing.globe }) = at;
+    }
+}
+
 /// Where one add's layers went when a local engineering drawing and layers with a place on the
-/// globe come in together (#1971): the map each kind is on. Each command starts with none, and the
-/// one around it gets its own back after it ([`Session::command_epilogue`](crate::Session)).
+/// globe come in together (#1971): the map each kind is on. Each command starts with neither, and
+/// the one around it gets its own back after it (`Session::invoke`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Landing {
     globe: Option<usize>,

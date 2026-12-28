@@ -1395,8 +1395,9 @@ impl Session {
             self.journal_command_caller = Some(self.journal_caller(op.node.id()));
         }
         // Where the layers of an add land is the command's own, a script's or a task's line too:
-        // each starts afresh, and the command it is a part of gets its own back.
-        let outer_landing = std::mem::take(&mut self.landing);
+        // each starts afresh, and the command it is a part of gets its own back. One run by itself
+        // is part of none, whatever a panic left.
+        let outer_landing = self.landing.replace(Default::default()).filter(|_| self.depth > 0);
         let result = self.invoke_unfloored(op, txn);
         self.landing = outer_landing;
         // Whatever the command replaced, new features stay above the ids field packages hold: here,
