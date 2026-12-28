@@ -264,6 +264,16 @@ fn what_an_element_loses_waits_for_a_page_drawn_off_the_thread() {
     s.run("layout.update", &json!({"element": legend, "w": 5})).unwrap();
     s.keep_element_checks(layout, vec![(legend, ElementCheck::LegendHeadings)]);
     assert_eq!(s.take_element_checks(layout), [(legend, ElementCheck::LegendFit)]);
+    // What is drawn whole says nothing.
+    s.run("layout.update", &json!({"element": frame, "shape": {"layer": "Countries", "where": "name = 'Brazil'"}})).unwrap();
+    s.run("layout.update", &json!({"element": legend, "w": 150, "h": 200})).unwrap();
+    let checks = s.take_element_checks(layout);
+    assert_eq!(checks, [(frame, ElementCheck::FrameShape), (legend, ElementCheck::LegendFit)]);
+    let mark = s.notice_mark();
+    let page = s.project.layouts.last().unwrap().clone();
+    let said = check_elements(&page, &mut s.project.maps, &checks);
+    s.say_element_checks(said);
+    assert!(texts(&s, mark).is_empty(), "{:?}", texts(&s, mark));
     // Another caller's command answers with its notices, whatever page is drawn.
     let mark = s.notice_mark();
     let unshaped = crate::policy::Call::command("layout.update", json!({"element": frame, "shape": {"layer": "Nowhere"}}));

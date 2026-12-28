@@ -1431,7 +1431,8 @@ fn same_place(a: &Coord, b: &Coord) -> bool {
 /// last ended.
 ///
 /// Runs on the UI thread with the command, which can't add the section without these vertices: one
-/// pass of the filter over the layer's rows, which looks at Cancel, and one feature copied, of at most [`MAX_SECTION_VERTICES`](rustgis_map::layout::MAX_SECTION_VERTICES).
+/// pass of the filter over the layer's rows, which looks at Cancel, and one feature copied, of at
+/// most [`MAX_SECTION_VERTICES`](rustgis_map::layout::MAX_SECTION_VERTICES).
 fn feature_path(p: &Value, frame: Option<(&Map, f64)>) -> Result<Vec<Coord>, String> {
     use rustgis_data::{Geometry, GeometryType};
     use rustgis_map::layout::MAX_SECTION_VERTICES;

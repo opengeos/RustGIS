@@ -22,7 +22,8 @@ pub enum ElementCheck {
     Profile,
 }
 
-/// The checks a command left to the drawing of the page.
+/// The checks a command left to the drawing of the page. One whose page is hidden before its
+/// drawing starts waits until that layout is shown again, as what the page itself says does.
 #[derive(Default)]
 pub(crate) struct ElementChecks {
     /// The layout ([`Layout::instance_id`]) whose page is drawn off the interface's thread.
@@ -33,20 +34,24 @@ pub(crate) struct ElementChecks {
 
 /// What a check says, for the session it is of to say.
 #[derive(Default)]
-pub struct Said(Vec<(Option<LossCode>, String)>, Vec<String>);
+pub struct Said {
+    notes: Vec<(Option<LossCode>, String)>,
+    /// Those of `notes` of profiles.
+    profiles: Vec<String>,
+}
 
 impl Said {
     pub(in crate::cmd::layout) fn warn(&mut self, text: impl Into<String>) {
-        self.0.push((None, text.into()));
+        self.notes.push((None, text.into()));
     }
 
     pub(in crate::cmd::layout) fn loss(&mut self, code: LossCode, text: String) {
-        self.0.push((Some(code), text));
+        self.notes.push((Some(code), text));
     }
 
     /// What is said of profiles, worded as the page's own ([`super::ViewPage::profiles`]).
     pub fn profiles(&self) -> &[String] {
-        &self.1
+        &self.profiles
     }
 }
 
@@ -60,9 +65,9 @@ pub fn check_elements(layout: &Layout, maps: &mut [Map], checks: &[(u32, Element
             ElementCheck::LegendHeadings => super::legend::check_legend(layout, maps, id, false, &mut said),
             ElementCheck::FrameShape => super::frame::check_frame_shape(layout, maps, id, &mut said),
             ElementCheck::Profile => {
-                let before = said.0.len();
+                let before = said.notes.len();
                 super::profile::check_profile(layout, maps, id, &mut said);
-                said.1.extend(said.0.iter().skip(before).map(|(_, text)| text.clone()));
+                said.profiles.extend(said.notes.iter().skip(before).map(|(_, text)| text.clone()));
             }
         }
     }
@@ -132,7 +137,7 @@ impl Session {
 
     /// Says what checks found.
     pub fn say_element_checks(&mut self, said: Said) {
-        for (code, text) in said.0 {
+        for (code, text) in said.notes {
             match code {
                 Some(code) => self.notify_loss(code, text.into()),
                 None => self.warn(text),

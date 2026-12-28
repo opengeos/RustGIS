@@ -32,6 +32,9 @@ struct Job {
     /// A test's drawing that panics.
     #[cfg(test)]
     panic: bool,
+    /// A test's check that panics.
+    #[cfg(test)]
+    panic_checks: bool,
     /// A test's drawing that waits here before it draws, and then says whether it found itself
     /// stopped.
     #[cfg(test)]
@@ -89,8 +92,8 @@ pub(super) type Held = (mpsc::Receiver<()>, Arc<AtomicBool>);
 
 struct Done {
     drawn: Result<ViewPage, ViewFailed>,
-    /// What the job's checks found; none after a bug.
-    said: Option<Said>,
+    /// What the job's checks found, or a bug in them; none when they weren't made.
+    said: Option<Result<Said, String>>,
     /// None after a bug: a copy left half drawn gives nothing back.
     copy: Option<PageMaps>,
     /// The coordinate systems the drawing asked for, as the thread notes them: said by the session
@@ -141,6 +144,8 @@ pub(super) struct Worker {
     pub(super) refuse: bool,
     #[cfg(test)]
     pub(super) panic: bool,
+    #[cfg(test)]
+    pub(super) panic_checks: bool,
     #[cfg(test)]
     pub(super) pan_panic: bool,
     #[cfg(test)]
@@ -247,6 +252,8 @@ fn run(jobs: mpsc::Receiver<Option<Work>>) {
             #[cfg(test)]
             panic,
             #[cfg(test)]
+            panic_checks,
+            #[cfg(test)]
             hold,
         }) = job
         else {
@@ -270,16 +277,24 @@ fn run(jobs: mpsc::Receiver<Option<Work>>) {
                 }
                 assert!(!panic, "a bug in drawing, said in {}", crate::i18n::current().code());
             }
-            let drawn = draw_view_page(&layout, copy.maps_mut(), dpi, &info, pictures);
-            // After the page, which keeps what they read; a page that can't be drawn still has them.
-            (drawn, check_elements(&layout, copy.maps_mut(), &checks))
+            draw_view_page(&layout, copy.maps_mut(), dpi, &info, pictures)
         }));
+        // After the page, which keeps what they read; one that can't be drawn still has them. Apart
+        // from it, so that a bug in one is no reason to lose the other.
+        let said = (drawn.is_ok() && !checks.is_empty() && !stop.load(Ordering::Relaxed)).then(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(test)]
+                assert!(!panic_checks, "a bug in a check");
+                check_elements(&layout, copy.maps_mut(), &checks)
+            }))
+            .map_err(|payload| crate::bug_raw(crate::tl_raw!("Layout view"), payload.as_ref()))
+        });
         let crs_used = rustgis_engine::data::raster::crs::take_used();
         // Its conversions are noted for this thread alone ([`on_worker`]), and nothing here says them.
         let _ = rustgis_engine::data::raster::crs::take_converted();
         let stopped = stop.load(Ordering::Relaxed);
         let done = match drawn {
-            Ok((drawn, said)) => Done { drawn, said: Some(said), copy: Some(copy), crs_used, stopped },
+            Ok(drawn) => Done { drawn, copy: Some(copy).filter(|_| !matches!(said, Some(Err(_)))), said, crs_used, stopped },
             Err(payload) => {
                 // In the interface's language, and in logical order: [`say_not_drawn`] puts the
                 // message it is said in into display form.
@@ -491,6 +506,8 @@ pub(super) fn start(
         #[cfg(test)]
         panic: app.layout.worker.panic,
         #[cfg(test)]
+        panic_checks: app.layout.worker.panic_checks,
+        #[cfg(test)]
         hold: app.layout.worker.hold.take(),
     };
     if jobs.send(Some(Work::Page(job))).is_err() {
@@ -570,10 +587,10 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
             app.session.release_memory();
         }
     }
-    // Of the project as it is, whether or not the page is in front; else the next drawing's to say.
-    // A check that failed in a bug, said below, isn't tried again.
+    // Of the project as it is, whether or not the page is in front; else, or after a bug in the
+    // drawing, the next drawing's to say. A bug in a check is said, and the check not made again.
     match done.said {
-        Some(said) if flight.opened == app.session.opened && flight.key.0 == app.session.revision => {
+        Some(Ok(said)) if flight.opened == app.session.opened && flight.key.0 == app.session.revision => {
             // Said here, whatever comes of the page, so not again with it.
             for note in said.profiles() {
                 if !app.layout.profile_warning.contains(note) {
@@ -582,8 +599,8 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
             }
             app.session.say_element_checks(said);
         }
-        Some(_) => check_again(app, &mut flight),
-        None => {}
+        Some(Err(bug)) => app.session.notify(bug, true),
+        Some(Ok(_)) | None => check_again(app, &mut flight),
     }
     let same = shown == Some(flight.pictured) && flight.opened == app.session.opened;
     if same {

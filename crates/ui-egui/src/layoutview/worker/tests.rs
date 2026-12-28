@@ -897,3 +897,36 @@ fn what_waited_for_a_refused_thread_is_said_all_the_same() {
     let all: Vec<_> = h.state().session.notices.iter().map(|n| n.text.to_string()).collect();
     assert_eq!(said(&h, "Map Frame: the map frame is drawn as its rectangle"), 1, "{all:#?}");
 }
+
+/// A bug in drawing leaves what a command left to the page to the next drawing; one in a check is
+/// said, and costs neither the page nor the drawings after it.
+#[test]
+fn a_bug_beside_a_check_loses_neither_it_nor_the_page() {
+    const UNSHAPED: &str = "Map Frame: the map frame is drawn as its rectangle";
+    let nowhere = |app: &RustGisApp| {
+        let frame = app.session.project.layouts[app.session.active_layout.unwrap()].elements[0].id;
+        json!({"element": frame, "shape": {"layer": "Nowhere"}})
+    };
+    let mut drawing = app();
+    drawing.layout.worker.panic = true;
+    let p = nowhere(&drawing);
+    drawing.run("layout.update", p).unwrap();
+    let mut h = view(drawing);
+    settle(&mut h);
+    assert_eq!((said(&h, "failed unexpectedly"), said(&h, UNSHAPED)), (1, 0));
+    h.state_mut().layout.worker.panic = false;
+    h.state_mut().run("layout.addElement", json!({"kind": "rectangle"})).unwrap();
+    settle(&mut h);
+    assert_eq!(said(&h, UNSHAPED), 1);
+
+    let mut checking = app();
+    checking.layout.worker.panic_checks = true;
+    let p = nowhere(&checking);
+    checking.run("layout.update", p).unwrap();
+    let mut h = view(checking);
+    settle(&mut h);
+    assert!(h.state().layout.texture.is_some() && current(&h), "the page is shown");
+    h.state_mut().layout.redraw();
+    settle(&mut h);
+    assert_eq!((said(&h, "failed unexpectedly"), said(&h, UNSHAPED)), (1, 0), "said once, not made again");
+}
