@@ -30,8 +30,6 @@ const MAX_DEPTH: usize = 3;
 const MAX_RELATED: usize = 200;
 /// Most attachments listed under one record.
 const MAX_ATTACHMENTS: usize = 50;
-/// Most categories a report's chart draws, the largest.
-const MAX_BARS: usize = 25;
 /// Largest PDF a report export holds (less in the browser).
 const PDF_BUDGET: usize = if cfg!(target_arch = "wasm32") { 256 << 20 } else { 1 << 30 };
 
@@ -909,11 +907,11 @@ fn picture_of(text: &str, folder: Option<&Path>) -> Option<(String, u32, u32)> {
 }
 
 /// Whether a picture field's or attachment's value is one [`picture_of`] would look for: said as
-/// left out where the budget is spent, without reading it.
+/// left out where the budget is spent, without reading it (a file only looked for).
 fn names_picture(text: &str, folder: Option<&Path>) -> bool {
     let t = text.trim();
     if is_picture_path(t) {
-        return folder.is_some() && stays_inside(Path::new(t));
+        return folder.is_some_and(|f| stays_inside(Path::new(t)) && f.join(t).is_file());
     }
     // (Base64 data of a PNG or JPEG, as itself or as a data address.)
     t.starts_with("iVBOR") || t.starts_with("/9j/") || t.starts_with("data:image/")
@@ -955,7 +953,7 @@ impl Cut {
         let parts: Vec<String> = [
             (self.records, format!("record(s) past the first {MAX_RECORDS} of a report")),
             (self.related, format!("related record(s) past the first {MAX_RELATED} of a record")),
-            (self.categories, format!("chart categories past the {MAX_BARS} largest")),
+            (self.categories, "chart categories past the largest a page holds".to_string()),
             (self.attachments, format!("attachment(s) past the first {MAX_ATTACHMENTS} of a record")),
             (self.pictures, format!("picture(s) past the {MAX_PICTURES} or {} MB of a report", PICTURE_BUDGET >> 20)),
         ]
@@ -1211,14 +1209,19 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
         let mut bars: Vec<(String, f64)> = sums.into_iter().collect();
         bars.sort_by(|a, b| b.1.total_cmp(&a.1));
         let categories = bars.len();
-        bars.truncate(MAX_BARS);
+        // As many as a page of this height draws.
+        let drawn = rustgis_render::report::bars_drawn(
+            &Doc { title: String::new(), width: r.width, height: r.height, blocks: Vec::new() },
+            categories,
+        );
+        bars.truncate(drawn);
         let mut title = match &c.value {
             Some(v) => format!("{v} by {}", c.category),
             None => format!("Records by {}", c.category),
         };
-        if categories > MAX_BARS {
-            cut.categories += categories - MAX_BARS;
-            title.push_str(&format!(" (the {MAX_BARS} largest of {categories})"));
+        if categories > drawn {
+            cut.categories += categories - drawn;
+            title.push_str(&format!(" (the {drawn} largest of {categories})"));
         }
         out.push(Block::Chart { title, bars });
     }
@@ -2030,10 +2033,16 @@ mod tests {
     /// unsaved project, or one outside its folder, never reads.
     #[test]
     fn only_pictures_the_report_could_draw_count_as_left_out() {
-        let folder = Some(std::path::Path::new("/project"));
+        let dir = std::env::temp_dir().join(format!("rustgis-report-pictures-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for file in ["a.png", "sub/b.JPG", "notes.txt"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let folder = Some(dir.as_path());
         for (text, folder, counts) in [
             ("a.png", folder, true),
             ("sub/b.JPG", folder, true),
+            ("missing.png", folder, false),
             ("a.png", None, false),
             ("../a.png", folder, false),
             ("/etc/a.png", folder, false),
@@ -2043,6 +2052,7 @@ mod tests {
         ] {
             assert_eq!(super::names_picture(text, folder), counts, "{text} {folder:?}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A page drawn again as a picture, or a layout shown on two pages, lists its legends again:

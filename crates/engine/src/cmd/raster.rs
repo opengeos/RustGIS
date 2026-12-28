@@ -5143,11 +5143,11 @@ fn color_table_note(r: &Raster, bi: usize, every: bool) -> Option<rustgis_data::
     let why = if every && r.bands.len() > 1 {
         "it holds several bands"
     } else if bi != 0 {
-        "the table is of band 1"
+        "the table is kept only for band 1"
     } else if r.data_type != "UInt8" {
         "RustGIS writes one only for 8-bit rasters"
     } else {
-        "its values aren't all whole numbers from 0 to 255"
+        "its values, or its no-data value, aren't all whole numbers from 0 to 255"
     };
     (!raster::geotiff::keeps_color_table(r, bi, every))
         .then(|| Note::loss(LossCode::DroppedColorTable, format!("{}: the file has no colour table, as {why}", r.name)))

@@ -245,7 +245,7 @@ Part of a mask lies past the squares of a raster that have four valid cell centr
 
 ### `dropped.color-table` { #dropped.color-table }
 
-A raster's colour table was not kept: its colour indexes were resampled as grey values, or written to a plain GeoTIFF, which RustGIS gives a table only for band 1 alone of an 8-bit raster whose values are all whole numbers from 0 to 255, so the result is drawn in greys, not in the table's colours.
+A raster's colour table was not kept: its colour indexes were resampled as grey values, or written to a plain GeoTIFF, which holds a table only when it is written from band 1 alone of an 8-bit raster whose values and no-data value are all whole numbers from 0 to 255, so the result is drawn in greys, not in the table's colours.
 
 **Where you see it:** a resample by a factor (`raster.process` with the `resample` operation) of a
 raster with a colour table, held or read in place from its file, and an export of one to a plain

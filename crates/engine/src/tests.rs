@@ -25628,8 +25628,52 @@ fn a_report_says_what_its_limits_leave_out() {
         for part in ["3 related record(s)", "5 chart categories", "90 attachment(s)"] {
             assert!(said[0].contains(part), "{part}: {said:?}");
         }
+        // A short page draws fewer bars, and says so.
+        s.project.reports[0].height = 100.0;
+        let doc = crate::cmd::report::build(&s, 0).unwrap();
+        let short =
+            doc.blocks.iter().find_map(|b| if let Block::Chart { title, bars } = b { Some((title.as_str(), bars.len())) } else { None });
+        let (title, bars) = short.unwrap();
+        assert!(bars < 25 && title == format!("Records by site (the {bars} largest of 30)"), "{title} {bars}");
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A report draws 500 pictures and says how many more its records name, on its page and in its
+/// export; one within the limit, and one with no picture field, say nothing.
+#[test]
+fn a_report_says_the_pictures_past_its_limit() {
+    use base64::Engine;
+    use rustgis_data::loss::LossCode;
+    use rustgis_map::report::Block;
+    let png = crate::render::Pixmap::new(1, 1).unwrap().encode_png().unwrap();
+    let png = base64::engine::general_purpose::STANDARD.encode(png);
+    let path = std::env::temp_dir().join(format!("rustgis-report-many-pictures-{}.pdf", std::process::id()));
+    for (n, field, more) in [(503, Some("photo"), 3), (2, Some("photo"), 0), (503, None, 0)] {
+        let mut s = Session::new(Project::default());
+        // The last record names no picture, so it isn't counted.
+        let sites: Vec<Value> = (0..=n)
+            .map(|i| json!({"type": "Feature", "properties": {"photo": if i < n { png.as_str() } else { "none taken" }}, "geometry": {"type": "Point", "coordinates": [0, 0]}}))
+            .collect();
+        let text = json!({"type": "FeatureCollection", "features": sites}).to_string();
+        s.run("layer.addDataText", &json!({"fileName": "sites.geojson", "text": text})).unwrap();
+        s.run("report.new", &json!({"layer": "sites", "name": "Sites"})).unwrap();
+        s.project.reports[0].picture_field = field.map(String::from);
+        let doc = crate::cmd::report::build(&s, 0).unwrap();
+        let on_page = doc.blocks.iter().filter(|b| matches!(b, Block::Text(t) if t.contains("picture(s)"))).count();
+        assert_eq!(on_page, usize::from(more > 0));
+        assert_eq!(doc.blocks.iter().filter(|b| matches!(b, Block::Picture { .. })).count(), if field.is_some() { n - more } else { 0 });
+        let mark = s.notice_mark();
+        s.run("report.export", &json!({"path": path, "dpi": 72})).unwrap();
+        let said: Vec<_> =
+            s.notices_since(mark).iter().filter(|n| n.loss == Some(LossCode::DroppedOverLimit)).map(|n| n.text.clone()).collect();
+        if more > 0 {
+            assert!(said.len() == 1 && said[0].contains("3 picture(s) past"), "{said:?}");
+        } else {
+            assert!(said.is_empty(), "{said:?}");
+        }
+    }
+    std::fs::remove_file(path).unwrap();
 }
 
 /// Class labels describe source values; interpolating or averaging those values drops the labels
