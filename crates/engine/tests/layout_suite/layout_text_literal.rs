@@ -79,7 +79,7 @@ fn dynamic_text_turned_on_says_what_it_cant_fill_in() {
     s.run("layout.new", &json!({"name": "S"})).unwrap();
     let r = s.run("layout.addElement", &json!({"kind": "text", "text": "{count:Nowhere}", "literal": true})).unwrap();
     let said = |s: &Session, mark| s.notices_since(mark).iter().any(|n| n.text.contains("Nowhere"));
-    for (on, expected) in [(true, false), (false, true)] {
+    for (on, expected) in [(json!(true), false), (json!(false), true), (json!(null), false)] {
         let mark = s.notice_mark();
         s.run("layout.update", &json!({"element": r["element"], "literal": on})).unwrap();
         assert_eq!(said(&s, mark), expected, "literal {on}");

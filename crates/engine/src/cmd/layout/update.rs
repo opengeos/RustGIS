@@ -1673,7 +1673,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     super::text::say_justify_unwrapped(s, li, id, p);
     super::text::say_marks_unread(s, li, id, p);
     say_fit_unread(s, li, id, p);
-    if p.get("text").is_some_and(Value::is_string) || p.get("literal").is_some() {
+    if p.get("text").is_some_and(Value::is_string) || p.get("literal").is_some_and(|v| !v.is_null()) {
         say_text_statistics(s, li, id);
     }
     // The first frame's map decides every text's figures (#2853): another map, which may lack a
