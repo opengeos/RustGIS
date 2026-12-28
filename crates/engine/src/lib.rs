@@ -1584,7 +1584,8 @@ pub struct Session {
     /// The top-level command running, as the messages it says remember it, and how many have run.
     run: Option<rustgis_data::diagnostics::Run>,
     runs: u64,
-    /// Where this command's layers went, a local engineering drawing's and the others (#1971).
+    /// Where this command's layers went, a local engineering drawing's and the others (#1971):
+    /// each command's own, the enclosing one's put back after it.
     pub(crate) landing: cmd::navigate::Landing,
     #[cfg(not(target_arch = "wasm32"))]
     pub on_journal: Option<journal::Observe>,

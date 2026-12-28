@@ -1924,24 +1924,29 @@ pub(crate) fn projection_refused(map: &Map, next: &Projection) -> Option<String>
 
 /// Readies the active map for a layer in `system` named `name` (#1971): a layer in a local
 /// engineering system and a georeferenced one never share a map. An empty map takes the layer's
-/// kind; one holding the other kind is left for a new map. Within one command, a kind goes back
-/// to the map the command already put it on, so a drawing and the rest land on two maps whatever
-/// their order. Whether the map changed to one made ready for the layer, so the caller frames it.
+/// kind; one holding the other kind is left for the map this add already put that kind on, or else
+/// a new map, so a drawing and the rest of one add land on two maps whatever their order. Whether
+/// the map changed to one made ready for the layer, so the caller frames it.
 pub(crate) fn map_for_system(s: &mut Session, system: rustgis_data::raster::Crs, name: &str) -> bool {
     let engineering = system == rustgis_data::raster::Crs::Engineering;
-    // A command's first layer starts from the map in view.
-    if s.landing.run != s.runs {
-        let here = s.project.active_map;
-        let drawing = s.map().projection == Projection::Engineering;
-        s.landing = Landing { run: s.runs, globe: (!drawing).then_some(here), drawing: drawing.then_some(here) };
+    // The map in view is its kind's map for the rest of this add.
+    let here = Some(s.project.active_map);
+    let shown = s.map().projection == Projection::Engineering;
+    if shown {
+        s.landing.drawing = here;
+    } else {
+        s.landing.globe = here;
     }
-    if engineering == (s.map().projection == Projection::Engineering) {
+    if engineering == shown {
         return false;
     }
-    // Back to the map this command already put this kind on, still of that kind: never a new map
-    // each time the kind changes.
+    // Back to the map this add already put this kind on, still of that kind; an empty map in view
+    // takes the layer first, as it does for the first layer.
     let went = if engineering { s.landing.drawing } else { s.landing.globe };
-    if let Some(at) = went.filter(|&at| s.project.maps.get(at).is_some_and(|m| (m.projection == Projection::Engineering) == engineering)) {
+    if !super::map_is_empty(s)
+        && let Some(at) =
+            went.filter(|&at| s.project.maps.get(at).is_some_and(|m| (m.projection == Projection::Engineering) == engineering))
+    {
         s.project.active_map = at;
         s.active_layer = None;
         s.table_layer = None;
@@ -1957,12 +1962,11 @@ pub(crate) fn map_for_system(s: &mut Session, system: rustgis_data::raster::Crs,
     moved
 }
 
-/// Where one command's layers went when a local engineering drawing and layers with a place on
-/// the globe come in together (#1971): the map each kind is on, by the run of the command
-/// ([`map_for_system`]).
+/// Where one add's layers went when a local engineering drawing and layers with a place on the
+/// globe come in together (#1971): the map each kind is on. Each command starts with none, and the
+/// one around it gets its own back after it ([`Session::command_epilogue`](crate::Session)).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Landing {
-    run: u64,
     globe: Option<usize>,
     drawing: Option<usize>,
 }

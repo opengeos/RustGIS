@@ -18711,6 +18711,87 @@ mod geodatabase_tests {
         });
     }
 
+    /// Each command's layers are its own add: in a script, a drawing after New Map goes on the new
+    /// empty map, one after another map is shown lands as it would alone, and one line adding a
+    /// zip of a drawing and the rest still gives two maps. A geodatabase of root classes with a
+    /// place on the globe and a drawing's classes lands on two maps too (#1971).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn each_command_of_a_script_lands_its_drawing_as_an_add_of_its_own() {
+        use rustgis_data::GeometryType::{Point, Polygon};
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-drawing-script-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let existing = dir.0.join("existing.geojson");
+        std::fs::write(&existing, br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#).unwrap();
+        let alone = padded_zip(&dir.0, "alone.zip", &[("plan", Polygon, Some(SITE_PRJ))], Vec::new()).unwrap();
+        let mixed = padded_zip(&dir.0, "mixed.zip", &[("pts", Point, None), ("site", Polygon, Some(SITE_PRJ))], Vec::new()).unwrap();
+        let add = |path: &std::path::Path| format!("layer.addData {}", serde_json::json!({"path": path, "stream": false, "zoom": false}));
+        let maps = |s: &crate::Session| -> Vec<(String, Vec<String>)> {
+            s.project.maps.iter().map(|m| (m.name.clone(), m.layers.iter().map(|l| l.name.clone()).collect())).collect()
+        };
+        let script = |lines: &[String]| {
+            let mut s = crate::Session::new(crate::Project::default());
+            s.run("layer.addData", &serde_json::json!({"path": existing})).unwrap();
+            let first = s.map().name.clone();
+            let lines: Vec<String> = lines.iter().map(|l| l.replace("{first}", &first)).collect();
+            s.run("script.run", &serde_json::json!({"script": lines.join("\n")})).unwrap();
+            let landed: Vec<Vec<String>> = maps(&s).into_iter().map(|(_, layers)| layers).collect();
+            (s, landed)
+        };
+        let names = |v: &[&[&str]]| -> Vec<Vec<String>> { v.iter().map(|m| m.iter().map(|n| n.to_string()).collect()).collect() };
+        rustgis_data::source::shp::with_index_dir(dir.0.join("idx"), || {
+            let (s, after_new) = script(&[add(&alone), "map.new {\"name\":\"Fresh\"}".to_string(), add(&alone)]);
+            let fresh = s.map().name.clone();
+            let (_, after_shown) = script(&[add(&alone), "map.activate {\"name\":\"{first}\"}".to_string(), add(&alone)]);
+            let (_, one_line) = script(&[add(&mixed)]);
+            // All three at once, so a failure shows each.
+            assert_eq!(
+                (after_new, fresh, after_shown, one_line),
+                (
+                    names(&[&["existing"], &["plan"], &["plan"]]),
+                    "Fresh".to_string(),
+                    names(&[&["existing"], &["plan"], &["plan"]]),
+                    names(&[&["pts", "existing"], &["site"]])
+                )
+            );
+        });
+
+        // A geodatabase: a root class with a place on the globe, and a drawing's classes, one in a
+        // feature dataset and one at the root.
+        const ITEMS: &[[&str; 4]] = &[
+            ["Site", "\\Site", "", "<DEFeatureDataset/>"],
+            ["pipes", "\\Site\\pipes", "", "<DEFeatureClassInfo/>"],
+            ["roads", "\\roads", "", "<DEFeatureClassInfo/>"],
+            ["yard", "\\yard", "", "<DEFeatureClassInfo/>"],
+        ];
+        let gdb = dir.0.join("site.gdb");
+        write_test_gdb(
+            &gdb,
+            &[
+                ("GDB_Items", TestGdbTable::Items(ITEMS)),
+                ("roads", TestGdbTable::Point(8.5, 47.4)),
+                ("yard", TestGdbTable::LocalPoint(10.0, 20.0)),
+                ("pipes", TestGdbTable::LocalPoint(30.0, 40.0)),
+            ],
+        )
+        .unwrap();
+        let mut s = crate::Session::new(crate::Project::default());
+        s.run("layer.addData", &serde_json::json!({"path": existing})).unwrap();
+        s.run("layer.addData", &serde_json::json!({"path": gdb.display().to_string()})).unwrap();
+        let sorted: Vec<Vec<String>> = s
+            .project
+            .maps
+            .iter()
+            .map(|m| {
+                let mut n: Vec<String> = m.layers.iter().map(|l| l.name.clone()).collect();
+                n.sort();
+                n
+            })
+            .collect();
+        assert_eq!(sorted, names(&[&["existing", "roads"], &["pipes", "yard"]]), "a geodatabase");
+    }
+
     /// A zip's layer that can't be added is said and the others still go in; none going in is the
     /// command's error; one Undo step takes out all that went in.
     #[cfg(not(target_arch = "wasm32"))]
