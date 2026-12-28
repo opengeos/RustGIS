@@ -365,7 +365,8 @@ fn layer_geojson(inputs: &dyn Inputs, key: &str, name: &str, zm: exchange::Asked
         zm_dropped: false,
         windowed: false,
         held_in: ds.held_in,
-        crs_block: None,
+        // What its heights are in: `in_lonlat` converts them by it, as it does the whole layer's.
+        crs_block: ds.crs_block.clone(),
         shown_in: None,
         polygon_on_left: ds.polygon_on_left,
     };
@@ -921,6 +922,36 @@ mod tests {
         let f = picked["features"].as_array().unwrap();
         assert_eq!(f.len(), 1);
         assert!(near(&f[0], 11.6, 48.8), "{picked}");
+    }
+
+    /// Heights above the ellipsoid follow a layer into WGS 84 whether a tool is given the whole layer
+    /// or its selection: here LV95's, on the Bessel ellipsoid. The expected height is PROJ 9.9.1's,
+    /// network off: `cs2cs --3d -d 6 EPSG:2056 EPSG:4326 <<< "2600000 1200000 500"`.
+    #[test]
+    fn a_selections_ellipsoidal_heights_are_converted_as_the_whole_layers_are() {
+        use rustgis_data::crs_block::CrsBlock;
+        use rustgis_data::{Shape, Zm, ZmDrops};
+        struct Held(Dataset, Vec<usize>);
+        impl Inputs for Held {
+            fn dataset(&self, _: &str) -> Option<&Dataset> {
+                Some(&self.0)
+            }
+            fn selection(&self, _: &str) -> &[usize] {
+                &self.1
+            }
+        }
+        let mut ds = Dataset::new("Marks", GeometryType::Point, vec![]);
+        let point = Geometry::Point(Coord::new(2_600_000.0, 1_200_000.0));
+        ds.push(Some(point.clone()), vec![]);
+        let shape = Shape::with_zm(point, Zm::new(Some(vec![500.0]), None).unwrap()).unwrap();
+        ds.features.set_shape(0, Some(shape), &mut ZmDrops::default());
+        (ds.held_in, ds.crs_block) = (Crs::Epsg(2056), Some(CrsBlock::ellipsoidal()));
+        for picked in [vec![], vec![0]] {
+            let marks = Held(ds.clone(), picked.clone());
+            let gj = layer_geojson(&marks, "input", "Marks", Default::default(), &mut Default::default()).unwrap();
+            let height = gj["features"][0]["geometry"]["coordinates"][2].as_f64().unwrap();
+            assert!((height - 549.622137).abs() < 1e-5, "selected {picked:?}: {height}");
+        }
     }
 
     /// A raster layer named where a plugin tool takes a layer is refused, as a raster, rather than
