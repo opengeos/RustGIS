@@ -15141,6 +15141,16 @@ pub fn render_png_within(map: &mut Map, view: &View, limit: &Limit) -> Result<Ve
     revisions.finish(map, None, Some(png), "could not encode the image")
 }
 
+/// The Z factor `layer`'s Shaded Relief is lit with in `view`, where it is adjusted to the scale
+/// (`raster.symbology`'s `"zScaling"`): `None` for any other layer.
+pub fn relief_z_factor(map: &Map, layer: &rustgis_map::Layer, view: &View) -> Option<f64> {
+    let rl = layer.raster.as_ref()?;
+    let (flat, key) = (map.flat(), map.projection.code());
+    let globe = map.projection.is_globe().then(|| Globe::new(&view.camera, view.width, view.height));
+    let place = globe.as_ref().map_or(raster::Place::Flat(&flat, &key), raster::Place::Globe);
+    raster::adjusted_z(rl.drawing_grid()?, &rl.style, view, place)
+}
+
 /// The picture [`render_png`] encodes, for a caller that puts its pixels elsewhere. Refuses an
 /// archive changed during rendering.
 pub fn render_pixmap(map: &mut Map, view: &View) -> Result<Pixmap, String> {

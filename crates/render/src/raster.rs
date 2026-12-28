@@ -1218,6 +1218,14 @@ fn cell_ground_m_at(r: &Raster, lonlat: Option<Coord>) -> f64 {
     if m.is_finite() && m > 0.0 { m } else { 0.0 }
 }
 
+/// The Z factor a Shaded Relief adjusted to the scale (#4000) is lit with in `view`; `None` for
+/// any other style.
+pub(crate) fn adjusted_z(r: &Raster, style: &RasterStyle, view: &View, place: Place) -> Option<f64> {
+    let RasterRenderer::ShadedRelief { z_factor, z_adjust: Some(adjust), .. } = style.renderer else { return None };
+    // Without the direct operation, which only a raster off the view's centre is placed by.
+    Some(adjust.z_factor(z_factor, pixel_ground_m(r, view, place, None).unwrap_or(0.0)))
+}
+
 /// Returns the larger of the horizontal and vertical ground steps (in metres) covered by one
 /// logical pixel at the view's centre, floored at one ground cell of `r` (#4000).
 ///
