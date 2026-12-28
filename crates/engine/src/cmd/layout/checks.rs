@@ -33,7 +33,7 @@ pub(crate) struct ElementChecks {
 
 /// What a check says, for the session it is of to say.
 #[derive(Default)]
-pub struct Said(Vec<(Option<LossCode>, String)>);
+pub struct Said(Vec<(Option<LossCode>, String)>, Vec<String>);
 
 impl Said {
     pub(in crate::cmd::layout) fn warn(&mut self, text: impl Into<String>) {
@@ -42,6 +42,11 @@ impl Said {
 
     pub(in crate::cmd::layout) fn loss(&mut self, code: LossCode, text: String) {
         self.0.push((Some(code), text));
+    }
+
+    /// What is said of profiles, worded as the page's own ([`super::ViewPage::profiles`]).
+    pub fn profiles(&self) -> &[String] {
+        &self.1
     }
 }
 
@@ -54,7 +59,11 @@ pub fn check_elements(layout: &Layout, maps: &mut [Map], checks: &[(u32, Element
             ElementCheck::LegendFit => super::legend::check_legend(layout, maps, id, true, &mut said),
             ElementCheck::LegendHeadings => super::legend::check_legend(layout, maps, id, false, &mut said),
             ElementCheck::FrameShape => super::frame::check_frame_shape(layout, maps, id, &mut said),
-            ElementCheck::Profile => super::profile::check_profile(layout, maps, id, &mut said),
+            ElementCheck::Profile => {
+                let before = said.0.len();
+                super::profile::check_profile(layout, maps, id, &mut said);
+                said.1.extend(said.0.iter().skip(before).map(|(_, text)| text.clone()));
+            }
         }
     }
     said
@@ -65,29 +74,36 @@ pub fn check_elements(layout: &Layout, maps: &mut [Map], checks: &[(u32, Element
 pub(in crate::cmd::layout) fn say(s: &mut Session, li: usize, id: u32, check: ElementCheck) {
     let Some(layout) = s.project.layouts.get(li) else { return };
     let of = layout.instance_id();
-    if s.element_checks.drawn_off_frame == Some(of) {
-        // The drawing says what it finds of every profile itself.
-        if check == ElementCheck::Profile {
-            return;
-        }
-        let waiting = &mut s.element_checks.waiting;
-        // The whole of a legend covers its headings.
-        waiting.retain(|w| *w != (of, id, check) && (check != ElementCheck::LegendFit || *w != (of, id, ElementCheck::LegendHeadings)));
-        if check != ElementCheck::LegendHeadings || !waiting.contains(&(of, id, ElementCheck::LegendFit)) {
-            waiting.push((of, id, check));
-        }
+    if s.element_checks.drawn_off_frame == Some(of) && s.policy_caller_is_user() {
+        s.element_checks.waiting.push((of, id, check));
+        s.element_checks.once_each();
         return;
     }
+    // On this thread, which is the interface's for a command of the desktop's while it draws no
+    // page off it: the notices are this command's answer, and no drawing is coming to give them.
     let said = check_elements(layout, &mut s.project.maps, &[(id, check)]);
     s.say_element_checks(said);
+}
+
+impl ElementChecks {
+    /// Keeps each check once, where it was last asked for; the whole of a legend covers its headings.
+    fn once_each(&mut self) {
+        let all = std::mem::take(&mut self.waiting);
+        for (i, w) in all.iter().enumerate() {
+            let covered = w.2 == ElementCheck::LegendHeadings && all.contains(&(w.0, w.1, ElementCheck::LegendFit));
+            if !covered && !all.iter().skip(i + 1).any(|later| later == w) {
+                self.waiting.push(*w);
+            }
+        }
+    }
 }
 
 impl Session {
     /// From here on, what a command would say of an element of `layout` ([`Layout::instance_id`])
     /// after reading its layers waits for [`Session::take_element_checks`], which its page's
     /// drawing off the interface's thread calls; none, and each command says it itself. Gives what
-    /// was set, to put back after a command: only the interface's own commands wait, as the
-    /// Assistant's, a plugin's and a script's answer with their notices.
+    /// was set, to put back after a command. Only the user's own commands wait: one an Assistant, a
+    /// plugin or another caller with a policy scope runs answers with its notices.
     pub fn check_elements_with_page(&mut self, layout: Option<u64>) -> Option<u64> {
         std::mem::replace(&mut self.element_checks.drawn_off_frame, layout)
     }
@@ -110,9 +126,8 @@ impl Session {
     /// Puts back the checks of a drawing that was stopped, or was of an earlier revision, for the
     /// next one; before those asked for since.
     pub fn keep_element_checks(&mut self, layout: u64, checks: Vec<(u32, ElementCheck)>) {
-        let waiting = &mut self.element_checks.waiting;
-        let kept: Vec<_> = checks.into_iter().map(|(id, check)| (layout, id, check)).filter(|w| !waiting.contains(w)).collect();
-        waiting.splice(0..0, kept);
+        self.element_checks.waiting.splice(0..0, checks.into_iter().map(|(id, check)| (layout, id, check)));
+        self.element_checks.once_each();
     }
 
     /// Says what checks found.

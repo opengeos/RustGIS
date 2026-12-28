@@ -573,7 +573,15 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
     // Of the project as it is, whether or not the page is in front; else the next drawing's to say.
     // A check that failed in a bug, said below, isn't tried again.
     match done.said {
-        Some(said) if flight.opened == app.session.opened && flight.key.0 == app.session.revision => app.session.say_element_checks(said),
+        Some(said) if flight.opened == app.session.opened && flight.key.0 == app.session.revision => {
+            // Said here, whatever comes of the page, so not again with it.
+            for note in said.profiles() {
+                if !app.layout.profile_warning.contains(note) {
+                    app.layout.profile_warning.push(note.clone());
+                }
+            }
+            app.session.say_element_checks(said);
+        }
         Some(_) => check_again(app, &mut flight),
         None => {}
     }

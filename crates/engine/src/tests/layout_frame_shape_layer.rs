@@ -219,6 +219,12 @@ fn the_layer_a_frame_shape_names_is_the_commands_input() {
 #[test]
 fn what_an_element_loses_waits_for_a_page_drawn_off_the_thread() {
     use crate::cmd::layout::{ElementCheck, check_elements};
+    struct Live;
+    impl crate::policy::Revocation for Live {
+        fn allows(&self, _: crate::policy::Effects) -> bool {
+            true
+        }
+    }
     let texts = |s: &Session, mark| s.notices_since(mark).iter().map(|n| (n.text.to_string(), n.loss())).collect::<Vec<_>>();
     let commands = |s: &mut Session| {
         let mark = s.notice_mark();
@@ -254,6 +260,17 @@ fn what_an_element_loses_waits_for_a_page_drawn_off_the_thread() {
     expected.sort_by(|a, b| a.0.cmp(&b.0));
     found.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(found, expected);
+    // A legend's headings kept from a stopped drawing are covered by its fit, asked for since.
+    s.run("layout.update", &json!({"element": legend, "w": 5})).unwrap();
+    s.keep_element_checks(layout, vec![(legend, ElementCheck::LegendHeadings)]);
+    assert_eq!(s.take_element_checks(layout), [(legend, ElementCheck::LegendFit)]);
+    // Another caller's command answers with its notices, whatever page is drawn.
+    let mark = s.notice_mark();
+    let unshaped = crate::policy::Call::command("layout.update", json!({"element": frame, "shape": {"layer": "Nowhere"}}));
+    let scope = crate::policy::Scope::assistant(6128, std::sync::Arc::new(Live)).with_access(crate::policy::AssistantAccess::Full);
+    s.run_scoped(scope, &unshaped).unwrap();
+    assert_eq!(texts(&s, mark).len(), 1);
+    assert!(s.take_element_checks(layout).is_empty());
     // Of a layout since removed, they are let go; and put back, the command says it itself.
     s.keep_element_checks(layout + 1000, checks);
     assert!(s.take_element_checks(layout + 1000).is_empty());
