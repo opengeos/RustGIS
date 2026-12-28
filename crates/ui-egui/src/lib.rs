@@ -8418,6 +8418,8 @@ impl RustGisApp {
                     self.session.notify(tl!("Copied the layout to the clipboard"), false);
                 }
             }
+            // Drawn on the window's thread, as no export writes this PDF: `share.exportMap` gives an
+            // image, and this one keeps the map as vectors.
             "ui.printMap" => {
                 // Before an earlier print's folder, which may still be written, is removed.
                 #[cfg(not(target_arch = "wasm32"))]

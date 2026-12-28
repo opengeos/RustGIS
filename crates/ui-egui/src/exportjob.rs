@@ -370,7 +370,7 @@ fn land_export(app: &mut RustGisApp) -> bool {
     {
         finish_list_download(app, to, kind, saved_list.as_deref(), list_hash, cancelled || landed.is_err());
     }
-    if let Some(path) = print.filter(|_| landed.is_ok())
+    if let Some(path) = print.filter(|_| landed.is_ok() && !cancelled)
         && let Err(e) = open_to_print(app, &path)
     {
         app.session.notify(e, true);

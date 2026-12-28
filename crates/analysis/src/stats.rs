@@ -224,8 +224,8 @@ pub(crate) fn key_part<'a>(v: impl Into<ValueRef<'a>>, zone: Option<Zone>) -> Ke
 }
 
 /// [`Dataset::mixed_zone`] of the `rows` that `keep` takes, checking Cancel every 4096 rows, kept
-/// or not, so a homogeneously zoned or unzoned
-/// column with a configured field time zone still stops promptly.
+/// or not, so a homogeneously zoned or unzoned column with a configured field time zone still stops
+/// promptly.
 pub(crate) fn checked_mixed_zone(
     ds: &Dataset,
     field: usize,
