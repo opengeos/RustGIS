@@ -8624,7 +8624,7 @@ fn land_live(
                 // The server the rows were read from, not the one the connection is on now: another
                 // of its clients may have reached another server during the read. None read yet (a
                 // layer read in place, which says its servers itself), none is claimed.
-                let server_id = rows_server.and_then(|rows| rows.read_from()).flatten();
+                let server_id = rows_server.and_then(|rows| rows.read_from());
                 for id in &new_ids {
                     if let Some(layer) = s.map_mut().layer_mut(*id) {
                         layer.postgis_server_id = server_id.clone();

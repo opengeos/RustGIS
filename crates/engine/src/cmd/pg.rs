@@ -458,7 +458,7 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
             pg.versions = baseline;
             pg.writable = editable.writable;
         }
-        l.postgis_server_id = editable.server_id;
+        l.postgis_server_id = Some(editable.server_id);
         let schema_notes = schema_change_notes(l, &old_fields, partial);
         s.notify(format!("{name}: edits discarded; {n} rows loaded again from {}", edit.origin.table), false);
         emit_source_notes(s, &name, &src, editable.other_srid);
@@ -707,7 +707,7 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
                     limit,
                     versions,
                 });
-                l.postgis_server_id = editable.server_id;
+                l.postgis_server_id = Some(editable.server_id);
             }
             ids.push(id);
             loaded += n;
@@ -836,7 +836,9 @@ fn origin_reads_table(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn reads_table_with_server(l: &rustgis_map::Layer, label: &str, target_server_id: Option<&str>, schema: &str, table: &str) -> bool {
     let origin = l.postgis.as_ref().map(|edit| &edit.origin).or_else(|| l.source.as_ref().and_then(|src| src.postgis.as_ref()));
-    origin.is_some_and(|origin| origin_reads_table(origin, l.postgis_server_id.as_deref(), label, target_server_id, schema, table))
+    origin.is_some_and(|origin| {
+        origin_reads_table(origin, l.postgis_server_id.as_ref().and_then(|id| id.as_deref()), label, target_server_id, schema, table)
+    })
 }
 
 /// Offline convenience wrapper for [`reads_table_with_server`].
@@ -900,7 +902,7 @@ fn resolve_origin_server_id(
 /// where it is read in place, else the one its rows were loaded from.
 #[cfg(not(target_arch = "wasm32"))]
 fn layer_servers(layer: &rustgis_map::Layer) -> Vec<Option<String>> {
-    layer.source.as_ref().map_or_else(|| vec![layer.postgis_server_id.clone()], rustgis_map::source::SourceLayer::postgis_servers)
+    layer.source.as_ref().map_or_else(|| vec![layer.postgis_server_id.clone().flatten()], rustgis_map::source::SourceLayer::postgis_servers)
 }
 
 /// Pre-resolves missing `postgis_server_id` values for restored layers whose table matches
@@ -958,19 +960,22 @@ fn check_replace_readers_with_resolved(
 ) -> Result<(), String> {
     let layer_origin =
         layer.postgis.as_ref().map(|edit| &edit.origin).or_else(|| layer.source.as_ref().and_then(|src| src.postgis.as_ref()));
-    let layer_has_live_source = layer.source.as_ref().and_then(rustgis_map::source::SourceLayer::source_handle).is_some();
+    // Read in this session, whether or not its server said which it is.
+    let layer_read =
+        layer.postgis_server_id.is_some() || layer.source.as_ref().and_then(rustgis_map::source::SourceLayer::source_handle).is_some();
     // Whether a reader of `origin` on any of `servers` reads the table.
-    let reads = |origin: &rustgis_map::source::PostgisOrigin, servers: &[Option<String>], live: bool| {
+    let reads = |origin: &rustgis_map::source::PostgisOrigin, servers: &[Option<String>], read: bool| {
         servers.iter().any(|server| {
-            // For a live source handle, never fall back to pre-resolved identity when live identity
-            // is `None` (cleared on reconnect), preserving fail-closed behavior.
-            let known = || resolved.get(&origin.database).filter(|_| !live).map(String::as_str);
+            // Only for rows not read in this session does the server its connection reaches now stand
+            // in: rows read from one that didn't say, or a live source whose identity a reconnect
+            // cleared, may be another server's.
+            let known = || resolved.get(&origin.database).filter(|_| !read).map(String::as_str);
             let sid = server.as_deref().or_else(known);
             origin_reads_table(origin, sid, db_label, target_server_id, schema, table)
                 || (strict_unverified && (target_server_id.is_none() || sid.is_none()) && matches_table(&origin.table, schema, table))
         })
     };
-    if layer_origin.is_some_and(|origin| reads(origin, &layer_servers(layer), layer_has_live_source)) {
+    if layer_origin.is_some_and(|origin| reads(origin, &layer_servers(layer), layer_read)) {
         return Err(format!(
             "{}: the layer reads {schema}.{table}, so it can't be exported over it: export to another table name",
             layer.name
@@ -980,7 +985,7 @@ fn check_replace_readers_with_resolved(
         if entry.instance_id == layer.instance_id() {
             continue;
         }
-        if reads(&entry.origin, &entry.servers(), entry.live_source.is_some()) {
+        if reads(&entry.origin, &entry.servers(), entry.server_id.is_some() || entry.live_source.is_some()) {
             return Err(format!(
                 "{}: another open layer ({}) reads {schema}.{table}, so it can't be replaced: remove that layer or export to another table name",
                 layer.name, entry.name
@@ -1338,7 +1343,7 @@ mod tests {
     #[test]
     fn server_identity_and_live_readers_guard_replace_targets() {
         let mut aliased = reading("postgres:host=db-alias.internal dbname=gis", "parcels", true);
-        aliased.postgis_server_id = Some("7001:gis".into());
+        aliased.postgis_server_id = Some(Some("7001:gis".into()));
         // Offline DSNs differ, but matching server identities still refuse replacing the source.
         assert!(super::reads_table_with_server(
             &aliased,
@@ -1361,7 +1366,7 @@ mod tests {
                 family: None,
                 crs: None,
             },
-            server_id: Some("7001:gis".into()),
+            server_id: Some(Some("7001:gis".into())),
             live_source: None,
             reservation_id: None,
         }];
@@ -1427,6 +1432,33 @@ mod tests {
         // Rows from two servers: none can be ruled out.
         rows.note(Some("7003:gis".into()));
         assert!(refused("7004:gis"));
+    }
+
+    /// Rows read from a server that didn't say which it is are never taken for those of the server
+    /// their connection reaches later; only a layer reopened from a project is asked for that way.
+    #[test]
+    fn rows_of_a_server_that_did_not_say_are_guarded() {
+        let mut layer = reading("postgres:host=alias.internal dbname=gis", "parcels", true);
+        let origin = layer.postgis.as_ref().unwrap().origin.clone();
+        let other = rustgis_map::Layer::new(9, rustgis_data::Dataset::new("Exported", rustgis_data::GeometryType::Point, Vec::new()));
+        let resolved = std::collections::HashMap::from([(origin.database.clone(), "7002:gis".to_string())]);
+        let refused = |layer: &rustgis_map::Layer, live: &[crate::LivePostgisLayer]| {
+            let label = "postgres:host=primary.internal dbname=gis";
+            super::check_replace_readers_with_resolved(layer, live, &resolved, label, Some("7001:gis"), "public", "parcels", true).is_err()
+        };
+        for (server, guarded) in [(None, false), (Some(None), true), (Some(Some("7002:gis".to_string())), false)] {
+            layer.postgis_server_id = server.clone();
+            assert_eq!(refused(&layer, &[]), guarded, "the layer itself: {server:?}");
+            let live = crate::LivePostgisLayer {
+                instance_id: other.instance_id().wrapping_add(1),
+                name: "Parcels".into(),
+                origin: origin.clone(),
+                server_id: server.clone(),
+                live_source: None,
+                reservation_id: None,
+            };
+            assert_eq!(refused(&other, &[live]), guarded, "another layer: {server:?}");
+        }
     }
 
     #[test]

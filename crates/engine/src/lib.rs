@@ -1165,7 +1165,8 @@ pub(crate) struct LivePostgisLayer {
     pub(crate) instance_id: u64,
     pub(crate) name: String,
     pub(crate) origin: rustgis_map::source::PostgisOrigin,
-    pub(crate) server_id: Option<String>,
+    /// As [`rustgis_map::Layer::postgis_server_id`].
+    pub(crate) server_id: Option<Option<String>>,
     /// Live handle for streamed PostGIS layers so reconnect invalidation (`*slot = None`) is
     /// observed immediately by background `pg.exportLayer` workers.
     pub(crate) live_source: Option<std::sync::Arc<dyn rustgis_data::source::FeatureSource>>,
@@ -1178,7 +1179,7 @@ impl LivePostgisLayer {
     /// The servers it reads, `None` for one not known, reading the live source handle when present
     /// so reconnect invalidation is visible immediately without waiting for `sync_live_postgis`.
     pub(crate) fn servers(&self) -> Vec<Option<String>> {
-        self.live_source.as_deref().map_or_else(|| vec![self.server_id.clone()], rustgis_map::source::postgis_servers)
+        self.live_source.as_deref().map_or_else(|| vec![self.server_id.clone().flatten()], rustgis_map::source::postgis_servers)
     }
 }
 
@@ -1206,7 +1207,8 @@ impl LivePostgisReservation {
             instance_id: u64::MAX,
             name,
             origin,
-            server_id,
+            // One not known yet stays so until the load lands: no other connection's stands in.
+            server_id: Some(server_id),
             live_source: None,
             reservation_id: Some(id),
         });
@@ -2286,7 +2288,7 @@ impl Session {
                         name: layer.name.clone(),
                         origin: origin.clone(),
                         server_id: if let Some(src) = layer.source.as_ref() {
-                            src.postgis_server_id()
+                            Some(src.postgis_server_id())
                         } else {
                             layer.postgis_server_id.clone()
                         },
