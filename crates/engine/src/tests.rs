@@ -47052,6 +47052,8 @@ fn raster_tools_run_on_another_thread() {
         ("raster.process", json!({"layer": dem, "operation": "clip", "extent": [10.005, 45.005, 10.02, 45.02]})),
         ("raster.process", json!({"layer": dem, "operation": "resample", "factor": 4})),
         ("imagery.mosaic", json!({"name": "Valley"})),
+        ("raster.project", json!({"layer": dem, "crs": 32632, "cellSize": 200, "resampling": "bilinear"})),
+        ("raster.project", json!({"layer": dem, "crs": 3857, "extent": "Training", "name": "part"})),
         ("raster.rasterize", json!({"layer": "Training", "value": 3, "cellSize": 0.0005})),
         ("raster.rasterize", json!({"layer": "Training", "field": "name", "cellSize": 0.0005})),
     ] {
