@@ -3202,23 +3202,12 @@ impl PostgisSource {
                 saved.deleted =
                     usize::try_from(t.execute(format!("DELETE FROM {from} WHERE {k} = ANY($1::int8[])").as_str(), &[&gone])?).unwrap_or(0);
             }
-            // Read the final rows with their versions, after all statements and triggers.
-            // Stream them and keep only differences until commit.
+            // Read the final rows with their versions, after all write statements and their
+            // immediate triggers (BEFORE and non-deferred AFTER triggers). Deferred constraint
+            // triggers run at commit without forcing unrelated deferred constraints immediate.
+            // Stream the rows and keep only differences until commit.
             if !written.is_empty() {
                 use postgres::fallible_iterator::FallibleIterator;
-                // Only flush deferred constraints when this table actually has an enabled
-                // user-defined deferrable constraint trigger (PostgreSQL standalone constraint
-                // triggers have tgconstraint = 0 and cannot be named individually in SET CONSTRAINTS),
-                // leaving unrelated deferred FK/UNIQUE constraints untouched on ordinary tables.
-                let has_deferred_trigger: bool = t
-                    .query_one(
-                        "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = $1::text::regclass AND tgdeferrable AND NOT tgisinternal AND tgenabled <> 'D')",
-                        &[&rel],
-                    )?
-                    .try_get(0)?;
-                if has_deferred_trigger {
-                    t.execute("SET CONSTRAINTS ALL IMMEDIATE", &[])?;
-                }
                 let keys: Vec<i64> = written.keys().copied().collect();
                 let g = self.table.geom();
                 let sql = format!(

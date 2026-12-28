@@ -917,9 +917,9 @@ fn postgis_readback_final_moment_live() {
     );
 }
 
-/// Edge cases for PostGIS save readback: attribute-only insert into a nullable geometry column,
-/// unchanged float8 NaN attribute, attribute-only update keeping table Z/M, and a deferred
-/// constraint trigger that modifies a row before commit.
+/// Edge cases for PostGIS save readback: attribute-only insert into a nullable geometry column
+/// (plus later drawing a shape onto it), unchanged float8 NaN attribute, and attribute-only update
+/// keeping table Z/M.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
@@ -981,29 +981,13 @@ fn postgis_readback_edge_cases_live() {
         l.dataset.features.set_shape(row2, Some(shape), &mut rustgis_data::ZmDrops::default());
     }
     assert_eq!(s.run("pg.saveEdits", &layer).unwrap()["updated"], 1);
-    assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 0);
-
-    // 3. Deferred constraint trigger runs via SET CONSTRAINTS ALL IMMEDIATE before readback.
-    live.db
-        .batch_execute(&format!(
-            "CREATE FUNCTION pg_temp.defer_name() RETURNS trigger LANGUAGE plpgsql AS $$ \
-             BEGIN \
-                 IF pg_trigger_depth() = 1 AND NEW.name = 'deferred' THEN \
-                     UPDATE {table} SET name = 'DEFERRED_FINAL' WHERE id = NEW.id; \
-                 END IF; \
-                 RETURN NULL; \
-             END $$; \
-             CREATE CONSTRAINT TRIGGER defer_name AFTER UPDATE ON {table} \
-             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pg_temp.defer_name();"
-        ))
-        .unwrap();
-    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "deferred"})).unwrap();
-    let mark = s.notice_mark();
-    s.run("pg.saveEdits", &layer).unwrap();
+    let stored: String = live.db.query_one(format!("SELECT ST_AsText(geom) FROM {table} WHERE id = 2").as_str(), &[]).unwrap().get(0);
+    assert_eq!(stored, "POINT Z (305995 2769995 10)");
     let ds = &s.map().layer(id).unwrap().dataset;
-    assert_eq!(ds.value(0, ds.field_index("name").unwrap()).as_str(), Some("DEFERRED_FINAL"));
+    let rustgis_data::Geometry::Point(p2) = ds.features.geometry(row2).unwrap() else { panic!() };
+    assert_eq!((p2.x, p2.y), (305995.0, 2769995.0));
+    assert_eq!(ds.features.row(row2).unwrap().zm().and_then(|z| z.z()), Some([10.0].as_slice()));
     assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 0);
-    assert!(s.notices_since(mark).iter().any(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")));
 }
 
 /// A layer `name` of `rows` squares, each with a text value for `field`, added to `s`.
