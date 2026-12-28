@@ -225,26 +225,14 @@ pub(crate) fn key_part<'a>(v: impl Into<ValueRef<'a>>, zone: Option<Zone>) -> Ke
 
 /// Groups `rows` by the values of the `keys` fields, sorted by those values (nulls first). Null
 /// values form their own group, and −0 is 0. With no key fields, every row is one group, and no
-/// rows are no groups.
-pub fn group_rows(ds: &Dataset, rows: &[usize], keys: &[usize]) -> Vec<Group> {
-    match group_rows_with(ds, rows, keys, || Ok::<(), std::convert::Infallible>(())) {
-        Ok(groups) => groups,
-        Err(never) => match never {},
-    }
-}
-
-/// [`group_rows`] with cancellation between bounded groups of rows.
-pub(crate) fn checked_group_rows(ds: &Dataset, rows: &[usize], keys: &[usize]) -> Result<Vec<Group>, String> {
-    Ok(group_rows_with(ds, rows, keys, crate::control::check)?)
-}
-
-fn group_rows_with<E>(ds: &Dataset, rows: &[usize], keys: &[usize], mut check: impl FnMut() -> Result<(), E>) -> Result<Vec<Group>, E> {
+/// rows are no groups. Looks at Cancel between bounded groups of rows.
+pub(crate) fn group_rows(ds: &Dataset, rows: &[usize], keys: &[usize]) -> Result<Vec<Group>, String> {
     let mut index: HashMap<Vec<KeyPart<'_>>, usize> = HashMap::new();
     let mut groups: Vec<Group> = Vec::new();
     let zones: Vec<Option<Zone>> = keys.iter().map(|&k| ds.mixed_zone(k, rows.iter().copied())).collect();
     for (n, &r) in rows.iter().enumerate() {
         if n % 4096 == 0 {
-            check()?;
+            crate::control::check()?;
         }
         let hashed: Vec<KeyPart> = keys.iter().zip(&zones).map(|(&k, &zone)| key_part(ds.value(r, k), zone)).collect();
         // The key's values are copied only for a new group (its hash borrows them).
@@ -976,6 +964,10 @@ mod tests {
 
     fn column(ds: &Dataset, rows: &[usize], field: usize, as_numbers: bool) -> Column {
         checked_column(ds, rows, field, as_numbers).unwrap()
+    }
+
+    fn group_rows(ds: &Dataset, rows: &[usize], keys: &[usize]) -> Vec<Group> {
+        super::group_rows(ds, rows, keys).unwrap()
     }
 
     #[test]

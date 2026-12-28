@@ -9845,7 +9845,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
 
     // Group index lookup when `groupField` is requested.
     let group_list: Vec<crate::stats::Group> =
-        if group_keys.is_empty() { Vec::new() } else { crate::stats::group_rows(pts, &feature_rows, &group_keys) };
+        if group_keys.is_empty() { Vec::new() } else { crate::stats::group_rows(pts, &feature_rows, &group_keys)? };
     let mut row_to_group: HashMap<usize, usize> = HashMap::new();
     if !group_list.is_empty() {
         charge(&mut held_bytes, feature_rows.len().saturating_mul(std::mem::size_of::<(usize, usize)>()))?;
@@ -11240,7 +11240,7 @@ fn summary_statistics(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
     rs.dedup();
     let mut rounded = Rounded::new(requests.len());
     rounded.count_texts(ds, &rs, &requests, as_numbers)?;
-    for group in stats::group_rows(ds, &rs, &cases) {
+    for group in stats::group_rows(ds, &rs, &cases)? {
         // A count by case fields alone has no statistic to check Cancel between groups.
         crate::control::check()?;
         let mut row = group.key;
@@ -11600,7 +11600,7 @@ fn pivot_table(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let mut rs = rows(inp, p, "input", ds);
     rs.sort_unstable();
     rs.dedup();
-    let columns = stats::checked_group_rows(ds, &rs, &[pivot])?;
+    let columns = stats::group_rows(ds, &rs, &[pivot])?;
     let missing: usize = columns.iter().filter(|c| c.key.first().is_none_or(no_pivot_value)).map(|c| c.rows.len()).sum();
     if missing > 0 {
         let records = if missing == 1 { "1 record".to_string() } else { format!("{missing} records") };
@@ -11613,7 +11613,7 @@ fn pivot_table(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             columns.len()
         ));
     }
-    let groups = stats::checked_group_rows(ds, &rs, &keys)?;
+    let groups = stats::group_rows(ds, &rs, &keys)?;
     let width = keys.len() + columns.len();
     if groups.len().saturating_mul(width) > MAX_PIVOT_CELLS {
         return Err(format!("{} rows by {width} fields would make more than {MAX_PIVOT_CELLS} values; select fewer records", groups.len()));
@@ -11946,7 +11946,7 @@ fn tabulate_intersection_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, 
     let zone_groups = if zone_keys.is_empty() {
         zone_rows.iter().map(|&row| crate::stats::Group { key: vec![Value::Int(row as i64)], rows: vec![row] }).collect()
     } else {
-        crate::stats::group_rows(zones, &zone_rows, &zone_keys)
+        crate::stats::group_rows(zones, &zone_rows, &zone_keys)?
     };
     // For each zone, how many of its features are unsplit and polar.
     let zone_flags: Vec<(usize, usize)> = zone_groups
@@ -11968,7 +11968,7 @@ fn tabulate_intersection_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, 
             Ok(TabulateZone { key: group.key, ext, mask, merc_ext, map_area_m2: map_area })
         })
         .collect::<Result<_, crate::control::Cancelled>>()?;
-    let class_groups = crate::stats::group_rows(classes, &class_rows, &class_keys);
+    let class_groups = crate::stats::group_rows(classes, &class_rows, &class_keys)?;
     let index = ExtentIndex::with_checks(zone_list.iter().map(|z| z.ext), crate::control::check)?;
     // One item per class feature, in the order the groups and their rows come: a worker makes
     // each feature's cuts against the zones near it, and the merge below lands the cells and
