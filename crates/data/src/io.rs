@@ -9073,10 +9073,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             for part in [Some(&shp), Some(&dbf), shx.as_ref(), prj_entry.as_ref(), cpg_entry.as_ref()].into_iter().flatten() {
                 check(part)?;
             }
-            // At most as many named as layers are read, for the error a pick that matches none gives.
-            if out.len() - held(&out) < MAX_ZIP_LAYERS {
-                out.push(ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() });
-            }
+            out.push(ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() });
             continue;
         }
         // One picked to be read in place is unpacked into a private folder and opened there; one

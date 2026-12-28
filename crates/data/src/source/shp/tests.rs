@@ -2475,7 +2475,7 @@ fn a_picked_layer_is_the_only_shapefile_unpacked() {
 }
 
 /// Shapefiles another layer is picked over don't count toward the zip's layer limit: a picked one
-/// after 40 of them is still read, and at most as many as the limit are named (#6016).
+/// after 40 of them is still read, and each of them is named (#6016).
 #[test]
 fn unpicked_shapefiles_hide_no_picked_layer_past_the_limit() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2505,7 +2505,7 @@ fn unpicked_shapefiles_hide_no_picked_layer_past_the_limit() {
             })
             .collect();
         assert_eq!(picked, ["z"]);
-        assert_eq!(unpicked, crate::io::MAX_ZIP_LAYERS);
+        assert_eq!(unpicked, 40);
     });
 }
 

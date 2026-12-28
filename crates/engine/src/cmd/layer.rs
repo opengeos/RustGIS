@@ -5546,7 +5546,12 @@ fn add_picked_zip(
         unpacked.retain(|u| pick(&u.source.info().name));
         whole.retain(|r| pick(&r.dataset.name));
         if unpacked.is_empty() && whole.is_empty() {
-            return Err(format!("{file_name}: no layer '{want}' (layers: {})", names.join(", ")));
+            let more = names.len().saturating_sub(rustgis_data::io::MAX_ZIP_LAYERS);
+            names.truncate(rustgis_data::io::MAX_ZIP_LAYERS);
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            // Why members were left out: the layer wanted may be one of them.
+            let why: String = wide.iter().map(|n| format!("; {}", n.text.strip_prefix(&prefix).unwrap_or(&n.text))).collect();
+            return Err(format!("{file_name}: no layer '{want}' (layers: {}{more}){why}", names.join(", ")));
         }
         for kept in &mut whole {
             // The first layer's report has the whole file's losses: say only the picked one's.
@@ -18919,8 +18924,17 @@ mod geodatabase_tests {
                 assert_eq!(names, ["pts"], "stream {stream}");
                 assert!(s.notices_since(mark).iter().any(|n| n.text.contains("a zip inside the zip")), "stream {stream}");
                 let missing = s.run("layer.addData", &serde_json::json!({"path": zip, "stream": stream, "layer": "nope"})).unwrap_err();
-                assert!(missing.ends_with("no layer 'nope' (layers: area, pts)"), "stream {stream}: {missing}");
+                assert!(missing.contains("no layer 'nope' (layers: area, pts)"), "stream {stream}: {missing}");
+                // Read in place, it also says what was left out: the layer wanted may be in it.
+                assert!(!stream || missing.contains("a zip inside the zip"), "{missing}");
             }
+            // Past the limit, the layers left unnamed are counted.
+            let names: Vec<String> = (0..35).map(|i| format!("a{i:02}")).collect();
+            let shapefiles: Vec<_> = names.iter().map(|n| (n.as_str(), Point, None)).collect();
+            let many = padded_zip(&dir.0, "many.zip", &shapefiles, Vec::new()).unwrap();
+            let mut s = crate::Session::new(crate::Project::default());
+            let missing = s.run("layer.addData", &serde_json::json!({"path": many, "layer": "nope"})).unwrap_err();
+            assert!(missing.ends_with("a30, a31 and 3 more)"), "{missing}");
         });
     }
 
