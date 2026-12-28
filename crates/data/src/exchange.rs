@@ -28,18 +28,38 @@ pub struct Asked {
 /// `"down"` for depths), and its `projjson` when no code gives it; `"ellipsoidal"`; `"unknown"`; or
 /// `None` when it says nothing.
 pub fn vertical_of(ds: &Dataset) -> Option<Json> {
+    block_of(ds).map(|block| said(&block))
+}
+
+/// What `ds` says its heights are in, as a [`CrsBlock`].
+fn block_of(ds: &Dataset) -> Option<CrsBlock> {
     match &ds.crs_block {
-        Some(block) => Some(said(block)),
-        None => said_by_code(ds.crs.unwrap_or(ds.held_in)),
+        Some(block) => Some(block.clone()),
+        None => block_by_code(ds.crs.unwrap_or(ds.held_in)),
     }
 }
 
-/// What the code of `crs` says heights in it are in, as [`vertical_of`] gives it.
-fn said_by_code(crs: Crs) -> Option<Json> {
+/// What the code of `crs` says heights in it are in, as a [`CrsBlock`].
+fn block_by_code(crs: Crs) -> Option<CrsBlock> {
     Some(match HeightsIn::of_epsg(u32::from(crs.epsg()))? {
-        HeightsIn::System(block) => said(&block),
-        HeightsIn::Ellipsoid(_) | HeightsIn::OwnEllipsoid(_) => ELLIPSOIDAL.into(),
+        HeightsIn::System(block) => block,
+        HeightsIn::Ellipsoid(_) | HeightsIn::OwnEllipsoid(_) => CrsBlock::ellipsoidal(),
     })
+}
+
+/// Whether two vertical axes share unit and direction, within [`stated`]'s unit tolerance.
+fn same_axis(a: &terrio_crs::VerticalAxis, b: &terrio_crs::VerticalAxis) -> bool {
+    a.down == b.down && (a.to_meter - b.to_meter).abs() <= b.to_meter.abs() * 1e-9
+}
+
+/// Whether two vertical blocks name the same system and agree on axis unit and direction.
+fn same_vertical(a: &CrsBlock, b: &CrsBlock) -> bool {
+    a.same_system(b)
+        && match (a.vertical_axis(), b.vertical_axis()) {
+            (Some(a), Some(b)) => same_axis(&a, &b),
+            (None, None) => true,
+            _ => false,
+        }
 }
 
 /// `block` as [`vertical_of`] gives it.
@@ -53,7 +73,8 @@ fn said(block: &CrsBlock) -> Json {
         "unitToMetre": axis.to_meter,
         "direction": if axis.down { "down" } else { "up" },
     });
-    let code = block.epsg().filter(|code| CrsBlock::of_epsg(*code).is_some());
+    let code =
+        block.epsg().filter(|code| CrsBlock::of_epsg(*code).and_then(|reg| reg.vertical_axis()).is_some_and(|reg| same_axis(&axis, &reg)));
     match code {
         Some(code) => out["code"] = format!("EPSG:{code}").into(),
         None => out["projjson"] = block.projjson().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default(),
@@ -78,7 +99,7 @@ pub fn add(gj: &mut Json, sent: &Dataset, layer: &Dataset, given: Crs, asked: As
             }
         }
     }
-    let by_crs = said_by_code(given);
+    let by_crs = block_by_code(given);
     if (asked.vertical || by_crs.is_some())
         && sent.features.rows().any(crate::has_height)
         && let Some(object) = gj.as_object_mut()
@@ -89,9 +110,9 @@ pub fn add(gj: &mut Json, sent: &Dataset, layer: &Dataset, given: Crs, asked: As
             let own = layer.crs.unwrap_or(layer.held_in);
             own != given && (own.geographic_code().is_none() || own.geographic_code() != given.geographic_code())
         };
-        let vertical = vertical_of(layer).filter(|v| !(unconverted && *v == ELLIPSOIDAL)).unwrap_or_else(|| UNKNOWN.into());
-        if asked.vertical || by_crs.is_some_and(|by_crs| by_crs != vertical) {
-            object.insert("verticalCrs".into(), vertical);
+        let vertical = block_of(layer).filter(|v| !(unconverted && v.is_ellipsoidal())).unwrap_or_else(CrsBlock::unknown);
+        if asked.vertical || by_crs.as_ref().is_some_and(|by_crs| !same_vertical(&vertical, by_crs)) {
+            object.insert("verticalCrs".into(), said(&vertical));
         }
     }
 }
@@ -248,6 +269,39 @@ mod tests {
         let mut gj = crate::io::to_geojson(&flat);
         add(&mut gj, &flat, &flat, wgs84_3d, Asked::default());
         assert!(gj.get("verticalCrs").is_none());
+
+        // Equivalent vertical systems (a different display name, or the same definition without an
+        // EPSG id) match the CRS's implied system and are omitted unasked.
+        let nap_json: Json = serde_json::from_str(&CrsBlock::of_epsg(5709).unwrap().projjson().unwrap()).unwrap();
+        let mut renamed = nap_json.clone();
+        renamed["name"] = json!("NAP (custom name)");
+        let mut without_id = nap_json.clone();
+        without_id.as_object_mut().unwrap().remove("id");
+        for equivalent in [renamed, without_id] {
+            let block = CrsBlock::vertical(&equivalent.to_string()).unwrap();
+            let mut ds = layer(zm(), Some(block));
+            ds.crs = Some(Crs::Epsg(32631));
+            let mut gj = crate::io::to_geojson(&ds);
+            add(&mut gj, &ds, &ds, rd_nap, Asked::default());
+            assert!(gj.get("verticalCrs").is_none(), "{equivalent}");
+        }
+
+        // A vertical definition retaining an EPSG code with a different unit (feet vs metres) is
+        // emitted as projjson (not code) so unchanged plugin returns round-trip through `read`.
+        for code in [5773u32, 5709u32] {
+            let mut feet: Json = serde_json::from_str(&CrsBlock::of_epsg(code).unwrap().projjson().unwrap()).unwrap();
+            feet["coordinate_system"]["axis"][0]["unit"] = json!({"type": "LinearUnit", "name": "foot", "conversion_factor": 0.3048});
+            let block = CrsBlock::vertical(&feet.to_string()).unwrap();
+            let mut ds = layer(zm(), Some(block.clone()));
+            ds.crs = Some(Crs::Epsg(32631));
+            let mut gj = crate::io::to_geojson(&ds);
+            add(&mut gj, &ds, &ds, rd_nap, Asked::default());
+            gj["crs"] = crate::asked_crs::member(rd_nap);
+            let vc = gj.get("verticalCrs").expect("different unit must include verticalCrs");
+            assert!(vc.get("code").is_none() && vc.get("projjson").is_some(), "{code}: {vc}");
+            let back = read(&gj, "back").unwrap().0;
+            assert_eq!(back.crs_block, Some(block), "{code}");
+        }
     }
 
     #[test]

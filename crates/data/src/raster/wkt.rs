@@ -332,11 +332,18 @@ pub(crate) fn vertical_recorded(text: &str, crs: Option<Crs>, notes: &mut crate:
             CrsBlock::unknown()
         });
     };
-    let mut wkt = String::new();
-    write_node(&vertical, &mut wkt);
-    let system = || spatial_ref_of_wkt(&wkt).to_projjson().ok().and_then(|text| CrsBlock::vertical(&text).ok());
-    let Some(block) = (above_own_ellipsoid(text, &vertical) && same_datum()).then(CrsBlock::ellipsoidal).or_else(system) else {
-        return Some(CrsBlock::unknown());
+    let block = if above_own_ellipsoid(text, &vertical) {
+        if !same_datum() {
+            return Some(CrsBlock::unknown());
+        }
+        CrsBlock::ellipsoidal()
+    } else {
+        let mut wkt = String::new();
+        write_node(&vertical, &mut wkt);
+        let Some(block) = spatial_ref_of_wkt(&wkt).to_projjson().ok().and_then(|text| CrsBlock::vertical(&text).ok()) else {
+            return Some(CrsBlock::unknown());
+        };
+        block
     };
     notes.retain(|n| n.loss != Some(LossCode::DroppedVerticalCrs));
     Some(block)
@@ -391,25 +398,42 @@ fn on_datum_of(text: &str, crs: Crs) -> bool {
     }
     let datum = |text: &str| parse_to(text).ok().and_then(|(root, _)| wkt1(root, 0).ok()).as_ref().and_then(datum_in).cloned();
     let Some(own) = datum(text) else { return false };
-    let name = |datum: &Node| {
-        let name = norm(split_epsg_id_suffix(datum.title()).0);
-        name.trim_start_matches("D_").trim_end_matches("_ENSEMBLE").to_string()
-    };
     let code = crs.geographic_code();
     // (A geographic 3D system's code may have no 2D one, and its text no name for its datum.)
     let catalog = terrio_crs::SpatialRef::from_epsg(u32::from(crs.epsg())).ok();
     let theirs: Vec<Node> =
         [to_wkt(crs), catalog.as_ref().and_then(|sr| sr.to_wkt())].into_iter().flatten().filter_map(|wkt| datum(&wkt)).collect();
+    if !theirs.is_empty() && !theirs.iter().any(|theirs| same_ellipsoid(theirs, &own)) {
+        return false;
+    }
+    let etrs89 = || catalog.as_ref().and_then(|sr| sr.name()).is_some_and(|name| name.contains("ETRS89"));
+    let on = |code: u32| terrio_crs::geographic_datum(code).unwrap_or(code);
+    if let Some(own_datum) = datum_epsg_code(&own) {
+        let their_datums: Vec<u32> =
+            code.and_then(terrio_crs::geographic_datum).into_iter().chain(theirs.iter().filter_map(datum_epsg_code)).collect();
+        if !their_datums.is_empty() {
+            let same_code = their_datums.contains(&own_datum) || (own_datum == 6258 && etrs89());
+            if same_code {
+                return true;
+            }
+            // Only WGS 84 accepts another WGS 84-like datum code (such as NAD 83 read as WGS 84).
+            let near_wgs84_code =
+                matches!(own_datum, 6326 | 6269 | 6152 | 6759 | 1116 | 6258 | 6283 | 1168 | 6674 | 6706 | 6670 | 1026 | 6686);
+            if !(code == Some(4326) && near_wgs84_code) {
+                return false;
+            }
+        }
+    }
+    let name = |datum: &Node| {
+        let name = norm(split_epsg_id_suffix(datum.title()).0);
+        name.trim_start_matches("D_").trim_end_matches("_ENSEMBLE").to_string()
+    };
     if (code == Some(4326) && near_wgs84(&own)) || theirs.iter().any(|theirs| name(theirs) == name(&own)) {
         return true;
     }
-    let on = |code: u32| terrio_crs::geographic_datum(code).unwrap_or(code);
     match esri_datum_code(&own, None) {
-        Some(known) => {
-            let etrs89 = || catalog.and_then(|sr| sr.name()).is_some_and(|name| name.contains("ETRS89"));
-            code.is_some_and(|code| on(code) == on(known)) || (known == 4258 && etrs89())
-        }
-        None => theirs.iter().any(|theirs| same_ellipsoid(theirs, &own)),
+        Some(known) => code.is_some_and(|code| on(code) == on(known)) || (known == 4258 && etrs89()),
+        None => !theirs.is_empty(),
     }
 }
 
@@ -6241,6 +6265,23 @@ pub(crate) mod tests {
             let coded = ed50.replace("33]]", &format!(r#"33],AUTHORITY["EPSG","{code}"]]"#));
             assert_eq!(recorded(&format!("{coded},{above}")), read, "{code}");
         }
+        // An ellipsoid-height VERTCS on another datum stays unknown with its notice even if the
+        // VERTCS carries an EPSG vertical authority that PROJ would otherwise parse.
+        let coded_4265 = ed50.replace("33]]", r#"33],AUTHORITY["EPSG","4265"]]"#);
+        let above_with_epsg = above.replace(r#"UNIT["Meter",1.0]]"#, r#"UNIT["Meter",1.0],AUTHORITY["EPSG","5773"]]"#);
+        assert_eq!(recorded(&format!("{coded_4265},{above_with_epsg}")), unknown);
+        // Contradictory ellipsoid with a matching datum name (D_WGS_1984 on Clarke 1866 read as
+        // EPSG:4326) is rejected; matching name on WGS 84's own ellipsoid is accepted.
+        let wgs84_clarke_geog = nad27
+            .replace("GCS_North_American_1927", "GCS_WGS_1984")
+            .replace("D_North_American_1927", "D_WGS_1984")
+            .replace("33]]", r#"33],AUTHORITY["EPSG","4326"]]"#);
+        let wgs84_clarke_above = r#"VERTCS["WGS_1984",DATUM["D_WGS_1984",SPHEROID["Clarke_1866",6378206.4,294.9786982]],PARAMETER["Vertical_Shift",0.0],PARAMETER["Direction",1.0],UNIT["Meter",1.0]]"#;
+        assert_eq!(recorded(&format!("{wgs84_clarke_geog},{wgs84_clarke_above}")), unknown);
+        let wgs84_true_geog = wgs84_clarke_geog.replace(r#""Clarke_1866",6378206.4,294.9786982"#, r#""WGS_1984",6378137.0,298.257223563"#);
+        let wgs84_true_above =
+            wgs84_clarke_above.replace(r#""Clarke_1866",6378206.4,294.9786982"#, r#""WGS_1984",6378137.0,298.257223563"#);
+        assert_eq!(recorded(&format!("{wgs84_true_geog},{wgs84_true_above}")), ellipsoidal);
         // A name nobody knows contradicts no code, on its ellipsoid; nor is a country's ETRS89 another datum.
         let on = |datum: &str, ellipsoid: &str, code: u16| {
             let geogcs = r#"GEOGCS["g",DATUM["name",SPHEROID["s",axes]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]]"#;
@@ -6255,9 +6296,22 @@ pub(crate) mod tests {
             ("D_ETRS_1989", grs80, 4937, true),
             ("D_ETRS_1989", grs80, 4269, false),
             ("D_North_American_1983", grs80, 4937, false),
+            ("D_WGS_1984", "6378206.4,294.9786982", 4326, false),
+            ("D_WGS_1984", wgs84, 4326, true),
         ] {
             assert_eq!(on(datum, ellipsoid, code), same, "{datum} on {ellipsoid}, {code}");
         }
+        // An explicit EPSG datum authority that contradicts the CRS rejects even a matching datum name.
+        let on_auth = |datum: &str, ellipsoid: &str, auth: u32, code: u16| {
+            let geogcs = format!(
+                r#"GEOGCS["g",DATUM["{datum}",SPHEROID["s",{ellipsoid}],AUTHORITY["EPSG","{auth}"]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]]"#
+            );
+            on_datum_of(&geogcs, Crs::Epsg(code))
+        };
+        assert!(!on_auth("D_ETRS_1989", grs80, 6326, 4258));
+        assert!(!on_auth("D_WGS_1984", wgs84, 6230, 4326));
+        assert!(on_auth("D_ETRS_1989", grs80, 6258, 4258));
+        assert!(on_auth("D_ETRS_1989", grs80, 6258, 5121));
         let wgs84_3d = r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,3],AXIS["geodetic latitude (Lat)",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["geodetic longitude (Lon)",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]],AXIS["ellipsoidal height (h)",up,ORDER[3],LENGTHUNIT["metre",1]]]"#;
         assert_eq!(recorded(wgs84_3d), ellipsoidal);
         let read_in = |crs| {
