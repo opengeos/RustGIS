@@ -221,9 +221,9 @@ fn street_losses(s: &Streets, tool: &str) -> Vec<LossMessage> {
 }
 
 /// Refuses a street layer that wouldn't fit beside the streets it is made from, before any of it is
-/// made: 16 bytes a vertex, and about 400 a way for its line, values and row.
-fn check_streets_fit(vertices: usize, ways: usize, budget_kib: usize) -> Result<(), String> {
-    if vertices.saturating_mul(16).saturating_add(ways.saturating_mul(400)).div_ceil(1 << 10) > budget_kib {
+/// made: 16 bytes a vertex, about 400 a way for its line, values and row, and its name's `text`.
+fn check_streets_fit(vertices: usize, ways: usize, text: usize, budget_kib: usize) -> Result<(), String> {
+    if vertices.saturating_mul(16).saturating_add(ways.saturating_mul(400)).saturating_add(text).div_ceil(1 << 10) > budget_kib {
         return Err("the extract holds more streets than fit in a layer: choose an Area, or use a smaller extract".into());
     }
     Ok(())
@@ -270,10 +270,11 @@ fn streets_layer(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     };
     let kept = || read.ways.iter().filter(|w| w.private & mode == 0);
     let vertices = kept().map(|w| read.refs(w).len()).sum();
+    let text_bytes = kept().map(|w| read.name(w).map_or(0, str::len)).fold(0, usize::saturating_add);
     // What is left now, with the streets read still held, in KiB (32 GiB of bytes don't fit a
     // browser's `usize`).
     let budget = if cfg!(target_arch = "wasm32") { 512 << 10 } else { rustgis_data::memory::planned(512 << 10, 32 << 20, 1 << 10) };
-    check_streets_fit(vertices, kept().count(), budget).map_err(|e| format!("{TOOL}: {e}"))?;
+    check_streets_fit(vertices, kept().count(), text_bytes, budget).map_err(|e| format!("{TOOL}: {e}"))?;
     let mut private = 0usize;
     for w in &read.ways {
         if w.private & mode != 0 {
@@ -344,6 +345,7 @@ fn day(p: &Json, net: &Network) -> Result<(Timetable, i32), String> {
     };
     if let Some((first, last)) = net.feed.span()
         && !(first..=last).contains(&date)
+        && !net.feed.runs_into(date)
     {
         return Err(format!("the timetable runs from {first} to {last}; {date} is outside it"));
     }
@@ -571,8 +573,9 @@ mod tests {
     #[test]
     fn a_street_layer_past_its_budget_is_refused() {
         // Four ways of seven vertices each: 448 bytes of places and 1,600 of rows, 2 KiB together.
-        assert!(check_streets_fit(28, 4, 2).is_ok());
-        assert!(check_streets_fit(29, 4, 2).unwrap_err().contains("Area"));
-        assert!(check_streets_fit(usize::MAX, usize::MAX, 32 << 20).is_err());
+        assert!(check_streets_fit(28, 4, 0, 2).is_ok());
+        assert!(check_streets_fit(29, 4, 0, 2).unwrap_err().contains("Area"));
+        assert!(check_streets_fit(28, 4, 1, 2).is_err());
+        assert!(check_streets_fit(usize::MAX, usize::MAX, usize::MAX, 32 << 20).is_err());
     }
 }

@@ -725,6 +725,23 @@ impl Feed {
         days().min().zip(days().max())
     }
 
+    /// Whether a trip of an earlier day may still be running on `date`, as one that leaves at 24:30
+    /// is on the day after.
+    pub fn runs_into(&self, date: Date) -> bool {
+        // When the last vehicle of a trip repeated at a headway ends.
+        let mut repeated: HashMap<u32, i32> = HashMap::new();
+        for f in &self.frequencies {
+            let end = repeated.entry(f.trip).or_default();
+            *end = (*end).max(f.end);
+        }
+        (0u32..).zip(&self.trips).any(|(i, trip)| {
+            let calls = self.calls(trip);
+            let (Some(first), Some(last)) = (calls.first(), calls.last()) else { return false };
+            let ends = repeated.get(&i).map_or(last.arrive, |end| end.saturating_add(last.arrive - first.depart()));
+            (1..=ends / 86_400).any(|days| self.services.get(trip.service as usize).is_some_and(|s| s.runs(date.plus(-days))))
+        })
+    }
+
     /// Heap bytes held by the feed, including owned text and calendar exceptions.
     pub fn bytes(&self) -> usize {
         self.calls.capacity() * size_of::<Call>()
@@ -982,6 +999,9 @@ mod tests {
             let clocks =
                 f.losses().iter().filter(|l| l.code == LossCode::ApproximatedTravelTime && l.text.contains("clock changes")).count();
             assert_eq!(clocks, said, "{year}");
+            // 31 March is the last service day, a weekday in both years, and its trip ends after midnight.
+            let runs = |day: &str| f.runs_into(Date::parse(&format!("{year}{day}")).unwrap());
+            assert_eq!((runs("0401"), runs("0402")), (true, false), "{year}");
         }
     }
 

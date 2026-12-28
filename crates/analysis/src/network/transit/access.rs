@@ -81,7 +81,7 @@ pub fn from_each<R: Send>(
                 router.walk_on(search, Some(origin), limit)?;
                 all.extend(destinations.iter().map(|to| {
                     let at = to.map_or(f32::INFINITY, |to| search.at(&net.walk, &to, net.rules.pace));
-                    if at <= limit as f32 { at.round() as i32 - depart } else { NEVER }
+                    if at <= most as f32 { at.round() as i32 } else { NEVER }
                 }));
             }
             for (d, t) in times.iter_mut().enumerate() {
@@ -134,7 +134,7 @@ pub fn surface(net: &Network, day: &Timetable, origin: &Link, depart: i32, most:
     let mut lines = Vec::new();
     let mut area = Extent::EMPTY;
     net.walk.reached(&search, net.rules.pace, |a, from, b, to| {
-        if from.min(to) <= limit as f32 {
+        if from.min(to) <= most as f32 {
             area.expand(a);
             area.expand(b);
             lines.push((a, from, b, to));
@@ -144,9 +144,8 @@ pub fn surface(net: &Network, day: &Timetable, origin: &Link, depart: i32, most:
         return Err(DataError::Format("nothing can be reached from there in that time".into()));
     }
     let mut out = Surface::new(area, cell_m, 1.0 / f64::from(net.rules.pace.metres_per_second), OFF_M)?;
-    let since = |t: f32| f64::from(t) - f64::from(depart);
     for (a, from, b, to) in lines {
-        out.line(a, since(from), b, since(to));
+        out.line(a, f64::from(from), b, f64::from(to));
     }
     Ok(out)
 }

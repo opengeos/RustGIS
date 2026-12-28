@@ -611,7 +611,8 @@ impl<'n> Router<'n> {
     ) -> Result<()> {
         let day = self.day;
         let Some(p) = day.patterns.get(pattern as usize) else { return Ok(()) };
-        let wait = (headway as f32 * self.net.rules.headway_wait).round() as i32;
+        // A window shorter than its headway still has a vehicle in it.
+        let wait = (headway.min(end.saturating_sub(start)) as f32 * self.net.rules.headway_wait).round() as i32;
         let times = day.times_of(p.first_trip);
         // When the vehicle aboard left the first stop.
         let mut aboard: Option<(i32, Ride)> = None;
@@ -630,7 +631,8 @@ impl<'n> Router<'n> {
                 continue;
             }
             let began = (ready - leaves).max(start) + wait;
-            if ready - leaves < end && aboard.is_none_or(|(b, _)| began < b) {
+            // The vehicle waited for must still leave within the window.
+            if ready - leaves < end && began <= end && aboard.is_none_or(|(b, _)| began < b) {
                 aboard = Some((
                     began,
                     Ride { boarded: p.first_trip, alighted: p.first_trip, board_stop: stop, board_time: began + leaves, walked: 0 },
@@ -661,21 +663,24 @@ impl<'n> Router<'n> {
         &self.arrive
     }
 
-    /// Walks on from every stop reached, and straight from `origin`, so `search` tells when any
-    /// place is reached: until `limit` at the latest.
+    /// Walks on from every stop reached, and straight from `origin`, so `search` tells how many
+    /// seconds after the departure any place is reached: until `limit` at the latest. The search
+    /// takes no negative times, which a departure just after midnight has on a day the clocks go back.
     pub fn walk_on(&self, search: &mut Search, origin: Option<&Link>, limit: i32) -> Result<()> {
         let rules = &self.net.rules;
+        let most = limit.saturating_sub(self.depart);
         let mut seeds: Vec<Seed> = Vec::new();
         if let Some(link) = origin {
-            seeds.push(Seed { link: *link, time: self.depart as f32, until: self.depart.saturating_add(rules.direct).min(limit) as f32 });
+            seeds.push(Seed { link: *link, time: 0.0, until: rules.direct.min(most) as f32 });
         }
         for (link, &at) in self.net.links.iter().zip(&self.arrive) {
             if at != NEVER && at <= limit {
-                let until = at.saturating_add(rules.egress).min(limit) as f32;
+                let at = at.saturating_sub(self.depart);
+                let until = at.saturating_add(rules.egress).min(most) as f32;
                 seeds.extend(link.iter().filter(|p| p.exit.is_finite()).map(|p| Seed { link: p.link, time: at as f32 + p.exit, until }));
             }
         }
-        search.run(&self.net.walk, &seeds, rules.pace, limit as f32, false)
+        search.run(&self.net.walk, &seeds, rules.pace, most as f32, false)
     }
 
     /// The legs that reached `stop`, from the first walk on.
@@ -1109,6 +1114,21 @@ mod tests {
     }
 
     #[test]
+    fn walks_just_after_midnight_when_the_clocks_go_back() {
+        // 00:30 on 2 November 2025 is half an hour before that day's times start.
+        let agency = "agency_name,agency_timezone\nTown,America/Chicago\n";
+        let net = network(TRIPS, TIMES, &[("agency.txt", agency)], Rules::default());
+        let date = Date::parse("20251102").unwrap();
+        let d = Timetable::new(&net.feed, date).unwrap();
+        let depart = net.feed.clocks().at(date, 1800);
+        assert_eq!(depart, -1800);
+        let links = [net.link(Coord::new(-90.0, 35.0)), net.link(Coord::new(-89.999, 35.0))];
+        let departures = crate::network::transit::access::Departures::at(depart);
+        let times = crate::network::transit::access::from_each(&net, &d, &links[..1], &links, &departures, 600, |_, t| t.to_vec()).unwrap();
+        assert_eq!(times, [[0, 69]]);
+    }
+
+    #[test]
     fn a_day_taken_away_by_an_exception_has_no_trips() {
         let net = network(
             TRIPS,
@@ -1246,7 +1266,7 @@ R,W,end,7";
         let mut search = Search::new(&net.walk);
         router.walk_on(&mut search, None, through.arrive).unwrap();
         let target = net.link(Coord::new(-89.95, 35.0)).unwrap();
-        assert_eq!(search.at(&net.walk, &target, net.rules.pace).round() as i32, through.arrive);
+        assert_eq!(search.at(&net.walk, &target, net.rules.pace).round() as i32, through.arrive - 8 * 3600);
         assert!(with("8").arrive > 8 * 3600 + 20 * 60, "a minute isn't enough to change");
     }
 
@@ -1276,6 +1296,13 @@ R,W,end,7";
         assert_eq!(run("0", 0.5, "8:05").arrive, h(25));
         assert_eq!(run("0", 0.5, "7:30").arrive, h(20));
         assert_eq!(run("0", 1.0, "9:01").rides(), 0);
+        // Twenty minutes on, the service has ended.
+        assert_eq!(run("0", 1.0, "8:40").arrive, h(70));
+        assert_eq!(run("0", 1.0, "8:41").rides(), 0);
+        // Ten minutes of service every twenty still have a vehicle.
+        let f = "trip_id,start_time,end_time,headway_secs,exact_times\nt1,8:00:00,8:10:00,1200,0\n";
+        let short = network(trips, times, &[("frequencies.txt", f)], Rules::default());
+        assert_eq!(go(&short, &day(&short, "20250218"), -90.0, -89.95, "8:00").unwrap().arrive, h(20));
     }
 
     #[test]

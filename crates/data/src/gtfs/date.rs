@@ -115,6 +115,20 @@ impl Clocks {
             "Sitka",
             "Adak",
         ];
+        // They stay on one time today, and changed it by other rules in years a feed can cover.
+        const UNCHANGING: &[&str] = &[
+            "Europe/Moscow",
+            "Europe/Istanbul",
+            "Europe/Minsk",
+            "Europe/Samara",
+            "Europe/Kaliningrad",
+            "Europe/Kirov",
+            "Europe/Volgograd",
+            "Europe/Saratov",
+            "Europe/Astrakhan",
+            "Europe/Ulyanovsk",
+            "Europe/Simferopol",
+        ];
         let city = zone.strip_prefix("America/").unwrap_or("");
         if zone == "Pacific/Auckland" {
             Clocks::NewZealand
@@ -135,7 +149,7 @@ impl Clocks {
                 | "US/Arizona"
         ) {
             Clocks::Fixed
-        } else if zone.starts_with("Europe/") && !matches!(zone, "Europe/Moscow" | "Europe/Istanbul" | "Europe/Minsk") {
+        } else if zone.starts_with("Europe/") && !UNCHANGING.contains(&zone) {
             Clocks::Europe(match zone {
                 "Europe/London" | "Europe/Dublin" | "Europe/Lisbon" | "Europe/Guernsey" | "Europe/Jersey" | "Europe/Isle_of_Man" => 1,
                 "Europe/Helsinki" | "Europe/Athens" | "Europe/Tallinn" | "Europe/Riga" | "Europe/Vilnius" | "Europe/Bucharest"
@@ -250,6 +264,7 @@ mod tests {
         assert_eq!(eu.seconds_to(day("20251025"), 1), 86_400 + 3600);
         assert_eq!(Clocks::of("America/Phoenix").seconds_to(day("20250308"), 1), 86_400);
         assert_eq!(Clocks::of("Asia/Tokyo"), Clocks::Unknown);
+        assert_eq!(Clocks::of("Europe/Samara").seconds_to(day("20250329"), 1), 86_400);
     }
 
     #[test]
