@@ -7167,8 +7167,7 @@ fn add_source_prepared(
             }
             // Read in place, it has a place on the globe (a drawing is read whole, above): never
             // on a drawing's map (#1971), and framed on a map made for it.
-            let moved_here = super::navigate::map_for_system(s, rustgis_data::raster::Crs::LonLat, &name);
-            if moved_here {
+            if super::navigate::map_for_system(s, rustgis_data::raster::Crs::LonLat, &name) {
                 moved_map = Some(s.project.active_map);
             }
             let unique = unique_name(s, &name);
@@ -7185,9 +7184,6 @@ fn add_source_prepared(
                 }
             }
             s.active_layer = Some(id);
-            if moved_here && zoom != Some(false) {
-                s.zoom_to_layers(&[id], rustgis_map::ExtentOf::All);
-            }
             ids.push(id);
             landed.push(s.project.active_map);
             streamed = true;
@@ -7316,12 +7312,9 @@ fn add_source_prepared(
                     if let Some(id) = added["layer"].as_u64().and_then(|v| u32::try_from(v).ok()) {
                         ids.push(id);
                         landed.push(s.project.active_map);
-                        // Gone to a new map made for it (#1971): framed there.
+                        // Gone to a new map made for it (#1971): framed once all of its layers land.
                         if s.project.maps.len() > maps_before {
                             moved_map = Some(s.project.active_map);
-                            if zoom != Some(false) {
-                                s.zoom_to_layers(&[id], rustgis_map::ExtentOf::All);
-                            }
                         }
                     }
                     tables_added += 1;
@@ -7383,6 +7376,12 @@ fn add_source_prepared(
     let shown: Vec<u32> = ids.iter().zip(&landed).filter(|(_, m)| **m == here).map(|(id, _)| *id).collect();
     if zoom.unwrap_or(empty_before || moved_map == Some(here)) {
         s.zoom_to_layers(&shown, rustgis_map::ExtentOf::All);
+    }
+    if let Some(m) = moved_map.filter(|&m| m != here)
+        && zoom != Some(false)
+    {
+        let on_moved: Vec<u32> = ids.iter().zip(&landed).filter(|(_, at)| **at == m).map(|(id, _)| *id).collect();
+        s.frame_map_layers(m, &on_moved, rustgis_map::ExtentOf::All);
     }
     if let Some(note) = attribute_note {
         s.notify(format!("{label}: {note}"), false);
@@ -18947,9 +18946,9 @@ mod geodatabase_tests {
         assert_eq!(landed, names(&[&["existing"], &["plan"], &["plan"]]), "outside a command");
     }
 
-    /// Adding a GeoPackage whose streamed globe table creates a new map and whose later drawing
+    /// Adding a GeoPackage whose streamed globe tables create a new map and whose later drawing
     /// table returns to the populated drawing map keeps the drawing map's camera unchanged while
-    /// framing the new globe map (#1971).
+    /// framing the new globe map once around all of its tables (#1971).
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn returning_to_a_drawing_map_after_a_streamed_globe_table_keeps_its_camera() {
@@ -18963,11 +18962,15 @@ mod geodatabase_tests {
         std::fs::create_dir_all(&dir.0).unwrap();
 
         let gpkg_path = dir.0.join("mixed.gpkg");
-        let mut globe = rustgis_data::Dataset::new("a_globe", Point, vec![]);
-        globe.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(10.0, 50.0))), vec![]);
-        gpkg::write_in(&globe, &gpkg_path, Crs::LonLat).unwrap();
+        let mut globe_west = rustgis_data::Dataset::new("a_globe_west", Point, vec![]);
+        globe_west.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(10.0, 50.0))), vec![]);
+        gpkg::write_in(&globe_west, &gpkg_path, Crs::LonLat).unwrap();
 
-        let mut drawing = rustgis_data::Dataset::new("b_drawing", Point, vec![]);
+        let mut globe_east = rustgis_data::Dataset::new("b_globe_east", Point, vec![]);
+        globe_east.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(20.0, 50.0))), vec![]);
+        gpkg::write_table_in(&globe_east, &gpkg_path, Crs::LonLat, &GpkgTable { mode: GpkgMode::AddTable, name: None }).unwrap();
+
+        let mut drawing = rustgis_data::Dataset::new("c_drawing", Point, vec![]);
         drawing.held_in = Crs::Engineering;
         drawing.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(50_000.0, 50_000.0))), vec![]);
         gpkg::write_table_in(&drawing, &gpkg_path, Crs::Engineering, &GpkgTable { mode: GpkgMode::AddTable, name: None }).unwrap();
@@ -18978,7 +18981,6 @@ mod geodatabase_tests {
         plan.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![]);
         plan.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(100.0, 100.0))), vec![]);
         super::add_dataset(&mut s, plan);
-        let default_globe_cam = rustgis_map::Map::new("Globe").camera;
         let before = s.map().camera;
 
         s.run("layer.addData", &serde_json::json!({"path": gpkg_path, "stream": true})).unwrap();
@@ -18987,10 +18989,29 @@ mod geodatabase_tests {
         assert_eq!(s.project.active_map, 0);
         let on_drawing: Vec<&str> = s.project.maps[0].layers.iter().map(|l| l.name.as_str()).collect();
         let on_globe: Vec<&str> = s.project.maps[1].layers.iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(on_drawing, vec!["b_drawing", "plan"]);
-        assert_eq!(on_globe, vec!["a_globe"]);
+        assert_eq!(on_drawing, vec!["c_drawing", "plan"]);
+        assert_eq!(on_globe, vec!["b_globe_east", "a_globe_west"]);
         assert_eq!(s.project.maps[0].camera, before, "returning to the drawing map must not reframe it");
-        assert_ne!(s.project.maps[1].camera, default_globe_cam, "the new globe map should frame its streamed table");
+        // The new globe map is framed around both streamed tables (midpoint lon 15), not just the first (lon 10).
+        let center_lon = s.project.maps[1].to_lonlat(s.project.maps[1].camera.center).unwrap().x;
+        assert!((center_lon - 15.0).abs() < 1.0, "expected globe map framed around both tables, got center lon {center_lon}");
+
+        // When the add ends on the new globe map, it frames both tables once without pushing an
+        // intermediate first-table extent into navigation history.
+        let globe_only = dir.0.join("globe_only.gpkg");
+        gpkg::write_in(&globe_west, &globe_only, Crs::LonLat).unwrap();
+        gpkg::write_table_in(&globe_east, &globe_only, Crs::LonLat, &GpkgTable { mode: GpkgMode::AddTable, name: None }).unwrap();
+        let mut s2 = crate::Session::new(crate::Project::default());
+        let mut plan2 = rustgis_data::Dataset::new("plan", Point, vec![]);
+        plan2.held_in = Crs::Engineering;
+        plan2.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![]);
+        plan2.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(100.0, 100.0))), vec![]);
+        super::add_dataset(&mut s2, plan2);
+        s2.run("layer.addData", &serde_json::json!({"path": globe_only, "stream": true})).unwrap();
+        assert_eq!(s2.project.active_map, 1);
+        let center_lon2 = s2.map().to_lonlat(s2.map().camera.center).unwrap().x;
+        assert!((center_lon2 - 15.0).abs() < 1.0, "expected globe map framed around both tables, got center lon {center_lon2}");
+        assert!(s2.back.is_empty(), "new map framing should not push an intermediate first-table extent: {:?}", s2.back);
     }
 
     /// A layer picked of a zip read whole (a large one with "stream": false, a small one, one

@@ -7017,6 +7017,43 @@ impl Session {
         self.zoom_layers(ids, of, false)
     }
 
+    /// Frames `ids` on the map at `map_index` without moving the active map or its navigation
+    /// history when `map_index` is not the map in view.
+    pub(crate) fn frame_map_layers(&mut self, map_index: usize, ids: &[u32], of: rustgis_map::ExtentOf) {
+        if map_index == self.project.active_map {
+            self.zoom_to_layers(ids, of);
+            return;
+        }
+        let (w, h) = self.view_size;
+        if w <= 1.0 || h <= 1.0 {
+            return;
+        }
+        let Some(m) = self.project.maps.get_mut(map_index) else {
+            return;
+        };
+        if !m.projection.is_globe() {
+            let flat = m.flat();
+            let in_units = ids.iter().filter_map(|id| m.layer(*id)).any(|l| l.in_map_units(&flat));
+            if in_units {
+                let boxed =
+                    ids.iter().filter_map(|id| m.layer(*id)).fold(rustgis_geom::Extent::EMPTY, |e, l| e.union(&l.extent_on(&flat, of)));
+                if boxed.width() > 0.0 || boxed.height() > 0.0 {
+                    m.fit_map_extent(&boxed, w, h);
+                    return;
+                }
+            }
+        }
+        let lonlat = ids.iter().filter_map(|id| m.layer(*id)).fold(rustgis_geom::Extent::EMPTY, |e, l| e.union(&l.extent_of(of)));
+        if lonlat.is_empty() {
+            return;
+        }
+        if m.projection.is_globe() {
+            rustgis_map::Globe::fit(&mut m.camera, &lonlat, w, h);
+        } else {
+            m.fit_lonlat(&lonlat, w, h);
+        }
+    }
+
     /// [`Session::zoom_to_layers`] for Zoom To Selection and Zoom To Layer, which take one point
     /// to the point scale ([`Session::set_point_scale`]) when there is one. Full Extent and the
     /// framing of what was just added keep the point's neighbourhood: they show the data, and
