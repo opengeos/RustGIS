@@ -1460,14 +1460,14 @@ fn feature_path(p: &Value, frame: Option<(&Map, f64)>) -> Result<Vec<Coord>, Str
     let feature = l.dataset.features.row(*row);
     let geometry = feature.as_ref().and_then(|f| f.geometry()).ok_or("that feature has no geometry")?;
     // (Counted before the vertices are converted and copied.)
-    let Geometry::Line(parts) = geometry else { return Err("that feature isn't a line".into()) };
+    let Geometry::Line(parts) = &*geometry else { return Err("that feature isn't a line".into()) };
     let vertices: usize = parts.iter().map(|part| part.len()).sum();
     if vertices > MAX_SECTION_VERTICES {
         return Err(format!(
             "that feature has {vertices} vertices, more than the {MAX_SECTION_VERTICES} a path section holds: simplify it first (tool simplify)"
         ));
     }
-    let lonlat = rustgis_data::Dataset::converted_to_lonlat(&to, geometry).ok_or("that feature can't be given in longitude/latitude")?;
+    let lonlat = rustgis_data::Dataset::converted_to_lonlat(&to, &geometry).ok_or("that feature can't be given in longitude/latitude")?;
     let Geometry::Line(parts) = &*lonlat else { return Err("that feature isn't a line".into()) };
     // (Before parts are joined, which leaves out a vertex given twice.)
     if parts.iter().flatten().any(|c| !c.is_finite() || c.x.abs() > 540.0 || c.y.abs() > 90.0) {
@@ -1594,7 +1594,7 @@ pub(in crate::cmd::layout) fn say_section_not_drawn(s: &mut Session, li: usize, 
     let gaps = rustgis_render::layout::sections_not_drawn(l, &s.project.maps);
     let gap = gaps.into_iter().filter(|g| g.frame == frame && g.section == name).map(|g| (g, 1)).collect();
     if let Some(note) = rustgis_render::layout::sections_notice(&gap, 1) {
-        s.warn(note);
+        s.say_warning(note);
     }
 }
 
