@@ -238,6 +238,12 @@ fn a_geoarrow_main_column_leaves_the_others_to_read() {
     let mut t = Session::new(Project::default());
     let e = t.run("layer.addData", &json!({"path": named, "layer": "geometry"})).unwrap_err();
     assert!(e.contains("the GeoArrow encoding 'point'"), "{e}");
+    // What it lists opens it.
+    let listed = t.run("info.fileLayers", &json!({"path": named})).unwrap();
+    assert_eq!(listed["layers"], json!(["centroid"]), "{listed}");
+    t.run("layer.addData", &json!({"path": named, "layer": "centroid"})).unwrap();
+    assert_eq!(first_point(&t.map().layers[0].load_all().unwrap()), (10.0, 20.0));
+    let mut t = Session::new(Project::default());
     t.run("layer.addData", &json!({"path": named})).unwrap();
     assert_eq!(first_point(&t.map().layers[0].load_all().unwrap()), (10.0, 20.0));
     // A file whose main column is read says nothing of names.

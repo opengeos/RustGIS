@@ -540,6 +540,8 @@ pub struct GeometryColumns {
     pub names: Vec<String>,
     /// The first is the main one, read when none is named. Without it, one has to be named.
     pub main: bool,
+    /// Those the metadata declares that can't be read, left out of `names`.
+    pub unread: Vec<String>,
 }
 
 /// [`GeometryColumns`] of the file at `path`.
@@ -617,7 +619,7 @@ impl ParquetSource {
             Some(layer) => {
                 let (c, alias) = match layer {
                     // (Not the name of a geometry column the file has but that can't be read.)
-                    Layer::Listed(c) => (c, c == name && !declared::declares(md, c)),
+                    Layer::Listed(c) => (c, c == name && !declared::geometry_columns(md).unread.iter().any(|u| u == c)),
                     Layer::Saved(c) => (c, false),
                 };
                 let columns = declared::geometry_columns(md);

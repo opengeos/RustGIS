@@ -1804,7 +1804,12 @@ pub fn layers(path: &Path) -> Result<Vec<String>> {
         // main column can't be read but another can.
         "parquet" | "geoparquet" => match parquet::geometry_columns(path)? {
             columns if columns.names.len() > 1 || (!columns.main && !columns.names.is_empty()) => Ok(columns.names),
-            _ => Ok(vec![open_path(path, None)?.info().name.clone()]),
+            columns => {
+                let name = open_path(path, None)?.info().name.clone();
+                // A file named as a geometry column of its that can't be read lists its main one's
+                // name: its own would name that column.
+                Ok(if columns.unread.contains(&name) && !columns.names.is_empty() { columns.names } else { vec![name] })
+            }
         },
         _ => Ok(vec![open_path(path, None)?.info().name.clone()]),
     }

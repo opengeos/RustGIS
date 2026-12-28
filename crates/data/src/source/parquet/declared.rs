@@ -735,12 +735,6 @@ fn main_column<'a>(md: &'a ParquetMetaData, geo: Option<&Value>, check_primary_e
     }
 }
 
-/// Whether the `geo` metadata declares a geometry column of this name, readable or not.
-pub(super) fn declares(md: &ParquetMetaData, name: &str) -> bool {
-    let geo = key(md, "geo").and_then(|v| serde_json::from_str::<Value>(v).ok());
-    geo.as_ref().and_then(|g| g.get("columns")).is_some_and(|c| c.get(name).is_some())
-}
-
 /// The top-level binary columns the `geo` metadata declares geometry or whose native type is one,
 /// with their leaf index, in the file's order.
 fn listed(md: &ParquetMetaData, geo: Option<&Value>) -> Vec<(usize, String)> {
@@ -764,7 +758,7 @@ fn listed(md: &ParquetMetaData, geo: Option<&Value>) -> Vec<(usize, String)> {
 /// none is the main one. Empty for a file with no geometry column or an unsupported GeoParquet
 /// version.
 pub(super) fn geometry_columns(md: &ParquetMetaData) -> GeometryColumns {
-    let none = GeometryColumns { names: Vec::new(), main: false };
+    let none = GeometryColumns { names: Vec::new(), main: false, unread: Vec::new() };
     let geo = key(md, "geo").and_then(|v| serde_json::from_str::<Value>(v).ok()).filter(Value::is_object);
     if let Some(geo) = &geo
         && check_version(geo).is_err()
@@ -790,7 +784,8 @@ pub(super) fn geometry_columns(md: &ParquetMetaData) -> GeometryColumns {
             names.push(c);
         }
     }
-    GeometryColumns { names, main: is_main }
+    let unread = declared.and_then(Value::as_object).into_iter().flat_map(|d| d.keys()).filter(|c| !names.contains(c)).cloned().collect();
+    GeometryColumns { names, main: is_main, unread }
 }
 
 /// `error`, why the main geometry column can't be read, with the file's other ones that can be.
