@@ -22,6 +22,15 @@ pub(super) fn buildings(one: bool) -> Vec<u8> {
 
 /// [`buildings`], its `geo` metadata declaring `columns`.
 fn buildings_with(one: bool, columns: serde_json::Value) -> Vec<u8> {
+    written(one, "geometry", columns)
+}
+
+/// [`buildings`] of both columns, declared as `columns`, `primary` the main one.
+fn buildings_of(primary: &str, columns: serde_json::Value) -> Vec<u8> {
+    written(false, primary, columns)
+}
+
+fn written(one: bool, primary: &str, columns: serde_json::Value) -> Vec<u8> {
     use parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
     let geoarrow = columns["geometry"]["encoding"] == "point";
     let message = if one {
@@ -32,7 +41,7 @@ fn buildings_with(one: bool, columns: serde_json::Value) -> Vec<u8> {
         "message schema { required binary geometry; required binary centroid; optional int32 n; }"
     };
     let schema = std::sync::Arc::new(parquet::schema::parser::parse_message_type(message).unwrap());
-    let geo = json!({"version": "1.1.0", "primary_column": "geometry", "columns": columns}).to_string();
+    let geo = json!({"version": "1.1.0", "primary_column": primary, "columns": columns}).to_string();
     let props = parquet::file::properties::WriterProperties::builder()
         .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".to_string(), geo)]))
         .build();
@@ -222,6 +231,15 @@ fn a_geoarrow_main_column_leaves_the_others_to_read() {
             assert_eq!(first_point(&t.map().layers[0].load_all().unwrap()), (10.0, 20.0));
         }
     }
+    // Beside a main column that is read, one that isn't is not taken for the file's own name.
+    let columns = json!({"centroid": {"encoding": "WKB", "geometry_types": ["Point"]}, "geometry": {"encoding": "point", "geometry_types": ["Point"]}});
+    let named = dir.join("geometry.parquet");
+    std::fs::write(&named, buildings_of("centroid", columns)).unwrap();
+    let mut t = Session::new(Project::default());
+    let e = t.run("layer.addData", &json!({"path": named, "layer": "geometry"})).unwrap_err();
+    assert!(e.contains("the GeoArrow encoding 'point'"), "{e}");
+    t.run("layer.addData", &json!({"path": named})).unwrap();
+    assert_eq!(first_point(&t.map().layers[0].load_all().unwrap()), (10.0, 20.0));
     // A file whose main column is read says nothing of names.
     std::fs::write(&path, buildings(false)).unwrap();
     let listed = Session::new(Project::default()).run("info.fileLayers", &json!({"path": path})).unwrap();

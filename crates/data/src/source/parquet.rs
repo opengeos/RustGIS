@@ -616,7 +616,8 @@ impl ParquetSource {
         let chosen = match chosen {
             Some(layer) => {
                 let (c, alias) = match layer {
-                    Layer::Listed(c) => (c, c == name),
+                    // (Not the name of a geometry column the file has but that can't be read.)
+                    Layer::Listed(c) => (c, c == name && !declared::declares(md, c)),
                     Layer::Saved(c) => (c, false),
                 };
                 let columns = declared::geometry_columns(md);

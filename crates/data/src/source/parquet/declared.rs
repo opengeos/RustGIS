@@ -221,7 +221,8 @@ impl Column {
         };
         check_encoding(column.meta()).map_err(|e| with_other_columns(e, md))?;
         if !binary(leaf) {
-            return Err(DataError::Format(format!("geometry column '{}' is not binary", column.name)));
+            let error = DataError::Format(format!("geometry column '{}' is not binary", column.name));
+            return Err(with_other_columns(error, md));
         }
         let unread_geo = geo_text.is_some() && column.geo.is_none();
         let before = column.notes.len();
@@ -732,6 +733,12 @@ fn main_column<'a>(md: &'a ParquetMetaData, geo: Option<&Value>, check_primary_e
             Ok((found.0, found.1, plain_bbox, notes))
         }
     }
+}
+
+/// Whether the `geo` metadata declares a geometry column of this name, readable or not.
+pub(super) fn declares(md: &ParquetMetaData, name: &str) -> bool {
+    let geo = key(md, "geo").and_then(|v| serde_json::from_str::<Value>(v).ok());
+    geo.as_ref().and_then(|g| g.get("columns")).is_some_and(|c| c.get(name).is_some())
 }
 
 /// The top-level binary columns the `geo` metadata declares geometry or whose native type is one,
