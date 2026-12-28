@@ -2745,8 +2745,8 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
         let CubeFiles {
             mut tiles,
             scale,
-            scales,
-            nodata,
+            mut scales,
+            mut nodata,
             items,
             named_tiles,
             without,
@@ -2758,7 +2758,7 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             ..
         } = cube_files(s, p, MAX_CUBE_ITEMS, None, &[])?;
         for by_day in tiles.values_mut() {
-            read_shared_files_one_way(by_day);
+            read_shared_files_one_way(by_day, &mut nodata, &mut scales);
         }
         // A tile layer's look has no way to name them, so on the map they are values.
         if coded > 0 {
@@ -3060,13 +3060,25 @@ const SAMPLE_SIDE: u32 = 512;
 /// A file another date gives by its web address is read with that date's login at both, so it isn't
 /// public ([`rustgis_map::TileLayer::settle_public_dates`]), nor for the sample of the cube's range.
 /// `by_day` holds each date's address and whether it is public.
-fn read_shared_files_one_way(by_day: &mut std::collections::BTreeMap<i64, (String, bool)>) {
+#[cfg(not(target_arch = "wasm32"))]
+fn read_shared_files_one_way(
+    by_day: &mut std::collections::BTreeMap<i64, (String, bool)>,
+    nodata: &mut std::collections::HashMap<String, Vec<f64>>,
+    scales: &mut std::collections::HashMap<String, (f64, f64)>,
+) {
     use rustgis_map::tiles::file_of;
     let private: std::collections::HashMap<String, String> =
         by_day.values().filter(|(_, s3)| !*s3).map(|(u, _)| (file_of(u).to_string(), u.clone())).collect();
     for file in by_day.values_mut().filter(|(_, s3)| *s3) {
         // (By that date's own address, which holds the login it is bound to.)
         if let Some(bound) = private.get(file_of(&file.0)) {
+            // What its item said of the file goes with it, unless the other date's said its own.
+            if let Some(own) = nodata.get(&file.0).cloned() {
+                nodata.entry(bound.clone()).or_insert(own);
+            }
+            if let Some(own) = scales.get(&file.0).copied() {
+                scales.entry(bound.clone()).or_insert(own);
+            }
             *file = (bound.clone(), false);
         }
     }
@@ -3275,7 +3287,9 @@ mod tests {
         let (file, own) = ("https://b.s3.amazonaws.com/a.tif", "https://b.s3.amazonaws.com/b.tif");
         let bound = rustgis_data::login_address::bind("0123456789abcdef", "https://b.s3.amazonaws.com", file).unwrap();
         let mut by_day = [(1, (bound.clone(), false)), (2, (file.to_string(), true)), (3, (own.to_string(), true))].into();
-        super::read_shared_files_one_way(&mut by_day);
+        let mut nodata = [(file.to_string(), vec![255.0])].into();
+        super::read_shared_files_one_way(&mut by_day, &mut nodata, &mut [].into());
+        assert_eq!(nodata.get(&bound), Some(&vec![255.0]), "what the public date's item said of the file");
         assert_eq!(by_day.into_values().collect::<Vec<_>>(), [(bound.clone(), false), (bound, false), (own.to_string(), true)]);
     }
 
