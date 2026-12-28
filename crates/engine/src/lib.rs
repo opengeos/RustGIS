@@ -1165,7 +1165,8 @@ pub(crate) struct LivePostgisLayer {
     pub(crate) instance_id: u64,
     pub(crate) name: String,
     pub(crate) origin: rustgis_map::source::PostgisOrigin,
-    pub(crate) server_id: Option<String>,
+    /// As [`rustgis_map::Layer::postgis_server_id`].
+    pub(crate) server_id: Option<Option<String>>,
     /// Live handle for streamed PostGIS layers so reconnect invalidation (`*slot = None`) is
     /// observed immediately by background `pg.exportLayer` workers.
     pub(crate) live_source: Option<std::sync::Arc<dyn rustgis_data::source::FeatureSource>>,
@@ -1175,10 +1176,10 @@ pub(crate) struct LivePostgisLayer {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl LivePostgisLayer {
-    /// Current server identity, reading the live source handle when present so reconnect
-    /// invalidation is visible immediately without waiting for `sync_live_postgis`.
-    pub(crate) fn current_server_id(&self) -> Option<String> {
-        if let Some(src) = &self.live_source { src.postgis_server_id() } else { self.server_id.clone() }
+    /// The servers it reads, `None` for one not known, reading the live source handle when present
+    /// so reconnect invalidation is visible immediately without waiting for `sync_live_postgis`.
+    pub(crate) fn servers(&self) -> Vec<Option<String>> {
+        self.live_source.as_deref().map_or_else(|| vec![self.server_id.clone().flatten()], rustgis_map::source::postgis_servers)
     }
 }
 
@@ -1206,7 +1207,8 @@ impl LivePostgisReservation {
             instance_id: u64::MAX,
             name,
             origin,
-            server_id,
+            // One not known yet stays so until the load lands: no other connection's stands in.
+            server_id: Some(server_id),
             live_source: None,
             reservation_id: Some(id),
         });
@@ -1594,6 +1596,10 @@ pub struct Session {
     /// The top-level command running, as the messages it says remember it, and how many have run.
     run: Option<rustgis_data::diagnostics::Run>,
     runs: u64,
+    /// Where this command's layers went, a local engineering drawing's and the others (#1971):
+    /// each command's own, the enclosing one's put back after it. `None` outside a command: what
+    /// a download or a finished run adds by itself is never sent to an earlier one's map.
+    pub(crate) landing: Option<cmd::navigate::Landing>,
     #[cfg(not(target_arch = "wasm32"))]
     pub on_journal: Option<journal::Observe>,
     /// Enabled by the native recovery owner while autosave is on.
@@ -2291,11 +2297,8 @@ impl Session {
                         instance_id: layer.instance_id(),
                         name: layer.name.clone(),
                         origin: origin.clone(),
-                        server_id: if let Some(src) = layer.source.as_ref() {
-                            src.postgis_server_id()
-                        } else {
-                            layer.postgis_server_id.clone()
-                        },
+                        // A source that is open says its servers itself; one not open yet has read nothing.
+                        server_id: layer.postgis_server_id.clone(),
                         live_source,
                         reservation_id: None,
                     });
@@ -2532,6 +2535,7 @@ impl Session {
             diagnostic_source: None,
             run: None,
             runs: 0,
+            landing: None,
             on_run: None,
             #[cfg(not(target_arch = "wasm32"))]
             on_journal: None,
@@ -6892,11 +6896,17 @@ impl Session {
     /// projection doesn't reach (wholly past Web Mercator's 85°, say) doesn't move the view to it,
     /// and says so; an empty extent or view doesn't either, quietly.
     pub fn zoom_to(&mut self, e: &rustgis_geom::Extent) -> bool {
+        self.zoom_map_to(self.project.active_map, e, true)
+    }
+
+    fn zoom_map_to(&mut self, map_index: usize, e: &rustgis_geom::Extent, record: bool) -> bool {
         let (w, h) = self.view_size;
-        let m = self.map_mut();
         if e.is_empty() || w <= 1.0 || h <= 1.0 {
             return false;
         }
+        let Some(m) = self.project.maps.get_mut(map_index) else {
+            return false;
+        };
         if m.projection.is_globe() {
             rustgis_map::Globe::fit(&mut m.camera, e, w, h);
         } else if !m.fit_lonlat(e, w, h) {
@@ -6909,7 +6919,9 @@ impl Session {
             }
             return false;
         }
-        self.record_extent();
+        if record {
+            self.record_extent();
+        }
         true
     }
 
@@ -7058,6 +7070,12 @@ impl Session {
         self.zoom_layers(ids, of, false)
     }
 
+    /// Frames `ids` on the map at `map_index` without moving the active map or its navigation
+    /// history when `map_index` is not the map in view.
+    pub(crate) fn frame_map_layers(&mut self, map_index: usize, ids: &[u32], of: rustgis_map::ExtentOf) -> Option<bool> {
+        self.zoom_layers_on(map_index, ids, of, false, map_index == self.project.active_map)
+    }
+
     /// [`Session::zoom_to_layers`] for Zoom To Selection and Zoom To Layer, which take one point
     /// to the point scale ([`Session::set_point_scale`]) when there is one. Full Extent and the
     /// framing of what was just added keep the point's neighbourhood: they show the data, and
@@ -7067,7 +7085,18 @@ impl Session {
     }
 
     fn zoom_layers(&mut self, ids: &[u32], of: rustgis_map::ExtentOf, point_scale: bool) -> Option<bool> {
-        let m = self.map();
+        self.zoom_layers_on(self.project.active_map, ids, of, point_scale, true)
+    }
+
+    fn zoom_layers_on(
+        &mut self,
+        map_index: usize,
+        ids: &[u32],
+        of: rustgis_map::ExtentOf,
+        point_scale: bool,
+        record: bool,
+    ) -> Option<bool> {
+        let m = self.project.maps.get(map_index)?;
         let layers: Vec<&rustgis_map::Layer> = ids.iter().filter_map(|id| m.layer(*id)).collect();
         // In map coordinates first, where a layer's are its own: its longitude/latitude extent,
         // which converts every place, isn't worked out for it then.
@@ -7080,10 +7109,12 @@ impl Session {
                 // longitude/latitude, which says when the map can't show it.
                 if boxed.width() > 0.0 || boxed.height() > 0.0 {
                     let (w, h) = self.view_size;
-                    if !self.map_mut().fit_map_extent(&boxed, w, h) {
+                    if !self.project.maps.get_mut(map_index)?.fit_map_extent(&boxed, w, h) {
                         return Some(false);
                     }
-                    self.record_extent();
+                    if record {
+                        self.record_extent();
+                    }
                     return Some(true);
                 }
             }
@@ -7093,10 +7124,10 @@ impl Session {
             return None;
         }
         // One point goes to the point scale, when asked to and there is one.
-        if point_scale && lonlat.width() == 0.0 && lonlat.height() == 0.0 {
+        if point_scale && record && lonlat.width() == 0.0 && lonlat.height() == 0.0 {
             return Some(self.zoom_to_point(lonlat.center(), &lonlat));
         }
-        Some(self.zoom_to(&lonlat))
+        Some(self.zoom_map_to(map_index, &lonlat, record))
     }
 
     /// The layers on the active map it shows, by id, top first: what Full Extent zooms to.

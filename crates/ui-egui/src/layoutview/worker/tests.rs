@@ -956,11 +956,18 @@ fn a_command_and_its_page_say_once_that_a_profile_is_not_drawn() {
         settle(&mut h);
         assert_eq!(said(&h, UNDRAWN), 1, "refused: {refuse}");
     }
-    let mut h = once_drawn(with_profile(), |h| h.state_mut().ui.backstage = true);
-    assert_eq!(said(&h, UNDRAWN), 1, "behind Project");
-    h.state_mut().ui.backstage = false;
+    // Landed behind Project, where nothing shows the page.
+    let mut h = once_drawn(with_profile(), |h| {
+        let ctx = h.ctx.clone();
+        h.state_mut().ui.backstage = true;
+        super::release(h.state_mut(), &ctx);
+        assert!(!h.state().page_drawing() && h.state().layout.texture.is_none());
+        assert_eq!(said(h, UNDRAWN), 1, "behind Project");
+        h.state_mut().ui.backstage = false;
+    });
     settle(&mut h);
     assert!(h.state().layout.texture.is_some());
+    assert_eq!(said(&h, UNDRAWN), 1, "not again with the page");
 }
 
 /// Runs `then` on the view once its first drawing is done, before a frame takes it.

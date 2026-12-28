@@ -398,6 +398,10 @@ pub enum ElementKind {
         /// before keep their bytes.
         #[serde(default, skip_serializing_if = "is_false")]
         markup: bool,
+        /// Its dynamic text is drawn as typed (#5303): `{date}` stays `{date}`, as in a credit
+        /// another party wrote. Left out when off, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "is_false")]
+        literal: bool,
     },
     Picture {
         /// Base64 PNG or JPEG.
@@ -843,6 +847,7 @@ impl ElementKind {
             outline: None,
             fill: TextFill::Solid,
             markup: false,
+            literal: false,
         }
     }
 
@@ -908,6 +913,21 @@ impl ElementKind {
     /// newer reader for.
     pub fn text_reads_markup(&self) -> bool {
         matches!(self, ElementKind::Text { markup: true, .. })
+    }
+
+    /// Whether this is a text whose dynamic text is drawn as typed (#5303): what a layout file
+    /// needs a newer reader for.
+    pub fn text_is_literal(&self) -> bool {
+        matches!(self, ElementKind::Text { literal: true, .. })
+    }
+
+    /// The text whose dynamic text is filled in when it is drawn: none for a literal one (#5303),
+    /// which reads nothing of the map or the page.
+    pub fn dynamic_text(&self) -> Option<&str> {
+        match self {
+            ElementKind::Text { text, literal: false, .. } => Some(text),
+            _ => None,
+        }
     }
 
     /// Whether this is a legend whose fit is not manual, whose layer names are left off, or whose
@@ -1135,6 +1155,7 @@ impl ElementKind {
             ) && matches!(key, "haloColor" | "haloWidth"))
             || (matches!(self, ElementKind::Text { .. }) && matches!(key, "outline" | "fill"))
             || (matches!(self, ElementKind::Table { .. }) && key == "sort")
+            || (matches!(self, ElementKind::Profile(_)) && key == "fills")
             || (self.line_curves() && key == "points")
             || (matches!(self, ElementKind::NorthArrow { .. }) && key == "svg")
             || (self.is_profile() && matches!(key, "fill" | "min" | "max" | "exaggeration"))

@@ -50,6 +50,7 @@ pub mod loss;
 pub mod mapinfo;
 pub mod mbtiles;
 pub mod memory;
+pub mod missing_codes;
 pub mod ogc;
 pub mod open_guard;
 pub mod osm;
@@ -910,6 +911,9 @@ pub struct Features {
     /// has found it ([`Features::keep_lonlat_extent`]): dropped by any change to a row's geometry
     /// or to which rows there are, as `shapes` is replaced, so it is never another geometry's.
     lonlat_extent: std::sync::Arc<std::sync::RwLock<Option<(raster::Crs, u64, Extent)>>>,
+    /// The missing-value codes found in the numeric fields looked through
+    /// ([`Dataset::missing_codes`]): dropped by any change to the rows or their values.
+    codes: KeptCodes,
     /// The largest id, kept by [`Dataset::push`] and [`Dataset::push_next`] so that building `n`
     /// rows doesn't search them `n` times; `None` (search once) after any other change to the rows.
     max_id: Option<u64>,
@@ -920,6 +924,9 @@ pub struct Features {
     /// What `@row_number` counts these rows from ([`Features::number_rows`]). Not saved with them.
     numbers: RowNumbers,
 }
+
+/// The fields looked through, by position, and the codes found in them.
+type KeptCodes = std::sync::Arc<std::sync::RwLock<Option<(Vec<usize>, std::sync::Arc<[missing_codes::MissingCode]>)>>>;
 
 /// How rows are numbered for `@row_number`, a row's position in its layer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1037,6 +1044,18 @@ impl Features {
         kept.filter(|(kept, g, _)| (*kept, *g) == (crs, generation)).map(|(_, _, e)| e)
     }
 
+    /// Keeps the codes found in the fields `fields` of these rows, for them and their copies until
+    /// one changes, which drops it for that one.
+    fn keep_codes(&self, fields: Vec<usize>, found: &std::sync::Arc<[missing_codes::MissingCode]>) {
+        *self.codes.write().unwrap_or_else(|e| e.into_inner()) = Some((fields, found.clone()));
+    }
+
+    /// What [`Features::keep_codes`] kept for the same fields.
+    fn kept_codes(&self, fields: &[usize]) -> Option<std::sync::Arc<[missing_codes::MissingCode]>> {
+        let kept = self.codes.read().unwrap_or_else(|e| e.into_inner());
+        kept.as_ref().filter(|(looked, _)| looked == fields).map(|(_, found)| found.clone())
+    }
+
     /// Each piece of storage the rows hold, so that memory shared between snapshots is counted
     /// once ([`Piece::measure`]).
     pub fn pieces(&self) -> impl Iterator<Item = Piece> + '_ {
@@ -1070,7 +1089,17 @@ impl Features {
     /// its shape is new, and the largest id may be its.
     fn appended(&mut self, id: u64) {
         self.shapes_changed();
+        self.values_changed();
         self.max_id = self.max_id.map(|m| m.max(id));
+    }
+
+    /// Before or after any change to the rows or their values: the codes kept for them go.
+    fn values_changed(&mut self) {
+        // Rows added one at a time come here for each: a new place only when a copy shares this one.
+        match std::sync::Arc::get_mut(&mut self.codes) {
+            Some(kept) => *kept.get_mut().unwrap_or_else(|e| e.into_inner()) = None,
+            None => self.codes = Default::default(),
+        }
     }
 
     fn table_for_append(&mut self) -> (&mut Table, impl FnMut(usize) + use<>) {
@@ -1081,6 +1110,7 @@ impl Features {
         if shapes {
             self.shapes_changed();
         }
+        self.values_changed();
         let t = std::sync::Arc::make_mut(&mut self.table);
         t.changing();
         (t, rows_copy::fire)
@@ -1089,11 +1119,11 @@ impl Features {
     /// Appends a row with the id one past the largest. `max_id` stays right because every change
     /// that removes or reorders rows clears it (`remove_row`, `retain_rows`, `truncate_rows`), and
     /// the pushes keep it.
-    fn push_with_new_id(&mut self, geometry: Option<Geometry>, attrs: Vec<Value>) {
+    fn push_with_new_id(&mut self, shape: Option<Shape>, attrs: Vec<Value>) {
         let max = self.max_id.unwrap_or_else(|| self.highest_row_id()).max(self.id_floor);
         let id = max.saturating_add(1);
         let (t, mut copy) = self.table_for_append();
-        t.push(Feature::new(id, geometry, attrs), &mut copy);
+        t.push(Feature::with_shape(id, shape, attrs), &mut copy);
         self.max_id = Some(id);
     }
 
@@ -1157,6 +1187,7 @@ impl From<Vec<Feature>> for Features {
             table: std::sync::Arc::new(Table::from_rows(v)),
             shapes: Default::default(),
             lonlat_extent: Default::default(),
+            codes: Default::default(),
             max_id: None,
             id_floor: 0,
             numbers: RowNumbers::Rows,
@@ -1667,8 +1698,7 @@ impl Dataset {
     /// many geometries: refused, naming its system, when one of the geometry's places can't be
     /// converted.
     pub fn geometry_to_lonlat_by<'a>(to: &raster::Reprojection, g: &'a Geometry) -> std::result::Result<Cow<'a, Geometry>, String> {
-        Self::converted_to_lonlat(to, g)
-            .ok_or_else(|| format!("a place of this feature in {} can't be given in longitude/latitude", to.source().label()))
+        Self::converted_to_lonlat(to, g).ok_or_else(|| unplaced_in_lonlat(to))
     }
 
     /// One of its geometries in longitude/latitude by `to`, its [`Dataset::lonlat_conversion`]
@@ -1680,6 +1710,36 @@ impl Dataset {
             return Some(Cow::Borrowed(g));
         }
         convert_keeping_missing(to, g, &HeldPlaces::default()).map(Cow::Owned)
+    }
+
+    /// [`Dataset::converted_to_lonlat`] of a geometry to be measured there. A ring that loops around
+    /// a pole is measured with its edges straight in longitude and latitude ([`rustgis_geom::pole_loop`]),
+    /// so one from a projected system gets more points along the straight edges it has there: a
+    /// square centred on the pole of EPSG:3413 would otherwise measure half as much again (#5280).
+    /// Any other geometry is as that gives it.
+    pub fn converted_for_measure<'a>(to: &raster::Reprojection, g: &'a Geometry) -> Option<Cow<'a, Geometry>> {
+        let mut out = Self::converted_to_lonlat(to, g)?;
+        // Straight in longitude and latitude already, and across ±180° the short way.
+        if to.is_identity() || to.source().is_geographic() {
+            return Some(out);
+        }
+        let turned = match out.as_ref() {
+            Geometry::Polygon(polys) => {
+                polys.iter().flatten().filter(|r| rustgis_geom::ring_pole_turns(r) != 0).map(|r| degrees_turned(r)).sum()
+            }
+            _ => 0.0,
+        };
+        if turned > 0.0
+            && let (Geometry::Polygon(own), Geometry::Polygon(polys)) = (g, out.to_mut())
+        {
+            let step = LOOP_EDGE_STEP.max(turned / MAX_LOOP_POINTS as f64);
+            for (own, ring) in own.iter().flatten().zip(polys.iter_mut().flatten()) {
+                if rustgis_geom::ring_pole_turns(ring) != 0 {
+                    *ring = pole_loop_with_edges(to, own, ring, step);
+                }
+            }
+        }
+        Some(out)
     }
 
     /// An edited geometry in longitude/latitude, written back in its own coordinates
@@ -2036,6 +2096,18 @@ impl HeightsIn {
         }
     }
 
+    /// What the heights of `layer` are in once written in `crs`, `None` when that isn't known: those in
+    /// a vertical system keep it, and those above the ellipsoid are above that of `crs`'s datum by then
+    /// ([`Dataset::heights_to`]).
+    fn written_from(layer: &Dataset, crs: raster::Crs) -> Option<Self> {
+        match &layer.crs_block {
+            Some(block) if *block == crs_block::CrsBlock::unknown() => None,
+            Some(block) if block.is_ellipsoidal() => Some(HeightsIn::above_ellipsoid_of(crs)),
+            Some(block) => Some(HeightsIn::System(block.clone())),
+            None => HeightsIn::of_epsg(u32::from(layer.crs.unwrap_or(layer.held_in).epsg())),
+        }
+    }
+
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (HeightsIn::System(a), HeightsIn::System(b)) => a.same_system(b),
@@ -2096,18 +2168,18 @@ enum VerticalPlace {
     Wgs84,
 }
 
+/// Whether `crs` names a vertical system (`EPSG:7415`) or an ellipsoid (`EPSG:4979`) that the heights
+/// of `layer` written in it aren't in, or aren't known to be in.
+pub(crate) fn names_other_heights(layer: &Dataset, crs: raster::Crs) -> bool {
+    HeightsIn::of_epsg(u32::from(crs.epsg())).is_some_and(|named| HeightsIn::written_from(layer, crs).is_none_or(|own| !own.same(&named)))
+}
+
 fn vertical_lost(layer: &Dataset, n: usize, target: &str, crs: raster::Crs, place: VerticalPlace) -> Option<loss::Note> {
     if n == 0 {
         return None;
     }
-    let own = match &layer.crs_block {
-        Some(block) if *block == crs_block::CrsBlock::unknown() => None,
-        Some(block) if block.is_ellipsoidal() => Some(HeightsIn::above_ellipsoid_of(crs)),
-        Some(block) => Some(HeightsIn::System(block.clone())),
-        None => HeightsIn::of_epsg(u32::from(layer.crs.unwrap_or(layer.held_in).epsg())),
-    };
     let named = HeightsIn::of_epsg(u32::from(crs.epsg()));
-    let text = match (own, named) {
+    let text = match (HeightsIn::written_from(layer, crs), named) {
         (None, None) => return None,
         (Some(own), Some(named)) if own.same(&named) => return None,
         (Some(HeightsIn::System(own)), None) if place == VerticalPlace::Beside && file_crs::FileCrs::of(layer, crs).says(&own) => {
@@ -3227,7 +3299,9 @@ impl Dataset {
         if self.coord_crs() == raster::Crs::Engineering {
             return Ok(g.planar_measure(m));
         }
-        Ok(Self::geometry_to_lonlat_by(&self.lonlat_conversion()?, g)?.wgs84_measure_sided(m, self.polygon_on_left))
+        let to = self.lonlat_conversion()?;
+        let measured = Self::converted_for_measure(&to, g).ok_or_else(|| unplaced_in_lonlat(&to))?;
+        Ok(measured.wgs84_measure_sided(m, self.polygon_on_left))
     }
 
     /// [`ambiguous_area_message`] for these of its geometries, read in longitude/latitude, where a
@@ -3507,9 +3581,15 @@ impl Dataset {
     }
 
     /// Pushes a feature with the next id, padding/truncating attributes to the schema.
-    pub fn push(&mut self, geometry: Option<Geometry>, mut attrs: Vec<Value>) {
+    pub fn push(&mut self, geometry: Option<Geometry>, attrs: Vec<Value>) {
+        self.push_shape(geometry.map(Shape::flat), attrs);
+    }
+
+    /// [`Dataset::push`] of a geometry with the heights and measures of its vertices, when `shape`
+    /// has them.
+    pub fn push_shape(&mut self, shape: Option<Shape>, mut attrs: Vec<Value>) {
         attrs.resize(self.fields.len(), Value::Null);
-        self.features.push_with_new_id(geometry, attrs);
+        self.features.push_with_new_id(shape, attrs);
     }
 
     /// Pushes a feature with the id one past the last feature's, padding/truncating attributes:
@@ -3758,6 +3838,58 @@ impl<'a> HeightsBack<'a> {
     }
 }
 
+/// Why a geometry with a place that `to` can't convert is refused.
+fn unplaced_in_lonlat(to: &raster::Reprojection) -> String {
+    format!("a place of this feature in {} can't be given in longitude/latitude", to.source().label())
+}
+
+/// The longitude (degrees) between the points [`pole_loop_with_edges`] puts along an edge: the
+/// area of a polar square then comes within a millionth of its edges' own.
+const LOOP_EDGE_STEP: f64 = 0.1;
+
+/// The most points [`Dataset::converted_for_measure`] adds to a geometry: its steps are longer
+/// where its loops turn so far, or back and forth so often, that they would take more.
+pub(crate) const MAX_LOOP_POINTS: usize = 1 << 14;
+
+/// How far a ring's edges go round in longitude (degrees), either way.
+fn degrees_turned(ring: &[Coord]) -> f64 {
+    rustgis_geom::pole_loop_steps(ring).map(f64::abs).sum()
+}
+
+/// `ring`, which loops around a pole in longitude/latitude, with a point each `step` degrees of
+/// longitude along the straight edges it has in its own system (`own`, vertex for vertex). An edge
+/// stays as it is where they go round the other way than its ends do, as they do across the edge
+/// of a map (from 180° to -180° in Web Mercator), or where one can't be converted.
+fn pole_loop_with_edges(to: &raster::Reprojection, own: &[Coord], ring: &[Coord], step: f64) -> Vec<Coord> {
+    let mut out = Vec::with_capacity(ring.len() + ((degrees_turned(ring) / step) as usize).min(MAX_LOOP_POINTS));
+    let ends = own.iter().zip(own.iter().cycle().skip(1));
+    let held = ring.iter().zip(ring.iter().cycle().skip(1));
+    for (((a, b), (from, end)), dlon) in ends.zip(held).zip(rustgis_geom::pole_loop_steps(ring)) {
+        out.push(*from);
+        let pieces = (dlon.abs() / step) as usize;
+        let kept = out.len();
+        let (mut last, mut along) = (*from, 0.0);
+        for i in 1..pieces {
+            let t = i as f64 / pieces as f64;
+            let Some(c) = to.point(Coord::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)) else {
+                along = f64::NAN;
+                break;
+            };
+            along += rustgis_geom::wrap_lon(c.x - last.x);
+            last = c;
+            // (Within about 11 m a point would read as the pole itself, where such a ring ends.)
+            if c.y.abs() < 90.0 - 1.01e-4 {
+                out.push(c);
+            }
+        }
+        along += rustgis_geom::wrap_lon(end.x - last.x);
+        if pieces > 1 && (along.is_nan() || (along - dlon).abs() >= 1.0) {
+            out.truncate(kept);
+        }
+    }
+    out
+}
+
 /// `g` in longitude/latitude by `to`, or `None` when a place of it can't be given there: what
 /// [`Dataset::in_lonlat_leaving_out`] makes of each feature's geometry.
 fn lonlat_or_left_out(g: &Geometry, to: &raster::Reprojection) -> Option<Geometry> {
@@ -3804,7 +3936,8 @@ impl AreaAmbiguity {
     /// Counts one geometry.
     pub(crate) fn add(&mut self, g: &Geometry) {
         let Some(to) = &self.to else { return };
-        match to.as_ref().map_err(String::clone).and_then(|to| Dataset::geometry_to_lonlat_by(to, g)) {
+        match to.as_ref().map_err(String::clone).and_then(|to| Dataset::converted_for_measure(to, g).ok_or_else(|| unplaced_in_lonlat(to)))
+        {
             Ok(g) => {
                 let rings = g.ambiguous_area_rings();
                 if rings > 0 {
@@ -4455,6 +4588,71 @@ mod tests {
         assert_eq!(d.ambiguous_area_message(std::iter::once(&g)), None);
         let results = d.clone();
         assert_eq!(d.results_from_lonlat(results.clone()).map(|r| r.features), Ok(results.features));
+    }
+
+    /// A ring around a pole in a projected system is measured with the straight edges it has there,
+    /// however few its vertices (#5280); one in longitude/latitude, or across the edge of a map,
+    /// with those between its vertices, as before.
+    #[test]
+    fn a_projected_ring_around_a_pole_is_measured_by_its_own_edges() {
+        let square = |around: (f64, f64), pieces: usize| {
+            let corners = [(-1e5, -1e5), (1e5, -1e5), (1e5, 1e5), (-1e5, 1e5), (-1e5, -1e5)].map(|(x, y)| (x + around.0, y + around.1));
+            let mut ring: Vec<Coord> = corners
+                .windows(2)
+                .flat_map(|w| (0..pieces).map(|i| (w[0], w[1], i as f64 / pieces as f64)))
+                .map(|(a, b, t)| Coord::new(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+                .collect();
+            ring.push(Coord::new(corners[4].0, corners[4].1));
+            Geometry::Polygon(vec![vec![ring]])
+        };
+        let mut d = Dataset::new("polar", GeometryType::Polygon, Vec::new());
+        // The pole at the square's middle, near a side, and on the other side's own hemisphere.
+        for (epsg, around) in
+            [(3413, (0.0, 0.0)), (3413, (90_000.0, 0.0)), (3413, (99_900.0, 40_000.0)), (3413, (99_995.0, 0.0)), (3031, (0.0, 0.0))]
+        {
+            d.crs = raster::Crs::from_epsg(epsg);
+            d.held_in = d.crs.unwrap();
+            let measure = |g: &Geometry, m| d.wgs84_measure(g, m).unwrap().unwrap();
+            let (few, many) = (square(around, 1), square(around, 5000));
+            for m in [Measure::Area, Measure::Perimeter] {
+                let (few, many) = (measure(&few, m), measure(&many, m));
+                assert!((few / many - 1.0).abs() < 1e-4, "{epsg} {around:?} {m:?}: {few} for {many}");
+            }
+            // About 200 km by 200 km on the ground, not half as much again.
+            assert!((4.0e10..4.4e10).contains(&measure(&few, Measure::Area)), "{epsg} {around:?}");
+        }
+        // A corner at the pole, or a few metres past it: the same triangle, not the whole Earth.
+        (d.crs, d.held_in) = (raster::Crs::from_epsg(3413), raster::Crs::from_epsg(3413).unwrap());
+        let triangle = |x: f64| {
+            let ring = [(x, 0.0), (-1e5, 1e5), (-1e5, -1e5)].map(|(x, y)| Coord::new(x, y));
+            d.wgs84_measure(&Geometry::Polygon(vec![vec![ring.to_vec()]]), Measure::Area).unwrap().unwrap()
+        };
+        for x in [0.02, 5.0, 15.0, 30.0] {
+            assert!((triangle(x) / triangle(0.0) - 1.0).abs() < 1e-3, "{x}: {} for {}", triangle(x), triangle(0.0));
+        }
+        // One of 10 m around the pole is its 75 square metres, over the scale there.
+        let small = [(10.0, 0.0), (-5.0, 5.0), (-5.0, -5.0)].map(|(x, y)| Coord::new(x, y)).to_vec();
+        let small = d.wgs84_measure(&Geometry::Polygon(vec![vec![small]]), Measure::Area).unwrap().unwrap();
+        assert!((75.0..85.0).contains(&small), "{small}");
+        // Across the edge of the map, and in degrees of another datum: between the vertices.
+        for (crs, own) in [
+            (raster::Crs::WebMercator, [-120.0f64, 0.0, 120.0].map(|x| Coord::new(x * 111_319.490_793, 1.8e7))),
+            (raster::Crs::from_epsg(4267).unwrap(), [-120.0, 0.0, 120.0].map(|x| Coord::new(x, 80.0))),
+        ] {
+            let to = crs.to(raster::Crs::LonLat).unwrap();
+            let g = Geometry::Polygon(vec![vec![own.to_vec()]]);
+            let (plain, measured) = (Dataset::converted_to_lonlat(&to, &g).unwrap(), Dataset::converted_for_measure(&to, &g).unwrap());
+            assert_eq!(plain.pole_loop_rings(), 1);
+            let area = |g: &Geometry| g.wgs84_measure(Measure::Area).unwrap();
+            assert!((area(&measured) / area(&plain) - 1.0).abs() < 1e-9);
+        }
+        // Turning back and forth: the points added are bounded.
+        let to = raster::Crs::from_epsg(3413).unwrap().to(raster::Crs::LonLat).unwrap();
+        let ring: Vec<Coord> = (0..145).map(|i| f64::from(i) * 2.5).map(|a: f64| Coord::new(1e5 * a.cos(), 1e5 * a.sin())).collect();
+        let g = Geometry::Polygon(vec![vec![ring.clone()], vec![ring]]);
+        assert_eq!(Dataset::converted_to_lonlat(&to, &g).unwrap().pole_loop_rings(), 2);
+        let added = Dataset::converted_for_measure(&to, &g).unwrap().coord_count() - g.coord_count();
+        assert!((1..=MAX_LOOP_POINTS).contains(&added), "{added}");
     }
 
     /// An edit's conversion keeps a missing coordinate (NaN) as it is, as edits in

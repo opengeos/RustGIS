@@ -522,6 +522,30 @@ pub(crate) fn server_date(text: Option<&str>, ty: crate::FieldType, unread: &mut
     gpkg_blob::temporal(Some(text), ty, unread, None, k)
 }
 
+/// The server identity ([`FeatureSource::postgis_server_id`]) verified on the clients that read a
+/// source's rows, shared by its clones and the sources narrowed from it. A connection's own identity
+/// is that of its latest client, which can be another server than the one an earlier read was on.
+#[derive(Clone, Debug, Default)]
+pub struct RowsServer(std::sync::Arc<std::sync::Mutex<Option<Option<String>>>>);
+
+impl RowsServer {
+    /// Notes that rows were read from the server `id` (`None`: one that doesn't say). Rows from two
+    /// servers are from none that can be named, whatever is read later.
+    pub fn note(&self, id: Option<String>) {
+        let mut slot = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.as_mut() {
+            None => *slot = Some(id),
+            Some(was) if *was != id => *was = None,
+            Some(_) => {}
+        }
+    }
+
+    /// The server every row read so far came from; the outer `None` when none was read.
+    pub fn read_from(&self) -> Option<Option<String>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+}
+
 /// Adds the counts of a later read to `counts` ([`Batch::unread_dates`]).
 pub fn add_unread_dates(counts: &mut Vec<usize>, more: &[usize]) {
     if counts.len() < more.len() {
@@ -770,6 +794,11 @@ pub trait FeatureSource: Send + Sync {
     /// non-blocking (never opens a connection or runs a query); `None` for non-PostGIS sources or
     /// when unavailable.
     fn postgis_server_id(&self) -> Option<String> {
+        None
+    }
+    /// Which PostGIS server this source's rows came from, kept up to date by its reads: taken before
+    /// a read, it can be asked after it. `None` for non-PostGIS sources.
+    fn postgis_rows_server(&self) -> Option<RowsServer> {
         None
     }
     /// Whether the map draws the source by complete traversal ([`FeatureSource::visit_chunks`])
@@ -2869,9 +2898,9 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
     let definition = wkt2.or(wkt1);
     // The vertical system of the definition read. One that can't be recorded is said, and recorded as
     // unknown, not as the one a compound code beside it has.
-    let vertical = |definition: Option<&str>, notes: &mut crate::loss::Notes| {
+    let vertical = |definition: Option<&str>, crs: Crs, notes: &mut crate::loss::Notes| {
         let mut said: crate::loss::Notes = definition.and_then(crate::raster::wkt::vertical_note).into_iter().collect();
-        let vertical = definition.and_then(|d| crate::raster::wkt::vertical_recorded(d, &mut said));
+        let vertical = definition.and_then(|d| crate::raster::wkt::vertical_recorded(d, Some(crs), &mut said));
         notes.extend(said.into_iter().map(|n| n.prefixed(what)));
         vertical
     };
@@ -2899,7 +2928,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                     notes.extend(passed_over("its WKT1 definition"));
                 }
                 notes.extend(note.map(|n| n.prefixed(what)));
-                let vertical = vertical(named, notes);
+                let vertical = vertical(named, crs, notes);
                 return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical, notes)));
             }
             // Another body's system that can't be read: not returned here, as the definition path
@@ -2915,7 +2944,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                     notes.push(note.prefixed(what));
                 }
                 // A vertical system is the definition's, whichever gives the horizontal one.
-                let vertical = vertical(named, notes);
+                let vertical = vertical(named, crs, notes);
                 return Some(Ok(Reproject::from_crs(crs, notes).with_vertical(vertical, notes)));
             }
         }
@@ -2952,7 +2981,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
         let crs = match read {
             Ok((crs, said)) => {
                 let mut said = crate::loss::Notes::from(said);
-                vertical = crate::raster::wkt::vertical_recorded(definition, &mut said);
+                vertical = crate::raster::wkt::vertical_recorded(definition, Some(crs), &mut said);
                 notes.extend(said.into_iter().map(|n| n.prefixed(what)));
                 // An IAU code names another body's system, so an Earth definition read in its
                 // place is said.

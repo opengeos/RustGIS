@@ -297,7 +297,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     font (the title and headings bold, as drawn) and wrapped to their box, so none runs past it,
     and each box grows to hold them. `{projection}`, `{datum}` and
     `{grid}` are filled from the map when the layout is made. `{date}` and the other dynamic text
-    tokens stay live. The reference defaults to the projection, datum and grid (the
+    tokens stay live, except in the credits that **Sources** fills in by itself, which are drawn as
+    written. The reference defaults to the projection, datum and grid (the
     projection and datum alone with `"grid": "none"`), and the authorship to
     "Made with RustGIS · {date}" (`"author": ""` leaves it out). `headings` renames the two columns.
   - **The locator** (at the frame's top left unless the data is there): `"locator": "globe"` (a
@@ -576,7 +577,15 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   and `"color"`, its ink, are its options). `"exaggeration"` (0.01 to 10000) sets the vertical
   scale against the horizontal one, the raster's values taken as metres: the value axis then runs
   as high as the box holds, `"max"` isn't read, and samples over the top are drawn flat there,
-  which a notice and exports say. `layout.update` changes them, the frame aside:
+  which a notice and exports say.
+  `"fills": {"layer": "Geology"}` colours the area under the curve where the section line crosses
+  a polygon layer of the frame's map: each part in the colour the layer draws its polygon (its
+  patterns aren't drawn, which a notice says), `"fill"` elsewhere. Only the polygons the map
+  draws there count (its definition query, filters and classes switched off), the layer shown or
+  not. `"labels": true` writes each part's label where it fits: the value of `"field"`, by default
+  the class's label in the legend. `"fills": null` removes them.
+  The axes' numbers take the layout's decimal mark and have their thousands apart.
+  `layout.update` changes them, the frame aside:
   `layout.update={"element":7,"section":"B","thickness":40,"min":null}`.
 - **Measured grids**: a grid's **Type** is a **Graticule** (latitudes and longitudes, as above)
   or a **Measured grid**, as ArcGIS Pro has them: eastings and northings in a projected coordinate
@@ -1342,6 +1351,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     `layout.addElement` and `layout.update` say which marks in braces are drawn as typed. PDF and
     SVG keep each part as text. It is off by default. Scripts set `"markup": true`. A project with
     such a text needs this release or a later one to open.
+    **Fill in dynamic text**, turned off, draws `{date}`, `{map}` and the like as typed, as in a
+    credit someone else wrote. Scripts set `"literal": true`. A project with such a text needs this
+    release or a later one to open.
 
   Scripts give the family's name: `"font": "Garamond"`, with `"fallback": "serif"` if wanted;
   `labels.fonts` lists the installed families. The project keeps the name, never a file. A PDF
@@ -1957,7 +1969,10 @@ previews, edits and plays it.
 **Analyze › New Notebook** starts a notebook of text and command cells; **Add and Open** opens a
 RustGIS (`.rgisnb`) or Jupyter (`.ipynb`) notebook. A command cell runs one command per line
 (`id {json}` or `id={json}`, as in scripts) and shows each command's result beneath it. Notebooks save in
-either format. The Notebook pane opens beside the map, on half of the room right of the left
+either format. On the desktop, a run's tools, routes, simulations and queries are worked out in the
+background first, as a script's are: the status bar shows **Run Cells** and **Cancel**, and a
+cancelled run adds nothing. From the first command of any other kind, the rest holds the window until
+it finishes. The Notebook pane opens beside the map, on half of the room right of the left
 pane (at least 320 points where the window allows); drag its edge to give the notebook or the
 map more room.
 The cells of a RustGIS notebook contain RustGIS commands, not Python, even in an `.ipynb` file.

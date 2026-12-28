@@ -658,12 +658,11 @@ impl Features {
         if row >= self.len() {
             return None;
         }
-        let has = |shape: &Shape| shape.zm().map_or((false, false), |zm| (zm.z().is_some(), zm.m().is_some()));
-        let given = shape.as_ref().map(has);
+        let given = shape.as_ref().map(|s| (s.zm().is_some_and(|zm| zm.z().is_some()), s.zm().is_some_and(|zm| zm.m().is_some())));
         let (t, mut copy) = self.table_mut(true);
         let old = t.set_shape(row, shape, &mut copy)?;
-        if let (Some((z, m)), Some((had_z, had_m))) = (given, old.as_ref().map(has))
-            && ((had_z && !z) || (had_m && !m))
+        if let (Some((z, m)), Some(had)) = (given, old.as_ref().and_then(Shape::zm))
+            && had.lost_kinds(z, m)
         {
             drops.add_row();
         }
@@ -812,6 +811,7 @@ impl Features {
             table: Arc::new(table),
             shapes: Default::default(),
             lonlat_extent: Default::default(),
+            codes: Default::default(),
             max_id: Some(n as u64),
             id_floor: 0,
             numbers: Default::default(),
@@ -835,6 +835,22 @@ impl Features {
         self.subset_with(rows, true, step)
     }
 
+    /// Every row as new rows with ids numbered from 1, as [`Features::subset`] gives them when all
+    /// are listed, without a list of them: each part's geometry and columns are shared.
+    pub fn renumbered<E>(&self, mut step: impl FnMut(usize) -> Result<(), E>) -> Result<Features, CopyStop<E>> {
+        let table = self.table.renumbered(&mut step)?;
+        let n = table.len() as u64;
+        Ok(Features {
+            table: Arc::new(table),
+            shapes: Default::default(),
+            lonlat_extent: Default::default(),
+            codes: Default::default(),
+            max_id: Some(n),
+            id_floor: 0,
+            numbers: Default::default(),
+        })
+    }
+
     fn subset_with<E>(
         &self,
         rows: &[usize],
@@ -848,6 +864,7 @@ impl Features {
                 table: Arc::new(table),
                 shapes: Default::default(),
                 lonlat_extent: Default::default(),
+                codes: Default::default(),
                 max_id: (!keep_ids).then_some(n),
                 id_floor: 0,
                 numbers: Default::default(),

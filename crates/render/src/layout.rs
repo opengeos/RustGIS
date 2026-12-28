@@ -34,6 +34,7 @@ mod marked;
 mod north;
 mod picture;
 mod profile;
+mod profile_fills;
 mod scale_bar;
 mod section;
 mod swatch;
@@ -57,6 +58,7 @@ pub(crate) use marked::*;
 use north::*;
 pub use picture::*;
 pub use profile::*;
+pub use profile_fills::{Band, Split};
 pub use scale_bar::*;
 pub use section::*;
 use swatch::*;
@@ -1309,6 +1311,7 @@ fn draw_page(
                 outline,
                 fill,
                 markup,
+                literal,
             } => {
                 let first = layout.first_frame().and_then(frame);
                 let style = text_style(*bold, *italic, *font, font_name.as_deref(), *align, *letter_spacing)
@@ -1316,7 +1319,9 @@ fn draw_page(
                     .justified(*justify);
                 // Its marks read (#5198), its tokens filled in, then its case, then its wrap, and
                 // the lines it spreads ([`drawn_text`]).
-                let filled = |t: &str| expand(t, layout, info, first.and_then(|f| maps.get(f.1).map(|m| (m, f.2))));
+                let filled = |t: &str| {
+                    if *literal { t.to_string() } else { expand(t, layout, info, first.and_then(|f| maps.get(f.1).map(|m| (m, f.2)))) }
+                };
                 let drawn = drawn_text(t, *markup, filled, *case, *wrap, e.w, *size, style);
                 let words = drawn.words();
                 let look = TextLook { halo: *halo, outline: *outline, fill: *fill };
@@ -1411,7 +1416,9 @@ fn draw_page(
                 let read = profile_samples(layout, maps, p);
                 pending.profiles.extend(profile_note(e, &read));
                 match read {
-                    Ok((samples, section)) => draw_profile(&mut pm, r, p, (&samples, &section), layout.decimal_comma, ppp),
+                    Ok((samples, section)) => {
+                        draw_profile(&mut pm, r, p, (&samples, &section), layout.decimal_comma, paper_under(layout, e), ppp)
+                    }
                     Err(_) => placeholder(&mut pm, r, "Profile", ppp),
                 }
             }

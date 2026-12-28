@@ -405,6 +405,13 @@ saving it again without it. Saved `layout.addElement` and `layout.update` comman
 nothing. A saved `layout.import` whose `text` has such a text requires it as well, and a layout
 file (`.rgislayout`) with one lists it in its header.
 
+Projects with a layout text drawn as typed (`literal` on a text element, #5303) require
+`layout-text-literal`, so an older reader refuses them instead of filling in its dynamic text and
+saving it again without the setting. Saved `layout.addElement` and `layout.update` commands with
+`"literal": true` require it too; `false` and `null` need nothing. A saved `layout.import` whose
+`text` has such a text requires it as well, and a layout file (`.rgislayout`) with one lists it in
+its header.
+
 Projects with a layout line or arrow curved through points (`points` on a line element, #5199)
 require `layout-curved-lines`, so an older reader refuses them instead of drawing the line straight
 and saving it again without its points. Saved `layout.addElement` and `layout.update` commands that
@@ -700,6 +707,9 @@ has such a frame requires it as well.
 Projects with a section over the ground (`direction` line or path), or a profile with an
 `exaggeration`, require `layout-section-line` (#5194), and so do the saved commands and layout
 files that add one.
+
+A profile with `fills` (#5194) requires `layout-profile-fills`, and so do the saved commands and
+layout files that give it one.
 
 Projects with a profile beside a map frame (an element of kind `Profile`) require `layout-profile`,
 so an older reader refuses them instead of dropping the element (#2863 part 2). A saved
