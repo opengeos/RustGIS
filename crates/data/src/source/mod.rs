@@ -214,7 +214,6 @@ impl SourceInfo {
 }
 
 /// What [`columns_note`] says of columns left out for their type.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const NO_FIELD_FOR: [&str; 2] =
     ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"];
 

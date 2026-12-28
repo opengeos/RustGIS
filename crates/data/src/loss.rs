@@ -719,6 +719,12 @@ loss_codes! {
         "A reached-area polygon was drawn on a coarser grid than its trim distance asked for, to stay within memory, so its outline is rougher than the requested spacing.",
         "Use smaller breaks or a larger Trim Distance, or run on a computer with more free memory, for a finer polygon outline.",
     ),
+    ApproximatedCoincidentPoints => (
+        "approximated.coincident-points",
+        Approximated,
+        "Several input points of an interpolation lie at one place, so they were averaged into one point there: it goes through their mean, not through each of them.",
+        "Where the points differ for a reason (a depth, a date, a repeated reading), interpolate them apart with a filter; a duplicate can be deleted.",
+    ),
     ApproximatedDatum => (
         "approximated.datum",
         Approximated,

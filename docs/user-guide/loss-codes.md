@@ -1052,6 +1052,14 @@ A reached-area polygon was drawn on a coarser grid than its trim distance asked 
 
 **What to do:** Use smaller breaks or a larger Trim Distance, or run on a computer with more free memory, for a finer polygon outline.
 
+### `approximated.coincident-points` { #approximated.coincident-points }
+
+Several input points of an interpolation lie at one place, so they were averaged into one point there: it goes through their mean, not through each of them.
+
+**Where you see it:** Ordinary Kriging, whose equations can't hold two points at one place.
+
+**What to do:** Where the points differ for a reason (a depth, a date, a repeated reading), interpolate them apart with a filter; a duplicate can be deleted.
+
 ### `approximated.datum` { #approximated.datum }
 
 A datum RustGIS does not shift was treated as WGS 84, so places may be a little off.
