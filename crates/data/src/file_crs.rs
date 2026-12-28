@@ -176,8 +176,9 @@ mod tests {
         assert!(!file.says(&nap) && !file.says(&feet));
         let axis = feet.vertical_axis().expect("feet are kept as a readable vertical system");
         assert!((axis.to_meter - 0.3048).abs() < 1e-9);
-        // Nor are they read as in metres from a WKT that gives the code: terrio-crs doesn't write
-        // PROJJSON for an uncoded vertical WKT, so the reader records unknown and keeps the notice.
+        // Nor are they read as in metres from a WKT that gives the code: terrio-crs rejects a
+        // vertical WKT's EPSG code when its unit disagrees and writes no PROJJSON without a
+        // matching code, so the reader records unknown and keeps the notice.
         let coded = wkt::to_wkt(rd).unwrap();
         let coded = format!(
             r#"COMPD_CS["RD + NAP in feet",{coded},VERT_CS["NAP height",VERT_DATUM["Normaal Amsterdams Peil",2005],UNIT["foot",0.3048],AXIS["Gravity-related height",UP],AUTHORITY["EPSG","5709"]]]"#
