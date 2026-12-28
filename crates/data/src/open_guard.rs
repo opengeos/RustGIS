@@ -26,6 +26,43 @@ pub struct Guard {
     yourself: Arc<str>,
     /// The folder Project folder access admitted the files in (resolved), when it did.
     inside: Option<Arc<Path>>,
+    /// The file in one of the folders the user approved, when there is one.
+    approved: Option<Arc<Approved>>,
+}
+
+/// A file in, or linked into, a guarded folder that the user approved by name ([`Guard::approving`]).
+#[derive(Debug)]
+struct Approved {
+    /// As the call names it (absolute).
+    named: PathBuf,
+    /// Where it led when it was approved, if that could be told.
+    real: Option<PathBuf>,
+}
+
+impl Approved {
+    /// Whether the approval covers `path`: it leads to the file approved, into it (a grid's folder),
+    /// or to a part of it, which is in that file's folder or one below it and is named after it
+    /// ([`named_after`]) or as `path` is. A part's name that leads to some other file isn't covered.
+    fn covers(&self, path: &Path) -> bool {
+        let Ok(absolute) = std::path::absolute(path) else { return false };
+        let (Some(real), Some(place)) = (&self.real, resolved(&absolute)) else {
+            return absolute == self.named && self.real.is_none();
+        };
+        let (Some(folder), Some(own), Some(name)) = (real.parent(), real.file_name(), place.file_name()) else { return false };
+        place.starts_with(real)
+            || (place.starts_with(folder) && absolute.file_name() == Some(name))
+            || (place.parent() == Some(folder) && named_after(name, own))
+    }
+}
+
+/// Whether a file called `name` is, by its name in any case, `own` or one of its parts: `own`'s stem
+/// and a dot (a raster's sidecars, a Shapefile's other parts), or what SQLite adds to a database's name.
+fn named_after(name: &std::ffi::OsStr, own: &std::ffi::OsStr) -> bool {
+    let folded = |name: &std::ffi::OsStr| name.to_string_lossy().chars().flat_map(char::to_lowercase).collect::<String>();
+    let (name, whole) = (folded(name), folded(own));
+    let stem = Path::new(own).file_stem().map(folded);
+    name.strip_prefix(&whole).is_some_and(|rest| rest.is_empty() || SQLITE_COMPANIONS.contains(&rest))
+        || stem.is_some_and(|stem| name.strip_prefix(&stem).is_some_and(|rest| rest.starts_with('.')))
 }
 
 impl Guard {
@@ -33,7 +70,7 @@ impl Guard {
     /// them; `yourself`, the caller's way out ("run it yourself in RustGIS"), ending the refusal.
     pub fn new(roots: Vec<PathBuf>, bound: &[PathBuf], yourself: &str) -> Self {
         let bound = bound.iter().filter_map(|path| std::path::absolute(path).ok()).collect();
-        Self { roots: roots.into(), bound, yourself: yourself.into(), inside: None }
+        Self { roots: roots.into(), bound, yourself: yourself.into(), inside: None, approved: None }
     }
 
     /// The same guard, also keeping its files to `folder` (resolved, as Project folder access
@@ -43,6 +80,21 @@ impl Guard {
     /// can be swapped for a link after it, or made after it beside one bound.
     pub fn inside(mut self, folder: PathBuf) -> Self {
         self.inside = Some(folder.into());
+        self
+    }
+
+    /// The same guard, letting through the file `named`, which is in one of the folders and which the
+    /// user is asked about by that name, where it leads now; and its own parts there. Another file
+    /// the run opens with it, such as a part that is a link to one of the app's settings, is still
+    /// refused: the user wasn't told of it (#5119).
+    pub fn approving(mut self, named: &Path) -> Self {
+        self.approved = std::path::absolute(named).ok().map(|named| Arc::new(Approved { real: resolved(&named), named }));
+        self
+    }
+
+    /// The same guard, letting through what `other` does by the user's approval ([`Self::approving`]).
+    pub fn approving_as(mut self, other: &Self) -> Self {
+        self.approved = other.approved.clone();
         self
     }
 
@@ -138,6 +190,7 @@ fn check_for(path: &Path, named: &Path) -> std::io::Result<()> {
         }
         match in_root(path, &guard.roots) {
             Some(false) => {}
+            _ if guard.approved.as_ref().is_some_and(|approved| approved.covers(path)) => {}
             Some(true) => return Err(std::io::Error::other(Refused(protected(path, false, &guard.yourself)))),
             None => return Err(std::io::Error::other(Refused(unresolved(path, false, &guard.yourself)))),
         }

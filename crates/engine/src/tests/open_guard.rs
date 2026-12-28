@@ -2,7 +2,8 @@
 //! wasn't in RustGIS's own folders, then swapped for a link into one of them before it is opened,
 //! is refused as it is opened, and nothing is added (#4005). So is one the user approved, or
 //! remembered, at a level where every file asks (#4128). One test per caller and level whose run
-//! is now checked again; the user's own reads and an approved protected file are unchanged.
+//! is now checked again; the user's own reads are unchanged, and an approved protected file is read
+//! with its own parts (#5119).
 use super::*;
 use crate::CmdResult;
 use crate::cmd::reads::{read_ahead, read_land};
@@ -2605,6 +2606,66 @@ fn an_approved_whole_read_of_a_protected_source_still_works() {
     assert!(!out.exists());
     run_approved(&mut s, &Call::command("layer.loadAll", json!({"layer": "Protected source"}))).unwrap();
     assert!(!s.map().layer_by_name("Protected source").is_some_and(rustgis_map::Layer::is_streamed));
+}
+
+/// Approving a file in RustGIS's own folders, or one that links into them, lets its own parts
+/// there be read with it. A part that links to another file of theirs isn't one the user was asked
+/// about, so it is refused and nothing is added (#5119).
+#[cfg(unix)]
+#[test]
+fn open_guard_refuses_a_linked_part_of_an_approved_protected_file() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_linked_part_of_an_approved_protected_file") {
+        return;
+    }
+    use std::os::unix::fs::symlink;
+    let mut s = world();
+    let swap = Swap::fresh("approved-protected-parts", "sites.geojson", GEOJSON.as_bytes());
+    let own = swap.protected.join("cities.shp");
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": own})).unwrap();
+    std::fs::write(swap.protected.join("token.json"), "secret").unwrap();
+    // The same file, reached by links with a name of their own.
+    let linked = swap.folder.join("towns.shp");
+    for part in ["shp", "shx", "dbf", "prj"] {
+        symlink(own.with_extension(part), linked.with_extension(part)).unwrap();
+    }
+    let add = |path: &Path| Call::command("layer.addData", json!({"path": path, "qgisStyle": false}));
+    for path in [&own, &linked] {
+        let before = s.map().layers.len();
+        run_approved(&mut s, &add(path)).unwrap();
+        assert_eq!(s.map().layers.len() - before, 1, "{}", path.display());
+    }
+    for path in [&linked, &own] {
+        let (before, dbf) = (s.map().layers.len(), path.with_extension("dbf"));
+        std::fs::remove_file(&dbf).unwrap();
+        symlink(swap.protected.join("token.json"), &dbf).unwrap();
+        let error = run_approved(&mut s, &add(path)).unwrap_err();
+        assert!(error.contains(&refusal_at(&dbf, YOURSELF)), "{error}");
+        assert_eq!(s.map().layers.len(), before);
+    }
+}
+
+/// The approval of a file that links into RustGIS's own folders is for where it led then: led to
+/// another file of theirs before the run, it is refused.
+#[cfg(unix)]
+#[test]
+fn open_guard_refuses_an_approved_protected_file_led_elsewhere_since() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_an_approved_protected_file_led_elsewhere_since") {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("approved-protected-moved", "roads.geojson", GEOJSON.as_bytes());
+    std::fs::write(swap.protected.join("other.geojson"), GEOJSON).unwrap();
+    let lead = |to: &str| {
+        std::fs::remove_file(&swap.file).unwrap();
+        std::os::unix::fs::symlink(swap.protected.join(to), &swap.file).unwrap();
+    };
+    lead("roads.geojson");
+    let (scope, before) = (assistant(AssistantAccess::Full), s.map().layers.len());
+    let Outcome::NeedsApproval(approved) = s.review(&scope, &swap.add()) else { panic!("a protected file asks at Full access") };
+    lead("other.geojson");
+    let error = s.run_permitted(scope, approved.allow(), &swap.add()).map_err(String::from).unwrap_err();
+    assert!(error.contains(&swap.refusal(YOURSELF)), "{error}");
+    assert_eq!(s.map().layers.len(), before);
 }
 
 /// Export Features leaves its destination as the named file, so an approved protected destination
