@@ -1427,9 +1427,10 @@ pub(crate) fn project_work(s: &Session, p: &Value) -> Result<super::workflows::W
         None | Some(Value::Null) => warp::Method::Sample(warp::Resampling::Nearest),
         Some(v) => v.as_str().and_then(warp::Method::parse).ok_or("resampling is nearest, bilinear, cubic, average or mode")?,
     };
-    let (spec, notes) = grid_spec(s, p, r.crs)?;
+    // Before the grid, which has notices to give.
     let path = tif_path(p)?;
     let out_name = name(p, format!("{} projected", r.name))?;
+    let (spec, notes) = grid_spec(s, p, r.crs)?;
     Ok(Box::new(move || {
         let mut notes = notes;
         // Kept apart from the other notes: their texts are translated where they are shown.
