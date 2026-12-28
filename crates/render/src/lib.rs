@@ -15146,6 +15146,8 @@ pub fn render_png_within(map: &mut Map, view: &View, limit: &Limit) -> Result<Ve
 pub fn relief_z_factor(map: &Map, layer: &rustgis_map::Layer, view: &View) -> Option<f64> {
     let rl = layer.raster.as_ref()?;
     let (flat, key) = (map.flat(), map.projection.code());
+    // A tilted view is lit at the scale of its flat one ([`raster::ScaleView`]).
+    let view = &View { camera: Camera { pitch: 0.0, ..view.camera }, ..*view };
     let globe = map.projection.is_globe().then(|| Globe::new(&view.camera, view.width, view.height));
     let place = globe.as_ref().map_or(raster::Place::Flat(&flat, &key), raster::Place::Globe);
     raster::adjusted_z(rl.drawing_grid()?, &rl.style, view, place)

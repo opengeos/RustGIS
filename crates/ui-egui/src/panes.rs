@@ -16398,12 +16398,16 @@ pub(crate) mod tests {
             z.push(shown(&h).expect("the factor of the view"));
         }
         assert!(z[0] > 2.0 && z[1] > z[0], "{z:?}");
+        // A tilted view is lit as its flat one is.
+        h.state_mut().session.map_mut().camera.pitch = 50.0;
+        h.run_steps(2);
+        assert_eq!(shown(&h), z.last().copied());
         h.get_by_label("Adjust Z factor to the scale").click();
         h.run_steps(3);
         assert_eq!(shown(&h), None);
         assert!(
-            !h.state_mut().run("raster.symbology", json!({"layer": id, "type": "shadedRelief", "zPower": 1})).is_ok(),
-            "still adjusted"
+            h.state_mut().run("raster.symbology", json!({"layer": id, "type": "shadedRelief", "zPower": 1})).is_err(),
+            "a power is refused once it is off"
         );
     }
 
