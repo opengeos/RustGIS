@@ -444,8 +444,9 @@ fn elevation_params(s: &Source) -> Value {
             p[k] = json!(v);
         }
     }
-    if let Some(z) = text(&s.extra, "maxZoom").and_then(|z| z.parse::<u32>().ok()) {
-        p["maxZoom"] = json!(z);
+    if let Some(z) = text(&s.extra, "maxZoom") {
+        // One that isn't a number goes on as it is, and the command says so.
+        p["maxZoom"] = z.trim().parse::<u32>().map_or_else(|_| json!(z), |z| json!(z));
     }
     p
 }
@@ -1180,6 +1181,9 @@ mod tests {
         app.session.run("sources.save", &saved).unwrap();
         let source = app.session.sources.saved.first().cloned().unwrap();
         assert_eq!(elevation_params(&source)["attribution"], "A survey");
+        let mut odd = source.clone();
+        odd.extra["maxZoom"] = json!("nine");
+        assert!(app.session.run("raster.elevationFromTiles", &elevation_params(&odd)).unwrap_err().contains("maxZoom"));
         open(&mut app, &source).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while crate::analysispane::land_job(&mut app) {
