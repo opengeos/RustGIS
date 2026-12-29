@@ -260,6 +260,7 @@ mod tests {
         assert!(!copied(r#"{"type":"LineString","coordinates":[[1,2,null],[3,4,5]]}"#).0);
         assert_eq!(MARK, format!("{MISSING:e}").as_bytes());
         // A file that already has the mark is refused, whatever digits come before it.
+        let dir = tempfile::tempdir().unwrap();
         let own = dir.path().join("own.geojsonl");
         std::fs::write(&own, format!(r#"{{"type":"LineString","coordinates":[[1,2],[77.3,4,7{MISSING:e}]]}}"#)).unwrap();
         let refused = copy_with_missing_heights(&own, &dir.path().join("own.copy")).unwrap_err().to_string();

@@ -2131,6 +2131,9 @@ mod tests {
         let kept = line.strip_prefix(LOST).unwrap();
         assert_eq!(read_lost(kept), Some(lost));
         assert!((0..kept.len()).all(|n| read_lost(&kept[..n]).is_none()));
+        // A count with no place in the list isn't kept as words alone: the layer is converted again.
+        let unlisted: Notes = [Note::tallied(None, Tally::new(Finder::Gdal, Counted::IntegerOverflow, Some(2)))].into_iter().collect();
+        assert_eq!(read_lost(lost_line(&unlisted).strip_prefix(LOST).unwrap()), None);
         assert_eq!(read_lost(lost_line(&Notes::new()).strip_prefix(LOST).unwrap()), Some(Notes::new()));
     }
 

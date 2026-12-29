@@ -358,7 +358,7 @@ pub fn has_zm(bytes: &[u8]) -> bool {
     header_type(bytes).is_some_and(|ty| {
         ty & 0xC000_0000 != 0
             || (ty & 0x0FFF_FFFF) / 1000 > 0
-            || matches!(ty & 0x0FFF_FFFF, 4..=7) && Reader::new(bytes).any_zm(0) == Some(true)
+            || matches!(ty & 0x0FFF_FFFF, 4..=7 | 15 | 16) && Reader::new(bytes).any_zm(0) == Some(true)
     })
 }
 
@@ -999,8 +999,11 @@ mod tests {
             b.extend(face);
             b
         };
+        // One whose own header says x and y alone, as a multipolygon's may.
+        let mut flat_header = of_faces(16, face(17));
+        flat_header[1..5].copy_from_slice(&16u32.to_le_bytes());
         // A TIN's faces are triangles, a polyhedral surface's polygons.
-        for bytes in [face(17), of_faces(16, face(17)), of_faces(15, face(3))] {
+        for bytes in [face(17), of_faces(16, face(17)), of_faces(15, face(3)), flat_header] {
             let geometry = decode(&bytes).unwrap();
             assert_eq!(geometry, decode(&face(3)).unwrap());
             let (shape, infinite) = shape(geometry, &bytes).unwrap();
