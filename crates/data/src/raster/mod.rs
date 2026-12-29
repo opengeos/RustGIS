@@ -3276,6 +3276,8 @@ pub fn read_hdf4(path: &Path, subdataset: Option<&str>, crs: Option<&str>) -> Re
     match hdf4::read_path(path, subdataset, crs) {
         Ok(read) => Ok((read.raster, read.subdataset)),
         Err(DataError::Cancelled) => Err(DataError::Cancelled),
+        // A file the run's guard refuses isn't read through GDAL either.
+        Err(DataError::Io(e)) if crate::open_guard::refusal(&e) => Err(DataError::Io(e)),
         // GDAL's own refusal says less of the file than the first.
         Err(e) => match gdal::convert(path, subdataset, crs) {
             Ok(c) => read_converted(path, &c).map(|r| (r, c.subdataset)),

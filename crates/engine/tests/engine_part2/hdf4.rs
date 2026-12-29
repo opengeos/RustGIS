@@ -61,6 +61,8 @@ fn an_hdf4_upload_that_cannot_be_read_is_refused() {
     let mut s = crate::common::new_session(Project::default());
     let e = upload(&mut s, json!({"layer": "ndvi"})).unwrap_err();
     assert!(e.contains("grids.hdf") && e.contains("no subdataset 'ndvi'"), "{e}");
+    let e = upload(&mut s, json!({"crs": 4326})).unwrap_err();
+    assert!(e.contains("crs must be"), "{e}");
     for (bytes, said) in [(&b"\x89HDF\r\n\x1a\n"[..], "HDF5"), (&GRIDS[..200], "HDF4")] {
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         let e = s.run("layer.addDataBytes", &json!({"fileName": "a.hdf", "data": data})).unwrap_err();
@@ -84,6 +86,8 @@ fn an_hdf4_file_added_by_path_is_as_its_upload() {
     std::fs::create_dir_all(&dir.0).unwrap();
     let path = dir.0.join("grids.hdf");
     std::fs::write(&path, GRIDS).unwrap();
+    let e = crate::common::new_session(Project::default()).run("layer.addData", &json!({"path": path, "crs": 4326})).unwrap_err();
+    assert!(e.contains("crs must be"), "{e}");
     for layer in [Value::Null, json!("ybx")] {
         let mut s = crate::common::new_session(Project::default());
         s.run("layer.addData", &json!({"path": path, "layer": layer})).unwrap();
@@ -129,6 +133,11 @@ fn an_hdf4_upload_is_read_ahead() {
     let ahead = reads::read_ahead(&mut s, "layer.addDataBytes", &given(&GRIDS[..200], json!({}))).unwrap();
     let e = ahead.run(&control).and_then(|read| reads::read_land(&mut s, read).map(|_| ())).unwrap_err();
     assert!(e.contains("HDF4") && s.map().layers.is_empty(), "{e}");
+    // A system that isn't text is refused, not set aside.
+    let p = given(GRIDS, json!({"crs": 4326}));
+    let ahead = reads::read_ahead(&mut s, "layer.addDataBytes", &p).and_then(|a| a.run(&control));
+    let e = ahead.and_then(|read| reads::read_land(&mut s, read).map(|_| ())).unwrap_err();
+    assert!(e.contains("crs must be") && s.map().layers.is_empty(), "{e}");
 }
 
 /// A download is read off the frame: by its name, or by its first bytes when the address has none.

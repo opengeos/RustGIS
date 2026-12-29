@@ -7,8 +7,9 @@
 //! one it reads, as one GDAL converts does, so projects saved either way open the same raster.
 //!
 //! Memory: the grid it gives, 4 bytes a cell kept (`f32`), and beside it one strip of rows
-//! ([`STRIP_SAMPLES`]), or of a chunk of the file ([`CHUNK_SAMPLES`]). A file held in memory (an
-//! upload, the browser) is copied once for the reader; a file on disk is read by range.
+//! ([`STRIP_SAMPLES`]), or of a chunk of the file ([`CHUNK_BYTES`]). A file held in memory (an
+//! upload, the browser) is copied for the reader each time it is opened, one copy at a time; a file
+//! on disk is read by range.
 
 use std::path::Path;
 
@@ -23,9 +24,9 @@ use crate::{DataError, Result};
 const SIGNATURE: [u8; 4] = [0x0e, 0x03, 0x13, 0x01];
 /// Samples read at a time, unless one row of the file's chunks holds more.
 const STRIP_SAMPLES: usize = 4 << 20;
-/// Most samples read at a time for the sake of whole chunks: a field compressed whole is one chunk.
-/// Past it a chunk is decoded once for each strip of it.
-const CHUNK_SAMPLES: usize = 64 << 20;
+/// Most bytes of samples, as the file stores them, read at a time for the sake of whole chunks: a
+/// field compressed whole is one chunk. Past it a chunk is decoded once for each strip of it.
+const CHUNK_BYTES: usize = 256 << 20;
 /// The first bytes of an HDF5 file.
 const HDF5_SIGNATURE: &[u8] = b"\x89HDF\r\n\x1a\n";
 /// Most names listed in a message.
@@ -72,7 +73,11 @@ pub fn read_path(path: &Path, layer: Option<&str>, crs: Option<&str>) -> Result<
     let full = std::path::absolute(path)?;
     let full = full.to_str().ok_or_else(|| bad(format!("{}: the path is not valid UTF-8", path.display())))?;
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
-    let mut read = read(stem, layer, crs, |name| terrio::hdf4::open(name.unwrap_or(full)).map_err(bad))?;
+    let mut read = read(stem, layer, crs, |name| {
+        // Opened by path, and again for a chosen raster: the run's guard is asked each time.
+        crate::open_guard::check(Path::new(full))?;
+        terrio::hdf4::open(name.unwrap_or(full)).map_err(bad)
+    })?;
     read.raster.source = Some(path.display().to_string());
     Ok(read)
 }
@@ -232,7 +237,7 @@ fn grid(stem: &str, source: &mut LazyRaster, crs: Option<&str>) -> Result<Raster
     let mut rounded = vec![0u64; bands];
     // Whole rows of the file's chunks at a time, so none is decoded twice.
     let chunk = source.block_size().map_or(1, |b| b.1).clamp(1, rows.max(1));
-    let strip = strip_rows(cols.saturating_mul(bands), chunk);
+    let strip = strip_rows(cols.saturating_mul(bands), chunk, source.data_type().size_bytes());
     crate::progress::begin(rows);
     let mut top = 0;
     while top < rows {
@@ -300,10 +305,11 @@ fn step_for(cols: usize, rows: usize, bands: usize, max: usize) -> Option<usize>
     step_within(cols, rows, max / bands.max(1))
 }
 
-/// The rows read at a time, of `width` samples each, from a file whose chunks have `chunk` rows.
-fn strip_rows(width: usize, chunk: usize) -> usize {
+/// The rows read at a time, of `width` samples of `size` bytes, from a file whose chunks have
+/// `chunk` rows.
+fn strip_rows(width: usize, chunk: usize, size: usize) -> usize {
     let (width, chunk) = (width.max(1), chunk.max(1));
-    ((STRIP_SAMPLES / width / chunk).max(1) * chunk).min((CHUNK_SAMPLES / width).max(1))
+    ((STRIP_SAMPLES / width / chunk).max(1) * chunk).min((CHUNK_BYTES / size.max(1) / width).max(1))
 }
 
 /// Which samples of a strip a band keeps: the strip's `rows` rows start at the file's row `top`,
@@ -451,13 +457,44 @@ mod tests {
         assert!(e.contains("isn't an HDF4 file") && !e.contains("HDF5"), "{e}");
     }
 
+    /// A name in capitals is the same file, whichever way it is read.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_name_in_capitals_is_read_here_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("GRIDS.HDF");
+        std::fs::write(&path, GRIDS).unwrap();
+        assert!(is_hdf4_file(&path));
+        let read = super::super::read_path(&path).unwrap();
+        assert_eq!((read.name.as_str(), &read.bands[0].data), ("GRIDS yx", &grid("yx").bands[0].data));
+    }
+
+    /// A file in a folder the run may not read is refused, by GDAL's route too, and one outside it
+    /// is read.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_the_run_may_not_open_is_refused() {
+        use crate::open_guard::{Guard, with_guard};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grids.hdf");
+        std::fs::write(&path, GRIDS).unwrap();
+        let guard = |root: std::path::PathBuf| Some(Guard::new(vec![root], std::slice::from_ref(&path), "run it yourself"));
+        for layer in [None, Some("ll")] {
+            let read = || super::super::read_hdf4(&path, layer, None);
+            let e = with_guard(guard(dir.path().canonicalize().unwrap()), read).err().unwrap();
+            assert!(matches!(&e, DataError::Io(e) if crate::open_guard::refusal(e)), "{e}");
+            assert!(with_guard(guard(dir.path().join("elsewhere")), read).is_ok());
+        }
+    }
+
     /// Whole chunks at a time, but not a whole field that is one chunk, however large.
     #[test]
     fn strips_are_bounded_whatever_the_chunks() {
-        assert_eq!(strip_rows(1200, 100), 3400);
-        assert_eq!(strip_rows(4800, 4800), 4800);
-        assert_eq!(strip_rows(40_000, 40_000), 1677);
-        assert_eq!((strip_rows(0, 0), strip_rows(usize::MAX, usize::MAX)), (STRIP_SAMPLES, 1));
+        assert_eq!(strip_rows(1200, 100, 2), 3400);
+        assert_eq!(strip_rows(4800, 4800, 2), 4800);
+        // The same bytes whatever the samples' type.
+        assert_eq!([1, 2, 4, 8].map(|size| strip_rows(40_000, 40_000, size)), [6710, 3355, 1677, 838]);
+        assert_eq!((strip_rows(0, 0, 0), strip_rows(usize::MAX, usize::MAX, 8)), (STRIP_SAMPLES, 1));
     }
 
     /// Every band is kept at the same step, so narrow rows of many bands count each band whole.
@@ -517,14 +554,17 @@ mod tests {
     #[test]
     fn fields_read_as_gdal_reads_them() {
         use super::super::gdal;
-        if !crate::source::gdal::test_runs().unwrap() {
+        if !gdal::test_runs().unwrap() {
+            return;
+        }
+        // CI's GDAL is built without the driver; one that has it must read the file.
+        let gdalinfo = crate::source::external::program("RUSTGIS_GDAL_BIN", "gdalinfo").unwrap();
+        let formats = std::process::Command::new(gdalinfo).arg("--formats").output().unwrap();
+        assert!(formats.status.success(), "{formats:?}");
+        if !String::from_utf8_lossy(&formats.stdout).contains("HDF4Image") {
             return;
         }
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hdf4/grids.hdf");
-        // CI's GDAL is built without the driver.
-        if gdal::subdatasets(&path).is_err() {
-            return;
-        }
         // Not "xy" ([`a_field_stored_by_columns_is_read_by_rows`]), nor "bayx", whose four dimensions
         // are all read here and three of twelve bands by GDAL.
         for layer in ["yx", "byx", "ybx", "merged b", "ll"] {

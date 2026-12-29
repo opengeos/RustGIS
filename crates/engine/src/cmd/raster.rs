@@ -2444,10 +2444,10 @@ pub(crate) fn add_gdal_read(s: &mut Session, p: &Value, path: &str, scaled: bool
 /// subdataset (a NetCDF variable) and `"crs"` gives a coordinate system the file doesn't say.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn add_gdal_path(s: &mut Session, p: &Value, path: &str) -> CmdResult {
-    let scaled = super::layer::scaled(p);
+    let (scaled, crs) = (super::layer::scaled(p), crs_text(p)?);
     let (subdataset, r) = match super::reads::take::<GdalRead>(s, &gdal_key(path, scaled)) {
         Some(read) => read,
-        None => read_gdal(path, text(p, "layer"), text(p, "crs"), scaled),
+        None => read_gdal(path, text(p, "layer"), crs, scaled),
     }?;
     add_gdal_read(s, p, path, scaled, subdataset, r)
 }
@@ -2463,8 +2463,7 @@ fn add_hdf4_bytes(
     zoom: Option<bool>,
     drawn: Option<DownloadRead>,
 ) -> CmdResult {
-    let crs = text(p, "crs");
-    crs.map(super::count_typed_crs).transpose()?;
+    let crs = crs_text(p)?;
     let mut r = match drawn {
         Some(DownloadRead::Page(r)) => r,
         _ => raster::hdf4::read_bytes(&name, &bytes, text(p, "layer"), crs).map_err(|e| e.with_context(&name))?.raster,
@@ -2648,6 +2647,8 @@ pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
         }));
     }
     if raster::hdf4::is_hdf_name(&name) && decoded_len(data) <= MAX_UPLOAD_BYTES && wants_scan(p, &name).is_ok() {
+        // One that isn't text is refused where the command runs.
+        crs_text(p).ok()?;
         let key = grid_bytes_key(&name, p)?;
         let given = |key| text(p, key).map(str::to_string);
         let (data, layer, crs, scaled) = (data.to_string(), given("layer"), given("crs"), super::layer::scaled(p));
