@@ -8299,17 +8299,17 @@ fn unread_rasters_said(geotiffs: &[String], rasters: &[(String, Vec<String>)]) -
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
-/// What a zip says of the raster tables of its GeoPackage `leaf`, naming the first few.
-fn zip_gpkg_rasters_said(leaf: &str, tables: &[String]) -> String {
+/// What a zip says of the raster tables of its GeoPackage `member`, naming the first few.
+fn zip_gpkg_rasters_said(member: &str, tables: &[String]) -> String {
     const NAMED: usize = 5;
     let count = tables.len();
     let named = tables.iter().take(NAMED).map(|t| format!("'{}'", name_said(t))).collect::<Vec<_>>().join(", ");
     let more = if count > NAMED { format!(", and {} more", count - NAMED) } else { String::new() };
     let what = if count == 1 { "raster table" } else { "raster tables" };
-    let leaf = name_said(leaf);
+    let member = name_said(member);
     // The web app reads none from a GeoPackage by itself either.
     let on = if cfg!(target_arch = "wasm32") { " on the desktop" } else { "" };
-    format!("{count} {what} of {leaf} not added ({named}{more}): unzip it and add {leaf} by itself{on}")
+    format!("{count} {what} of {member} not added ({named}{more}): unzip it and add {member} by itself{on}")
 }
 
 /// The names of a zip's files (no folders, no macOS resource forks), in name order. Nothing is
@@ -8533,10 +8533,11 @@ pub const MAX_ZIP_LAYERS: usize = 32;
 /// charging each table against the zip read's remaining memory `budget`, and skipping any
 /// unreadable table or view with a notice while still reading the rest. With a `pick`
 /// only the table of that name is read, as from the file unzipped, and the others are named in
-/// `unpicked`. Its raster tables aren't read from a zip: `rasters` gets what to say of them, unless
-/// a table picked was found.
+/// `unpicked`. Its raster tables aren't read from a zip: `rasters` gets what to say of them, the
+/// GeoPackage named by its path in the zip, `member`.
 fn read_zip_gpkg(
     leaf: &str,
+    member: &str,
     bytes: Vec<u8>,
     room: usize,
     budget: &mut usize,
@@ -8635,12 +8636,12 @@ fn read_zip_gpkg(
         }
     }
     // Listed for this notice alone: a catalog that can't be is said, and the other tables stay.
-    let rasters_left = match raster_tables {
-        Ok(tables) if tables.is_empty() => None,
-        Ok(tables) => Some(zip_gpkg_rasters_said(leaf, &tables)),
+    match raster_tables {
+        Ok(tables) if tables.is_empty() => {}
+        Ok(tables) => rasters.push(zip_gpkg_rasters_said(member, &tables)),
         Err(e @ DataError::Cancelled) => return Err(e),
-        Err(e) => Some(format!("{}: its raster tables couldn't be listed ({e})", name_said(leaf))),
-    };
+        Err(e) => rasters.push(format!("{}: its raster tables couldn't be listed ({e})", name_said(member))),
+    }
     let reasons: Vec<String> = [("feature", &feature_failures), ("attribute", &attr_failures)]
         .into_iter()
         .filter(|(_, failed)| !failed.is_empty())
@@ -8658,13 +8659,7 @@ fn read_zip_gpkg(
         if styles_left {
             why = format!("{why}; {}", crate::source::GPKG_STYLES_LEFT_OUT);
         }
-        if let Some(left) = rasters_left {
-            why = format!("{why}; {left}");
-        }
         return Err(DataError::Format(format!("{leaf}: {why}")));
-    }
-    if pick.is_none() || out.is_empty() {
-        rasters.extend(rasters_left);
     }
     if let Some((_, report)) = out.first_mut() {
         for reason in reasons {
@@ -8820,6 +8815,16 @@ impl ZipLayerRead {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Streamed(_) => None,
             Self::Unpicked { .. } => None,
+        }
+    }
+
+    /// Whether this layer was read as the one `want` picks: only the pick is unpacked or named so.
+    fn is_picked(&self, want: &str) -> bool {
+        match self {
+            Self::Whole(layer) => picks_layer(&layer.dataset.name, want),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streamed(_) => true,
+            Self::Unpicked { .. } => false,
         }
     }
 
@@ -9614,7 +9619,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             let room = MAX_ZIP_LAYERS.saturating_sub(held(&out));
             let mut overflow = Vec::new();
             let mut unpicked = Vec::new();
-            let result = read_zip_gpkg(leaf, b, room, budget, &mut overflow, pick, &mut unpicked, &mut gpkg_rasters).map(plain);
+            let result = read_zip_gpkg(leaf, &n, b, room, budget, &mut overflow, pick, &mut unpicked, &mut gpkg_rasters).map(plain);
             out.extend(unpicked.into_iter().map(|name| ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() }));
             for name in overflow {
                 skipped.push(format!("{n}: {name} (past the {MAX_ZIP_LAYERS}-layer limit)"));
@@ -9683,6 +9688,9 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             list
         }
     };
+    // Those of a zip a layer picked was found in were left out on purpose, whichever file had it.
+    let picked = pick.is_some_and(|want| out.iter().any(|layer| layer.is_picked(want)));
+    let gpkg_rasters = if picked { Vec::new() } else { cap(gpkg_rasters) };
     let mut skipped = cap(skipped);
     let over_limit_count = over_limit.len();
     let over_limit = cap(over_limit);
@@ -9706,6 +9714,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     let unread_rasters = unread_rasters_said(&geotiffs, &rasters);
     if out.is_empty() {
         skipped.extend(unread_rasters.iter().cloned());
+        skipped.extend(gpkg_rasters.iter().cloned());
     }
     if geodatabase.get() {
         skipped.push("File Geodatabase contents (unzip the archive and add the .gdb folder on the desktop)".into());
@@ -9745,7 +9754,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     if let Some(first) = out.first_mut()
         && !gpkg_rasters.is_empty()
     {
-        let said = cap(gpkg_rasters).join("; ");
+        let said = gpkg_rasters.join("; ");
         first.messages_mut().push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{file_name}: {said}")));
     }
     // One notice for every table that lacked a column named, with how many took the columns given.

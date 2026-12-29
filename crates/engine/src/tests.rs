@@ -24525,6 +24525,16 @@ fn a_zipped_geopackages_raster_tables_are_said() {
     let conn = rusqlite::Connection::open(&only).unwrap();
     add_gpkg_raster_table(&conn, "dem", None, &[]);
     drop(conn);
+    let zip_of = |name: &str, files: &[(&str, &std::path::Path)]| {
+        let path = dir.join(name);
+        let files: Vec<_> = files.iter().map(|(n, p)| (n.to_string(), std::fs::read(p).unwrap())).collect();
+        std::fs::write(&path, rustgis_data::zip::write(&files).unwrap()).unwrap();
+        path
+    };
+    let csv = dir.join("a.csv");
+    std::fs::write(&csv, "name,n\na,1\nb,2\n").unwrap();
+    let beside = zip_of("beside.zip", &[("a.csv", &csv), ("in.gpkg", &only)]);
+    let two = zip_of("two.zip", &[("north/in.gpkg", &inner), ("south/in.gpkg", &only)]);
     let only = zip("only.zip", &only);
     let said = "raster tables of in.gpkg not added ('dem', 'slope'): unzip it and add in.gpkg by itself";
     for bytes in [false, true] {
@@ -24563,6 +24573,24 @@ fn a_zipped_geopackages_raster_tables_are_said() {
             let error = add(&only, pick).1.unwrap_err();
             assert!(error.contains("1 raster table of in.gpkg not added ('dem')"), "bytes={bytes}: {error}");
         }
+
+        // Beside another file that is read: the loss keeps its code.
+        let (s, done) = add(&beside, None);
+        done.unwrap();
+        let lost: Vec<_> = s.notices.iter().filter(|n| n.text.contains("raster table")).collect();
+        assert_eq!(lost.len(), 1, "bytes={bytes}: {:?}", s.notices);
+        assert_eq!(lost[0].loss(), Some(LossCode::DroppedFeature), "bytes={bytes}");
+
+        // Each GeoPackage is named by its path in the zip, and none when another holds the pick.
+        let (s, done) = add(&two, None);
+        done.unwrap();
+        for folder in ["north", "south"] {
+            let said = format!("of {folder}/in.gpkg not added");
+            assert!(s.notices.iter().any(|n| n.text.contains(&said)), "bytes={bytes}: {:?}", s.notices);
+        }
+        let (s, done) = add(&two, Some("pts"));
+        done.unwrap();
+        assert!(s.notices.iter().all(|n| !n.text.contains("raster table")), "bytes={bytes}: {:?}", s.notices);
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
