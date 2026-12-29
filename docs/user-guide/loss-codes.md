@@ -1207,7 +1207,7 @@ A height or other value was interpolated across cells with no value: a place on 
 
 A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser), and a map's at most 8,192 a side.
 
-**Where you see it:** exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser); or a PDF of the map (`share.exportMap` to a `.pdf`, Print Map) of a view wider or taller than about 2,620 points at 300 dpi. A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
+**Where you see it:** exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser); or a PDF of the map (`share.exportMap` to a `.pdf`, Print Map) of a view wider or taller than about 2,620 points at 300 dpi, or a PNG or GeoTIFF of one exported with `"fit": true`. A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
 
 **What to do:** Export a smaller page to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back.
 

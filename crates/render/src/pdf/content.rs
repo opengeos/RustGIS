@@ -927,6 +927,7 @@ mod tests {
         let _guard = rustgis_data::progress::install(Some(std::sync::Arc::new(After(0.into()))));
         let e = crate::pdf::write_within(&pages, "Lines", &limit).unwrap_err().to_string();
         assert!(!whole.is_empty() && e.contains("cancelled"), "{e}");
+        assert!(crate::pdf::write(&pages, "Lines").is_empty(), "nor part of one");
     }
 
     #[test]

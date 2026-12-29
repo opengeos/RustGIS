@@ -388,8 +388,11 @@ const OUTLINED: Options = Options { layers: true, text: Text::Outlines };
 /// writes the pages' items it looks too, and stops there: a cancelled export writes nothing.
 pub fn write_with(pages: &[Page], title: &str, options: Options) -> (Vec<u8>, Vec<Outlined>) {
     let mut out = Vec::new();
-    // Writing into memory isn't refused.
-    let outlined = write_to(&mut out, pages, title, options).unwrap_or_default();
+    // Writing into memory is refused only once cancelled: part of a document is no document.
+    let outlined = write_to(&mut out, pages, title, options).unwrap_or_else(|_| {
+        out.clear();
+        Vec::new()
+    });
     (out, outlined)
 }
 

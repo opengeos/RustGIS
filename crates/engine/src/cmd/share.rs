@@ -785,29 +785,21 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
     let asked = dpi.filter(|d| d.is_finite()).unwrap_or(96.0).clamp(DPI_RANGE.0, DPI_RANGE.1);
     // A PDF is always fitted: its page is recorded at that size too, and past it would be cut off.
     let mut lowered = None;
-    let dpi = match (fit || pdf)
-        .then(|| fitted_dpi(&export_view(s.map().camera, s.view_size, width, height, Some(asked)), asked, tif))
-        .flatten()
-    {
-        Some(lower) if pdf => {
-            lowered = Some(Note::loss(
-                LossCode::ApproximatedResolution,
-                format!(
-                    "{path}: its rasters, tiles and the detail of its vectors are drawn at {lower} dpi, not {asked}, the most a view of this size holds ({} pixels a side)",
-                    rustgis_render::MAX_SIDE
-                ),
-            ));
-            Some(lower)
-        }
-        Some(lower) => {
-            sized.push((
-                rustgis_data::diagnostics::Severity::Info,
-                format!("{path}: drawn at {lower} DPI, the most an export of this view holds ({} pixels a side)", rustgis_render::MAX_SIDE),
-            ));
-            Some(lower)
-        }
-        None => dpi,
-    };
+    let dpi =
+        match (fit || pdf).then(|| fitted_dpi(&export_view(s.map().camera, s.view_size, width, height, Some(asked)), asked, tif)).flatten()
+        {
+            Some(lower) => {
+                let most = format!("the most a view of this size holds ({} pixels a side)", rustgis_render::MAX_SIDE);
+                let text = if pdf {
+                    format!("{path}: its rasters, tiles and the detail of its vectors are drawn at {lower} dpi, not {asked}, {most}")
+                } else {
+                    format!("{path}: drawn at {lower} dpi, not {asked}, {most}")
+                };
+                lowered = Some(Note::loss(LossCode::ApproximatedResolution, text));
+                Some(lower)
+            }
+            None => dpi,
+        };
     // A size too small for the map's farthest zoom holds only the middle of the view (#4600).
     let middle = {
         let (vw, vh) = s.view_size;
@@ -821,7 +813,13 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
         }
     };
     if tif {
-        return geotiff_work(s, path, export_view(s.map().camera, s.view_size, width, height, dpi), cog, (sized, middle));
+        return geotiff_work(
+            s,
+            path,
+            export_view(s.map().camera, s.view_size, width, height, dpi),
+            cog,
+            (sized, lowered.into_iter().chain(middle).collect()),
+        );
     }
     if cog {
         return Err("cog is for a GeoTIFF (.tif or .tiff) export".into());
@@ -868,7 +866,7 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
 /// scale bar and credits, which sit on the screen), RGB (a drawn view is opaque), placed on the
 /// ground in the map's projection, the credits in its Copyright tag. What may have left gaps in
 /// it (tiles still on their way, tile layers that failed) is said: on the ground a gap looks like
-/// data; so is a size that holds only the middle of the view (`middle`, #4600). A turned view is
+/// data; so is a size that holds only the middle of the view (`middle`, #4600), or a lowered dpi. A turned view is
 /// drawn north up over the box around it, and says so; a tilted view, the globe and a map of
 /// another body are refused, as no grid of square pixels in one coordinate system holds them.
 fn geotiff_work(
@@ -876,7 +874,7 @@ fn geotiff_work(
     path: String,
     view: View,
     cog: bool,
-    (sized, middle): (Vec<(rustgis_data::diagnostics::Severity, String)>, Option<Note>),
+    (sized, middle): (Vec<(rustgis_data::diagnostics::Severity, String)>, Vec<Note>),
 ) -> Result<Work, String> {
     let m = s.map();
     let crs = map_crs(m)?;

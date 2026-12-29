@@ -11558,8 +11558,11 @@ fn export_map_to_geotiff_places_the_view_on_the_ground() {
     let fitted = |s: &mut Session, file: &str| {
         let n = s.notices.len();
         let out = s.run("share.exportMap", &json!({"path": dir.join(file).display().to_string(), "dpi": 192, "fit": true})).unwrap();
-        let said =
-            s.notices[n..].iter().find_map(|x| x.text.split("drawn at ").nth(1).and_then(|t| t.split(' ').next()).map(str::to_string));
+        let lowered = |x: &&rustgis_engine::Notice| x.loss() == Some(rustgis_engine::data::loss::LossCode::ApproximatedResolution);
+        let said = s.notices[n..]
+            .iter()
+            .filter(lowered)
+            .find_map(|x| x.text.split("drawn at ").nth(1).and_then(|t| t.split(' ').next()).map(str::to_string));
         (out, said)
     };
     // The fit follows the long side: the views below are a few points high, so the pictures that
