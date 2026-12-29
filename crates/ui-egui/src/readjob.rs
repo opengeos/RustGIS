@@ -305,6 +305,19 @@ pub fn run(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Valu
     run_then(app, command, p, None)
 }
 
+/// Runs `command` as [`run_then`] when the app reads off the frame, else here and now, `then` told
+/// either way.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_and_tell(app: &mut RustGisApp, command: &'static str, p: Value, then: Then) {
+    if app.reads_off_frame {
+        // An error starting it is given to `then` too.
+        let _ = run_then(app, command, p, Some(then));
+    } else {
+        let result = app.run(command, p);
+        then(app, Landed::Ran(result));
+    }
+}
+
 /// [`run`], then `then` with what the command answered once it ran, here or as it lands, or why
 /// it never ran.
 pub fn run_then(app: &mut RustGisApp, command: &'static str, p: Value, then: Option<Then>) -> Result<Value, String> {
@@ -816,6 +829,8 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "cube.reduce") => tl_raw!("Summarise a Data Cube over Time"),
         (true, "cube.trend") => tl_raw!("Trend Analysis"),
         (true, "layer.addZarr") => tl_raw!("Add Zarr Variable"),
+        (true, "stac.addCube") => tl_raw!("Add STAC Data Cube"),
+        (true, "cube.open") => tl_raw!("Open a Data Cube"),
         (true, "layer.zoomTo") => tl_raw!("Zoom To Layer"),
         (true, "map.zoomFull") => tl_raw!("Full Extent"),
         (true, "layout.frameZoom") => tl_raw!("Zoom Frame"),

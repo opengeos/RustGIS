@@ -27,7 +27,8 @@ pub fn commands() -> Vec<C> {
             }
         }).params(
             r#"{"id": an entry of cube.catalog (a JAXA Earth dataset's is "<dataset id>/<band>"), "bbox"?: [west, south, east, north] | "view" (a STAC entry's area, default the map's extent; a Zarr entry's variable is read whole, but an area given must meet the entry's), "start"?, "end"?: dates, both or neither (default: the entry's last full calendar year), "maxCloud"?: percent (a STAC entry's cloud cover cap; default the entry's), "range"?: [low, high] | "auto" (a STAC entry's values shown from black to white, in the band's units; default the entry's, or "auto" for one that gives none: the 2nd–98th percentiles of a sample of the files, as stac.addCube takes it), "name"?: text} → the cube on the map, following the time slider, as stac.addCube or layer.addZarr adds it (desktop); an entry with a credit (JAXA Earth's) puts it on the cube's tile layers and gives its collection's licence"#,
-        ),
+        )
+        .read_ahead(OPENING, true, open_ahead),
     ]
 }
 
@@ -72,19 +73,69 @@ fn jaxa_status() -> Value {
     }
 }
 
-/// `cube.open`. It runs on the UI thread, as `stac.addCube` (which it calls) does: their STAC search
-/// and first reads of the files aren't on a background path yet, and this one moves with them. What
-/// it adds there is bounded: a JAXA collection's licence, at most 1 MB within 60 s, kept for the
-/// run once read (one that failed after 5 s or more is asked for again only 10 minutes later); and
-/// a range's sample, the newest file of up to four tiles, read at an overview: each file's header
-/// and values are two reads of up to two minutes apiece, so a server that stalls on every read
-/// holds the window up to 16 minutes in all. The sample comes after the refusals that read no file
-/// (room for the tile layers, web addresses, the slider's steps); a cube refused once its files
-/// are opened (one that isn't a cloud-optimised GeoTIFF read in place) has spent it.
+/// `cube.open`. The desktop app reads on a thread of its own with Cancel ([`open_ahead`]) what
+/// `stac.addCube` or `layer.addZarr` reads, with a JAXA collection's licence: at most 1 MB within
+/// 60 s, kept for the run once read (one that failed after 5 s or more is asked for again only 10
+/// minutes later). Elsewhere they are waited for here.
 fn open(s: &mut Session, p: &Value) -> CmdResult {
-    let id = ps(p, "id").map(str::trim).filter(|i| !i.is_empty()).ok_or("id is required (an entry of cube.catalog)")?;
-    open_entry(s, &find(id)?, p)
+    let entry = find(entry_id(p)?)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(ahead) = super::reads::take::<Result<Opened, String>>(s, OPENING) {
+        let Opened { asked, read } = ahead?;
+        let r = match read {
+            CubeOrZarr::Cube(read) => read.land(s)?,
+            CubeOrZarr::Zarr(read) => read.land(s, &asked.params)?,
+        };
+        return Ok(asked.answer(s, &entry, r));
+    }
+    open_entry(s, &entry, p)
 }
+
+fn entry_id(p: &Value) -> Result<&str, String> {
+    ps(p, "id").map(str::trim).filter(|i| !i.is_empty()).ok_or_else(|| "id is required (an entry of cube.catalog)".into())
+}
+
+/// What `cube.open` is called while it reads on a thread of its own.
+const OPENING: &str = "Open a Data Cube";
+
+/// An entry read, to be added: a STAC cube or a Zarr variable.
+#[cfg(not(target_arch = "wasm32"))]
+struct Opened {
+    asked: Asked,
+    read: CubeOrZarr,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum CubeOrZarr {
+    Cube(Box<super::stac::CubeRead>),
+    Zarr(super::zarr::Added),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    let entry = find(entry_id(p)?)?;
+    let asked = Asked::of(s, &entry, p)?;
+    let work: Box<dyn FnOnce() -> Result<CubeOrZarr, String> + Send> = if asked.zarr {
+        let zarr = super::zarr::AddAsked::of(s, &asked.params);
+        Box::new(move || zarr.read().map(CubeOrZarr::Zarr))
+    } else {
+        let cube = super::stac::CubeAdd::of(s, &asked.params)?;
+        // Read now, the licence is kept for the answer; why it wasn't is said there.
+        let credited = (!entry.credit.is_empty()).then(|| entry.url.clone());
+        Box::new(move || {
+            let read = cube.read()?;
+            if let Some(url) = credited {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                let _ = jaxa::licence_blocking(&url);
+            }
+            Ok(CubeOrZarr::Cube(Box::new(read)))
+        })
+    };
+    Ok(Some(super::reads::ahead(OPENING, OPENING.into(), move || work().map(|read| Opened { asked, read }))).into())
+}
+
+#[cfg(target_arch = "wasm32")]
+use super::reads::no_read as open_ahead;
 
 /// The catalog's entry `id`. One not found, while JAXA Earth's catalog isn't read (its datasets
 /// join the list then), says where that stands.
@@ -102,56 +153,78 @@ fn find(id: &str) -> Result<Entry, String> {
 
 /// Adds `e` to the map, with the area, period and options of `p` (as `cube.open` takes them).
 pub(crate) fn open_entry(s: &mut Session, e: &Entry, p: &Value) -> CmdResult {
-    let given = |k: &str| p.get(k).filter(|v| !v.is_null());
-    let zarr = matches!(e.source, Source::Zarr { .. });
-    // A band's range and a scene collection's cloud cap don't apply to a Zarr variable.
-    if let Some(k) = ["range", "maxCloud"].into_iter().find(|k| zarr && given(k).is_some()) {
-        return Err(format!("{k} is a STAC entry's; {} is a Zarr variable", e.id));
-    }
-    let (start, end) = period(e, p)?;
-    // A STAC entry's area, the map's extent by default. A Zarr entry's variable is read whole,
-    // but an area given is checked all the same.
-    let area = if zarr && given("bbox").is_none() { None } else { Some(super::catalogs::area(s, p)?) };
-    if area.is_some_and(|a| !e.overlaps(a)) {
-        let [w, so, ea, n] = e.bbox;
-        return Err(format!("{} has data in [{w}, {so}, {ea}, {n}] only, which the area doesn't meet", e.name));
-    }
-    let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty());
-    let mut r = match &e.source {
-        Source::Stac { collection, asset } => {
-            let mut q = json!({"url": e.url, "collection": collection, "asset": asset, "bbox": area, "start": start, "end": end});
-            // An entry that gives no range (JAXA Earth's) takes one from a sample of its files.
-            q["range"] = given("range").cloned().unwrap_or_else(|| e.range.map_or_else(|| json!("auto"), |r| json!(r)));
-            if let Some(c) = given("maxCloud").cloned().or_else(|| e.max_cloud.map(|c| json!(c))) {
-                q["maxCloud"] = c;
-            }
-            if let Some(n) = name {
-                q["name"] = json!(n);
-            }
-            if !e.credit.is_empty() {
-                q["attribution"] = json!(e.credit);
-            }
-            let mut r = s.run("stac.addCube", &q)?;
-            if !e.credit.is_empty() {
-                credit(s, e, &mut r);
-            }
-            r
+    let asked = Asked::of(s, e, p)?;
+    let r = s.run(if asked.zarr { "layer.addZarr" } else { "stac.addCube" }, &asked.params)?;
+    Ok(asked.answer(s, e, r))
+}
+
+/// The command an entry is added by, its parameters worked out from `cube.open`'s.
+struct Asked {
+    zarr: bool,
+    params: Value,
+    start: Value,
+    end: Value,
+    /// An area was given, which a Zarr entry leaves aside.
+    area: bool,
+}
+
+impl Asked {
+    fn of(s: &Session, e: &Entry, p: &Value) -> Result<Asked, String> {
+        let given = |k: &str| p.get(k).filter(|v| !v.is_null());
+        let zarr = matches!(e.source, Source::Zarr { .. });
+        // A band's range and a scene collection's cloud cap don't apply to a Zarr variable.
+        if let Some(k) = ["range", "maxCloud"].into_iter().find(|k| zarr && given(k).is_some()) {
+            return Err(format!("{k} is a STAC entry's; {} is a Zarr variable", e.id));
         }
-        Source::Zarr { variable } => {
-            let mut q = json!({"url": e.url, "variable": variable, "time": true, "start": start, "end": through(&end)});
-            q["name"] = json!(name.map_or_else(|| e.name.clone(), str::to_string));
-            s.run("layer.addZarr", &q)?
+        let (start, end) = period(e, p)?;
+        // A STAC entry's area, the map's extent by default. A Zarr entry's variable is read whole,
+        // but an area given is checked all the same.
+        let area = if zarr && given("bbox").is_none() { None } else { Some(super::catalogs::area(s, p)?) };
+        if area.is_some_and(|a| !e.overlaps(a)) {
+            let [w, so, ea, n] = e.bbox;
+            return Err(format!("{} has data in [{w}, {so}, {ea}, {n}] only, which the area doesn't meet", e.name));
         }
-    };
-    if let Some(o) = r.as_object_mut() {
-        o.insert("cube".into(), json!(e.id));
-        o.insert("start".into(), start);
-        o.insert("end".into(), end);
-        if zarr && area.is_some() {
-            o.insert("note".into(), json!("a Zarr entry's variable is read whole; bbox was left aside"));
-        }
+        let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty());
+        let params = match &e.source {
+            Source::Stac { collection, asset } => {
+                let mut q = json!({"url": e.url, "collection": collection, "asset": asset, "bbox": area, "start": start, "end": end});
+                // An entry that gives no range (JAXA Earth's) takes one from a sample of its files.
+                q["range"] = given("range").cloned().unwrap_or_else(|| e.range.map_or_else(|| json!("auto"), |r| json!(r)));
+                if let Some(c) = given("maxCloud").cloned().or_else(|| e.max_cloud.map(|c| json!(c))) {
+                    q["maxCloud"] = c;
+                }
+                if let Some(n) = name {
+                    q["name"] = json!(n);
+                }
+                if !e.credit.is_empty() {
+                    q["attribution"] = json!(e.credit);
+                }
+                q
+            }
+            Source::Zarr { variable } => {
+                let mut q = json!({"url": e.url, "variable": variable, "time": true, "start": start, "end": through(&end)});
+                q["name"] = json!(name.map_or_else(|| e.name.clone(), str::to_string));
+                q
+            }
+        };
+        Ok(Asked { zarr, params, start, end, area: area.is_some() })
     }
-    Ok(r)
+
+    /// The command's answer with the entry, its period and its credit.
+    fn answer(self, s: &mut Session, e: &Entry, mut r: Value) -> Value {
+        if !self.zarr && !e.credit.is_empty() {
+            credit(s, e, &mut r);
+        }
+        if let Some(o) = r.as_object_mut() {
+            o.insert("cube".into(), json!(e.id));
+            o.insert("start".into(), self.start);
+            o.insert("end".into(), self.end);
+            if self.zarr && self.area {
+                o.insert("note".into(), json!("a Zarr entry's variable is read whole; bbox was left aside"));
+            }
+        }
+        r
+    }
 }
 
 /// Gives the credit a STAC cube's tile layers took (`stac.addCube`'s `attribution`), as its terms

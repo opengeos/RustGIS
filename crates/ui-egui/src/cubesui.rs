@@ -278,24 +278,30 @@ fn add(app: &mut RustGisApp, e: &Entry) {
             return;
         }
     }
-    match app.run("cube.open", p) {
-        Ok(r) => {
-            let st = &mut app.ui.cubes;
-            st.error = None;
-            let (start, end) = (r["start"].as_str().unwrap_or(""), r["end"].as_str().unwrap_or(""));
-            st.info = Some(match &e.source {
-                Source::Stac { .. } => crate::i18n::fmt(
-                    "{layers} tiles, {dates} dates from {start} to {end}: the time slider steps through them",
-                    &[("layers", &r["layers"].to_string()), ("dates", &r["dates"].to_string()), ("start", start), ("end", end)],
-                ),
-                Source::Zarr { .. } => {
-                    crate::i18n::fmt("Added from {start} to {end}: the time slider steps through it", &[("start", start), ("end", end)])
-                }
-            });
-            app.map.invalidate();
+    crate::zarrui::tell_when_run(app, "cube.open", p, |app, landed| {
+        let result = match landed {
+            crate::Landed::Ran(result) => result,
+            crate::Landed::NotRun(why) => Err(why),
+        };
+        match result {
+            Ok(r) => {
+                let st = &mut app.ui.cubes;
+                st.error = None;
+                let (start, end) = (r["start"].as_str().unwrap_or(""), r["end"].as_str().unwrap_or(""));
+                st.info = Some(match r.get("tiles") {
+                    Some(_) => crate::i18n::fmt(
+                        "{layers} tiles, {dates} dates from {start} to {end}: the time slider steps through them",
+                        &[("layers", &r["layers"].to_string()), ("dates", &r["dates"].to_string()), ("start", start), ("end", end)],
+                    ),
+                    None => {
+                        crate::i18n::fmt("Added from {start} to {end}: the time slider steps through it", &[("start", start), ("end", end)])
+                    }
+                });
+                app.map.invalidate();
+            }
+            Err(why) => app.ui.cubes.error = Some(why),
         }
-        Err(why) => app.ui.cubes.error = Some(why),
-    }
+    });
 }
 
 /// Takes a cube to Trend Analysis, with the period typed (a trend needs one).

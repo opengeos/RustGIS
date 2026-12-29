@@ -473,6 +473,18 @@ pub fn picker(app: &mut RustGisApp, ui: &mut egui::Ui) {
     });
 }
 
+/// Runs a command that reads on a thread of its own where the app has them, `then` told what came
+/// of it.
+pub(crate) fn tell_when_run(app: &mut RustGisApp, command: &'static str, p: Value, then: fn(&mut RustGisApp, crate::Landed)) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::readjob::run_and_tell(app, command, p, then);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let result = app.run(command, p);
+        then(app, crate::Landed::Ran(result));
+    }
+}
+
 /// Adds a variable the command reads itself, on a thread of its own: why it couldn't is said in the
 /// dialog as it lands.
 fn read_and_add(app: &mut RustGisApp, p: Value) {
@@ -482,14 +494,7 @@ fn read_and_add(app: &mut RustGisApp, p: Value) {
             crate::Landed::Ran(Err(why)) | crate::Landed::NotRun(why) => app.ui.zarr.error = Some(why),
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    if app.reads_off_frame {
-        // An error starting it is given to `added` too.
-        let _ = crate::readjob::run_then(app, "layer.addZarr", p, Some(added));
-        return;
-    }
-    let result = app.run("layer.addZarr", p);
-    added(app, crate::Landed::Ran(result));
+    tell_when_run(app, "layer.addZarr", p, added);
 }
 
 /// Adds the slice: through the command for a folder, or fetches its chunks first for a web store.

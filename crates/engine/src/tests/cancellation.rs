@@ -798,6 +798,11 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         read(&s, "layer.addZarr", &json!({"path": path, "variable": "t", "time": true}));
         let _ = std::fs::remove_dir_all(dir);
     }
+    // A STAC collection's cube: its search, its sample and its files' first headers.
+    {
+        let (files, _) = super::serve_ranges(rustgis_data::raster::cog::example(512, 256));
+        read(&s, "stac.addCube", &super::small_stac_cube(&files));
+    }
     let stack = json!([dem, "dem_later", dem, "dem_later"]);
     let dates = json!(["2020-01-01", "2021-01-01", "2022-01-01", "2023-01-01"]);
     read(&s, "cube.reduce", &json!({"layers": stack, "dates": dates, "stat": "first", "order": "-date"}));
@@ -1123,6 +1128,10 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         (
             "layer.addDatabase",
             "it reads a PostGIS, MySQL or SQL Server database, which CI doesn't run, or converts a DuckDB file, which this sweep's fixtures don't hold (making one needs the duckdb program); both look at Cancel between tables (postgis_live tests in rustgis-engine, convert_file_tables)",
+        ),
+        (
+            "cube.open",
+            "it reads what stac.addCube or layer.addZarr reads, which are run here, for an entry of the catalogue, whose stores are on the internet; between a cube and its licence it looks at Cancel too",
         ),
         (
             "ee.add",

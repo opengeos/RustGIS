@@ -1744,17 +1744,23 @@ fn cube_row(app: &mut RustGisApp, ui: &mut egui::Ui, busy: bool) {
             return;
         }
     };
-    match app.run("stac.addCube", p) {
-        Ok(r) => {
-            app.ui.stac.error = None;
-            app.ui.stac.info = Some(i18n::fmt(
-                "{layers} tiles, {dates} dates: the time slider steps through them",
-                &[("layers", &r["layers"].to_string()), ("dates", &r["dates"].to_string())],
-            ));
-            app.map.invalidate();
+    crate::zarrui::tell_when_run(app, "stac.addCube", p, |app, landed| {
+        let result = match landed {
+            crate::Landed::Ran(result) => result,
+            crate::Landed::NotRun(why) => Err(why),
+        };
+        match result {
+            Ok(r) => {
+                app.ui.stac.error = None;
+                app.ui.stac.info = Some(i18n::fmt(
+                    "{layers} tiles, {dates} dates: the time slider steps through them",
+                    &[("layers", &r["layers"].to_string()), ("dates", &r["dates"].to_string())],
+                ));
+                app.map.invalidate();
+            }
+            Err(e) => app.ui.stac.error = Some(e),
         }
-        Err(e) => app.ui.stac.error = Some(e),
-    }
+    });
 }
 
 /// The `stac.addCube` parameters for the dialog as it stands: its API, collection, band, dates,

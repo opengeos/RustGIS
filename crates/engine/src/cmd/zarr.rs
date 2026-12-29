@@ -583,14 +583,14 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
 
 /// A variable `layer.addZarr` read, to be added.
 #[cfg(not(target_arch = "wasm32"))]
-enum Added {
+pub(crate) enum Added {
     Slice(Box<Slice>),
     Following(Box<Following>),
 }
 
 /// A slice read, as the layer it adds.
 #[cfg(not(target_arch = "wasm32"))]
-struct Slice {
+pub(crate) struct Slice {
     name: String,
     layer: RasterLayer,
     anonymous: bool,
@@ -598,7 +598,7 @@ struct Slice {
 
 /// A variable that is to follow the time slider: its first step read, and the one the slider is at.
 #[cfg(not(target_arch = "wasm32"))]
-struct Following {
+pub(crate) struct Following {
     root: String,
     zt: ZarrTime,
     first: std::sync::Arc<raster::Raster>,
@@ -610,7 +610,7 @@ struct Following {
 
 /// What `layer.addZarr` asks for, captured from the session.
 #[cfg(not(target_arch = "wasm32"))]
-struct AddAsked {
+pub(crate) struct AddAsked {
     p: Value,
     anonymous: bool,
     /// The time slider's window, while it is on.
@@ -632,7 +632,7 @@ use super::reads::no_read as add_ahead;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl AddAsked {
-    fn of(s: &Session, p: &Value) -> AddAsked {
+    pub(crate) fn of(s: &Session, p: &Value) -> AddAsked {
         AddAsked {
             p: p.clone(),
             anonymous: s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true),
@@ -640,7 +640,7 @@ impl AddAsked {
         }
     }
 
-    fn read(self) -> Result<Added, String> {
+    pub(crate) fn read(self) -> Result<Added, String> {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let asked = asked_window(&self.p)?;
         if b(&self.p, "time") == Some(true) {
@@ -653,7 +653,7 @@ impl AddAsked {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Added {
-    fn land(self, s: &mut Session, p: &Value) -> CmdResult {
+    pub(crate) fn land(self, s: &mut Session, p: &Value) -> CmdResult {
         match self {
             Added::Slice(slice) => {
                 let Slice { name, layer, anonymous } = *slice;

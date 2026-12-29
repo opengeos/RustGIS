@@ -27284,6 +27284,51 @@ fn a_stac_data_cube_on_the_time_slider() {
     // Files behind the Planetary Computer's signed addresses are refused by `cmd::stac`'s own tests: a local API is never it.
 }
 
+/// `stac.addCube`'s parameters for a cube of two tiles and two dates, its files at `files`.
+#[cfg(not(target_arch = "wasm32"))]
+fn small_stac_cube(files: &str) -> Value {
+    let item = |tile: &str, date: &str| {
+        json!({"type": "Feature", "id": format!("{tile}{date}"), "collection": "cube", "bbox": [10, 45, 11, 46], "geometry": null,
+            "properties": {"datetime": format!("{date}T00:00:00Z"), "bdc:tiles": [tile]},
+            "assets": {"NDVI": {"href": format!("{files}/{tile}-{date}.tif")}}})
+    };
+    let found =
+        json!({"type": "FeatureCollection", "features": [item("T1", "2024-01-01"), item("T1", "2024-01-17"), item("T2", "2024-01-01")]});
+    let (api, _) = serve_ranged_files(vec![("/v1/search".into(), found.to_string().into_bytes())]);
+    json!({"url": format!("{api}/v1"), "collection": "cube", "asset": "NDVI", "bbox": [10, 45, 11, 46],
+        "start": "2024-01-01", "end": "2024-01-31", "range": "auto"})
+}
+
+/// A STAC cube read off the window (#2008) adds what the command adds where it is called, though
+/// the map's view and slider changed while it was read; one that can't be added leaves the map alone.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stac_cube_read_off_the_window_is_the_one_read_here() {
+    use rustgis_analysis::control::Control;
+    let (files, _) = serve_ranges(rustgis_data::raster::cog::example(512, 256));
+    let p = small_stac_cube(&files);
+    let mut here = Session::new(Project::default());
+    let answer = here.run("stac.addCube", &p).unwrap();
+    assert_eq!((answer["tiles"].as_u64(), answer["dates"].as_u64(), answer["rangeFrom"].as_str()), (Some(2), Some(2), Some("sample")));
+    let mut s = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut s, "stac.addCube", &p).unwrap().run(&Control::new()).unwrap();
+    assert!(s.map().tiles.is_empty(), "nothing is added before it lands");
+    s.run("time.set", &json!({"dates": ["2023-01-01"]})).unwrap();
+    assert_eq!(crate::cmd::reads::read_land(&mut s, read).unwrap(), answer);
+    let layers = |s: &Session| s.map().tiles.iter().map(|t| (t.name.clone(), t.time_urls.clone())).collect::<Vec<_>>();
+    assert_eq!(layers(&s), layers(&here));
+    assert_eq!(s.run("time.info", &Value::Null).unwrap()["steps"], 3, "the slider keeps its own date");
+    // A file that isn't cloud-optimised is refused from its header, not downloaded whole.
+    let (plain, _) = serve_ranges(b"not a GeoTIFF at all".repeat(64));
+    let mut bad = small_stac_cube(&plain);
+    bad["range"] = json!([0, 1]);
+    let before = layers(&s);
+    let read = crate::cmd::reads::read_ahead(&mut s, "stac.addCube", &bad).unwrap().run(&Control::new());
+    let failed = read.and_then(|read| crate::cmd::reads::read_land(&mut s, read)).unwrap_err();
+    assert!(failed.contains("T1-2024-01-01.tif"), "{failed}");
+    assert_eq!(layers(&s), before);
+}
+
 /// A plugin's command in the app (`leave_downloads`) adds a STAC data cube as the command line
 /// does (#2418): a tile layer per grid tile, its files read in place with nothing left to the app,
 /// and the slider over their dates; `cube.open` with a STAC entry goes the same way. A file whose

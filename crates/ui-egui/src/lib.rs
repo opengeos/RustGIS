@@ -5805,6 +5805,10 @@ impl RustGisApp {
             if id == "layer.addZarr" && params.get("ran").is_none_or(Value::is_null) {
                 return readjob::run(self, "layer.addZarr", params);
             }
+            // A STAC cube's search, sample and first headers, and a catalogue entry's.
+            if let Some(command) = ["stac.addCube", "cube.open"].into_iter().find(|command| *command == id) {
+                return readjob::run(self, command, params);
+            }
             // The ribbon's Cancel stops the fill it was pressed for as well as the automatic ones.
             if id == "cache.cancel" {
                 self.reads.cancel_fill();
