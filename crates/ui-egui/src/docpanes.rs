@@ -341,24 +341,39 @@ fn shows_markdown(source: &str) -> bool {
     !source.trim().is_empty() && source.chars().nth(MAX_MARKDOWN).is_none()
 }
 
-/// Saves the typing in every cell of every notebook, before cells change places or another is
-/// opened. A cell changed since it was typed in keeps its change, as when it is drawn.
-fn save_typing(app: &mut RustGisApp) {
-    let typed: Vec<_> = app.docs.edits.drain().collect();
-    for ((n, c), (text, from)) in typed {
-        let now = app.session.project.notebooks.get(n).and_then(|nb| nb.cells.get(c)).map(|c| c.source.as_str());
-        if text == from || now != Some(from.as_str()) {
-            continue;
-        }
-        run(app, "notebook.editCell", json!({"notebook": n, "cell": c, "source": text}));
+/// Saves the typing in cell `c` of notebook `n`, if any; whether none is left. What the notebook
+/// refuses (it is too long, say) stays, to be put right. A cell changed since it was typed in keeps
+/// its change, as when it is drawn.
+fn save_cell(app: &mut RustGisApp, (n, c): (usize, usize)) -> bool {
+    let Some((text, from)) = app.docs.edits.remove(&(n, c)) else { return true };
+    let now = app.session.project.notebooks.get(n).and_then(|nb| nb.cells.get(c)).map(|c| c.source.as_str());
+    if text == from || now != Some(from.as_str()) {
+        return true;
     }
-    app.docs.writing = None;
-    app.docs.focus_cell = None;
+    let saved = run(app, "notebook.editCell", json!({"notebook": n, "cell": c, "source": text})).is_some();
+    if !saved {
+        app.docs.edits.insert((n, c), (text, from));
+    }
+    saved
 }
 
-/// Opens cell `k` of notebook `i` for writing, the typing in others saved.
+/// Saves the typing in every cell of every notebook, before cells change places or another is
+/// opened; whether all of it is saved.
+fn save_typing(app: &mut RustGisApp) -> bool {
+    let typed: Vec<_> = app.docs.edits.keys().copied().collect();
+    let refused = typed.into_iter().find(|cell| !save_cell(app, *cell));
+    if refused.is_none() {
+        app.docs.writing = None;
+        app.docs.focus_cell = None;
+    }
+    refused.is_none()
+}
+
+/// Opens cell `k` of notebook `i` for writing, the typing in others saved; not while some isn't.
 fn write_in(app: &mut RustGisApp, i: usize, k: usize) {
-    save_typing(app);
+    if !save_typing(app) {
+        return;
+    }
     app.docs.writing = Some((i, k));
     app.docs.focus_cell = Some((i, k));
 }
@@ -459,11 +474,10 @@ pub fn notebook(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let name = ui.label(egui::RichText::new(kind).small().color(t.text_dim)).id;
                 if cell.kind == CellKind::Code && language.is_none() && ui.small_button(tl!("Run")).clicked() {
                     // Save an edit in progress first.
-                    if let Some((text, _)) = app.docs.edits.remove(&(i, k)) {
-                        run(app, "notebook.editCell", json!({"notebook": i, "cell": k, "source": text}));
+                    if save_cell(app, (i, k)) {
+                        run(app, "notebook.run", json!({"notebook": i, "cell": k}));
+                        app.map.invalidate();
                     }
-                    run(app, "notebook.run", json!({"notebook": i, "cell": k}));
-                    app.map.invalidate();
                 }
                 if as_markdown && ui.small_button(tl!("Edit")).clicked() {
                     write_in(app, i, k);
@@ -471,8 +485,8 @@ pub fn notebook(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 for (label, to) in [(tl!("Move Up"), k.checked_sub(1)), (tl!("Move Down"), Some(k + 1).filter(|to| *to < n))] {
                     if ui.add_enabled(to.is_some(), egui::Button::new(label).small()).clicked()
                         && let Some(to) = to
+                        && save_typing(app)
                     {
-                        save_typing(app);
                         run(app, "notebook.moveCell", json!({"notebook": i, "cell": k, "to": to}));
                         moved = true;
                     }
@@ -480,9 +494,10 @@ pub fn notebook(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 if ui.small_button(tl!("Delete")).clicked() {
                     // Other cells' typing is saved before the cells after this one move up.
                     app.docs.edits.remove(&(i, k));
-                    save_typing(app);
-                    run(app, "notebook.removeCell", json!({"notebook": i, "cell": k}));
-                    moved = true;
+                    if save_typing(app) {
+                        run(app, "notebook.removeCell", json!({"notebook": i, "cell": k}));
+                        moved = true;
+                    }
                 }
                 name
             });
@@ -524,16 +539,12 @@ pub fn notebook(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             if done {
                 resp.surrender_focus();
             }
-            if (done || resp.lost_focus())
-                && let Some((text, _)) = app.docs.edits.remove(&(i, k))
-                && text != cell.source
-            {
-                run(app, "notebook.editCell", json!({"notebook": i, "cell": k, "source": text}));
-            }
-            if app.docs.writing == Some((i, k)) && (done || !resp.has_focus()) {
+            let saved = !(done || resp.lost_focus()) || save_cell(app, (i, k));
+            // Open while it holds typing the notebook refused, which it would hide.
+            if app.docs.writing == Some((i, k)) && (done || !resp.has_focus()) && !app.docs.edits.contains_key(&(i, k)) {
                 app.docs.writing = None;
             }
-            if done {
+            if done && saved {
                 run_and_go_on(app, i, k, cell.kind == CellKind::Code && language.is_none());
                 ui.ctx().request_repaint();
             }
@@ -925,6 +936,17 @@ mod tests {
         super::save_typing(app);
         assert_eq!((source(&h, 2).as_str(), source(&h, 3).as_str()), ("One", "Second"));
         assert_eq!(h.state().session.undo_depth(), depth);
+
+        // Typing the notebook refuses isn't lost, and no other cell is opened over it.
+        let app = h.state_mut();
+        let long = "x".repeat(200_001);
+        app.docs.writing = Some((0, 3));
+        app.docs.edits.insert((0, 3), (long.clone(), "Second".into()));
+        super::write_in(app, 0, 2);
+        assert_eq!((app.docs.writing, app.docs.edits.get(&(0, 3)).map(|(t, _)| t.len())), (Some((0, 3)), Some(long.len())));
+        assert!(app.docs.message.as_ref().is_some_and(|(_, error)| *error));
+        h.run_steps(3);
+        assert!(h.state().docs.edits.contains_key(&(0, 3)) && h.state().docs.writing == Some((0, 3)));
 
         // The length is counted in characters.
         assert!(super::shows_markdown(&"地".repeat(super::MAX_MARKDOWN)));
