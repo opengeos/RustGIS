@@ -471,6 +471,9 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
     }
     // A change of its box or its base can cut a profile at its exaggeration's top.
     let reread = ["section", "layer", "band", "side", "fills", "highlight", "scale"].iter().any(|k| gives(p, k))
+        // A highlight's label can lose its room with what the profile's axes and names take.
+        || (new.highlight.as_ref().is_some_and(|h| !h.label.is_empty())
+            && (boxed || ["thickness", "title", "units"].iter().any(|k| gives(p, k))))
         // (Null too, which gives a `max` kept beside it back its reading.)
         || p.get("exaggeration").is_some()
         || (new.exaggeration.is_some() && (boxed || gives(p, "thickness") || p.get("min").is_some()))

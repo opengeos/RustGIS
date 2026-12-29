@@ -2478,14 +2478,17 @@ fn command_uses_profile_highlight(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A `layout.addElement` of a section line.
+fn adds_section(id: &str, params: &Value) -> bool {
+    id == "layout.addElement" && params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("section"))
+}
+
 /// A layout command that gives a path section its vertices as `points` (#5194), which an older
 /// reader refuses. (The section saved is a path as any other.)
 fn command_uses_section_points(id: &str, params: &Value) -> bool {
     let given = |p: &Value| p.get("points").is_some_and(|v| !v.is_null());
     match id {
-        "layout.addElement" => {
-            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("section")) && given(params)
-        }
+        "layout.addElement" => adds_section(id, params) && given(params),
         "layout.update" => params.get("section").is_some_and(given),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_section_points)),
         _ => false,
@@ -2766,7 +2769,10 @@ fn curves(e: &rustgis_map::layout::Element) -> bool {
 fn command_curves_line(id: &str, params: &Value) -> bool {
     match id {
         "layout.addElement" | "layout.update" => {
-            params.get("shape").is_none_or(Value::is_null) && params.get("points").and_then(Value::as_array).is_some_and(|p| !p.is_empty())
+            // A section's `points` are its path's vertices, not a curve's (#5194).
+            !adds_section(id, params)
+                && params.get("shape").is_none_or(Value::is_null)
+                && params.get("points").and_then(Value::as_array).is_some_and(|p| !p.is_empty())
         }
         // As in [`command_marks_text`], an element written as a list names none of its fields.
         "layout.import" | "report.existingTemplate" => {
@@ -7676,7 +7682,7 @@ mod tests {
         // The fixtures reach each layout capability this RustGIS reads (#3253 follow-up), not
         // a list kept by hand: one added to `CAPABILITIES` with no fixture fails here. A capability
         // only a command asks for, never a saved layout, is named in `ONLY_FOR_COMMANDS`.
-        const ONLY_FOR_COMMANDS: [&str; 7] = [
+        const ONLY_FOR_COMMANDS: [&str; 8] = [
             "layout-legend-class-texts",
             "layout-publication-language",
             "layout-publication-scale",
@@ -7684,6 +7690,8 @@ mod tests {
             "layout-publication-parts",
             "layout-publication-legend",
             "layout-publication-crs",
+            // A path section saved is a path as any other: only a command gives it as `points`.
+            "layout-section-points",
         ];
         for name in ONLY_FOR_COMMANDS {
             assert!(crate::project::CAPABILITIES.contains(&name), "{name} is exempt but is not a capability");

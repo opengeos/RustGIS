@@ -4,7 +4,7 @@
 use rustgis_engine::data::{Dataset, Geometry};
 use rustgis_engine::geom::Coord;
 use rustgis_engine::map::Layer;
-use rustgis_engine::map::layout::{ElementKind, Layout, PROFILE_GAP, Section};
+use rustgis_engine::map::layout::{ElementKind, Layout, MAX_SECTION_VERTICES, PROFILE_GAP, Section};
 use serde_json::{Value, json};
 
 use crate::RustGisApp;
@@ -17,6 +17,10 @@ pub struct ProfileSource {
     params: Value,
     /// The map it was profiled on.
     map: String,
+    /// The project it was profiled in ([`rustgis_engine::Session::opened`]).
+    opened: u64,
+    /// The raster's and the line layer's ids: a name can be given to another layer since.
+    layers: (Option<u32>, Option<u32>),
 }
 
 impl ProfileSource {
@@ -41,7 +45,14 @@ impl ProfileSource {
         if let (Some(raster), Some(object)) = (raster, params.as_object_mut()) {
             object.insert("layer".into(), json!(raster.name));
         }
-        ProfileSource { command, params, map: map.name.clone() }
+        let id = |key: &str| params.get(key).and_then(Value::as_str).and_then(|n| map.layer_by_name(n)).map(|l| l.id);
+        let layers = (id("layer"), id("lines"));
+        ProfileSource { command, params, map: map.name.clone(), opened: app.session.opened, layers }
+    }
+
+    /// Whether the project it was profiled in is still the open one.
+    pub(crate) fn of_project(&self, opened: u64) -> bool {
+        self.opened == opened
     }
 }
 
@@ -53,8 +64,11 @@ fn first_profiled(l: &Layer) -> Option<usize> {
         let feature = l.dataset.features.row(row);
         let geometry = feature.as_ref().and_then(|f| f.geometry());
         geometry.is_some_and(|g| {
-            matches!(&*g, Geometry::Line(parts) if parts.iter().flatten().nth(1).is_some())
-                && Dataset::converted_to_lonlat(&to, &g).is_some()
+            let Geometry::Line(parts) = &*g else { return false };
+            let vertices: usize = parts.iter().map(Vec::len).sum();
+            // Past a path section's most it isn't converted on the UI thread: it is noted, and
+            // Add to Layout says it is too long.
+            vertices > 1 && (vertices > MAX_SECTION_VERTICES || Dataset::converted_to_lonlat(&to, &g).is_some())
         })
     })
 }
@@ -65,12 +79,23 @@ const HIGH_SHARE: f64 = 0.25;
 
 /// The line `source` profiled, if it is still the one `profile` shows.
 fn line(app: &RustGisApp, source: &ProfileSource, profile: &Value) -> Result<Vec<Coord>, String> {
+    if !source.of_project(app.session.opened) {
+        return Err(crate::i18n::fmt("the project has changed since this profile: profile the line again", &[]));
+    }
     if !app.session.map().name.eq_ignore_ascii_case(&source.map) {
-        return Err(format!("this profile is of map '{}': show that map first", source.map));
+        return Err(crate::i18n::fmt("this profile is of map '{map}': show that map first", &[("map", &source.map)]));
     }
     let raster = source.params["layer"].as_str().unwrap_or_default();
-    if !app.session.map().layer_by_name(raster).is_some_and(|l| l.is_raster()) {
-        return Err(format!("the raster '{raster}' is gone: profile the line again"));
+    let same = |name: &str, id: Option<u32>| app.session.map().layer_by_name(name).filter(|l| Some(l.id) == id);
+    if !same(raster, source.layers.0).is_some_and(|l| l.is_raster()) {
+        return Err(crate::i18n::fmt("the raster '{raster}' is gone: profile the line again", &[("raster", raster)]));
+    }
+    // (A line layer that is gone altogether is said by `profiled_path`.)
+    if let Some(name) = source.params.get("lines").and_then(Value::as_str)
+        && app.session.map().layer_by_name(name).is_some()
+        && same(name, source.layers.1).is_none()
+    {
+        return Err(crate::i18n::fmt("the line layer '{layer}' is another one now: profile the line again", &[("layer", name)]));
     }
     let path = rustgis_engine::cmd::workspace::profiled_path(&app.session, source.command, &source.params)?;
     // The samples run from the line's first vertex to its last: an edit since would part them.
@@ -80,7 +105,7 @@ fn line(app: &RustGisApp, source: &ProfileSource, profile: &Value) -> Result<Vec
         if let (Some((x, y)), Some(v)) = (at, vertex)
             && ((x - v.x + 180.0).rem_euclid(360.0) - 180.0).abs().max((y - v.y).abs()) > 1e-6
         {
-            return Err("the line has changed since it was profiled: profile it again".into());
+            return Err(crate::i18n::fmt("the line has changed since it was profiled: profile it again", &[]));
         }
     }
     Ok(path)
@@ -116,10 +141,12 @@ pub(crate) fn add(app: &mut RustGisApp, li: usize, source: &ProfileSource, profi
 /// frame.
 fn script(app: &RustGisApp, li: usize, source: &ProfileSource, profile: &Value) -> Result<(String, String, bool), String> {
     let path = line(app, source, profile)?;
-    let layout = app.session.project.layouts.get(li).ok_or_else(|| no_layout().to_string())?;
-    let frame = frame(layout, &source.map)
-        .ok_or_else(|| format!("layout '{}' has no map frame of map '{}': add one first", layout.name, source.map))?;
-    let ElementKind::MapFrame { sections, .. } = &frame.kind else { return Err("that isn't a map frame".into()) };
+    let layout = app.session.project.layouts.get(li).ok_or_else(no_layout)?;
+    let frame = frame(layout, &source.map).ok_or_else(|| {
+        let args = [("layout", layout.name.as_str()), ("map", source.map.as_str())];
+        crate::i18n::fmt("layout '{layout}' has no map frame of map '{map}': add one first", &args)
+    })?;
+    let ElementKind::MapFrame { sections, .. } = &frame.kind else { return Err(crate::i18n::fmt("that isn't a map frame", &[])) };
     let name = Section::free_name(sections).unwrap_or_default();
     let high = HIGH_MM.min(layout.height * HIGH_SHARE);
     let under = frame.y + frame.h + PROFILE_GAP;
@@ -139,21 +166,23 @@ fn script(app: &RustGisApp, li: usize, source: &ProfileSource, profile: &Value) 
     Ok((format!("layout.addElement {section}\nlayout.addElement {add}"), layout.name.clone(), over))
 }
 
-fn no_layout() -> &'static str {
-    "there is no layout: make one with a map frame first"
+fn no_layout() -> String {
+    crate::i18n::fmt("there is no layout: make one with a map frame first", &[])
 }
 
 /// The button, under the pane's chart: on the layout open, or the only one, and a menu of them
 /// when there are several and none is open.
 pub(crate) fn button(app: &mut RustGisApp, ui: &mut egui::Ui) {
-    let (Some(source), Some(profile)) = (app.ws.profile_source.clone(), app.ws.profile.clone()) else { return };
+    if app.ws.profile_source.is_none() || app.ws.profile.is_none() {
+        return;
+    }
     let layouts = &app.session.project.layouts;
     let open = app.session.active_layout.filter(|li| *li < layouts.len()).or((layouts.len() == 1).then_some(0));
     let mut chosen = None;
     let hover = tl!("Puts the line and its profile on a layout");
     if open.is_none() && layouts.len() > 1 {
         let names: Vec<String> = layouts.iter().map(|l| l.name.clone()).collect();
-        ui.menu_button(tl!("Add to Layout"), |ui| {
+        crate::widgets::menu_button(ui, tl!("Add to Layout"), egui::PopupCloseBehavior::CloseOnClick, |ui| {
             for (li, name) in names.iter().enumerate() {
                 if ui.button(crate::i18n::shaped(name)).clicked() {
                     chosen = Some(li);
@@ -161,15 +190,17 @@ pub(crate) fn button(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 }
             }
         })
-        .response
         .on_hover_text(hover);
     } else if ui.button(tl!("Add to Layout")).on_hover_text(hover).clicked() {
         match open {
             Some(li) => chosen = Some(li),
-            None => app.ws.message = Some((no_layout().to_string(), true)),
+            None => app.ws.message = Some((no_layout(), true)),
         }
     }
-    if let Some(li) = chosen {
+    // Copied for the click only: a profile holds up to 10000 samples.
+    if let Some(li) = chosen
+        && let (Some(source), Some(profile)) = (app.ws.profile_source.clone(), app.ws.profile.clone())
+    {
         add(app, li, &source, &profile);
     }
 }
@@ -261,6 +292,58 @@ mod tests {
         cant(&mut app, "raster 'DEM' is gone");
         assert_eq!(app.session.undo_depth(), steps + 2, "only the lock and unlock");
         assert!(app.session.project.layouts[0].elements.iter().all(|e| !e.kind.is_profile()));
+    }
+
+    #[test]
+    fn a_page_with_no_room_under_the_frame_takes_the_profile_over_it() {
+        let mut app = app();
+        app.run("layout.new", json!({"page": "a4", "template": "map"})).unwrap();
+        let frame = app.session.project.layouts[0].first_frame().unwrap();
+        let height = app.session.project.layouts[0].height;
+        app.run("layout.update", json!({"element": frame, "y": 10, "h": height - 15.0})).unwrap();
+        let (source, profile) = profiled(&mut app);
+        add(&mut app, 0, &source, &profile);
+        assert!(!said(&app).1 && said(&app).0.contains("over the lower part"), "{:?}", said(&app));
+        let l = &app.session.project.layouts[0];
+        let (f, p) = (l.element(frame).unwrap(), l.elements.last().unwrap());
+        assert!(p.kind.is_profile() && p.background.is_some());
+        assert!(p.y >= f.y && p.y + p.h <= f.y + f.h, "{} {} in {} {}", p.y, p.h, f.y, f.h);
+    }
+
+    #[test]
+    fn a_profile_of_a_replaced_project_or_layer_is_not_put_on_a_layout() {
+        let mut app = app();
+        app.run("layout.new", json!({"page": "a4", "template": "map"})).unwrap();
+        let (source, profile) = profiled(&mut app);
+        (app.ws.profile_source, app.ws.profile) = (Some(source.clone()), Some(profile.clone()));
+        // Another raster under the same name.
+        let mut dem = app.session.map().layer_by_name("DEM").unwrap().clone();
+        dem.id += 100;
+        let map = app.session.map_mut();
+        let old = std::mem::replace(map.layers.iter_mut().find(|l| l.name == "DEM").unwrap(), dem);
+        add(&mut app, 0, &source, &profile);
+        assert!(said(&app).1 && said(&app).0.contains("is gone"), "{:?}", said(&app));
+        *app.session.map_mut().layers.iter_mut().find(|l| l.name == "DEM").unwrap() = old;
+        app.session.opened += 1;
+        add(&mut app, 0, &source, &profile);
+        assert!(said(&app).1 && said(&app).0.contains("project has changed"), "{:?}", said(&app));
+        app.follow_project_reads();
+        assert!(app.ws.profile.is_none() && app.ws.profile_source.is_none());
+    }
+
+    #[test]
+    fn a_selected_line_past_a_sections_most_is_noted_and_refused() {
+        let mut app = app();
+        let line = (0..=MAX_SECTION_VERTICES).map(|i| Coord::new(8.0 + i as f64 * 1e-4, 49.0)).collect();
+        let mut ds = data::Dataset::new("Long", data::GeometryType::Polyline, Vec::new());
+        ds.push(Some(data::Geometry::Line(vec![line])), Vec::new());
+        app.session.map_mut().add_dataset(ds);
+        app.session.run("select.byAttributes", &json!({"layer": "Long", "where": "1 = 1"})).unwrap();
+        app.run("layout.new", json!({"page": "a4", "template": "map"})).unwrap();
+        let source = ProfileSource::of(&app, "profile.alongSelected", &json!({"layer": "DEM", "lines": "Long"}));
+        assert_eq!(source.params["row"], 0);
+        add(&mut app, 0, &source, &json!({}));
+        assert!(said(&app).1 && said(&app).0.contains("vertices, more than"), "{:?}", said(&app));
     }
 
     #[test]

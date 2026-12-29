@@ -1,6 +1,7 @@
 //! Adding and duplicating elements, and the style shapes share.
 
 use super::*;
+use crate::cmd::workspace::same_place;
 use rustgis_map::layout::LINE_BOX_MM;
 
 /// Copies an element, offset a little so the copy shows, on top of the others.
@@ -1435,13 +1436,6 @@ fn place_given(p: &Value, key: &str) -> Result<Option<Coord>, String> {
     Ok(Some(Coord::new(x, y)))
 }
 
-/// Whether two longitude/latitude places are one, ±180° being the same meridian.
-fn same_place(a: &Coord, b: &Coord) -> bool {
-    rustgis_geom::fold_lon(b.x - a.x).abs() <= 1e-9 && (b.y - a.y).abs() <= 1e-9
-}
-
-const PARTS_APART: &str = "that feature's parts don't join end to end in order, so it isn't one line: split it first";
-
 /// The vertices, in longitude/latitude, of the one feature of a line layer of the frame's map
 /// that `where` matches among those drawn (#5194): its parts in order, each starting where the
 /// last ended.
@@ -1450,8 +1444,7 @@ const PARTS_APART: &str = "that feature's parts don't join end to end in order, 
 /// pass of the filter over the layer's rows, which looks at Cancel, and one feature copied, of at
 /// most [`MAX_SECTION_VERTICES`](rustgis_map::layout::MAX_SECTION_VERTICES).
 fn feature_path(p: &Value, frame: Option<(&Map, f64)>) -> Result<Vec<Coord>, String> {
-    use rustgis_data::{Geometry, GeometryType};
-    use rustgis_map::layout::MAX_SECTION_VERTICES;
+    use rustgis_data::GeometryType;
     let (map, scale) = frame.ok_or("its frame's map is missing")?;
     let (Some(name), Some(clause)) = (given_layer_in(map, p, "a line layer's name")?, ps(p, "where")) else {
         return Err("a section of direction path needs layer (a line layer) and where (matching one feature)".into());
@@ -1471,21 +1464,7 @@ fn feature_path(p: &Value, frame: Option<(&Map, f64)>) -> Result<Vec<Coord>, Str
     let to = l.dataset.lonlat_conversion().map_err(|e| format!("{}: {e}", l.name))?;
     let feature = l.dataset.features.row(*row);
     let geometry = feature.as_ref().and_then(|f| f.geometry()).ok_or("that feature has no geometry")?;
-    // (Counted before the vertices are converted and copied.)
-    let Geometry::Line(parts) = &*geometry else { return Err("that feature isn't a line".into()) };
-    let vertices: usize = parts.iter().map(|part| part.len()).sum();
-    if vertices > MAX_SECTION_VERTICES {
-        return Err(format!(
-            "that feature has {vertices} vertices, more than the {MAX_SECTION_VERTICES} a path section holds: simplify it first (tool simplify)"
-        ));
-    }
-    let lonlat = rustgis_data::Dataset::converted_to_lonlat(&to, &geometry).ok_or("that feature can't be given in longitude/latitude")?;
-    let Geometry::Line(parts) = &*lonlat else { return Err("that feature isn't a line".into()) };
-    // (Before parts are joined, which leaves out a vertex given twice.)
-    if parts.iter().flatten().any(|c| !c.is_finite() || c.x.abs() > 540.0 || c.y.abs() > 90.0) {
-        return Err(format!("that feature's vertices aren't all longitude/latitude: check the coordinate system of {}", l.name));
-    }
-    let mut path = crate::cmd::workspace::joined_parts(parts).ok_or(PARTS_APART)?;
+    let mut path = crate::cmd::workspace::section_run(&to, &geometry, &l.name, "that feature")?;
     if path.windows(2).all(|w| matches!(w, [a, b] if same_place(a, b))) {
         return Err("that feature has no length".into());
     }
@@ -1499,7 +1478,7 @@ fn feature_path(p: &Value, frame: Option<(&Map, f64)>) -> Result<Vec<Coord>, Str
 fn points_path(p: &Value) -> Result<Vec<Coord>, String> {
     use rustgis_map::layout::MAX_SECTION_VERTICES;
     const SHAPE: &str = "points is [[longitude, latitude], …], two or more";
-    let given = p.get("points").and_then(Value::as_array).ok_or(SHAPE)?;
+    let given = p.get("points").and_then(Value::as_array).filter(|a| a.len() > 1).ok_or(SHAPE)?;
     if given.len() > MAX_SECTION_VERTICES {
         return Err(format!("points has {} vertices, more than the {MAX_SECTION_VERTICES} a path section holds", given.len()));
     }

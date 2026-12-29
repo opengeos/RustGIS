@@ -1041,7 +1041,7 @@ fn a_path_section_takes_its_vertices_as_points() {
     for (given, want) in [
         (json!({"points": [[0, 0], [1, 1]], "layer": "Ridges"}), "not both"),
         (json!({"points": [[0, 0], [0, 0]]}), "no length"),
-        (json!({"points": [[0, 0]]}), "no length"),
+        (json!({"points": [[0, 0]]}), "two or more"),
         (json!({"points": [[0, 0], [1, 91]]}), "points is"),
         (json!({"points": many}), "more than the 10000"),
         (json!({"direction": "horizontal", "points": [[0, 0], [1, 1]]}), "direction path"),
@@ -1091,6 +1091,18 @@ fn a_profiles_highlighted_stretch_is_kept_held_and_refused() {
     let mark = s.notice_mark();
     s.run("layout.update", &json!({"element": id, "highlight": {"from": 4000}})).unwrap();
     assert!(said(&s, mark).iter().any(|t| t.contains("past its section's")), "{:?}", said(&s, mark));
+    // One beside its frame made too thin for its label, though not for its curve: said by the
+    // change that does it.
+    s.run("layout.addElement", &json!({"kind": "section", "direction": "horizontal"})).unwrap();
+    let section = match s.project.layouts[0].first_frame().and_then(|f| s.project.layouts[0].element(f)).map(|e| &e.kind) {
+        Some(ElementKind::MapFrame { sections, .. }) => sections.last().unwrap().name.clone(),
+        _ => panic!("a map frame"),
+    };
+    let (beside, _) = profile_of(&mut s, &section);
+    s.run("layout.update", &json!({"element": beside, "highlight": {"from": 10, "to": 60, "label": "Fault"}})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": beside, "thickness": 11})).unwrap();
+    assert!(said(&s, mark).iter().any(|t| t.contains("label doesn't fit")), "{:?}", said(&s, mark));
     // A locked profile keeps it, `null` included.
     s.run("layout.update", &json!({"element": id, "locked": true})).unwrap();
     assert!(s.run("layout.update", &json!({"element": id, "highlight": null})).unwrap_err().contains("locked"));

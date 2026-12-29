@@ -480,6 +480,14 @@ fn a_lone_sample_between_gaps_is_drawn() {
         .filter(|(x, y)| pm.pixel(*x, *y).is_some_and(|c| c.red() > 150 && c.green() < 80))
         .count();
     assert!(reddish > 0, "no mark where the lone sample is");
+    // In a highlighted stretch it takes the stretch's colour.
+    let blue = Rgba::rgb(0, 0, 0xFF);
+    let marked = Profile { highlight: Some(ProfileHighlight { from: 1.5, to: 2.5, color: blue, label: String::new() }), ..p.clone() };
+    let mut lit = Canvas::new(w, h).unwrap();
+    let box_ = Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap();
+    draw_profile(&mut lit, box_, &marked, (&samples, &section), false, Rgba::rgb(255, 255, 255), ppp);
+    let lit = lit.into_pixmap();
+    assert!((x - 6..x + 6).any(|x| (0..h).any(|y| lit.pixel(x, y).is_some_and(|c| c.blue() > 150 && c.red() < 80))), "not highlighted");
     // As wide as the line (1 point, 2 pixels), give or take a pixel of antialiasing.
     let columns = (x - 6..x + 6).filter(|x| (0..h).any(|y| pm.pixel(*x, y).is_some_and(|c| c.red() > 150 && c.green() < 80))).count();
     assert!(columns <= 3, "a dot {columns} pixels wide for a line of 2");
@@ -803,6 +811,29 @@ fn a_curves_ticks_are_the_frames_whatever_the_rasters_cells() {
     let (marks, past) = section_ticks(&maps[0], &cam, size, &section, &trace).unwrap();
     assert!(marks.len() > 3 && s.values.len() < 10, "{} marks, {} samples", marks.len(), s.values.len());
     assert_eq!((s.ticks, s.unticked), (marks.iter().map(|((x, _), _)| *x).collect::<Vec<_>>(), past));
+}
+
+/// A highlight's label needs room both ways, and a stretch between two samples with a gap at one
+/// is said (#5194).
+#[test]
+fn a_highlight_says_a_label_with_no_height_and_a_gap_between_samples() {
+    for (size, horizontal, fits) in
+        [((500.0, 20.0), true, true), ((500.0, 3.0), true, false), ((20.0, 500.0), false, true), ((3.0, 500.0), false, false)]
+    {
+        assert_eq!(highlight_label_fits("Fault", 1.0, size, horizontal), fits, "{size:?}");
+    }
+    let samples = ProfileSamples {
+        metres: (0..5).map(|i| f64::from(i) * 1000.0).collect(),
+        values: vec![Some(1.0), None, Some(2.0), Some(3.0), Some(4.0)],
+        ..ProfileSamples::default()
+    };
+    let gap = |from, to| {
+        let highlight = Some(ProfileHighlight { from, to, color: Rgba::rgb(0, 0, 0), label: String::new() });
+        let p = Profile { highlight, ..Profile::new(1, "A".into(), "DEM".into(), ProfileSide::Bottom) };
+        highlight_gap(&p, &samples, (500.0, 100.0), true)
+    };
+    assert!(gap(1.1, 1.5).is_some_and(|why| why.contains("gap in the data")));
+    assert_eq!(gap(2.0, 3.5), None);
 }
 
 /// A highlighted stretch is drawn in its colour over its part of the curve, its label over it, and

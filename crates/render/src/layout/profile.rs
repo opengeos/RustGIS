@@ -413,9 +413,12 @@ pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(Prof
 }
 
 /// Whether a highlight's `label`, written level at `k` pixels a point, has room in a profile
-/// `length` pixels long and `plot` high: along it, or across one that lies beside its frame.
+/// `length` pixels long and `plot` high: its width along it and its height across it, or the
+/// other way round in one that lies beside its frame.
 fn highlight_label_fits(label: &str, k: f32, (length, plot): (f32, f32), horizontal: bool) -> bool {
-    text::measure(label, PROFILE_LABEL_PT * k, true) <= if horizontal { length } else { plot }
+    let (wide, tall) = (text::measure(label, PROFILE_LABEL_PT * k, true), PROFILE_LABEL_PT * 1.33 * k * 1.2);
+    let (along, across) = if horizontal { (wide, tall) } else { (tall, wide) };
+    along <= length && across <= plot
 }
 
 /// What of profile `p`'s highlighted stretch, or of its label, the `samples` (laid along its box,
@@ -433,8 +436,18 @@ fn highlight_gap(p: &Profile, samples: &ProfileSamples, size: (f32, f32), horizo
         why.push(format!("it ends at {} km, past its section's {km:.3} km: drawn to the section's end", h.to));
     }
     let blank = samples.metres.iter().zip(&samples.values).filter(|(m, v)| (from..=to).contains(*m) && v.is_none()).count();
+    // A stretch between two samples can lie in a gap without holding either.
+    let in_gap = || {
+        samples
+            .metres
+            .windows(2)
+            .zip(samples.values.windows(2))
+            .any(|(m, v)| matches!((m, v), ([a, b], [x, y]) if (x.is_none() || y.is_none()) && *a < to && *b > from))
+    };
     if blank > 0 {
         why.push(format!("{blank} of its samples have no data"));
+    } else if in_gap() {
+        why.push("part of it lies in a gap in the data".to_string());
     }
     // (As `text_at` measures `PROFILE_LABEL_PT * 1.33` pixels a point.)
     if !h.label.is_empty() && !highlight_label_fits(&h.label, 1.0, size, horizontal) {
@@ -984,8 +997,13 @@ pub(super) fn draw_profile(
         // A sample alone between gaps has no line to draw: a dot, as wide as the line.
         if let [(u, v)] = run.as_slice() {
             let (x, y) = page(*u, *v);
-            if let Some(dot) = PathBuilder::from_circle(x, y, (p.line_width as f32 * k / 2.0).max(0.5)) {
-                pm.fill_path(&dot, &paint(p.line_color, 1.0), FillRule::Winding, Transform::identity(), None);
+            // In the highlighted stretch it takes that stretch's colour and width.
+            let (colour, wide) = match (&p.highlight, marked) {
+                (Some(h), Some((u0, u1))) if (u0..=u1).contains(u) => (h.color, p.line_width as f32 + 1.0),
+                _ => (p.line_color, p.line_width as f32),
+            };
+            if let Some(dot) = PathBuilder::from_circle(x, y, (wide * k / 2.0).max(0.5)) {
+                pm.fill_path(&dot, &paint(colour, 1.0), FillRule::Winding, Transform::identity(), None);
             }
         }
         if run.len() > 1
