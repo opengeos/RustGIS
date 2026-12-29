@@ -2500,7 +2500,11 @@ impl Table {
             // values they replace; nothing else is encoded: a bounded area read checks its budget
             // against dense rows.
             cols.extend(values.into_iter().map(|c| Arc::new(Col::typed_or_dense(c, scratch))));
-            geoms.try_fit()?;
+            // Fitting makes each smaller buffer beside the one it replaces, one at a time: within
+            // `scratch` where it is given; otherwise the part keeps its spare room.
+            if scratch.is_none_or(|left| geoms.fit_peak_bytes(&allocation_block) <= left) {
+                geoms.try_fit()?;
+            }
             self.parts.push(Part { ids: Arc::new(ids), geoms: Arc::new(geoms), cols });
         }
         self.restart();
@@ -3361,6 +3365,22 @@ mod tests {
         roomy.push(PART as u64, line(last), Vec::new(), usize::MAX, too_large).unwrap();
         assert_eq!(roomy.table.parts.first().unwrap().geoms.fit_peak_bytes(&allocation_block), 0, "fitted");
         assert!(roomy.held_bytes() < held_at_fit);
+    }
+
+    /// A read batch's part is fitted within the scratch bytes it is given, and kept with its
+    /// spare room where they don't hold the copy fitting makes.
+    #[test]
+    fn a_read_batch_is_fitted_within_its_scratch() {
+        let rows =
+            || (0..PART).map(|i| Feature::with_shape(i as u64 + 1, line_with(3, i as f64, false, false), Vec::new())).collect::<Vec<_>>();
+        let peak = |t: &Table| t.parts().first().map_or(0, |p| p.geoms.fit_peak_bytes(&allocation_block));
+        let mut roomy = Table::default();
+        roomy.try_extend_read(rows(), 0, None).unwrap();
+        assert_eq!(peak(&roomy), 0, "fitted");
+        let mut tight = Table::default();
+        tight.try_extend_read(rows(), 0, Some(0)).unwrap();
+        assert!(peak(&tight) > 0, "the spare room is kept");
+        assert_eq!(table_rows(&tight), table_rows(&roomy));
     }
 
     /// The push that fills a part foretells the most fitting its vertices holds beside it.
