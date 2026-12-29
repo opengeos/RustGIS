@@ -95,12 +95,8 @@ pub struct Converted {
     /// Its coordinate system is one RustGIS can't read, so GDAL converted it to longitude/latitude
     /// (as every conversion did before layers kept their own system).
     pub in_lonlat: bool,
-    /// Its features whose Z or M values the conversion dropped, as it keeps x and y only.
-    pub zm_dropped: u64,
-    /// Its features couldn't be checked for Z or M values: any it had were dropped.
-    pub zm_unknown: bool,
-    /// Its layer declares Z or M values: one whose count failed most likely lost them.
-    pub zm_declared: bool,
+    /// What its features lost as they were converted, said again when the conversion is reused.
+    pub lost: crate::loss::Notes,
 }
 
 /// A GDAL program (`ogr2ogr`, `ogrinfo`): from `RUSTGIS_GDAL_BIN` (a folder), else on the `PATH`.
@@ -339,47 +335,24 @@ fn convert_in(dir: &Path, src: &Path, layer: Option<&str>, crs: Option<&str>) ->
         let mut errors = Vec::new();
         let families: Vec<Option<Family>> = if l.family.is_some() { vec![None] } else { Family::ALL.iter().copied().map(Some).collect() };
         for family in families {
-            match convert_one_in(dir, src, &l.name, ConversionRequest { family, kind: l.family, crs, has_srs: l.has_srs, fresh: false }) {
+            match convert_one_in(dir, src, &l, ConversionRequest { family, crs, fresh: false }) {
                 Ok(Some(converted)) => out.push(Converted {
                     path: converted.path,
                     unprojected: converted.unprojected,
                     in_lonlat: converted.in_lonlat,
+                    lost: converted.lost,
                     name: match family {
                         Some(f) => format!("{} ({})", l.name, f.label()),
                         None => l.name.clone(),
                     },
                     layer: l.name.clone(),
                     family,
-                    zm_dropped: 0,
-                    zm_unknown: false,
-                    zm_declared: l.has_zm,
                 }),
                 // A family the layer doesn't have.
                 Ok(None) => {}
                 // A layer (or a family filter the driver can't apply) that fails doesn't stop the
                 // others; the file fails only if nothing converts.
                 Err(e) => errors.push(e),
-            }
-        }
-        // The features of each part that had Z or M values, which the conversion drops (`-dim
-        // XY`), as a fresh conversion counts them: counted once, with the conversion, and kept
-        // beside it, so a cache hit doesn't scan the source again. A count that fails is said
-        // without a code (the layer may hold only x and y) and isn't kept: its cause may pass, and
-        // a query GDAL refuses fails before scanning anything.
-        if l.has_zm || l.family.is_none() {
-            for part in out.iter_mut().skip(before) {
-                // A count read is touched with its conversion, so pruning keeps it as long.
-                let count = kept_zm_count(&part.path).inspect(|_| touch(&part.path.with_extension("zm"))).or_else(|| {
-                    let count = count_zm_features(src, &l, part.family).ok().flatten()?;
-                    // Kept beside the conversion, so a cache hit reads it instead of scanning the
-                    // source again; a write that fails only means it is counted again next time.
-                    let _ = std::fs::write(part.path.with_extension("zm"), format!("{count}\n"));
-                    Some(count)
-                });
-                match count {
-                    Some(n) => part.zm_dropped = n,
-                    None => part.zm_unknown = true,
-                }
             }
         }
         // Count all converted families together: splitting a mixed layer isn't a loss. Read
@@ -434,10 +407,7 @@ pub fn convert_one(src: &Path, layer: &str, family: Option<Family>, crs: Option<
         .find(|l| l.name == layer)
         .or_else(|| all.iter().find(|l| l.name.eq_ignore_ascii_case(layer)))
         .ok_or_else(|| DataError::Format(format!("no layer '{layer}'")))?;
-    let has_srs = info.has_srs;
-    let kind = info.family;
-    let layer = info.name.as_str();
-    Ok(convert_one_in(&dir, src, layer, ConversionRequest { family, kind, crs, has_srs, fresh: false })?.map(|c| c.path))
+    Ok(convert_one_in(&dir, src, info, ConversionRequest { family, crs, fresh: false })?.map(|c| c.path))
 }
 
 /// A freshly converted candidate and diagnostics from reading its original source.
@@ -447,7 +417,6 @@ pub struct FreshConverted {
     pub notes: crate::loss::Notes,
     /// A successful read confirmed that this declared layer contains no features.
     pub empty: bool,
-    pub zm_dropped: bool,
     /// Private conversion files, retained by the concrete reader after opening.
     pub workspace: std::sync::Arc<ReloadWorkspace>,
 }
@@ -458,6 +427,8 @@ struct Conversion {
     unprojected: bool,
     in_lonlat: bool,
     notes: crate::loss::Notes,
+    /// [`Converted::lost`]
+    lost: crate::loss::Notes,
     empty: bool,
 }
 
@@ -485,13 +456,8 @@ fn convert_one_fresh_in(dir: &Path, src: &Path, layer: &str, family: Option<Fami
     {
         return Err(DataError::Format(format!("layer '{layer}' declares {}, not {}", actual.label(), wanted.label())));
     }
-    let mut converted = convert_one_in(
-        workspace.path(),
-        src,
-        &info.name,
-        ConversionRequest { family, kind: info.family, crs, has_srs: info.has_srs, fresh: true },
-    )?
-    .ok_or_else(|| DataError::Format(format!("layer '{layer}' has no compatible declared geometry")))?;
+    let mut converted = convert_one_in(workspace.path(), src, info, ConversionRequest { family, crs, fresh: true })?
+        .ok_or_else(|| DataError::Format(format!("layer '{layer}' has no compatible declared geometry")))?;
     if converted.unprojected {
         converted.notes.push(
             crate::loss::Note::loss(
@@ -518,44 +484,8 @@ fn convert_one_fresh_in(dir: &Path, src: &Path, layer: &str, family: Option<Fami
         }
         Err(error) => converted.notes.push(format!("{}: couldn't check how many features GDAL's conversion kept ({error})", info.name)),
     }
-    let mut zm_dropped = false;
-    let mut zm_note = None;
-    // A layer declaring Z or M may still hold features with only XY: those that carry them are
-    // counted, as for a layer of several types.
-    if (info.has_zm || info.family.is_none()) && !converted.empty {
-        match count_zm_features(src, info, family).ok().flatten() {
-            Some(0) => {}
-            Some(count) => {
-                zm_dropped = true;
-                zm_note = Some(
-                    crate::loss::Note::loss(
-                        crate::loss::LossCode::DroppedZm,
-                        format!(
-                            "GDAL: '{layer}' contains Z or M coordinates on {count} source feature(s); conversion keeps only XY coordinates"
-                        ),
-                    )
-                    .with_tally(crate::loss::Tally::new(
-                        crate::loss::Finder::Gdal,
-                        crate::loss::Counted::ZmDropped,
-                        Some(count),
-                    )),
-                );
-            }
-            None => {
-                // A layer that declares them may still hold only x and y: said without a code, as
-                // the count isn't known. Still marked as having lost them when it declares them, so
-                // its exports don't pass over what was most likely dropped.
-                zm_dropped = info.has_zm;
-                zm_note = Some(crate::loss::Note::plain(format!(
-                    "GDAL: '{layer}': an unknown number of source feature(s) may have had Z or M coordinates dropped; conversion keeps only XY coordinates"
-                ))
-                .with_tally(crate::loss::Tally::new(crate::loss::Finder::Gdal, crate::loss::Counted::ZmDropped, None)));
-            }
-        }
-    }
-    let mut notes: crate::loss::Notes = converted.notes;
-    notes.extend(zm_note);
-    Ok(FreshConverted { path: converted.path, notes, empty: converted.empty, zm_dropped, workspace })
+    converted.notes.extend(converted.lost);
+    Ok(FreshConverted { path: converted.path, notes: converted.notes, empty: converted.empty, workspace })
 }
 
 /// A counted loss, or an honest diagnostic when a nonempty replacement's source count is unknown.
@@ -575,10 +505,26 @@ fn conversion_count_note(layer: &str, expected: Option<u64>, actual: u64, nonemp
 
 struct ConversionRequest<'a> {
     family: Option<Family>,
-    kind: Option<Family>,
     crs: Option<&'a str>,
-    has_srs: bool,
     fresh: bool,
+}
+
+/// The heights and measures of a layer's features (or one family's), which say how they are
+/// converted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dims {
+    /// The same in every feature: a FlatGeobuf says once whether its features have them, and GDAL
+    /// writes one to match.
+    Every { z: bool, m: bool },
+    /// Some features have heights or measures and others don't, some are of a type GDAL makes plain
+    /// ([`MADE_PLAIN`]), or it couldn't tell. It writes 0 in a FlatGeobuf for one that has none, so
+    /// it writes a GeoPackage, whose features each say their own, and RustGIS writes the FlatGeobuf
+    /// from it ([`from_geopackage`]).
+    Own,
+}
+
+impl Dims {
+    const FLAT: Dims = Dims::Every { z: false, m: false };
 }
 
 /// FlatGeobuf's GDAL writer rejects OGR list field types (`ICreateFeature` fails for
@@ -589,9 +535,15 @@ struct ConversionRequest<'a> {
 const LIST_FIELDS_AS_JSON: &str = "StringList=String(JSON),IntegerList=String(JSON),Integer64List=String(JSON),RealList=String(JSON)";
 
 /// The cache key for one converted layer. Earlier conversions without `lists as json` dropped
-/// features carrying OGR list properties, so they are rebuilt instead of reused (#5511).
+/// features carrying OGR list properties, so they are rebuilt instead of reused (#5511), and those
+/// without `heights` dropped heights and measures (#726).
 fn conversion_key(full: &Path, layer: &str, family: Option<Family>, crs: Option<&str>, nlt: &str, len: u64, modified: u128) -> String {
-    format!("{}\n{layer}\n{:?}\n{:?}\n{nlt}\n{len}\n{modified}\nown system\nlists as json", full.display(), family.map(Family::label), crs)
+    format!(
+        "{}\n{layer}\n{:?}\n{:?}\n{nlt}\n{len}\n{modified}\nown system\nlists as json\nheights",
+        full.display(),
+        family.map(Family::label),
+        crs
+    )
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal helper mirrors ogr2ogr invocation inputs for unit testing")]
@@ -602,13 +554,33 @@ fn convert_command(
     out: &Path,
     layer: &str,
     nlt: &str,
+    dims: Dims,
     family: Option<Family>,
     crs: Option<&str>,
     to_lonlat: bool,
     fresh: bool,
 ) -> Command {
     let mut c = command(ogr2ogr, drivers);
-    c.args(["-f", "FlatGeobuf", "-nlt", nlt, "-dim", "XY", "-mapFieldType", LIST_FIELDS_AS_JSON, "-lco", "SPATIAL_INDEX=YES"]);
+    match dims {
+        Dims::Every { z, m } => {
+            c.args(["-f", "FlatGeobuf", "-nlt"]);
+            match (z, m) {
+                (false, false) => c.args([nlt, "-dim", "XY"]),
+                (true, false) => c.arg(format!("{nlt}Z")),
+                (false, true) => c.arg(format!("{nlt}M")),
+                (true, true) => c.arg(format!("{nlt}ZM")),
+            };
+            c.args(["-lco", "SPATIAL_INDEX=YES"]);
+        }
+        // A type named here would give every feature its dimensions, and promoting to multipart ones
+        // writes 0 for the heights of triangles and curved polygons. The columns GDAL adds have names
+        // of their own, so a field called `fid` or `geom` stays a field.
+        Dims::Own => {
+            c.args(["-f", "GPKG", "-nlt", "CONVERT_TO_LINEAR", "-lco", "SPATIAL_INDEX=NO"]);
+            c.args(["-lco", "FID=rustgis_conversion_fid", "-lco", "GEOMETRY_NAME=rustgis_conversion_geometry"]);
+        }
+    }
+    c.args(["-mapFieldType", LIST_FIELDS_AS_JSON]);
     // Fresh replacements must fail rather than install a partial conversion.
     if !fresh {
         c.arg("-skipfailures");
@@ -626,6 +598,14 @@ fn convert_command(
         }
         (None, false) => {}
     }
+    if dims == Dims::Own {
+        // GDAL's own SQL keeps the fields' types.
+        let of_family = family.map_or_else(String::new, |f| format!(" WHERE {}", f.filter()));
+        let layer = layer.replace('\\', "\\\\").replace('"', "\\\"");
+        c.args(["-dialect", "OGRSQL", "-sql", &format!("SELECT *, OGR_GEOMETRY AS {KIND} FROM \"{layer}\"{of_family}")]);
+        c.arg(out).arg(src);
+        return c;
+    }
     if let Some(f) = family {
         c.args(["-where", f.filter()]);
     }
@@ -633,15 +613,128 @@ fn convert_command(
     c
 }
 
+/// The column [`from_geopackage`] reads each feature's own type from; never in a conversion.
+const KIND: &str = "rustgis_conversion_kind";
+
+/// The types GDAL converts to plain lines and polygons, and the collections that may hold them.
+const MADE_PLAIN: &str = "OGR_GEOMETRY IN ('GEOMETRYCOLLECTION', 'CIRCULARSTRING', 'COMPOUNDCURVE', 'MULTICURVE', 'CURVEPOLYGON', 'MULTISURFACE', 'TRIANGLE', 'TIN', 'POLYHEDRALSURFACE')";
+
+/// The collections holding curves.
+const CURVED_COLLECTIONS: &str = "OGR_GEOMETRY = 'GEOMETRYCOLLECTION' AND (OGR_GEOM_WKT LIKE '%CIRCULARSTRING%' OR OGR_GEOM_WKT LIKE '%CURVE%' OR OGR_GEOM_WKT LIKE '%MULTISURFACE%')";
+
+/// Writes the features of the GeoPackage GDAL wrote at `from` ([`Dims::Own`]) as an indexed
+/// FlatGeobuf at `to`, a chunk at a time, in the system it says: NaN where a vertex has no height or
+/// measure and others do. What the features lost is returned.
+fn from_geopackage(from: &Path, to: &Path) -> Result<crate::loss::Notes> {
+    use super::FeatureSource;
+    crate::provenance::without(|| {
+        let source = super::gpkg::GpkgSource::open(from, None)?;
+        let info = source.info();
+        // The last field but for those of the same name.
+        let kind = info.fields.iter().rposition(|f| f.name.starts_with(KIND));
+        let mut fields = info.fields.clone();
+        if let Some(kind) = kind {
+            fields.remove(kind);
+        }
+        let mut layer = crate::Dataset::new(info.name.clone(), info.geometry_type, fields);
+        layer.crs_block = info.crs_block.clone();
+        let crs = crate::file_crs::FileCrs::of(&layer, source.coord_crs());
+        let mut out = std::io::BufWriter::new(std::fs::File::create(to)?);
+        let (mut made_up, mut lost) = (0usize, crate::loss::Notes::new());
+        super::fgb::write_features(&layer.name, layer.geometry_type, &layer.fields, crs, &mut out, &mut |add| {
+            // The writer may ask for the features again.
+            made_up = 0;
+            let read = source.visit_chunks(None, CHUNK, &mut |mut rows| {
+                if let Some(kind) = kind {
+                    for row in &mut rows {
+                        made_up += usize::from(take_made_up(row, kind)?);
+                    }
+                }
+                add(&rows)
+            })?;
+            lost = read.notes;
+            Ok(())
+        })?;
+        std::io::Write::flush(&mut out)?;
+        if made_up > 0 {
+            let features = if made_up == 1 { "1 feature has curves".into() } else { format!("{made_up} features have curves") };
+            lost.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedZm,
+                format!("{features}, whose Z or M values (heights or measures) GDAL loses as it makes them straight"),
+            ));
+        }
+        Ok(lost)
+    })
+}
+
+/// Takes the type column `kind` off `row`, and the heights or measures GDAL made up straightening its
+/// curves, whether there were any. It leaves the measures along an arc unset, so they are 0 or any
+/// other number (GDAL 3.10) and nothing tells them from the others of the shape: all of its measures
+/// go. The heights along an arc are right, but a MULTISURFACE can get 0 for all of its own.
+fn take_made_up(row: &mut crate::Feature, kind: usize) -> Result<bool> {
+    if kind >= row.attrs.len() {
+        return Ok(false);
+    }
+    let crate::Value::Text(kind) = row.attrs.remove(kind) else { return Ok(false) };
+    let surfaces = match kind.as_ref() {
+        "MULTISURFACE" => true,
+        "CURVEPOLYGON" | "CIRCULARSTRING" | "COMPOUNDCURVE" | "MULTICURVE" => false,
+        _ => return Ok(false),
+    };
+    let Some(zm) = row.zm() else { return Ok(false) };
+    let flat = surfaces && zm.z().is_some_and(|z| z.iter().all(|z| *z == 0.0));
+    if !flat && zm.m().is_none() {
+        return Ok(false);
+    }
+    let no_memory = |_| crate::wkb::no_memory_for_zm();
+    let mut heights = Vec::new();
+    if let Some(z) = zm.z().filter(|_| !flat) {
+        heights.try_reserve_exact(z.len()).map_err(no_memory)?;
+        heights.extend_from_slice(z);
+    }
+    let Some(geometry) = row.geometry.take() else { return Ok(false) };
+    let shape = match crate::Zm::new((!heights.is_empty()).then_some(heights), None) {
+        Ok(zm) => crate::Shape::try_with_zm(geometry, zm).map_err(no_memory)?,
+        Err(_) => Some(crate::Shape::flat(geometry)),
+    };
+    row.set_shape(shape);
+    Ok(true)
+}
+
+/// What a conversion lost, as the end of its key file: a line of JSON, its code and its words.
+fn lost_line(lost: &crate::loss::Notes) -> String {
+    if lost.is_empty() {
+        return String::new();
+    }
+    let notes: Vec<_> = lost.iter().map(|n| (n.loss.map(|code| code.spec().id), n.text.as_str())).collect();
+    format!("{LOST}{}", serde_json::json!(notes))
+}
+
+/// Reads [`lost_line`]; `None` when it isn't one, so the layer is converted again.
+fn read_lost(line: &str) -> Option<crate::loss::Notes> {
+    let notes: Vec<(Option<String>, String)> = serde_json::from_str(line).ok()?;
+    let note = |(code, text): (Option<String>, String)| match code {
+        None => Some(crate::loss::Note::plain(text)),
+        Some(code) => Some(crate::loss::Note::loss(crate::loss::LossCode::from_id(&code)?, text)),
+    };
+    notes.into_iter().map(note).collect()
+}
+
+const LOST: &str = "\nlost ";
+
+/// The feature storage [`from_geopackage`] holds at a time.
+const CHUNK: usize = 16 << 20;
+
 /// The conversion and whether it is unprojected (see [`Converted::unprojected`]).
 ///
-/// - `family` picks one kind of geometry out of a layer that mixes them; `kind` is the layer's
-///   own, when it holds one. Either converts curves and surfaces (an Esri multipatch is a TIN or
+/// - `family` picks one kind of geometry out of a layer that mixes them; the layer's own is taken
+///   when it holds one. Either converts curves and surfaces (an Esri multipatch is a TIN or
 ///   a polyhedral surface) to plain lines and polygons, which the FlatGeobuf reader takes.
-/// - `has_srs` says whether the layer gives its coordinate system: one that doesn't (and has no
-///   `crs` given) is taken as it is, unprojected.
-fn convert_one_in(dir: &Path, src: &Path, layer: &str, request: ConversionRequest<'_>) -> Result<Option<Conversion>> {
-    let ConversionRequest { family, kind, crs, has_srs, fresh } = request;
+/// - A layer that doesn't give its coordinate system (and has no `crs` given) is taken as it is,
+///   unprojected.
+fn convert_one_in(dir: &Path, src: &Path, info: &LayerInfo, request: ConversionRequest<'_>) -> Result<Option<Conversion>> {
+    let ConversionRequest { family, crs, fresh } = request;
+    let (layer, kind, has_srs) = (info.name.as_str(), info.family, info.has_srs);
     check_crs(crs)?;
     // A name GDAL would take for an option (a file can name its own layers).
     if layer.starts_with('-') {
@@ -669,14 +762,15 @@ fn convert_one_in(dir: &Path, src: &Path, layer: &str, request: ConversionReques
     let out = dir.join(format!("{tag}.fgb"));
     let empty = dir.join(format!("{tag}.empty"));
     let keyfile = dir.join(format!("{tag}.key"));
-    // The key file holds the key, then whether the conversion is unprojected: one file, so the two
-    // can't disagree.
+    // The key file holds the key, then whether the conversion is unprojected and what it lost: one
+    // file, so they can't disagree.
     const UNPROJECTED: &str = "\nunprojected";
     const IN_LONLAT: &str = "\nin longitude/latitude";
     let stored = std::fs::read_to_string(&keyfile).unwrap_or_default();
-    let same = stored == key || [UNPROJECTED, IN_LONLAT].iter().any(|flag| stored.strip_suffix(flag) == Some(key.as_str()));
-    let was_unprojected = stored.ends_with(UNPROJECTED);
-    let was_in_lonlat = stored.ends_with(IN_LONLAT);
+    let rest = stored.strip_prefix(&key).unwrap_or("\n");
+    let (flag, was_lost) = rest.split_once(LOST).map_or((rest, Some(crate::loss::Notes::new())), |(flag, line)| (flag, read_lost(line)));
+    let same = was_lost.is_some() && ["", UNPROJECTED, IN_LONLAT].contains(&flag);
+    let (was_unprojected, was_in_lonlat) = (flag == UNPROJECTED, flag == IN_LONLAT);
     // A hit is touched, so pruning removes what isn't used rather than what is old.
     if !fresh && same && empty.exists() {
         touch(&empty);
@@ -691,28 +785,35 @@ fn convert_one_in(dir: &Path, src: &Path, layer: &str, request: ConversionReques
             unprojected: was_unprojected,
             in_lonlat: was_in_lonlat,
             notes: crate::loss::Notes::new(),
+            lost: was_lost.unwrap_or_default(),
             empty: false,
         }));
     }
-    // A count of Z/M features kept for an earlier conversion with this tag isn't this one's.
-    if !fresh {
-        let _ = std::fs::remove_file(dir.join(format!("{tag}.zm")));
-    }
     // Unique to this conversion, even with others of the same layer running in this process.
     let tmp = dir.join(format!("{tag}.{}{n:04}.tmp.fgb", std::process::id()));
+    let own = dir.join(format!("{tag}.{}{n:04}.tmp.gpkg", std::process::id()));
+    let _own_guard = TempFile(Some(own.clone()));
     // Kept in its own coordinate system, or the one given, which the FlatGeobuf says; one RustGIS
     // can't read is converted to WGS 84 instead, as before. A layer with neither is taken as it
     // is.
     let unprojected = crs.is_none() && !has_srs;
     let drivers = drivers(&full)?;
-    let run = |to_lonlat: bool| -> std::io::Result<std::process::Output> {
-        let c = convert_command(ogr2ogr.clone(), drivers, &full, &tmp, layer, nlt, family, crs, to_lonlat, fresh);
+    let (dims, mut lost) = dims(&full, info, family)?;
+    let run = |dims: Dims, to: &Path, to_lonlat: bool, one: bool| -> std::io::Result<std::process::Output> {
+        let mut c = convert_command(ogr2ogr.clone(), drivers, &full, to, layer, nlt, dims, family, crs, to_lonlat, fresh);
+        if one {
+            c.args(["-limit", "1"]);
+        }
         output(c, CONVERT_TIMEOUT, &format!("GDAL conversion of {}, layer '{layer}'", full.display()))
     };
     // The temp file goes whatever happens, unless it becomes the conversion.
     let mut tmp_guard = TempFile(Some(tmp.clone()));
-    let mut res = run(false)?;
-    let mut in_lonlat = false;
+    // One feature is enough to see how RustGIS reads the system a FlatGeobuf says.
+    let mut res = match dims {
+        Dims::Every { .. } => run(dims, &tmp, false, false)?,
+        Dims::Own => run(Dims::FLAT, &tmp, false, true)?,
+    };
+    let (mut in_lonlat, mut to_lonlat) = (false, false);
     if res.status.success() && !unprojected && tmp.exists() {
         let placement = placement(&tmp);
         // Another body's system RustGIS refuses can't go to WGS 84 either (GDAL won't convert
@@ -720,12 +821,26 @@ fn convert_one_in(dir: &Path, src: &Path, layer: &str, request: ConversionReques
         if let Placement::Refused(why) = &placement {
             return Err(DataError::Format(format!("GDAL: '{layer}': {why}")));
         }
-        if placement != Placement::Own {
-            crate::progress::check()?;
-            // GDAL can't write over a FlatGeobuf: the first conversion goes first.
-            std::fs::remove_file(&tmp)?;
-            res = run(true)?;
+        // Longitude/latitude under another name says what heights are measured from.
+        let own_system = placement == Placement::Own || (placement == Placement::LonLat && dims != Dims::FLAT);
+        if !own_system {
             in_lonlat = placement == Placement::Unreadable;
+            if dims != Dims::Own {
+                crate::progress::check()?;
+                // GDAL can't write over a FlatGeobuf: the first conversion goes first.
+                std::fs::remove_file(&tmp)?;
+                res = run(dims, &tmp, true, false)?;
+            }
+        }
+        to_lonlat = !own_system;
+    }
+    if dims == Dims::Own && res.status.success() && tmp.exists() {
+        crate::progress::check()?;
+        std::fs::remove_file(&tmp)?;
+        res = run(dims, &own, to_lonlat, false)?;
+        if res.status.success() {
+            crate::progress::check()?;
+            lost = from_geopackage(&own, &tmp)?;
         }
     }
     if !res.status.success() {
@@ -776,7 +891,7 @@ fn convert_one_in(dir: &Path, src: &Path, layer: &str, request: ConversionReques
     } else {
         ""
     };
-    std::fs::write(&keyfile, format!("{key}{flag}"))?;
+    std::fs::write(&keyfile, format!("{key}{flag}{}", lost_line(&lost)))?;
     let notes = if fresh {
         let mut counts = std::collections::BTreeMap::<String, u64>::new();
         for line in String::from_utf8_lossy(&res.stderr).lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -803,7 +918,7 @@ fn convert_one_in(dir: &Path, src: &Path, layer: &str, request: ConversionReques
     } else {
         crate::loss::Notes::new()
     };
-    Ok(Some(Conversion { path: out, unprojected, in_lonlat, notes, empty: !any }))
+    Ok(Some(Conversion { path: out, unprojected, in_lonlat, notes, lost, empty: !any }))
 }
 
 /// How RustGIS reads a FlatGeobuf GDAL wrote in the source's own system.
@@ -812,8 +927,7 @@ enum Placement {
     /// In that system, which it reads and converts itself (WGS 84 longitude/latitude among them).
     Own,
     /// A geographic system that places coordinates as WGS 84 longitude/latitude does under
-    /// another name (WGS 84 in 3D, whose heights the conversion drops): written in EPSG:4326, as
-    /// before.
+    /// another name: written in EPSG:4326, as before, unless it has heights to say it for.
     LonLat,
     /// A system it can't read, which it would take for longitude/latitude: converted to it.
     Unreadable,
@@ -912,29 +1026,54 @@ fn count_geometry_filter(src: &Path, layer: &str, filter: &str) -> Result<u64> {
         .ok_or_else(|| DataError::Format("GDAL: could not count features of other geometry types".into()))
 }
 
-/// The count of Z/M features kept beside the conversion at `path` ([`convert_in`]), when there is
-/// one: written whole, with its line's end, or not taken. Read no further than a count's length,
-/// so a damaged file costs nothing.
-fn kept_zm_count(path: &Path) -> Option<u64> {
-    use std::io::Read;
-    let mut text = String::new();
-    // The longest a count is (`u64::MAX` and its line's end), and a byte more to tell a longer file.
-    const LONGEST: u64 = 21;
-    std::fs::File::open(path.with_extension("zm")).ok()?.take(LONGEST + 1).read_to_string(&mut text).ok()?;
-    if text.len() as u64 > LONGEST {
-        return None;
+/// The heights and measures of the features of `layer` (of one `family` of it), counted in up to
+/// three `ogrinfo` scans of the source, each as long as the conversion's, with a Cancel check after
+/// each. A layer of one type that declares neither has neither. SQLite's spatial functions aren't in every
+/// GDAL build, so a count GDAL refuses is [`Dims::Own`], which needs none.
+///
+/// GDAL leaves the curves in a collection unless it is given a type, and RustGIS reads none: features
+/// with such a collection among them are converted in x and y, and their heights and measures are
+/// said as lost.
+fn dims(src: &Path, layer: &LayerInfo, family: Option<Family>) -> Result<(Dims, crate::loss::Notes)> {
+    let none = crate::loss::Notes::new();
+    if !layer.has_zm && layer.family.is_some() {
+        return Ok((Dims::FLAT, none));
     }
-    text.strip_suffix('\n')?.parse().ok()
+    // A driver that can't tell has the features its conversion leaves out counted after it.
+    let of_family = |filter: &str| family.map_or_else(|| filter.to_string(), |f| format!("({}) AND {filter}", f.filter()));
+    let curved = count_geometry_filter(src, &layer.name, &of_family(CURVED_COLLECTIONS)).unwrap_or(0);
+    crate::progress::check()?;
+    if curved > 0 {
+        let lost = !matches!(count_zm(src, layer, family), Ok(Some([_, 0, 0])));
+        let why = "collections with curves, which GDAL makes straight in x and y only";
+        let note = crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedZm,
+            format!("the Z or M values (heights or measures) of all its features were left out, as {curved} are {why}"),
+        );
+        return Ok((Dims::FLAT, if lost { [note].into_iter().collect() } else { none }));
+    }
+    // Only a named type can be given Z and M.
+    if family.or(layer.family).is_none() {
+        return Ok((Dims::Own, none));
+    }
+    // SQLite sees those types as plain already, or as no geometry.
+    let plain = count_geometry_filter(src, &layer.name, &of_family(MADE_PLAIN));
+    crate::progress::check()?;
+    if !matches!(plain, Ok(0)) {
+        return Ok((Dims::Own, none));
+    }
+    let count = count_zm(src, layer, family);
+    crate::progress::check()?;
+    let dims = match count {
+        Ok(Some([n, z, m])) if [z, m].iter().all(|k| *k == 0 || *k == n) => Dims::Every { z: z > 0, m: m > 0 },
+        _ => Dims::Own,
+    };
+    Ok((dims, none))
 }
 
-/// Generic layers don't declare the dimensions of their features. Count the selected family's
-/// actual Z/M geometries that conversion flattens; SQLite's spatial functions aren't present in every
-/// GDAL build, so the caller reports possible loss if this diagnostic query fails. One `ogrinfo`
-/// scan of the source, as long as the conversion's, with no Cancel check inside it. `Ok(None)` when
-/// GDAL refuses the query or its answer can't be read, as it will every time; an error when the
-/// program couldn't run it (missing, timed out), which may not happen again.
-fn count_zm_features(src: &Path, layer: &LayerInfo, family: Option<Family>) -> Result<Option<u64>> {
-    let src = std::path::absolute(src).unwrap_or_else(|_| src.to_path_buf());
+/// How many features `layer` has with a geometry (of one `family`), how many with heights and how
+/// many with measures. `Ok(None)` when GDAL refuses the query or its answer can't be read.
+fn count_zm(src: &Path, layer: &LayerInfo, family: Option<Family>) -> Result<Option<[u64; 3]>> {
     let geometry = format!("\"{}\"", layer.geometry_column.replace('"', "\"\""));
     let name = format!("\"{}\"", layer.name.replace('"', "\"\""));
     // ST_GeometryType includes a trailing ` Z`, ` M` or ` ZM`, unlike OGR_GEOMETRY.
@@ -942,24 +1081,26 @@ fn count_zm_features(src: &Path, layer: &LayerInfo, family: Option<Family>) -> R
     let filter = family.map_or_else(String::new, |f| {
         format!(" AND ({})", f.filter().replace("OGR_GEOMETRY", &format!("rtrim(ST_GeometryType({geometry}), ' ZM')")))
     });
-    let sql = format!("SELECT COUNT(*) AS zm_count FROM {name} WHERE (ST_Is3D({geometry}) = 1 OR ST_IsMeasured({geometry}) = 1){filter}");
-    let mut c = command(program("ogrinfo").ok_or_else(missing)?, drivers(&src)?);
-    c.args(["-json", "-ro", "-features", "-nomd", "-dialect", "SQLite", "-sql", &sql]).arg(&src);
+    // A type the function doesn't know (NULL) counts for neither, so the layer is taken as mixed.
+    let sql = format!(
+        "SELECT COUNT(*) AS n, COUNT(CASE WHEN ST_Is3D({geometry}) = 1 THEN 1 END) AS z, \
+         COUNT(CASE WHEN ST_IsMeasured({geometry}) = 1 THEN 1 END) AS m, \
+         COUNT(CASE WHEN ST_Is3D({geometry}) IS NULL THEN 1 END) AS unknown \
+         FROM {name} WHERE {geometry} IS NOT NULL{filter}"
+    );
+    let mut c = command(program("ogrinfo").ok_or_else(missing)?, drivers(src)?);
+    c.args(["-json", "-ro", "-features", "-nomd", "-dialect", "SQLite", "-sql", &sql]).arg(src);
     let out = output(c, CONVERT_TIMEOUT, &format!("GDAL dimension count for {}, layer '{}'", src.display(), layer.name))?;
     if !out.status.success() {
         return Ok(None);
     }
     let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { return Ok(None) };
-    Ok(json
-        .get("layers")
-        .and_then(|layers| layers.as_array())
-        .and_then(|layers| layers.first())
-        .and_then(|layer| layer.get("features"))
-        .and_then(|features| features.as_array())
-        .and_then(|features| features.first())
-        .and_then(|feature| feature.get("properties"))
-        .and_then(|properties| properties.get("zm_count"))
-        .and_then(|count| count.as_u64()))
+    let Some(row) = json.pointer("/layers/0/features/0/properties") else { return Ok(None) };
+    let count = |name: &str| row.get(name).and_then(|n| n.as_u64());
+    Ok(match (count("n"), count("z"), count("m"), count("unknown")) {
+        (Some(n), Some(z), Some(m), Some(0)) => Some([n, z, m]),
+        _ => None,
+    })
 }
 
 /// The longest a conversion may run, and the longest a layer listing may.
@@ -973,7 +1114,10 @@ const KEEP: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600)
 /// by an interrupted conversion or metadata write.
 fn ours(name: &str) -> bool {
     let Some((tag, rest)) = name.split_once('.') else { return false };
-    let tmp = rest.strip_suffix(".tmp.fgb").is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+    let tmp = [".tmp.fgb", ".tmp.gpkg"]
+        .iter()
+        .find_map(|e| rest.strip_suffix(e))
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
     let listing_tmp =
         rest.strip_suffix(".tmp.layers").is_some_and(|nonce| !nonce.is_empty() && nonce.bytes().all(|b| b.is_ascii_alphanumeric()));
     tag.len() == 16
@@ -1050,8 +1194,8 @@ mod tests {
         let e = convert_one_in(
             &std::env::temp_dir(),
             Path::new("x.kml"),
-            "-overwrite",
-            ConversionRequest { family: None, kind: None, crs: None, has_srs: true, fresh: false },
+            &named("-overwrite"),
+            ConversionRequest { family: None, crs: None, fresh: false },
         )
         .unwrap_err();
         assert!(e.to_string().contains("starting with '-'"), "{e}");
@@ -1083,28 +1227,6 @@ mod tests {
         // Pruning touches only the cache's own files.
         assert!(ours("0123456789abcdef.fgb") && ours("0123456789abcdef.key") && ours("0123456789abcdef.empty"));
         assert!(ours("0123456789abcdef.4242.tmp.fgb") && ours("0123456789abcdef.zm"));
-    }
-
-    /// A kept Z/M count is taken only whole: a count with its line's end, or `unknown`.
-    #[test]
-    fn a_kept_zm_count_is_taken_only_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let fgb = dir.path().join("0123456789abcdef.fgb");
-        let kept = |text: &str| {
-            std::fs::write(fgb.with_extension("zm"), text).unwrap();
-            kept_zm_count(&fgb)
-        };
-        assert_eq!(kept("7\n"), Some(7));
-        assert_eq!(kept(&format!("{}\n", u64::MAX)), Some(u64::MAX));
-        assert_eq!(kept("unknown\n"), None);
-        assert_eq!(kept("7"), None, "cut short");
-        assert_eq!(kept(&format!("{}\n", "0".repeat(30))), None, "longer than any count");
-        assert_eq!(kept("18446744073709551616\n"), None, "past u64");
-        assert!(!ours("notes.fgb") && !ours("0123456789abcdef.txt") && !ours("photo.jpg") && !ours("0123456789abcdef.x.tmp.fgb"));
-        // The cache key's hash is stable: a cached file is found again by its name, so a changed
-        // hash orphans every cache already on disk. FNV-1a (64-bit) of "rustgis".
-        assert_eq!(fnv1a(b"rustgis"), 0xde69_1e62_2dd6_7b88);
-        assert_ne!(fnv1a(b"a"), fnv1a(b"b"));
     }
 
     /// A layer in a system RustGIS reads is converted in it, its coordinates as the file holds
@@ -1224,8 +1346,8 @@ mod tests {
         // With them, it doesn't take it for a MapInfo table (or a GDAL that ignores them is refused).
         let e = layers(&tab).unwrap_err().to_string();
         assert!(e.contains("not recognized") || e.contains("3.8 or later"), "{e}");
-        let request = ConversionRequest { family: None, kind: None, crs: None, has_srs: true, fresh: false };
-        assert!(convert_one_in(&dir.path().join("cache"), &tab, "private", request).is_err());
+        let request = ConversionRequest { family: None, crs: None, fresh: false };
+        assert!(convert_one_in(&dir.path().join("cache"), &tab, &named("private"), request).is_err());
     }
 
     #[test]
@@ -1486,61 +1608,198 @@ mod tests {
         assert!(cached_list(&cache, &path).is_err(), "size changed");
     }
 
+    /// A layer of several types, with a coordinate system.
+    fn named(name: &str) -> LayerInfo {
+        LayerInfo { name: name.into(), geometry_column: "geometry".into(), family: None, count: None, has_srs: true, has_zm: false }
+    }
+
+    /// The heights and measures of each feature of the conversion at `path`, by its `name`.
+    fn zm_by_name(path: &Path) -> std::collections::BTreeMap<String, (Option<Vec<f64>>, Option<Vec<f64>>)> {
+        let source = crate::source::open_path(path, None).unwrap();
+        let name = source.info().fields.iter().position(|f| f.name == "name").unwrap();
+        let (ds, report) = crate::source::materialize(source.as_ref()).unwrap();
+        assert!(!ds.zm_dropped && report.skipped == 0, "{:?}", report.messages);
+        let list = |v: Option<&[f64]>| v.map(<[f64]>::to_vec);
+        (0..ds.features.len())
+            .map(|k| {
+                let zm = ds.features.zm(k);
+                let zm = zm.as_deref();
+                let name = ds.features.row(k).unwrap().value(name).to_string();
+                (name, (list(zm.and_then(crate::Zm::z)), list(zm.and_then(crate::Zm::m))))
+            })
+            .collect()
+    }
+
+    /// Heights and measures are kept, by a conversion made for Add Data, read again from the cache
+    /// and made afresh; a feature without them has none, never 0, whatever the others have (#726).
     #[test]
-    fn fresh_conversion_reports_dropped_dimensions_but_not_for_clean_xy_data() {
+    fn conversions_keep_heights_and_measures() {
         if !test_runs().unwrap() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("rustgis-gdal-fresh-dimensions-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // GeoJSON Lines: a file type GDAL reads (plain GeoJSON is read without it).
-        let path = dir.join("points.geojsonl");
-        for (coordinates, lossy) in [("[2,48,100]", true), ("[8,48]", false)] {
-            let input =
-                format!(r#"{{"type":"Feature","properties":{{"rank":1}},"geometry":{{"type":"Point","coordinates":{coordinates}}}}}"#);
-            std::fs::write(&path, input).unwrap();
-            let fresh = convert_one_fresh_in(&dir.join("cache"), &path, "points", None, None).unwrap();
-            assert_eq!(
-                fresh
-                    .notes
-                    .iter()
-                    .any(|n| n.loss == Some(crate::loss::LossCode::DroppedZm) && n.contains("Z or M coordinates on 1 source feature")),
-                lossy
-            );
-            assert_eq!(fresh.zm_dropped, lossy);
-            // A first conversion, as Add Data makes it, counts them too.
-            let (parts, _) = convert_in(&dir.join(format!("added-{lossy}")), &path, None, None).unwrap();
-            assert_eq!(parts.iter().map(|p| p.zm_dropped).sum::<u64>(), u64::from(lossy));
-            // A cache hit takes the count kept beside the conversion, without scanning the source.
-            if lossy {
-                for part in &parts {
-                    std::fs::write(part.path.with_extension("zm"), "7\n").unwrap();
-                }
-                let (hit, _) = convert_in(&dir.join(format!("added-{lossy}")), &path, None, None).unwrap();
-                assert_eq!(hit.iter().map(|p| p.zm_dropped).collect::<Vec<_>>(), vec![7; parts.len()]);
-                // A kept count that can't be read is counted again, and kept.
-                for part in &parts {
-                    std::fs::write(part.path.with_extension("zm"), "junk").unwrap();
-                }
-                let (hit, _) = convert_in(&dir.join(format!("added-{lossy}")), &path, None, None).unwrap();
-                assert_eq!(hit.iter().map(|p| p.zm_dropped).sum::<u64>(), 1, "{hit:?}");
-                assert!(parts.iter().all(|p| std::fs::read_to_string(p.path.with_extension("zm")).is_ok_and(|t| t != "junk")));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("survey.csv");
+        let some = |v: &[f64]| Some(v.to_vec());
+        // (the shapes, the family read, the dimensions found, what each feature has)
+        let cases = [
+            (
+                vec!["POINT Z (2 48 0)", "POINT Z (3 48 -5)"],
+                Family::Points,
+                Dims::Every { z: true, m: false },
+                vec![(some(&[0.0]), None), (some(&[-5.0]), None)],
+            ),
+            (
+                vec!["LINESTRING M (2 48 7,3 48 6)", "POINT (2 48)"],
+                Family::Lines,
+                Dims::Every { z: false, m: true },
+                vec![(None, some(&[7.0, 6.0]))],
+            ),
+            (
+                vec!["LINESTRING ZM (2 48 1 7,3 48 2 6)", "POINT Z (2 48 9)"],
+                Family::Lines,
+                Dims::Every { z: true, m: true },
+                vec![(some(&[1.0, 2.0]), some(&[7.0, 6.0]))],
+            ),
+            (vec!["POINT (2 48)", "LINESTRING Z (2 48 1,3 48 2)"], Family::Points, Dims::FLAT, vec![(None, None)]),
+            (
+                vec!["POINT ZM (2 48 1 7)", "POINT (3 48)", "POINT Z (4 48 5)", "POINT M (5 48 6)"],
+                Family::Points,
+                Dims::Own,
+                vec![(some(&[1.0]), some(&[7.0])), (None, None), (some(&[5.0]), None), (None, some(&[6.0]))],
+            ),
+            (
+                vec!["POLYGON Z ((2 48 1,3 48 2,3 49 3,2 48 1))", "POLYGON ((2 48,3 48,3 49,2 48))"],
+                Family::Polygons,
+                Dims::Own,
+                vec![(some(&[1.0, 2.0, 3.0, 1.0]), None), (None, None)],
+            ),
+        ];
+        for (k, (shapes, family, found, expected)) in cases.into_iter().enumerate() {
+            let rows: String = shapes.iter().enumerate().map(|(i, w)| format!("\"{w}\",n{i}\n")).collect();
+            std::fs::write(&path, format!("WKT,name\n{rows}")).unwrap();
+            let info = list(&path).unwrap().remove(0);
+            assert_eq!(dims(&path, &info, Some(family)).unwrap().0, found, "{shapes:?}");
+            let cache = dir.path().join(format!("cache-{k}"));
+            let expected: std::collections::BTreeMap<_, _> =
+                expected.into_iter().enumerate().map(|(i, zm)| (format!("n{i}"), zm)).collect();
+            for _ in 0..2 {
+                let (parts, failed) = convert_in(&cache, &path, None, Some("EPSG:4326")).unwrap();
+                let part = parts.iter().find(|p| p.family == Some(family)).unwrap();
+                assert_eq!(zm_by_name(&part.path), expected, "{shapes:?}");
+                assert!(failed.is_empty(), "{failed:?}");
             }
-            let source = crate::source::open_path(&fresh.path, None).unwrap();
-            let batch = source.read(&crate::source::Request { extent: None, limit: 10, own: None }).unwrap();
-            assert_eq!(batch.features[0].geometry.as_ref().unwrap().extent().center().x, if lossy { 2.0 } else { 8.0 });
+            let fresh = convert_one_fresh_in(&cache, &path, "survey", Some(family), Some("EPSG:4326")).unwrap();
+            assert_eq!(zm_by_name(&fresh.path), expected, "{shapes:?}");
+            assert!(!fresh.notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)), "{:?}", fresh.notes);
+            let left: Vec<_> = std::fs::read_dir(&cache)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|n| n.to_string_lossy().contains(".tmp."))
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
         }
-        // A layer of points with Z, two of its three features with only XY: the one with Z is
-        // counted, not the layer.
-        let mixed = ["[2,48]", "[3,48,100]", "[4,48]"]
-            .map(|c| format!(r#"{{"type":"Feature","properties":{{"rank":1}},"geometry":{{"type":"Point","coordinates":{c}}}}}"#));
-        std::fs::write(&path, mixed.join("\n")).unwrap();
-        let fresh = convert_one_fresh_in(&dir.join("cache"), &path, "points", None, None).unwrap();
-        let said: Vec<_> = fresh.notes.iter().filter(|n| n.contains("Z or M")).collect();
-        assert_eq!(said.len(), 1, "{:?}", fresh.notes);
-        assert!(said[0].contains("Z or M coordinates on 1 source feature(s)"), "{said:?}");
-        assert!(fresh.zm_dropped);
-        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// GDAL makes up the measures of curves and the heights of a MULTISURFACE: those are left out and
+    /// said, also when the conversion is reused, and every other value is kept, those of triangles and
+    /// of collections of surfaces among them.
+    #[test]
+    fn values_gdal_makes_up_are_left_out_and_said() {
+        if !test_runs().unwrap() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("survey.csv");
+        let polygons = "\"TRIANGLE ZM ((0 0 1 9,0 1 2 9,1 1 3 9,0 0 1 9))\",a\n\"CURVEPOLYGON Z (CIRCULARSTRING Z (0 0 4,1 1 4,2 0 4,1 -1 4,0 0 4))\",b\n\
+            \"TIN Z (((0 0 5,0 1 6,1 1 7,0 0 5)))\",c\n\"POLYGON Z ((0 0 0,0 1 6,1 1 7,0 0 0))\",d\n\
+            \"MULTISURFACE Z (CURVEPOLYGON Z (CIRCULARSTRING Z (0 0 4,1 1 4,2 0 4,1 -1 4,0 0 4)))\",g\n\
+            \"GEOMETRYCOLLECTION Z (TRIANGLE Z ((0 0 1,0 1 2,1 1 3,0 0 1)),POLYGON Z ((5 5 4,5 6 5,6 6 6,5 5 4)))\",h\n";
+        let lines = "\"CIRCULARSTRING ZM (0 0 1 5,1 1 2 6,2 0 3 7)\",e\n\"LINESTRING ZM (0 0 0 0,1 1 2 6)\",f\n\
+            \"COMPOUNDCURVE ZM ((0 0 1 2,1 0 1 3),CIRCULARSTRING ZM (1 0 1 3,2 1 2 6,3 0 3 7))\",i\n";
+        std::fs::write(&path, format!("WKT,name\n{polygons}{lines}")).unwrap();
+        let cache = dir.path().join("cache");
+        for _ in 0..2 {
+            let (parts, _) = convert_in(&cache, &path, None, Some("EPSG:4326")).unwrap();
+            let of = |f: Family| {
+                let part = parts.iter().find(|p| p.family == Some(f)).unwrap();
+                let said: Vec<_> = part.lost.iter().map(|n| (n.loss, n.text.clone())).collect();
+                (zm_by_name(&part.path), said)
+            };
+            let zm = Some(crate::loss::LossCode::DroppedZm);
+            let (rows, said) = of(Family::Polygons);
+            assert_eq!(rows["a"], (Some(vec![1.0, 2.0, 3.0, 1.0]), Some(vec![9.0; 4])));
+            let circle = rows["b"].0.as_deref().unwrap();
+            assert!(circle.len() > 5 && circle.iter().all(|z| *z == 4.0), "{circle:?}");
+            assert_eq!(rows["g"], (None, None), "GDAL writes 0 for these");
+            assert_eq!(rows["h"].0.as_deref(), Some(&[1.0, 2.0, 3.0, 1.0, 4.0, 5.0, 6.0, 4.0][..]), "a collection of surfaces");
+            assert_eq!(rows["c"].0.as_deref(), Some(&[5.0, 6.0, 7.0, 5.0][..]));
+            assert_eq!(rows["d"].0.as_deref(), Some(&[0.0, 6.0, 7.0, 0.0][..]));
+            assert!(said.len() == 1 && said[0].0 == zm && said[0].1.starts_with("1 feature has curves"), "{said:?}");
+            let (rows, said) = of(Family::Lines);
+            let arc = rows["e"].0.as_deref().unwrap();
+            assert!(arc.len() > 3 && arc[0] == 1.0 && arc.last() == Some(&3.0) && rows["e"].1.is_none(), "{rows:?}");
+            assert_eq!(rows["f"], (Some(vec![0.0, 2.0]), Some(vec![0.0, 6.0])));
+            assert!(rows["i"].0.is_some() && rows["i"].1.is_none(), "{:?}", rows["i"]);
+            assert!(said.len() == 1 && said[0].0 == zm && said[0].1.starts_with("2 features have curves"), "{said:?}");
+        }
+        let fresh = convert_one_fresh_in(&cache, &path, "survey", Some(Family::Polygons), Some("EPSG:4326")).unwrap();
+        assert_eq!(fresh.notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).count(), 1, "{:?}", fresh.notes);
+        let source = crate::source::open_path(&fresh.path, None).unwrap();
+        assert!(!source.info().fields.iter().any(|f| f.name.contains("rustgis")), "{:?}", source.info().fields);
+    }
+
+    /// The polygons of a layer with a collection of curves, which GDAL makes straight only in x and y,
+    /// keep every shape and say their heights are lost; without heights they say nothing.
+    #[test]
+    fn a_collection_of_curves_keeps_its_shape_and_says_the_heights_lost() {
+        if !test_runs().unwrap() {
+            return;
+        }
+        for (z, lossy) in [("Z", true), ("", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("survey.csv");
+            let h = if lossy { " 4" } else { "" };
+            let circle = format!("CIRCULARSTRING {z} (0 0{h},1 1{h},2 0{h},1 -1{h},0 0{h})");
+            let collection = format!("GEOMETRYCOLLECTION {z} (CURVEPOLYGON {z} ({circle}),POLYGON {z} ((7 7{h},8 7{h},8 8{h},7 7{h})))");
+            std::fs::write(
+                &path,
+                format!("WKT,name\n\"{collection}\",a\n\"POLYGON {z} ((0 0{h},1 0{h},1 1{h},0 0{h}))\",b\n\"POINT {z} (3 3{h})\",c\n"),
+            )
+            .unwrap();
+            let (parts, failed) = convert_in(&dir.path().join("cache"), &path, None, Some("EPSG:4326")).unwrap();
+            assert!(failed.is_empty() && parts.len() == 2, "{failed:?}");
+            let of = |f: Family| parts.iter().find(|p| p.family == Some(f)).unwrap();
+            let polygons = of(Family::Polygons);
+            let source = crate::source::open_path(&polygons.path, None).unwrap();
+            assert_eq!(source.info().count, Some(2));
+            let points = of(Family::Points);
+            assert_eq!(zm_by_name(&points.path)["c"].0, lossy.then(|| vec![4.0]), "the points keep theirs");
+            assert!(points.lost.is_empty());
+            let said: Vec<_> = polygons.lost.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).collect();
+            assert_eq!(said.len(), usize::from(lossy), "{said:?}");
+        }
+    }
+
+    /// The vertical system of heights comes with them, in a layer whose features all have heights
+    /// and in one where some don't; so do those above the ellipsoid.
+    #[test]
+    fn conversions_keep_the_vertical_system_of_heights() {
+        if !test_runs().unwrap() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("survey.csv");
+        for shapes in [["POINT Z (155000 463000 1)", "POINT Z (155001 463000 2)"], ["POINT Z (155000 463000 1)", "POINT (155001 463000)"]] {
+            std::fs::write(&path, format!("WKT,name\n\"{}\",a\n\"{}\",b\n", shapes[0], shapes[1])).unwrap();
+            let fresh = convert_one_fresh_in(&dir.path().join("cache"), &path, "survey", Some(Family::Points), Some("EPSG:7415")).unwrap();
+            let source = crate::source::open_path(&fresh.path, None).unwrap();
+            let block = source.info().crs_block.clone();
+            assert!(block.as_ref().and_then(|b| b.name()).is_some_and(|n| n.contains("NAP")), "{shapes:?}: {block:?}");
+        }
+        std::fs::write(&path, "WKT,name\n\"POINT Z (5 52 40)\",a\n\"POINT Z (6 52 41)\",b\n").unwrap();
+        let fresh = convert_one_fresh_in(&dir.path().join("cache"), &path, "survey", Some(Family::Points), Some("EPSG:4979")).unwrap();
+        let source = crate::source::open_path(&fresh.path, None).unwrap();
+        assert!(source.info().crs_block.as_ref().is_some_and(|b| b.is_ellipsoidal()), "{:?}", source.info().crs_block);
     }
 
     #[test]
@@ -1637,8 +1896,8 @@ mod tests {
             let error = convert_one_fresh_in(&cache, &path, "survey", Some(Family::Points), Some(crs)).unwrap_err();
             assert!(error.to_string().contains(&expected), "{error}");
             assert!(!cache.exists(), "invalid CRS must be refused before allocating or running a conversion");
-            let request = ConversionRequest { family: Some(Family::Points), kind: None, crs: Some(crs), has_srs: true, fresh: false };
-            let error = convert_one_in(&cache, &path, "survey", request).unwrap_err();
+            let request = ConversionRequest { family: Some(Family::Points), crs: Some(crs), fresh: false };
+            let error = convert_one_in(&cache, &path, &named("survey"), request).unwrap_err();
             assert!(error.to_string().contains(&expected), "{error}");
             let error = convert_in(&cache, &path, Some("survey"), Some(crs)).unwrap_err();
             assert!(error.to_string().contains(&expected), "{error}");
@@ -1676,51 +1935,16 @@ mod tests {
     }
 
     #[test]
-    fn fresh_generic_layer_reports_only_selected_features_with_dropped_dimensions() {
-        if !test_runs().unwrap() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("survey.geojsonl");
-        let point = r#"{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2,48]}}"#;
-        for (point_coordinates, line_coordinates, lossy) in
-            [("[3,48,100]", "[[2,48],[3,48]]", true), ("[3,48]", "[[2,48],[3,48]]", false), ("[3,48]", "[[2,48,100],[3,48,100]]", false)]
-        {
-            let input = format!(
-                "{point}\n\
-                 {{\"type\":\"Feature\",\"properties\":{{}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":{point_coordinates}}}}}\n\
-                 {{\"type\":\"Feature\",\"properties\":{{}},\"geometry\":{{\"type\":\"LineString\",\"coordinates\":{line_coordinates}}}}}\n"
-            );
-            std::fs::write(&path, input).unwrap();
-            let info = list(&path).unwrap().remove(0);
-            assert!(info.family.is_none() && !info.has_zm, "the fixture must declare generic Geometry: {info:?}");
-            let fresh = convert_one_fresh_in(&dir.path().join("cache"), &path, "survey", Some(Family::Points), None).unwrap();
-            let notes = fresh.notes.iter().filter(|n| n.contains("Z or M coordinates")).collect::<Vec<_>>();
-            if lossy {
-                assert_eq!(notes.len(), 1, "{:?}", fresh.notes);
-                assert!(notes[0].contains("Z or M coordinates on 1 source feature(s)"), "{notes:?}");
-            } else {
-                assert!(notes.is_empty(), "{:?}", fresh.notes);
-            }
-            assert_eq!(fresh.zm_dropped, lossy);
-            let source = crate::source::open_path(&fresh.path, None).unwrap();
-            let batch = source.read(&crate::source::Request { extent: None, limit: 10, own: None }).unwrap();
-            assert_eq!(batch.features.len(), 2);
-            assert!(batch.features.iter().all(|f| f.geometry.as_ref().unwrap().kind() == GeometryType::Point));
-        }
-    }
-
-    #[test]
-    fn generic_dimension_count_includes_measures_and_quotes_layer_names() {
+    fn dimension_count_quotes_layer_names() {
         if !test_runs().unwrap() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("surv'ey.csv");
-        for (point, expected) in [("POINT M (2 48 100)", 1), ("POINT ZM (2 48 100 200)", 1), ("POINT (2 48)", 0)] {
+        for (point, expected) in [("POINT M (2 48 100)", [1, 0, 1]), ("POINT ZM (2 48 100 200)", [1, 1, 1]), ("POINT (2 48)", [1, 0, 0])] {
             std::fs::write(&path, format!("WKT,name\n\"{point}\",point\n\"LINESTRING Z (2 48 100,3 48 100)\",line\n")).unwrap();
             let info = list(&path).unwrap().remove(0);
-            assert_eq!(count_zm_features(&path, &info, Some(Family::Points)).unwrap(), Some(expected));
+            assert_eq!(count_zm(&path, &info, Some(Family::Points)).unwrap(), Some(expected));
         }
     }
 
@@ -1733,6 +1957,7 @@ mod tests {
             Path::new("out.fgb"),
             "lists",
             "PROMOTE_TO_MULTI",
+            Dims::FLAT,
             None,
             None,
             false,
@@ -1750,10 +1975,10 @@ mod tests {
                 "PROMOTE_TO_MULTI",
                 "-dim",
                 "XY",
-                "-mapFieldType",
-                LIST_FIELDS_AS_JSON,
                 "-lco",
                 "SPATIAL_INDEX=YES",
+                "-mapFieldType",
+                LIST_FIELDS_AS_JSON,
                 "-skipfailures",
                 "out.fgb",
                 "lists.geojsonl",
@@ -1767,6 +1992,7 @@ mod tests {
             Path::new("out.fgb"),
             "lists",
             "POINTS",
+            Dims::Every { z: true, m: true },
             Some(Family::Points),
             Some("EPSG:32613"),
             true,
@@ -1780,8 +2006,7 @@ mod tests {
         assert!(fresh_args.iter().any(|a| *a == "-where"), "{fresh_args:?}");
 
         let key = conversion_key(Path::new("/tmp/lists.geojsonl"), "lists", None, None, "PROMOTE_TO_MULTI", 42, 99);
-        assert!(key.ends_with("\nlists as json"), "{key}");
-        assert!(!key.ends_with("\nown system"), "{key}");
+        assert!(key.ends_with("\nlists as json\nheights"), "{key}");
     }
 
     #[test]

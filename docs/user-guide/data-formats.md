@@ -1006,8 +1006,10 @@ there, so it is dropped, with a notice. A GeoPackage, a Shapefile, a FlatGeobuf,
 PostGIS table keep heights and measures, read whole or in place, and Save Edits writes them back to
 a GeoPackage or PostGIS table with a place for them. A SQL Server table's are kept too, except those
 of curves and of geographies larger than a hemisphere, which the server makes straight without them,
-and so are a File Geodatabase's, except the measures of multipatches. Every other format is read in
-x and y only.
+and so are a File Geodatabase's, except the measures of multipatches. Sources read through
+GDAL or DuckDB keep them too, and a layer converted to longitude/latitude keeps its heights as they
+were. GDAL makes curves straight without their measures, and without the heights of a `MULTISURFACE`
+or a collection of curves: adding the file says so. Every other format is read in x and y only.
 When such a source has Z or M values (heights or measures), adding it says they were dropped, and
 exporting or converting the layer (or exporting a standalone table that holds geometry), or sharing
 it as a web map, web layer or OGC API Features, says what's written lacks them. A project keeps the
@@ -1023,9 +1025,8 @@ measures only when its first shape has one, unless opened with `ADJUST_GEOM_TYPE
 GeoJSON and GeoParquet 1.1, which exports write unless 2.0 is asked for, have no place for measures,
 and the other formats are written in x and y: the export says how many features had values it left
 out. File Geodatabase multipatches, GeoJSON, KML (altitudes other than 0), GML and CSV WKT columns
-are checked, and a SQL Server table's curves; sources read through GDAL or DuckDB aren't yet. GPX
-elevations and LiDAR heights are kept as fields, and a File Geodatabase multipatch's heights as
-`z_min` and `z_max`.
+are checked, and the curves of a SQL Server table or a source read through GDAL. GPX elevations and
+LiDAR heights are kept as fields, and a File Geodatabase multipatch's heights as `z_min` and `z_max`.
 
 An ArcGIS layer keeps the heights and measures its service gives, added whole or read by view.
 

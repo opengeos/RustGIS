@@ -550,7 +550,12 @@ impl<'a> Reader<'a> {
             3 => (z, m) = (true, true),
             _ => return None,
         }
-        ty %= 1000;
+        ty = match ty % 1000 {
+            // A polyhedral surface or a TIN is laid out as a multipolygon, and a triangle as a polygon.
+            15 | 16 => 6,
+            17 => 3,
+            ty => ty,
+        };
         Some(Head { little, ty, dims: 2 + usize::from(z) + usize::from(m), z, m })
     }
 
