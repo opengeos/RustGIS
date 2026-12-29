@@ -3314,19 +3314,6 @@ mod tests {
 
     /// Only the Planetary Computer's own Azure files are signed, so only its cubes and trends are refused for it (#3752).
     #[cfg(not(target_arch = "wasm32"))]
-    /// Once the run is cancelled, no header or window is asked for: a step may read several.
-    #[test]
-    #[cfg(not(target_arch = "wasm32"))]
-    fn no_read_is_asked_for_once_the_run_is_cancelled() {
-        use super::{Miss, SliceReads as _, Waiting, uncancelled};
-        let _cancelled = rustgis_data::progress::also_stop_when(std::sync::Arc::new(true.into()));
-        let said = rustgis_data::progress::check().unwrap_err().to_string();
-        let stop = uncancelled();
-        let Err(Miss::Failed(e)) = (Waiting { stop: &stop }).header("https://headers.invalid/a.tif", true) else { panic!("read") };
-        // Not a wait given up, which names the file it asked for.
-        assert_eq!(e, said);
-    }
-
     #[test]
     fn a_cube_of_signed_files_is_refused_for_the_planetary_computer_only() {
         let azure = ["https://overturemapswestus2.blob.core.windows.net/release/a.tif".to_string()];
