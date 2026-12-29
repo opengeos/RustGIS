@@ -166,6 +166,8 @@ Z (height) or M (measure) values were not kept.
 
 **Where you see it:** reading KML altitudes, infinite ordinates in CSV or workbook WKT columns, unreadable DXF heights, infinite heights in LandXML, DXF or city-model lines, GeoJSON or TopoJSON positions with more numbers than a height, infinite values in a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server table, the curves of a SQL Server table, and its geographies larger than a hemisphere, which its server makes straight without theirs, the measures of a File Geodatabase's multipatches or heights and measures there that can't be read, the measures of an ArcGIS layer read in GeoJSON (its server leaves them out), infinite values in sources read through GDAL or DuckDB, or shapes with curves read through GDAL (it leaves their measures and some heights out as it makes them straight); exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT holds both, GeoJSON and GeoParquet 1.1 heights only), or can't be told from no data there (below -1e38 in a Shapefile); a GeoJSON line with Z or M values given to Cut Polygon or Reshape (`edit.cutPolygon`, `edit.reshape`), or a geometry with numbers past the height given to Create Feature or Set Geometry (`edit.addFeature`, `edit.setGeometry`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, a Merge of polygons or with a feature that has none, or a shape brought back from an offline area; Cut Polygon or Reshape where vertices at one place had different values, of which one vertex's are kept.
 
+Overlay tools also report a new vertex where its source edges cannot supply a value, and a position where coincident source vertices with different values become one.
+
 **What to do:** Keep the source file where heights or measures matter. GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server tables, ArcGIS layers, CSV and workbook WKT columns, and sources read through GDAL or DuckDB keep both where the geometry supports them. Exceptions include File Geodatabase multipatches, SQL Server curves and geographies larger than a hemisphere, and the measures and some heights of layers with curves read through GDAL. GeoJSON and TopoJSON keep heights. LandXML, supported DXF entities and city-model lines also keep vertex heights. To export features with both, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT. GeoJSON and GeoParquet 1.1 keep heights on export.
 
 ### `dropped.unreadable-z` { #dropped.unreadable-z }
@@ -861,11 +863,11 @@ Tables or views of a database file were left out because they have no geometry c
 
 ### `dropped.table-limit` { #dropped.table-limit }
 
-Tables of a database added together were left out because they didn't fit in memory beside those loaded before them.
+Tables of a database or a GeoPackage added together were left out because they didn't fit in memory beside those loaded before them.
 
-**Where you see it:** adding several tables of a PostGIS, MySQL, MariaDB or SQL Server database, or a DuckDB file, whose rows are loaded into memory.
+**Where you see it:** adding several tables of a PostGIS, MySQL, MariaDB or SQL Server database, a DuckDB file or a GeoPackage, whose rows are loaded into memory.
 
-**What to do:** Add a table left out by its name (`"layer"` in `layer.addDatabase` or `layer.addData`), read the tables in place with `"stream": true`, or raise the whole-read cap if one is set.
+**What to do:** Add a table left out by its name (`"layer"` in `layer.addDatabase` or `layer.addData`), read the tables in place with `"stream": true` (a GeoPackage's attribute tables and local engineering drawings are always copied), or raise the whole-read cap if one is set.
 
 ### `dropped.rock-hachures` { #dropped.rock-hachures }
 
@@ -1142,6 +1144,8 @@ A more accurate datum transformation, usually a grid shift, wasn't available or 
 A Z (height) or M (measure) value was worked out between the values of the vertices beside it, not read from the data, or a new vertex was left without one where they have none or it lies on no edge.
 
 **Where you see it:** inserting a vertex on an edge of a feature that has Z or M values (`edit.vertex`): the new vertex gets the value as far along the edge as it lies, or none when an end of the edge has none or the vertex follows a line's last. Split gives it where it cuts a line between two vertices (`edit.split`), for the vertex both pieces get there. Cut Polygon and Reshape (`edit.cutPolygon`, `edit.reshape`) give it where the line crosses an edge, and the line's other vertices have none. Reading DXF gives it for heights at vertices inserted along bulged polylines. Points Along Lines gives it for the points it places between two vertices, with those left without a value beside one that has none counted too.
+
+Clip, Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split report how many vertices get a height or measure interpolated along a source edge.
 
 **What to do:** Give the vertex its measured height or measure where it matters: a value worked out is the one a straight edge between its neighbours has there.
 
