@@ -379,6 +379,13 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             Expect::Kept,
         ),
         case(
+            "CSV: an infinite height in WKT",
+            "a.csv",
+            "wkt,id\n\"POINT(1 2)\",1\n",
+            "wkt,id\n\"POINT Z(1 2 1e999)\",1\n",
+            Expect::Classified(LossCode::DroppedZm, "infinite Z or M"),
+        ),
+        case(
             "CSV: an unreadable coordinate",
             "a.csv",
             "lon,lat,id\n1,2,a\n3,4,b\n",

@@ -927,8 +927,12 @@ impl<'a> WktParser<'a> {
         if z.capacity() > z.len() && z.len() > 2 {
             self.workspace.add(wkt_slots::<f64>(z.len()))?;
         }
+        // Charge the boxed `Tall` entry before allocating it.
+        self.workspace.add(Shape::tall_bytes(&crate::memory::allocation_block))?;
         let zm = Zm::of_list(z, has_z, has_m).ok_or("invalid WKT ordinates")?;
-        Shape::with_zm(geometry, zm).map_err(|e| e.to_string().into())
+        Shape::try_with_zm(geometry, zm)
+            .map_err(|_| WktError::Workspace(crate::DataError::Format("not enough memory for WKT heights and measures".into())))?
+            .ok_or_else(|| WktError::from("invalid WKT ordinates"))
     }
 
     /// `( a, b, … )`, each item read by `item`.
@@ -1245,6 +1249,8 @@ mod tests {
         assert_eq!(zm.m(), Some([4.0].as_slice()));
         let trailing = "POINT (1 2) extra 1e+";
         assert_eq!(parse_wkt(trailing), Err("a bad number '1e+'".into()));
+        assert_eq!(parse_wkt("POINT Z (1 2 3 4)"), Err("too many ordinates for the geometry's dimension".into()));
+        assert_eq!(parse_wkt("POINT M (1 2 3 4)"), Err("too many ordinates for the geometry's dimension".into()));
     }
 
     #[test]
