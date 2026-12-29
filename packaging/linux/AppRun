@@ -9,7 +9,10 @@ bin="$dir/usr/bin"
 case "${1-}:${2-}" in
     mcp:--attach | mcp-register:*) exec "$bin/rustgis-cli" "$@" ;;
 esac
-if [ -n "${APPIMAGE-}" ]; then
+app_real="$(cd -- "$dir" && pwd -P)"
+if [ -n "${APPIMAGE-}" ] && [ -n "${APPDIR-}" ] && [ -d "$APPDIR" ] && [ "$(cd -- "$APPDIR" && pwd -P)" = "$app_real" ]; then
     export RUSTGIS_APPIMAGE="$APPIMAGE"
+else
+    unset RUSTGIS_APPIMAGE
 fi
 exec "$bin/rustgis" "$@"

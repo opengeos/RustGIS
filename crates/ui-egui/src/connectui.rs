@@ -903,7 +903,7 @@ fn cli_note(ui: &mut egui::Ui, found: bool) {
 /// lines. Nothing without a relay to attach to.
 fn setup_prompt(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
     let Some(port) = app.relay.as_ref().map(|r| r.port()) else { return };
-    cli_note(ui, installed_cli(std::env::current_exe().ok().as_deref()).is_some());
+    cli_note(ui, cli() != CLI_NAME);
     let size = egui::vec2(0.0, 28.0);
     // The page's main button once the user has let agents in; until then that yes is (the relay
     // can also run by the MCP Relay command alone).
@@ -1807,9 +1807,9 @@ echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
             std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let launch = |appimage: Option<&str>, args: &[&str]| {
+        let launch = |appimage: Option<&str>, appdir: Option<&Path>, inherited_marker: Option<&str>, args: &[&str]| {
             let mut cmd = std::process::Command::new("/bin/sh");
-            cmd.arg(&run).args(args).env_remove("RUSTGIS_APPIMAGE");
+            cmd.arg(&run).args(args);
             match appimage {
                 Some(path) => {
                     cmd.env("APPIMAGE", path);
@@ -1818,17 +1818,42 @@ echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
                     cmd.env_remove("APPIMAGE");
                 }
             }
+            match appdir {
+                Some(path) => {
+                    cmd.env("APPDIR", path);
+                }
+                None => {
+                    cmd.env_remove("APPDIR");
+                }
+            }
+            match inherited_marker {
+                Some(path) => {
+                    cmd.env("RUSTGIS_APPIMAGE", path);
+                }
+                None => {
+                    cmd.env_remove("RUSTGIS_APPIMAGE");
+                }
+            }
             let result = cmd.output().unwrap();
             assert!(result.status.success());
             String::from_utf8(result.stdout).unwrap()
         };
-        let saved = launch(Some("/opt/My GIS/RustGIS.AppImage"), &[]);
+        let saved = launch(Some("/opt/My GIS/RustGIS.AppImage"), Some(mount.path()), None, &[]);
         let image = cli_with(Some(std::ffi::OsStr::new(&saved)), Some(&bin.join("rustgis")));
         assert_eq!(image, "/opt/My GIS/RustGIS.AppImage");
-        assert_eq!(launch(Some("/opt/My GIS/RustGIS.AppImage"), &["mcp", "--attach", "9000"]), "mcp --attach 9000");
-        assert_eq!(launch(Some("/opt/My GIS/RustGIS.AppImage"), &["mcp-register", "--client", "claude"]), "mcp-register --client claude");
-        // An extracted AppDir run directly without APPIMAGE leaves RUSTGIS_APPIMAGE unset and uses the sibling CLI.
-        assert_eq!(launch(None, &[]), "");
+        assert_eq!(
+            launch(Some("/opt/My GIS/RustGIS.AppImage"), Some(mount.path()), None, &["mcp", "--attach", "9000"]),
+            "mcp --attach 9000"
+        );
+        assert_eq!(
+            launch(Some("/opt/My GIS/RustGIS.AppImage"), Some(mount.path()), None, &["mcp-register", "--client", "claude"]),
+            "mcp-register --client claude"
+        );
+        // An extracted AppDir run without a matching APPDIR clears any foreign APPIMAGE or stale RUSTGIS_APPIMAGE.
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(launch(None, None, Some("/opt/Old/RustGIS.AppImage"), &[]), "");
+        assert_eq!(launch(Some("/opt/Other.AppImage"), None, Some("/opt/Old/RustGIS.AppImage"), &[]), "");
+        assert_eq!(launch(Some("/opt/Other.AppImage"), Some(other.path()), Some("/opt/Old/RustGIS.AppImage"), &[]), "");
         assert_eq!(cli_with(None, Some(&bin.join("rustgis"))), bin.join("rustgis-cli").display().to_string());
         // If RUSTGIS_APPIMAGE is set to an invalid or relative value, never leak a temporary mount sibling.
         assert_eq!(cli_with(Some(std::ffi::OsStr::new("")), Some(&bin.join("rustgis"))), CLI_NAME);
