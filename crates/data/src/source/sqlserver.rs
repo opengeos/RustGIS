@@ -987,6 +987,14 @@ struct Projection {
     left_out: Vec<(String, String)>,
 }
 
+/// The WKB a row's shape is read from: curves made straight, any other shape as it is, since
+/// `STCurveToLine` drops the heights and measures even of a shape without curves (seen on SQL
+/// Server 2022). `MinDbCompatibilityLevel` is 100 for what SQL Server 2008 could hold, so with no
+/// curve in it; it is higher for a curve, and for a geography larger than a hemisphere.
+fn shape_sql(g: &str) -> String {
+    format!("CASE WHEN {g}.MinDbCompatibilityLevel() = 100 THEN {g}.AsBinaryZM() ELSE {g}.STCurveToLine().AsBinaryZM() END")
+}
+
 /// Gives every source column a positional name before adding row-number and count columns.
 /// Original names remain only in the table projection and field metadata.
 fn projection(geometry: &str, columns: impl IntoIterator<Item = (String, String)>, key: Option<&str>) -> (Vec<Field>, Projection) {
@@ -1024,7 +1032,7 @@ fn projection(geometry: &str, columns: impl IntoIterator<Item = (String, String)
     let numbered = pk.is_none();
     let order = pk.as_ref().map(|(name, _)| format!("ORDER BY t.{name}")).unwrap_or_else(|| "ORDER BY (SELECT NULL)".into());
     let id = pk.map(|(_, alias)| format!("CAST({alias} AS BIGINT)")).unwrap_or_else(|| "[rustgis rn]".into());
-    let mut select = vec![id, "i0.STCurveToLine().AsBinaryZM()".into()];
+    let mut select = vec![id, shape_sql("i0")];
     select.extend(casts);
     (fields, Projection { select, numbered, order, raw: raw.join(", "), columns: compared, left_out })
 }
@@ -1243,9 +1251,9 @@ impl SqlServerSource {
         Ok(src)
     }
 
-    /// Notes the Z and M values reading drops: those of curves the server makes straight without
-    /// them. Counts the rows within the probe timeout, and says so when that count fails or runs
-    /// out of time.
+    /// Notes the Z and M values reading drops: those of curves, which the server makes straight
+    /// without them. Counts the rows within the probe timeout, and says so when that count fails or
+    /// runs out of time.
     fn check_zm(&mut self) {
         // Through what the rows are read from: a versioned class's edits aren't in its own table.
         let sql = zm_probe(&self.from, &ident(&self.table.column), &self.filter(None));
@@ -1522,13 +1530,9 @@ struct Decoded {
 }
 
 /// The query that counts the rows of `from` matching `filter` whose geometry column `g` has Z or M
-/// values that it no longer has once its curves are made straight, as rows are read
-/// ([`projection`]). `STCurveToLine` copies a geometry without curves, and isn't documented to keep
-/// those of one with them.
+/// values that reading leaves out: those `STCurveToLine` is asked for ([`shape_sql`]).
 fn zm_probe(from: &str, g: &str, filter: &str) -> String {
-    format!(
-        "SELECT COUNT_BIG(*) FROM {from} t WHERE {filter} AND (({g}.HasZ = 1 AND {g}.STCurveToLine().HasZ = 0) OR ({g}.HasM = 1 AND {g}.STCurveToLine().HasM = 0))"
-    )
+    format!("SELECT COUNT_BIG(*) FROM {from} t WHERE {filter} AND {g}.MinDbCompatibilityLevel() > 100 AND ({g}.HasZ = 1 OR {g}.HasM = 1)")
 }
 
 /// Records what the Z/M count found: rows losing Z or M values mark the source (with the count when
@@ -1539,10 +1543,10 @@ fn note_zm(info: &mut SourceInfo, probe: Result<Option<Option<u64>>>) {
         Ok(Some(Some(0))) => {}
         Ok(Some(n)) => info.drop_zm(n),
         Ok(None) => info.notes.push(format!(
-            "the table couldn't be checked for curves with Z or M values (heights or measures) within {PROBE_TIMEOUT} s: the server may drop theirs"
+            "the table couldn't be checked for curves with Z or M values (heights or measures) within {PROBE_TIMEOUT} s: any theirs are dropped as the server makes them straight"
         )),
         Err(e) => info.notes.push(format!(
-            "the table couldn't be checked for curves with Z or M values (heights or measures): {e}; the server may drop theirs"
+            "the table couldn't be checked for curves with Z or M values (heights or measures): {e}; any theirs are dropped as the server makes them straight"
         )),
     }
 }
@@ -2010,18 +2014,21 @@ mod tests {
         assert_eq!(box_text(&Extent::new(0.0, 0.0, f64::INFINITY, 1.0), false), None);
     }
 
-    /// The geometry is asked for with its heights and measures, once its curves are straight.
+    /// The geometry is asked for with its heights and measures, and only a curve is made straight.
     #[test]
     fn rows_are_read_with_heights_and_measures() {
         let (_, p) = projection("g", [("id".to_string(), "int".to_string()), ("g".to_string(), "geometry".to_string())], Some("id"));
-        assert_eq!(p.select[1], "i0.STCurveToLine().AsBinaryZM()");
+        assert_eq!(
+            p.select[1],
+            "CASE WHEN i0.MinDbCompatibilityLevel() = 100 THEN i0.AsBinaryZM() ELSE i0.STCurveToLine().AsBinaryZM() END"
+        );
     }
 
     #[test]
-    fn zm_probe_counts_what_straight_curves_lose() {
+    fn zm_probe_counts_curves_with_heights_or_measures() {
         assert_eq!(
             zm_probe("[dbo].[t]", "[g]", "[g] IS NOT NULL AND [g].STSrid = 4326"),
-            "SELECT COUNT_BIG(*) FROM [dbo].[t] t WHERE [g] IS NOT NULL AND [g].STSrid = 4326 AND (([g].HasZ = 1 AND [g].STCurveToLine().HasZ = 0) OR ([g].HasM = 1 AND [g].STCurveToLine().HasM = 0))"
+            "SELECT COUNT_BIG(*) FROM [dbo].[t] t WHERE [g] IS NOT NULL AND [g].STSrid = 4326 AND [g].MinDbCompatibilityLevel() > 100 AND ([g].HasZ = 1 OR [g].HasM = 1)"
         );
     }
 
@@ -2266,7 +2273,7 @@ mod tests {
                     "POINT (1 2 NULL 4)",
                     "POINT (5 6)",
                     "LINESTRING (0 0 1 7, 1 0 NULL 8, 1 1 3 9)",
-                    "CIRCULARSTRING (0 0 1 7, 1 1 2 8, 2 0 3 9)",
+                    "CIRCULARSTRING (0 0 5 7, 1 1 5 8, 2 0 5 9)",
                 ][..],
             ),
             (&flat_name, &["POINT (1 2)", "POINT (5 6)"]),
@@ -2291,14 +2298,14 @@ mod tests {
         let (lines, lines_report, lines_zm) = open(&zm_name, Family::Lines);
         let (flat, flat_report, flat_zm) = open(&flat_name, Family::Points);
         run(&format!("DROP TABLE dbo.{zm_name}; DROP TABLE dbo.{flat_name}"));
-        println!("lines, the second an arc: {lines_zm:?} {:?}", lines.notes);
         let said = |r: &crate::ReadReport| r.messages.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedZm));
         assert_eq!(points_zm, [(Some(vec![3.0]), None), (None, Some(vec![4.0])), (None, None)]);
         assert!(!points.zm_dropped && !said(&points_report), "{:?}", points.notes);
         assert_eq!(lines_zm[0].0.as_deref().map(|z| (z[0], z[1].is_nan(), z[2])), Some((1.0, true, 3.0)));
         assert_eq!(lines_zm[0].1.as_deref(), Some(&[7.0, 8.0, 9.0][..]));
-        // What the server makes of an arc's values isn't documented: said when it leaves them out.
-        assert_eq!(lines_zm[1].0.is_none() || lines_zm[1].1.is_none(), said(&lines_report), "{:?}", lines.notes);
+        // The server drops an arc's values as it makes it straight, which is said.
+        assert_eq!(lines_zm[1], (None, None));
+        assert!(lines.zm_dropped && lines.notes.says(&crate::zm_note(Some(1))) && said(&lines_report), "{:?}", lines.notes);
         assert_eq!(flat_zm, [(None, None), (None, None)]);
         assert!(!flat.zm_dropped && !said(&flat_report), "{:?}", flat.notes);
     }
