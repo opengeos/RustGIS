@@ -4523,7 +4523,7 @@ pub(crate) fn layout_notices(
     );
     say(
         LossCode::DroppedPicture,
-        "{name}: {n} layout picture(s) with an image too large to keep left without it {when} (in {places}): read them from their files again",
+        "{name}: {n} layout picture(s) with an image too large to keep left without it {when} (in {places}): give each an image, or read it from its file again",
         |r| r.pictures_dropped,
     );
     notices

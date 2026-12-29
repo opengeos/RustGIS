@@ -1468,8 +1468,9 @@ impl Layout {
                 ElementKind::Bivariate(key) => cut |= key.clamp(),
                 _ => {}
             }
-            // An image too large to be one the commands accept (only a hand-edited file has one) is
-            // dropped, as a presentation's is: it would be copied and decoded to draw the page.
+            // An image larger than a presentation keeps, which is a little past what the commands
+            // accept (so only a hand-edited file has one), is dropped as a presentation's is: it
+            // would be copied and decoded to draw the page.
             if let ElementKind::Picture { image, .. } = &mut e.kind
                 && image.len() > crate::presentation::MAX_IMAGE
             {
@@ -1621,7 +1622,7 @@ pub struct LayoutRepairs {
     pub label_positions_unread: usize,
     /// Elements whose font name couldn't be kept as the file had it, left without one.
     pub fonts_unread: usize,
-    /// Pictures whose image was too large to be one the commands accept, left without it.
+    /// Pictures whose image was larger than [`crate::presentation::MAX_IMAGE`], left without it.
     pub pictures_dropped: usize,
 }
 
