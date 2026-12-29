@@ -14247,7 +14247,9 @@ fn a_script_converts_labels_beside_a_layer_a_line_before_it_updated() {
     use rustgis_data::raster::Crs::WebMercator;
     use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType};
     use rustgis_geom::Coord;
-    for (converted, changed) in [("Roads", false), ("Towns", false), ("Roads", true), ("Towns", true)] {
+    for (converted, changed, updates) in
+        [("Roads", false, true), ("Towns", false, true), ("Roads", true, true), ("Towns", true, true), ("Roads", true, false)]
+    {
         let mut s = Session::new(Project::default());
         for (name, y) in [("Roads", 45.0), ("Towns", 45.3)] {
             let mut ds = Dataset::new(name, GeometryType::Polyline, vec![Field::new("n", FieldType::Integer)]);
@@ -14261,13 +14263,20 @@ fn a_script_converts_labels_beside_a_layer_a_line_before_it_updated() {
         }
         s.run("map.zoomFull", &json!({})).unwrap();
         let update = json!({"tool": "calculateGeometry", "params": {"input": "Roads"}});
-        let script = format!("gp.run {update}\nlabels.convert {}", json!({"layer": converted}));
+        let convert = format!("labels.convert {}", json!({"layer": converted}));
+        let script = if updates { format!("gp.run {update}\n{convert}") } else { convert };
         let read = crate::cmd::reads::read_ahead(&mut s, "script.run", &json!({"script": script})).unwrap();
         let read = std::thread::spawn(move || read.run(&Control::new())).join().unwrap().unwrap();
         if changed {
             s.run("edit.setValue", &json!({"layer": converted, "row": 1, "field": "n", "value": 2})).unwrap();
         }
-        crate::cmd::reads::read_land(&mut s, read).unwrap();
+        let landed = crate::cmd::reads::read_land(&mut s, read);
+        if !updates {
+            // No line before it to run again: what was made ahead is refused.
+            assert!(landed.unwrap_err().contains("convert again"));
+            continue;
+        }
+        landed.unwrap();
         let made = &s.map().layer_by_name(&format!("{converted} Annotation")).unwrap().dataset;
         let mut said: Vec<_> =
             made.features.rows().map(|row| format!("{:?}", row.values().collect::<Vec<_>>()).contains("\"2\"")).collect();

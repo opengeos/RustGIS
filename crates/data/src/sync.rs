@@ -387,21 +387,26 @@ pub fn native_digest(ds: &crate::Dataset) -> crate::Result<u64> {
 /// each row's id, geometry, heights, measures and values in order, numbers by their bits. Rows
 /// that hash the same are taken for the same ones, without keeping either beside the other. Made
 /// in pieces on several threads, the same however many there are; it stops once the run is
-/// cancelled.
+/// cancelled, however many vertices its rows have.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn rows_hash(rows: &crate::Features) -> crate::Result<u64> {
     rows_hash_on(rows, crate::threads::max())
 }
 
 /// The rows of a piece of [`rows_hash`]: fewer than two are hashed on the calling thread alone.
+#[cfg(not(target_arch = "wasm32"))]
 const HASH_ROWS: usize = 4096;
 
+#[cfg(not(target_arch = "wasm32"))]
 fn rows_hash_on(rows: &crate::Features, threads: usize) -> crate::Result<u64> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let pieces = rows.len().div_ceil(HASH_ROWS);
     let piece = |k: usize| {
         let mut h = DefaultHasher::new();
+        let mut pace = Pace::default();
         let start = k.saturating_mul(HASH_ROWS);
         for row in (start..start.saturating_add(HASH_ROWS).min(rows.len())).filter_map(|i| rows.row(i)) {
+            pace.row(row)?;
             hash_row(&mut h, row);
         }
         Ok(h.finish())
@@ -412,6 +417,7 @@ fn rows_hash_on(rows: &crate::Features, threads: usize) -> crate::Result<u64> {
     Ok(whole.finish())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn hash_row(h: &mut impl std::hash::Hasher, row: crate::RowRef<'_>) {
     use crate::{Coord, Geometry, ValueRef};
     use std::hash::Hash;

@@ -1841,6 +1841,10 @@ pub struct Session {
     /// identity: the ones its lines changed aren't among them ([`cmd::labels`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) copied_rows: Vec<std::sync::Weak<rustgis_data::Table>>,
+    /// Hashes of rows a script changed, by the rows' identity, so that each is made once however
+    /// many of its lines ask ([`cmd::labels`]). Those of rows since gone are dropped.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) row_hashes: Vec<(std::sync::Weak<rustgis_data::Table>, u64)>,
     /// The files a batch read on that copy, which the batch's run here takes
     /// ([`cmd::gp::FilesAhead`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -2655,6 +2659,8 @@ impl Session {
             tools_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             copied_rows: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            row_hashes: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             files_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]

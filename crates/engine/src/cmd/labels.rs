@@ -228,6 +228,12 @@ struct DrawnRows {
     changed: Option<ChangedRows>,
 }
 
+impl DrawnRows {
+    fn shared(&self, other: &DrawnRows) -> bool {
+        self.table.ptr_eq(&other.table) && self.rev == other.rev
+    }
+}
+
 /// Rows a script's line changed on its copy of the session. The same line changes the layer here
 /// too, into rows of its own when they are converted to the layer's system: equal to these, not
 /// shared with them. So they are told by what they hold, as a hash rather than the rows, which
@@ -243,18 +249,37 @@ struct ChangedRows {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ChangedRows {
-    fn of(ds: &Dataset) -> rustgis_data::Result<Self> {
-        let hash = rustgis_data::sync::rows_hash(&ds.features)?;
-        Ok(ChangedRows { hash, fields: ds.fields.clone(), kind: ds.geometry_type, crs: ds.coord_crs() })
+    fn of(ds: &Dataset, kept: &mut RowHashes) -> rustgis_data::Result<Self> {
+        Ok(ChangedRows { hash: kept_hash(ds, kept)?, fields: ds.fields.clone(), kind: ds.geometry_type, crs: ds.coord_crs() })
     }
 
-    /// The rows are hashed last, on the window's thread for a script landing there: only those of a
-    /// layer the script changed, on several threads (39 ms on 14, 0.35 s on one, for 500,000 lines of
-    /// 100 fields in a release build). Nothing there cancels it.
-    fn same(&self, ds: &Dataset) -> bool {
+    /// The rows are hashed last. For a script landing in the app that is on the window's thread: its
+    /// lines run there one after another, and the rows to compare are made by the line before, so
+    /// no thread could have hashed them earlier, and the next line can't start before the answer.
+    /// Only a layer the script changed is hashed, once for each time it did ([`kept_hash`]), on
+    /// several threads (39 ms on 14, 0.35 s on one, for 500,000 lines of 100 fields in a release
+    /// build). Nothing cancels a landing.
+    fn same(&self, ds: &Dataset, kept: &mut RowHashes) -> bool {
         (&self.fields, self.kind, self.crs) == (&ds.fields, ds.geometry_type, ds.coord_crs())
-            && rustgis_data::sync::rows_hash(&ds.features).is_ok_and(|hash| hash == self.hash)
+            && kept_hash(ds, kept).is_ok_and(|hash| hash == self.hash)
     }
+}
+
+/// Hashes of rows by their identity ([`Session::row_hashes`]).
+#[cfg(not(target_arch = "wasm32"))]
+type RowHashes = Vec<(std::sync::Weak<rustgis_data::Table>, u64)>;
+
+/// The hash of the rows of `ds`, made once: any change gives rows another identity.
+#[cfg(not(target_arch = "wasm32"))]
+fn kept_hash(ds: &Dataset, kept: &mut RowHashes) -> rustgis_data::Result<u64> {
+    kept.retain(|(table, _)| table.strong_count() > 0);
+    let table = ds.features.allocation_key();
+    if let Some((_, hash)) = kept.iter().find(|(of, _)| of.ptr_eq(&table)) {
+        return Ok(*hash);
+    }
+    let hash = rustgis_data::sync::rows_hash(&ds.features)?;
+    kept.push((table, hash));
+    Ok(hash)
 }
 
 /// A layer group's state that affects whether and how its vector children draw as obstacles.
@@ -519,38 +544,60 @@ impl Stamp {
     /// On a script's copy, keeps what the layers its lines changed hold ([`ChangedRows`]). Those it
     /// started with are shared with the session it runs for, and need no hash.
     #[cfg(not(target_arch = "wasm32"))]
-    fn keep_changed(&mut self, s: &Session) -> Result<(), String> {
+    fn keep_changed(&mut self, s: &mut Session) -> Result<(), String> {
+        let mut kept = std::mem::take(&mut s.row_hashes);
+        let done = self.keep_changed_in(s, &mut kept);
+        s.row_hashes = kept;
+        done
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn keep_changed_in(&mut self, s: &Session, kept: &mut RowHashes) -> Result<(), String> {
         for drawn in &mut self.layers {
             let Some(rows) = &mut drawn.rows else { continue };
             if !s.copied_rows.iter().any(|table| table.ptr_eq(&rows.table)) {
                 let l = s.map().layer(drawn.id).ok_or("no such layer")?;
-                rows.changed = Some(ChangedRows::of(&l.dataset).map_err(|e| e.to_string())?);
+                rows.changed = Some(ChangedRows::of(&l.dataset, kept).map_err(|e| e.to_string())?);
             }
         }
         Ok(())
     }
 
-    /// Whether `now`, the map of `s`, is the one this was taken of.
+    /// Whether the map of `s` is the one this was taken of, seen from layer `id`.
+    fn same_now(&self, s: &mut Session, id: u32) -> bool {
+        let now = Stamp::of(s, id);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut kept = std::mem::take(&mut s.row_hashes);
+            let same = self.same(&now, s) && self.same_changed(&now, s, &mut kept);
+            s.row_hashes = kept;
+            same
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.same(&now, s)
+    }
+
+    /// Whether each layer whose rows aren't shared with this holds the same ones ([`ChangedRows`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn same_changed(&self, now: &Stamp, s: &Session, kept: &mut RowHashes) -> bool {
+        self.layers.iter().zip(&now.layers).all(|(a, b)| match (&a.rows, &b.rows) {
+            (Some(rows), Some(at)) if !rows.shared(at) => {
+                rows.changed.as_ref().is_some_and(|rows| s.map().layer(b.id).is_some_and(|l| rows.same(&l.dataset, kept)))
+            }
+            _ => true,
+        })
+    }
+
+    /// Whether all but rows a script changed is the same, which [`Stamp::same_now`] compares last.
     fn same(&self, now: &Stamp, s: &Session) -> bool {
-        let shared = |a: &DrawnRows, b: &DrawnRows| a.table.ptr_eq(&b.table) && a.rev == b.rev;
-        // Rows that aren't shared are compared last, once nothing else differs.
         let rows = |a: &Option<DrawnRows>, b: &Option<DrawnRows>| match (a, b) {
             #[cfg(not(target_arch = "wasm32"))]
-            (Some(a), Some(b)) => shared(a, b) || a.changed.is_some(),
+            (Some(a), Some(b)) => a.shared(b) || a.changed.is_some(),
             #[cfg(target_arch = "wasm32")]
-            (Some(a), Some(b)) => shared(a, b),
+            (Some(a), Some(b)) => a.shared(b),
             (None, None) => true,
             _ => false,
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        let changed = |a: &Drawn, b: &Drawn| match (&a.rows, &b.rows) {
-            (Some(rows), Some(at)) if !shared(rows, at) => {
-                rows.changed.as_ref().is_some_and(|rows| s.map().layer(b.id).is_some_and(|l| rows.same(&l.dataset)))
-            }
-            _ => true,
-        };
-        #[cfg(target_arch = "wasm32")]
-        let changed = |_: &Drawn, _: &Drawn| true;
         let opening = |a: &Option<(rustgis_map::source::SourceLayer, Vec<Field>)>,
                        b: &Option<(rustgis_map::source::SourceLayer, Vec<Field>)>| {
             match (a, b) {
@@ -599,7 +646,6 @@ impl Stamp {
                     && rows(&a.rows, &b.rows)
                     && opening(&a.opening, &b.opening)
             })
-            && self.layers.iter().zip(&now.layers).all(|(a, b)| changed(a, b))
     }
 }
 
@@ -2195,7 +2241,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let worker_map = ahead.as_ref().map(|a| a.stamp.map);
     let (built, worker_created, approximated): (Result<Built, String>, Option<(u32, u64)>, Vec<(String, String)>) = match ahead {
         Some(made) => {
-            if !made.stamp.same(&Stamp::of(s, id), s) || made.asked != given.name {
+            if !made.stamp.same_now(s, id) || made.asked != given.name {
                 let name = &s.map().layer(id).ok_or("no such layer")?.name;
                 return Err(format!("{name}: the map or its view changed while the labels were placed: convert again"));
             }
@@ -2893,15 +2939,18 @@ mod callout_line_tests {
         apart(&mut s, &|_| {});
         s.copied_rows = started;
         let mut stamp = Stamp::of(&s, id);
-        assert!(stamp.same(&Stamp::of(&s, id), &s));
+        assert!(stamp.same_now(&mut s, id));
         apart(&mut s, &|_| {});
-        assert!(!stamp.same(&Stamp::of(&s, id), &s), "no hash was kept: told by identity");
+        assert!(!stamp.same_now(&mut s, id), "no hash was kept: told by identity");
         stamp = Stamp::of(&s, id);
-        stamp.keep_changed(&s).unwrap();
+        stamp.keep_changed(&mut s).unwrap();
+        assert_eq!(s.row_hashes.len(), 1);
+        stamp.keep_changed(&mut s).unwrap();
+        assert_eq!(s.row_hashes.len(), 1, "made once for the same rows");
         let kept = stamp.layers.iter().filter(|l| l.rows.as_ref().is_some_and(|rows| rows.changed.is_some())).map(|l| l.id);
         assert_eq!(kept.collect::<Vec<_>>(), [id], "only the layer changed is hashed");
         apart(&mut s, &|_| {});
-        assert!(stamp.same(&Stamp::of(&s, id), &s), "equal rows, not shared");
+        assert!(stamp.same_now(&mut s, id), "equal rows, not shared");
         let changes: [&dyn Fn(&mut Vec<rustgis_data::Feature>); 2] =
             [&|rows| rows[3] = rustgis_data::Feature::new(rows[3].id, rows[3].geometry.clone(), vec![]), &|rows| {
                 rows[3] = rustgis_data::Feature::new(rows[3].id, None, rows[3].attrs.clone())
@@ -2909,10 +2958,10 @@ mod callout_line_tests {
         for change in changes {
             let was = s.map().layer(id).unwrap().dataset.features.clone();
             apart(&mut s, change);
-            assert!(!stamp.same(&Stamp::of(&s, id), &s));
+            assert!(!stamp.same_now(&mut s, id));
             s.map_mut().layer_mut(id).unwrap().dataset.features = was;
         }
         s.map_mut().layer_mut(id).unwrap().dataset.fields[0].name.push('2');
-        assert!(!stamp.same(&Stamp::of(&s, id), &s), "a field renamed");
+        assert!(!stamp.same_now(&mut s, id), "a field renamed");
     }
 }
