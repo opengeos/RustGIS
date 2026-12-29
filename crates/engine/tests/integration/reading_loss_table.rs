@@ -131,6 +131,8 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
     ("GML", "heights or measures that cannot be kept", Loses(DroppedZm), Cases(&[
         "GML: an infinite height",
         "GML: an unreadable coord height",
+        "GML: an unreadable pos height",
+        "GML: an unreadable coordinates height",
         "GML: an envelope with heights",
     ])),
     ("GML", "curve segments", Loses(ApproximatedCurve), Cases(&["GML: an arc"])),
@@ -145,6 +147,7 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
     ("GML", "more than 64 feature types", Loses(DroppedOverLimit), Unchecked(ZIP_LAYERS)),
     ("GML", "a coordinate system RustGIS doesn't know", Loses(AssumedCrs), Cases(&["GML: a coordinate system RustGIS doesn't know"])),
     ("GML", "a vertical coordinate system RustGIS can't read", Loses(DroppedVerticalCrs), Cases(&["GML: a vertical system it can't read"])),
+    ("GML", "heights in different vertical systems", Loses(DroppedVerticalCrs), Cases(&["GML: heights in different vertical systems"])),
     ("GML", "no srsName, with coordinates that aren't longitude/latitude", Loses(AssumedCrs), Cases(&["GML: no srsName, with coordinates that aren't longitude/latitude"])),
     ("GML", "text written as Null", Loses(AssumedNullMarker), Cases(&["GML: text written as Null"])),
     ("GML", "features with no place in longitude/latitude", Loses(DroppedGeometry), Cases(&["GML: a feature with no place in longitude/latitude"])),

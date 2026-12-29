@@ -79,6 +79,35 @@ fn gml_records_the_system_of_retained_heights_and_counts_losses() {
             .collect::<Vec<_>>(),
         ["review: 2 Z or M values were left out"]
     );
+    assert_eq!(
+        report
+            .messages
+            .iter()
+            .filter(|note| note.loss == Some(rustgis_data::loss::LossCode::DroppedVerticalCrs))
+            .map(|note| note.as_str())
+            .collect::<Vec<_>>(),
+        ["review: heights of 1 feature use different or mixed vertical systems; heights are read as they are"]
+    );
+
+    let bad_pos = r#"<gml:Point srsName="EPSG:4979"><gml:pos>10 20 abc</gml:pos></gml:Point>"#;
+    let bad_coords = "<gml:LineString><gml:coordinates>10,20,abc 11,21,5</gml:coordinates></gml:LineString>";
+    let (layer, report) = read(&[bad_pos, bad_coords]);
+    assert_eq!(layer.features.len(), 2);
+    assert_eq!(report.skipped, 0);
+    assert!(layer.features.geometry(0).is_some());
+    let line_zm = layer.features.zm(1).unwrap();
+    let line_z = line_zm.z().unwrap();
+    assert!(line_z[0].is_nan());
+    assert_eq!(line_z[1], 5.0);
+    assert_eq!(
+        report
+            .messages
+            .iter()
+            .filter(|note| note.loss == Some(rustgis_data::loss::LossCode::DroppedZm))
+            .map(|note| note.as_str())
+            .collect::<Vec<_>>(),
+        ["review: 2 Z or M values were left out"]
+    );
 
     let bad_vertical = r#"<gml:Point srsName="urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::999999"><gml:pos>48 10 5</gml:pos></gml:Point>"#;
     let (layer, report) = read(&[bad_vertical]);

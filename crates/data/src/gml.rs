@@ -11,7 +11,7 @@
 //! can't be read are counted.
 
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use roxmltree::{Node, ParsingOptions};
 use rustgis_geom::Coord;
@@ -25,6 +25,9 @@ pub const EXTENSIONS: &[&str] = &["gml"];
 
 /// Most feature types (layers) read from one file.
 const MAX_LAYERS: usize = 64;
+
+/// Most distinct `srsName` values cached per GML read.
+const MAX_SRS_CACHE: usize = 64;
 
 pub(crate) fn local<'a>(n: &Node<'a, '_>) -> &'a str {
     n.tag_name().name()
@@ -57,11 +60,11 @@ fn srs(name: &str) -> Option<(Crs, bool)> {
         return Some((Crs::LonLat, false));
     }
     let code: u32 = horizontal(n).rsplit([':', '/', '#']).next()?.trim().parse().ok()?;
-    let horizontal = terrio_crs::SpatialRef::from_epsg(code)
+    let xy_code = terrio_crs::SpatialRef::from_epsg(code)
         .ok()
         .and_then(|spatial| spatial.compound_parts().map(|(xy, _)| xy))
         .unwrap_or_else(|| crate::citymodel::horizontal_epsg(code));
-    let crs = Crs::from_epsg(horizontal)?;
+    let crs = Crs::from_epsg(xy_code)?;
     Some((crs, lat_first(n, crs)))
 }
 
@@ -191,17 +194,15 @@ enum VerticalLookup<'a> {
     None,
 }
 
-/// Reuse the last lookup without allocating for each name in a hostile file.
+/// Reuse previous lookups without growing unboundedly on a hostile file.
 #[derive(Default)]
 struct HeightSystems<'a> {
-    last: Option<(Option<&'a str>, VerticalLookup<'a>)>,
+    cache: HashMap<Option<&'a str>, VerticalLookup<'a>>,
 }
 
 impl<'a> HeightSystems<'a> {
     fn of(&mut self, name: Option<&'a str>) -> VerticalLookup<'a> {
-        if let Some((previous, system)) = self.last
-            && previous == name
-        {
+        if let Some(&system) = self.cache.get(&name) {
             return system;
         }
         let parse = |n: &str| n.rsplit([':', '/', '#']).next()?.trim().parse::<u32>().ok();
@@ -230,7 +231,9 @@ impl<'a> HeightSystems<'a> {
                 }
             }
         };
-        self.last = Some((name, system));
+        if self.cache.len() < MAX_SRS_CACHE {
+            self.cache.insert(name, system);
+        }
         system
     }
 }
@@ -242,6 +245,7 @@ struct Heights {
     vertices: usize,
     dropped: usize,
     vertical: HeightAgreement,
+    had_known_vertical: bool,
     unreadable_vertical: Option<String>,
 }
 
@@ -275,6 +279,7 @@ impl Heights {
         self.vertices += other.vertices;
         self.dropped += other.dropped;
         agree(&mut self.vertical, other.vertical);
+        self.had_known_vertical |= other.had_known_vertical;
         if self.unreadable_vertical.is_none() {
             self.unreadable_vertical = other.unreadable_vertical;
         }
@@ -301,12 +306,12 @@ fn coords_with_heights<'a>(n: &Node<'a, '_>, mut systems: Option<&mut HeightSyst
         let from = heights.vertices;
         match local(&c) {
             "pos" | "posList" | "lowerCorner" | "upperCorner" => {
-                let mut v = Vec::<f64>::new();
+                let mut v = Vec::<Option<f64>>::new();
                 for (i, token) in text_of(&c).split_whitespace().enumerate() {
                     if i.is_multiple_of(4096) && crate::progress::check().is_err() {
                         return None;
                     }
-                    v.push(token.parse().ok()?);
+                    v.push(token.parse().ok());
                 }
                 // Without srsDimension, one position's dimension is its count (a 3D `pos`).
                 let one = local(&c) != "posList" && (2..=4).contains(&v.len());
@@ -320,8 +325,20 @@ fn coords_with_heights<'a>(n: &Node<'a, '_>, mut systems: Option<&mut HeightSyst
                     return None;
                 }
                 for p in v.chunks(dim) {
-                    out.push(Coord::new(*p.first()?, *p.get(1)?));
-                    heights.push(p.get(2).copied(), p.get(3).copied(), 0);
+                    let x = (*p.first()?)?;
+                    let y = (*p.get(1)?)?;
+                    let (z, z_bad) = match p.get(2).copied() {
+                        None => (None, 0),
+                        Some(Some(val)) => (Some(val), 0),
+                        Some(None) => (None, 1),
+                    };
+                    let (m, m_bad) = match p.get(3).copied() {
+                        None => (None, 0),
+                        Some(Some(val)) => (Some(val), 0),
+                        Some(None) => (None, 1),
+                    };
+                    out.push(Coord::new(x, y));
+                    heights.push(z, m, z_bad + m_bad);
                 }
             }
             "coordinates" => {
@@ -331,9 +348,22 @@ fn coords_with_heights<'a>(n: &Node<'a, '_>, mut systems: Option<&mut HeightSyst
                 for tuple in
                     text.split(|ch: char| if ts == " " { ch.is_whitespace() } else { ts.contains(ch) }).filter(|t| !t.trim().is_empty())
                 {
-                    let v: Vec<f64> = tuple.split(cs).map(|t| t.trim().parse().ok()).collect::<Option<_>>()?;
-                    heights.push(v.get(2).copied(), v.get(3).copied(), v.len().saturating_sub(4));
-                    out.push(Coord::new(*v.first()?, *v.get(1)?));
+                    let parts: Vec<&str> = tuple.split(cs).collect();
+                    let x: f64 = parts.first()?.trim().parse().ok()?;
+                    let y: f64 = parts.get(1)?.trim().parse().ok()?;
+                    let parse_ord = |i: usize| -> (Option<f64>, usize) {
+                        match parts.get(i) {
+                            None => (None, 0),
+                            Some(t) => match t.trim().parse::<f64>() {
+                                Ok(val) => (Some(val), 0),
+                                Err(_) => (None, 1),
+                            },
+                        }
+                    };
+                    let (z, z_bad) = parse_ord(2);
+                    let (m, m_bad) = parse_ord(3);
+                    heights.push(z, m, z_bad + m_bad + parts.len().saturating_sub(4));
+                    out.push(Coord::new(x, y));
                 }
             }
             "coord" => {
@@ -354,7 +384,10 @@ fn coords_with_heights<'a>(n: &Node<'a, '_>, mut systems: Option<&mut HeightSyst
         {
             let name = c.ancestors().find_map(|n| n.attribute("srsName"));
             match systems.of(name) {
-                VerticalLookup::Known(system) => agree(&mut heights.vertical, Some(Some(system))),
+                VerticalLookup::Known(system) => {
+                    heights.had_known_vertical = true;
+                    agree(&mut heights.vertical, Some(Some(system)));
+                }
                 VerticalLookup::None => agree(&mut heights.vertical, Some(None)),
                 VerticalLookup::Unreadable(bad) => {
                     agree(&mut heights.vertical, Some(None));
@@ -638,6 +671,10 @@ struct Kind {
     rows: Vec<(Option<crate::Shape>, BTreeMap<String, String>)>,
     /// The system shared by the retained heights in this layer.
     vertical: HeightAgreement,
+    /// Whether at least one retained height in this layer declared a known vertical system.
+    had_known_vertical: bool,
+    /// Retained features with at least one finite height.
+    height_features: usize,
     /// Features whose retained heights named an unreadable vertical system, and the first name seen.
     unreadable_vertical: Option<String>,
     unreadable_vertical_count: usize,
@@ -807,6 +844,7 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
     let mut order: Vec<String> = Vec::new();
     let mut file_srs: Option<(Crs, bool)> = None;
     let mut unknown_srs: Option<String> = None;
+    let mut srs_cache: HashMap<&str, Option<(Crs, bool)>> = HashMap::new();
     let mut systems = HeightSystems::default();
     let mut over = 0usize;
     // Rings and parts left out of the geometries kept.
@@ -850,7 +888,16 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
                 // A system RustGIS doesn't know is said only for a geometry read in it.
                 let mut unknown = None;
                 if let Some(s) = s {
-                    match srs(s) {
+                    let resolved = if let Some(&cached) = srs_cache.get(s) {
+                        cached
+                    } else {
+                        let found = srs(s);
+                        if srs_cache.len() < MAX_SRS_CACHE {
+                            srs_cache.insert(s, found);
+                        }
+                        found
+                    };
+                    match resolved {
                         Some(found) => {
                             file_srs.get_or_insert(found);
                         }
@@ -868,6 +915,8 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
                         zm = dims.dropped;
                         rings_lost += lost.get();
                         agree(&mut kind.vertical, dims.vertical);
+                        kind.had_known_vertical |= dims.had_known_vertical;
+                        kind.height_features += usize::from(dims.vertical.is_some());
                         if let Some(bad) = dims.unreadable_vertical {
                             kind.unreadable_vertical.get_or_insert(bad);
                             kind.unreadable_vertical_count += 1;
@@ -1101,6 +1150,15 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
                 format!(
                     "{}: {} {what} named a vertical system for heights ('{shown}') that can't be read; heights are read as they are",
                     ds.name, kind.unreadable_vertical_count
+                ),
+            ));
+        } else if kind.vertical == Some(None) && kind.had_known_vertical {
+            let what = if kind.height_features == 1 { "feature" } else { "features" };
+            rep.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedVerticalCrs,
+                format!(
+                    "{}: heights of {} {what} use different or mixed vertical systems; heights are read as they are",
+                    ds.name, kind.height_features
                 ),
             ));
         }
