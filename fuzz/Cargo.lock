@@ -3511,8 +3511,9 @@ dependencies = [
 
 [[package]]
 name = "terrio-crs"
-version = "0.6.0"
-source = "git+https://github.com/opengeos/terrio?rev=7521e71bfc65a8cb367f84a5d36a1c40d23756ad#7521e71bfc65a8cb367f84a5d36a1c40d23756ad"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9196e2afd24706c4d14096f16613bb91837712b6472529611edf7845676a5a6b"
 dependencies = [
  "geographiclib-rs",
  "libc",
