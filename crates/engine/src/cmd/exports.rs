@@ -208,6 +208,22 @@ pub(crate) fn destination<'a>(id: &str, params: &'a Value, tool: Option<&rustgis
     (!given.trim().is_empty()).then_some((key, path))
 }
 
+/// Refuses a `file:` URL as the file a command or tool writes, before it does any work (#6330): the
+/// writers take a path as given, so they would look for a folder named `file:`.
+pub(crate) fn refuse_url_output(id: &str, params: &Value, tool: Option<&rustgis_analysis::ToolSpec>) -> Result<(), String> {
+    let path = match id {
+        // They write at `path` too, but aren't bound by [`destination`].
+        "project.save" | "project.saveAs" | "project.sessionScript" | "gp.historyCode" | "gp.historyScript" | "stac.exportScript" => {
+            params.get("path").and_then(Value::as_str)
+        }
+        _ => destination(id, params, tool).map(|(_, path)| path),
+    };
+    if path.is_some_and(|path| path.trim().get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))) {
+        return Err("give a plain filesystem path for the output, not a file: URL".into());
+    }
+    Ok(())
+}
+
 /// Puts an export's finished file where it goes: written at `path`, or, when it is downloaded
 /// (`download`, [`Session::downloads_files`]), given back for [`Wrote::download`]. The bytes are
 /// never copied: a file a layer holds is shared with the download.
