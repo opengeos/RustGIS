@@ -307,6 +307,16 @@ impl Xf {
         ]
     }
 
+    /// Keep an unreadable supplied height missing through placement. Its XY is only
+    /// known when the transform does not require the source Z to compute it.
+    fn apply_vertex(&self, [x, y, z]: P3) -> P3 {
+        if z.is_finite() {
+            return self.apply([x, y, z]);
+        }
+        let [x, y, _] = self.apply([x, y, 0.0]);
+        [if self.0[0][2] == 0.0 { x } else { f64::NAN }, if self.0[1][2] == 0.0 { y } else { f64::NAN }, z]
+    }
+
     /// `self` after `o`: `p ↦ self(o(p))`.
     fn then(&self, o: &Xf) -> Xf {
         let (a, b) = (&self.0, &o.0);
@@ -435,6 +445,7 @@ struct PathLoss {
     unreadable_z: u64,
     assumed_extrusion: u64,
     sampled_heights: u64,
+    infinite_z: u64,
 }
 
 impl PathLoss {
@@ -448,6 +459,7 @@ impl PathLoss {
         self.unreadable_z = self.unreadable_z.saturating_add(other.unreadable_z);
         self.assumed_extrusion = self.assumed_extrusion.saturating_add(other.assumed_extrusion);
         self.sampled_heights = self.sampled_heights.saturating_add(other.sampled_heights);
+        self.infinite_z = self.infinite_z.saturating_add(other.infinite_z);
     }
 }
 
@@ -558,7 +570,7 @@ fn bulged(vs: &[(P3, f64)], closed: bool, omitted: &mut u64, sampled: &mut u64) 
             *omitted += bulge_steps(a.0, b.0, a.1) as u64;
         } else {
             let points = bulge(a.0, b.0, a.1);
-            if a.0[2] != b.0[2] {
+            if a.0[2].is_finite() && b.0[2].is_finite() && a.0[2] != b.0[2] {
                 *sampled += points.len().saturating_sub(1) as u64;
             }
             out.extend(points);
@@ -688,6 +700,21 @@ fn used_point(g: &G, x: i32, loss: &mut PathLoss) -> Option<P3> {
     Some(point)
 }
 
+/// A supplied invalid height is empty. A group omitted in DXF takes the format's zero.
+fn vertex_height(g: &G, code: i32) -> f64 {
+    g.s(code).map_or(0.0, |v| v.trim().parse().unwrap_or(f64::NAN))
+}
+
+fn height_vertex(g: &G, x: i32) -> Option<P3> {
+    Some([g.f(x)?, g.f(x + 10)?, vertex_height(g, x + 20)])
+}
+
+fn used_height_vertex(g: &G, x: i32, loss: &mut PathLoss) -> Option<P3> {
+    let p = height_vertex(g, x)?;
+    loss.unreadable_z += u64::from(p[2].is_nan());
+    Some(p)
+}
+
 /// A constant elevation consumes only its Z group, independently of unused header XY.
 fn used_elevation(g: &G, code: i32, loss: &mut PathLoss) -> f64 {
     loss.unreadable_z += u64::from(g.s(code).is_some() && g.f(code).is_none());
@@ -737,11 +764,11 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
         loss.assumed_extrusion += 1;
     }
     Some(match kind {
-        "POINT" => Shape::Point(used_point(g, 10, loss)?),
-        "LINE" => Shape::line(vec![used_point(g, 10, loss)?, used_point(g, 11, loss)?]),
+        "POINT" => Shape::Point(used_height_vertex(g, 10, loss)?),
+        "LINE" => Shape::line(vec![used_height_vertex(g, 10, loss)?, used_height_vertex(g, 11, loss)?]),
         "LWPOLYLINE" => {
-            loss.unreadable_z += u64::from(g.s(38).is_some() && g.f(38).is_none());
-            let z = g.f(38).unwrap_or(0.0);
+            let z = vertex_height(g, 38);
+            loss.unreadable_z += u64::from(z.is_nan());
             let mut vs: Vec<(P3, f64)> = Vec::new();
             let mut tail = false;
             for (index, (c, v)) in g.p.iter().enumerate() {
@@ -770,7 +797,7 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
             }
             let closed = g.i(70).unwrap_or(0) & 1 == 1;
             let pts: Vec<P3> =
-                bulged(&vs, closed, &mut loss.capped, &mut loss.sampled_heights)?.into_iter().map(|p| ocs.apply(p)).collect();
+                bulged(&vs, closed, &mut loss.capped, &mut loss.sampled_heights)?.into_iter().map(|p| ocs.apply_vertex(p)).collect();
             Shape::line(pts)
         }
         "POLYLINE" => {
@@ -783,7 +810,8 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
                 return None;
             }
             let three_d = flags & 8 != 0;
-            let z = if three_d { 0.0 } else { used_elevation(g, 30, loss) };
+            let z = if three_d { 0.0 } else { vertex_height(g, 30) };
+            loss.unreadable_z += u64::from(z.is_nan());
             let curved = flags & 6 != 0;
             let mut vs = Vec::new();
             for (index, v) in vertices.iter().enumerate() {
@@ -800,11 +828,11 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
                     loss.capped += 1;
                     continue;
                 }
-                let Some(mut p) = vg.pt(10) else {
+                let Some(mut p) = height_vertex(&vg, 10) else {
                     loss.unreadable_vertices += 1;
                     continue;
                 };
-                let invalid_z = three_d && vg.s(30).is_some() && vg.f(30).is_none();
+                let invalid_z = three_d && p[2].is_nan();
                 if invalid_z {
                     loss.invalid_z += 1;
                     continue;
@@ -815,7 +843,7 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
                 vs.push((p, vg.f(42).unwrap_or(0.0)));
             }
             let pts = bulged(&vs, flags & 1 == 1, &mut loss.capped, &mut loss.sampled_heights)?;
-            Shape::line(if three_d { pts } else { pts.into_iter().map(|p| ocs.apply(p)).collect() })
+            Shape::line(if three_d { pts } else { pts.into_iter().map(|p| ocs.apply_vertex(p)).collect() })
         }
         "CIRCLE" => {
             let (c, r) = (used_point(g, 10, loss)?, g.f(40)?);
@@ -946,10 +974,13 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
             Shape::Polygon(ring.into_iter().map(|p| ocs.apply(p)).collect())
         }
         "3DFACE" => {
-            let (a, b, c) = (used_point(g, 10, loss)?, used_point(g, 11, loss)?, used_point(g, 12, loss)?);
+            let (a, b, c) = (used_height_vertex(g, 10, loss)?, used_height_vertex(g, 11, loss)?, used_height_vertex(g, 12, loss)?);
             let mut ring = vec![a, b, c];
-            if let Some(d) = optional_used_point(g, 13, loss)?.filter(|d| *d != c) {
-                ring.push(d);
+            if [13, 23, 33].into_iter().any(|code| g.s(code).is_some()) {
+                let d = used_height_vertex(g, 13, loss)?;
+                if d[..2] != c[..2] || d[2] != c[2] && !(d[2].is_nan() && c[2].is_nan()) {
+                    ring.push(d);
+                }
             }
             ring.push(a);
             Shape::Polygon(ring)
@@ -1078,8 +1109,9 @@ fn polyface(vertices: &[Record], loss: &mut PathLoss) -> Option<Shape> {
         let g = G { p: &v.groups };
         let flags = g.i(70).unwrap_or(0);
         if flags & 64 != 0 {
-            pos.push(g.pt(10)?);
-            unreadable_z.push(g.s(30).is_some() && g.f(30).is_none());
+            let p = height_vertex(&g, 10)?;
+            pos.push(p);
+            unreadable_z.push(p[2].is_nan());
         } else if flags & 128 != 0 {
             let mut ring = Vec::new();
             let mut missing = false;
@@ -1544,6 +1576,10 @@ fn has_varying_z<'a>(mut points: impl Iterator<Item = &'a P3>, first: Option<P3>
     !constant_z && points.any(|p| p[2] != first[2])
 }
 
+fn usable_vertices(points: &[P3], keeps_z: bool) -> bool {
+    if keeps_z { points.iter().all(|[x, y, _]| x.is_finite() && y.is_finite()) } else { finite(points) }
+}
+
 fn draw_heights(points: impl Iterator<Item = P3>, count: usize, keep: bool) -> Result<Vec<f64>> {
     let mut heights = Vec::new();
     if keep {
@@ -1756,22 +1792,24 @@ fn emit(
         }
         out.vertices += n;
         let preserves_z = xf.0[2][0] == 0.0 && xf.0[2][1] == 0.0;
-        let tr = |ps: &[P3]| -> Vec<P3> { ps.iter().map(|p| xf.apply(*p)).collect() };
+        let keeps_z = matches!(e.kind, "POINT" | "LINE" | "LWPOLYLINE" | "POLYLINE" | "3DFACE");
+        let place = |p: P3| if keeps_z { xf.apply_vertex(p) } else { xf.apply(p) };
+        let tr = |ps: &[P3]| -> Vec<P3> { ps.iter().copied().map(place).collect() };
         let mut loss = e.loss;
-        let (geometry, first, target, heights, varying_z) = match &e.shape {
+        let (geometry, first, target, mut heights, varying_z) = match &e.shape {
             Shape::UnreadablePoint => {
                 out.bad += 1;
                 continue;
             }
             Shape::Point(p) => {
-                let p = xf.apply(*p);
-                let ok = finite(&[p]);
+                let p = place(*p);
+                let ok = usable_vertices(&[p], keeps_z);
                 let heights = draw_heights(std::iter::once(p), 1, ok && e.kind == "POINT" && (e.has_elevation || p[2] != 0.0))?;
                 (ok.then(|| Geometry::Point(xy(p))), Some(p), 0, heights, false)
             }
             Shape::Line { points: ps, constant_z } => {
                 let ps = tr(ps);
-                let ok = ps.len() >= 2 && finite(&ps);
+                let ok = ps.len() >= 2 && usable_vertices(&ps, keeps_z);
                 let first = ps.first().copied();
                 let varying = has_varying_z(ps.iter(), first, *constant_z && preserves_z);
                 let keep = matches!(e.kind, "LINE" | "LWPOLYLINE" | "POLYLINE")
@@ -1781,7 +1819,7 @@ fn emit(
             }
             Shape::Polygon(ps) => {
                 let ps = tr(ps);
-                let ok = ps.len() >= 4 && finite(&ps);
+                let ok = ps.len() >= 4 && usable_vertices(&ps, keeps_z);
                 let first = ps.first().copied();
                 let varying = has_varying_z(ps.iter(), first, false);
                 let keep = e.kind == "3DFACE" && (e.has_elevation || first.is_some_and(|p| p[2] != 0.0) || varying);
@@ -1789,7 +1827,7 @@ fn emit(
                 (ok.then(|| Geometry::Polygon(vec![vec![ps.iter().map(|p| xy(*p)).collect()]])), first, 2, heights, varying && !keep)
             }
             Shape::Rings { rings, constant_z } => {
-                let rings: Vec<Vec<P3>> = rings.iter().map(|r| tr(r)).filter(|r| finite(r)).collect();
+                let rings: Vec<Vec<P3>> = rings.iter().map(|r| tr(r)).filter(|r| usable_vertices(r, keeps_z)).collect();
                 let first = rings.first().and_then(|r| r.first()).copied();
                 if e.kind == "HATCH" {
                     loss.short_rings += rings
@@ -1851,7 +1889,14 @@ fn emit(
             1 => &mut out.lines,
             _ => &mut out.polygons,
         };
-        if heights.is_empty() {
+        for z in &mut heights {
+            if z.is_infinite() {
+                loss.infinite_z = 1;
+                *z = f64::NAN;
+            }
+        }
+        if !heights.iter().any(|z| z.is_finite()) {
+            heights.clear();
             loss.sampled_heights = 0;
         }
         if loss != PathLoss::default()
@@ -2022,6 +2067,7 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
             }
             for (index, loss) in &losses {
                 if ds.features.has_geometry(*index) {
+                    ds.zm_dropped |= loss.infinite_z > 0 || loss.unreadable_z > 0;
                     recovered.add(*loss);
                 }
             }
@@ -2033,10 +2079,11 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
         }
         if transformer.is_none() {
             for (_, loss) in losses {
+                ds.zm_dropped |= loss.infinite_z > 0 || loss.unreadable_z > 0;
                 recovered.add(loss);
             }
             let count = flags.iter().filter(|&&varying| varying).count();
-            ds.zm_dropped = count > 0;
+            ds.zm_dropped |= count > 0;
             varying_count += count;
         }
         ds.record_vertical(None);
@@ -2098,6 +2145,9 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
             crate::loss::LossCode::DroppedZm,
             format!("{varying_count} {subject} lost varying Z coordinates; only the elevation attribute is kept"),
         ));
+    }
+    if let Some((_, report)) = layers.first_mut() {
+        report.messages.count_infinite_zm(recovered.infinite_z);
     }
     if recovered.unreadable_z > 0
         && let Some((_, report)) = layers.first_mut()
@@ -2851,7 +2901,8 @@ mod tests {
                     let text = format!("0 SECTION 2 ENTITIES 0 {kind} {xy} {height} {body} 0 ENDSEC 0 EOF");
                     let bytes = text.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
                     let got = read("a.dxf", bytes.as_bytes(), &Options { crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
-                    assert_eq!(got[0].0.value(0, 8), &Value::Float(z), "{kind} {xy} {height}");
+                    let elevation = if kind == "POLYLINE" && lossy { Value::Null } else { Value::Float(z) };
+                    assert_eq!(got[0].0.value(0, 8), &elevation, "{kind} {xy} {height}");
                     let notes: Vec<_> = got.iter().flat_map(|(_, r)| r.messages.iter()).collect();
                     assert_eq!(notes.len(), usize::from(lossy), "{kind} {xy} {height}");
                     if lossy {

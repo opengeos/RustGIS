@@ -54,6 +54,11 @@ pub enum ElementKind {
         /// Left out when not, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         hide_graticule: bool,
+        /// The map theme it follows (#4887), by the name its map has it by: the frame shows what
+        /// that theme records, whatever the map view shows ([`super::Layout::with_themes`]). Left
+        /// out when none, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        theme: Option<String>,
         /// The outline drawn round the frame, along its shape: its colour and width (points), 0
         /// for none (#2557). Dark grey and 0.8 unless set, and left out then, so layouts saved
         /// before keep their bytes.
@@ -267,6 +272,10 @@ pub enum ElementKind {
         /// keep their bytes.
         #[serde(default, skip_serializing_if = "LegendPatchShape::is_rectangle")]
         patch_shape: LegendPatchShape,
+        /// How its line rows are drawn (#3736); left out as a zigzag, so layouts saved before keep
+        /// their bytes.
+        #[serde(default, skip_serializing_if = "LegendLinePatch::is_zigzag")]
+        line_patch: LegendLinePatch,
         /// The width in mm its layer names and class labels are broken to (#3854), within
         /// [`LEGEND_WRAP_RANGE`]; left out when none, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -989,6 +998,12 @@ impl ElementKind {
         matches!(self, ElementKind::Legend { patch_shape, .. } if !patch_shape.is_rectangle())
     }
 
+    /// Whether this is a legend whose line rows aren't zigzags: what a layout file needs a newer
+    /// reader for (#3736).
+    pub fn legend_line_patch_features(&self) -> bool {
+        matches!(self, ElementKind::Legend { line_patch, .. } if !line_patch.is_zigzag())
+    }
+
     /// Whether this is a legend whose names and labels are broken at a width: what a layout file
     /// needs a newer reader for (#3854).
     pub fn legend_wrap_features(&self) -> bool {
@@ -1134,8 +1149,8 @@ impl ElementKind {
     /// own drawing, the built-in arrow back), and a profile's
     /// `fill` (none), `min` and `max` (its samples' own) and `scale` (its box's own width, #5194), a bivariate key's `xClasses` and `yClasses`
     /// (the order its classes are found in, #5197), a curved line's `points` (straight, #5199),
-    /// and the weight, colour and size of each of
-    /// a legend's levels (#3676).
+    /// a legend's `linePatch` (a zigzag, #3736) and the weight, colour and size of each of
+    /// its levels (#3676).
     pub fn null_resets(&self, key: &str) -> bool {
         (self.takes_ink() && key == "color")
             || (matches!(self, ElementKind::Chart { .. })
@@ -1156,6 +1171,7 @@ impl ElementKind {
             || (matches!(self, ElementKind::Text { .. }) && matches!(key, "outline" | "fill"))
             || (matches!(self, ElementKind::Table { .. }) && key == "sort")
             || (matches!(self, ElementKind::Profile(_)) && key == "fills")
+            || (matches!(self, ElementKind::MapFrame { .. }) && key == "theme")
             || (self.line_curves() && key == "points")
             || (matches!(self, ElementKind::NorthArrow { .. }) && key == "svg")
             || (self.is_profile() && matches!(key, "fill" | "min" | "max" | "exaggeration" | "scale"))
@@ -1163,7 +1179,8 @@ impl ElementKind {
             || (matches!(self, ElementKind::Legend { .. })
                 && matches!(
                     key,
-                    "titleBold"
+                    "linePatch"
+                        | "titleBold"
                         | "titleColor"
                         | "titleSizeFactor"
                         | "layerNameBold"
@@ -1256,6 +1273,14 @@ impl ElementKind {
     /// Whether a map frame leaves out its map's own graticule (#3261).
     pub fn hides_graticule(&self) -> bool {
         matches!(self, ElementKind::MapFrame { hide_graticule: true, .. })
+    }
+
+    /// The map theme a map frame follows (#4887).
+    pub fn theme(&self) -> Option<&str> {
+        match self {
+            ElementKind::MapFrame { theme, .. } => theme.as_deref(),
+            _ => None,
+        }
     }
 
     /// Whether it is a map frame that numbers its extent indicators (#3394).

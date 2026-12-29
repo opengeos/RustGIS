@@ -85,9 +85,10 @@ impl Reads {
     pub(crate) fn cancel_fill(&mut self) {
         self.cancel_where(|a| matches!(a.command, "cache.fill" | "cache.auto") && a.relay.is_none());
     }
-    /// Auto Cache turned on, under way or waiting: it has been turned off since.
-    pub(crate) fn cancel_auto_cache(&mut self) {
-        self.cancel_where(|a| a.command == "cache.auto" && a.relay.is_none());
+    /// Auto Cache turned on, under way or waiting, that was asked before it was last turned off,
+    /// here or by an agent, a plugin or a script (`turned_off`: how often it has been by now).
+    fn cancel_stale_auto_cache(&mut self, turned_off: u64) {
+        self.cancel_where(|a| a.command == "cache.auto" && a.auto_cache_offs != turned_off);
     }
     pub(crate) fn cancel_annotation_grid(&mut self, request: u64) {
         self.cancel_where(|a| {
@@ -190,6 +191,8 @@ struct Asked {
     origin: Option<String>,
     /// Given what the command answered when it runs, or why it didn't (cancelled, or left).
     then: Option<Completion>,
+    /// How often Auto Cache had been turned off when it was asked.
+    auto_cache_offs: u64,
     /// A direct relay archive call owns its real completion, rather than a Native callback.
     relay: Option<rustgis_assistant::relay::Relay>,
     /// The recording it was asked in, the only one its step goes to ([`RustGisApp::current_recording_gen`]).
@@ -518,7 +521,10 @@ fn run_presented(
         || (matches!(command, "edit.convertField" | "edit.addField" | "edit.fieldTimeZone" | "select.byAttributes")
             && p.get("table").is_none_or(Value::is_null))
         // A store given by its address or folder is summarised, whatever layer is active.
-        || (command == "zarr.reduce" && ["path", "url"].iter().all(|k| p.get(*k).is_none_or(Value::is_null))))
+        || (command == "zarr.reduce" && ["path", "url"].iter().all(|k| p.get(*k).is_none_or(Value::is_null)))
+        // Nor whatever a trend's or a summary's cube is of.
+        || (matches!(command, "cube.reduce" | "cube.trend")
+            && ["cube", "layers", "collection", "path", "url"].iter().all(|k| p.get(*k).is_none_or(Value::is_null))))
     .then(|| app.session.layer_id(&p).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))
     .flatten();
     let notice_mark = app.session.notice_mark();
@@ -616,6 +622,7 @@ fn run_presented(
         retried_overview: false,
         replaces: (command == "project.open").then(|| revision(app)),
         history: app.session.undo_height(),
+        auto_cache_offs: app.session.auto_cache_offs,
     };
     if command == "project.open" {
         // Text still being typed in the Format pane (a map text's, a layout element's) is saved
@@ -700,6 +707,7 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
         retried_overview: false,
         replaces: None,
         history: app.session.undo_height(),
+        auto_cache_offs: app.session.auto_cache_offs,
     };
     app.reads.leave_cancelled();
     if busy(app) {
@@ -810,6 +818,8 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "cache.fill" | "cache.auto") => tl_raw!("Fill Cache"),
         (true, "plugin.prepare") => tl_raw!("Prepare Plugin Environment"),
         (true, "zarr.reduce") => tl_raw!("Summarise Zarr Over Time"),
+        (true, "cube.reduce") => tl_raw!("Summarise a Data Cube over Time"),
+        (true, "cube.trend") => tl_raw!("Trend Analysis"),
         (true, "layer.zoomTo") => tl_raw!("Zoom To Layer"),
         (true, "map.zoomFull") => tl_raw!("Full Extent"),
         (true, "layout.frameZoom") => tl_raw!("Zoom Frame"),
@@ -1230,6 +1240,7 @@ pub(crate) fn follow_stack(app: &mut RustGisApp, before: u64) {
 fn land_reads(app: &mut RustGisApp) -> bool {
     // History an ended edit set aside comes back now, not at the next command: Undo must see it.
     app.session.reclaim_rooms();
+    app.reads.cancel_stale_auto_cache(app.session.auto_cache_offs);
     // Each one's caller hears why; the notices say it once a kind, with a count.
     let mut cancelled: Vec<(String, usize)> = Vec::new();
     for asked in std::mem::take(&mut app.reads.cancelled) {
@@ -3808,6 +3819,28 @@ mod tests {
         let steps = app.ws.recording.clone().unwrap();
         let named: Vec<_> = steps.iter().filter(|s| s.command == "zarr.reduce").map(|s| s.params.get("layer").cloned()).collect();
         assert_eq!(named, [Some(json!("rain")), None]);
+        // A data cube's summary too, of the layer active when it was asked, and one that fails says
+        // why there; a run a pane worked out is added here and now.
+        app.session.active_layer = layer.as_u64().map(|id| id as u32);
+        app.run("cube.reduce", json!({"stat": "max"})).unwrap();
+        assert!(app.reads.job.is_some(), "on its thread");
+        app.session.active_layer = app.session.map().layer_by_name("Cities").map(|l| l.id);
+        let before = app.session.map().layers.len();
+        landed(&mut app, 60);
+        assert_eq!(app.session.map().layers.len(), before + 1, "{:?}", app.session.notices.last().map(|n| &n.text));
+        let steps = app.ws.recording.clone().unwrap();
+        assert_eq!(steps.last().map(|s| (s.command.as_str(), s.params["layer"].clone())), Some(("cube.reduce", json!("rain"))));
+        app.run("cube.trend", json!({"path": store, "variable": "t"})).unwrap();
+        assert!(app.reads.job.is_some(), "its store is opened on its thread");
+        landed(&mut app, 60);
+        assert!(app.session.notices.last().is_some_and(|n| n.error), "two dates are too few for a trend");
+        assert_eq!(app.session.map().layers.len(), before + 1);
+        let run =
+            rustgis_engine::cmd::cube::reduce_start(&mut app.session, &json!({"path": store, "variable": "t", "stat": "min"})).unwrap();
+        let made = run.run(&Default::default(), &Default::default()).unwrap();
+        let ran = rustgis_engine::cmd::cube::land_for(&mut app.session, "cube.reduce", made, run.dates());
+        app.run("cube.reduce", json!({"ran": ran})).unwrap();
+        assert!(app.reads.job.is_none() && app.session.map().layers.len() == before + 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3835,6 +3868,26 @@ mod tests {
         landed(&mut app, 60);
         assert!(!app.session.auto_cache, "the earlier turn-on landed");
         assert!(app.session.project.maps[0].layers.iter().any(|l| !l.projected_cache().is_empty()), "the fill was left");
+        // Nor when an agent turned it off, which reaches the engine alone; one asked for since lands.
+        for (last, again) in [("cache.auto", false), ("cache.cancel", false), ("cache.auto", true)] {
+            app.run("cache.empty", Value::Null).unwrap();
+            app.run("cache.fill", Value::Null).unwrap();
+            app.run("cache.auto", json!({"on": true})).unwrap();
+            app.session.run(last, &json!({"on": false})).unwrap();
+            if again {
+                app.run("cache.auto", json!({"on": true})).unwrap();
+            }
+            landed(&mut app, 60);
+            assert_eq!(app.session.auto_cache, again, "{last}");
+        }
+        // Nor one under way, not waiting behind a fill.
+        app.session.run("cache.auto", &json!({"on": false})).unwrap();
+        app.run("cache.empty", Value::Null).unwrap();
+        app.run("cache.auto", json!({"on": true})).unwrap();
+        assert!(app.reads.job.is_some(), "on its thread");
+        app.session.run("cache.auto", &json!({"on": false})).unwrap();
+        landed(&mut app, 60);
+        assert!(!app.session.auto_cache, "the turn-on under way landed");
         app.run("map.activate", json!({"name": app.session.project.maps[0].name.clone()})).unwrap();
         // Turned off, by name or by the button's toggle, while another read runs: at once.
         for off in [json!({"on": false}), Value::Null] {
@@ -3845,6 +3898,27 @@ mod tests {
             app.run("cache.auto", off).unwrap();
             assert!(!app.session.auto_cache);
             landed(&mut app, 60);
+        }
+    }
+
+    /// A file that doesn't open is said once in the window, read on its thread as the desktop
+    /// reads one given on the command line or by the system, or here (#2008); one that does says
+    /// nothing.
+    #[test]
+    fn a_file_that_does_not_open_is_said_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name).display().to_string();
+        std::fs::write(file("sites.csv"), "name,lon,lat\nA,8.5,47.4\n").unwrap();
+        std::fs::write(file("bad.geojson"), "{").unwrap();
+        for off_frame in [true, false] {
+            for (name, said) in [("sites.csv", 0), ("missing.geojson", 1), ("bad.geojson", 1)] {
+                let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+                app.reads_off_frame = off_frame;
+                let mark = app.session.notice_mark();
+                let _ = app.run("layer.addData", json!({"path": file(name)}));
+                landed(&mut app, 60);
+                assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), said, "{name}, {off_frame}");
+            }
         }
     }
 

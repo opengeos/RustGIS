@@ -124,7 +124,24 @@ fn read_with_limits(
     }
     let mut report = ReadReport::default();
     let file_crs = elements(&root, "CoordinateSystem").find_map(|c| c.attribute("epsgCode")?.trim().parse::<u32>().ok());
-    let crs = crs.or_else(|| file_crs.and_then(Crs::from_epsg));
+    let file_system = file_crs.and_then(Crs::from_epsg);
+    let crs = crs.or(file_system);
+    let mut vertical = file_crs.and_then(crate::crs_block::CrsBlock::of_code);
+    let mut changed_datum = false;
+    if vertical.as_ref().is_some_and(crate::crs_block::CrsBlock::is_ellipsoidal) {
+        changed_datum = match (file_system, crs) {
+            (Some(original), Some(chosen)) => {
+                original != chosen && original.geographic_code().is_none_or(|datum| Some(datum) != chosen.geographic_code())
+            }
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        vertical = if changed_datum {
+            Some(crate::crs_block::CrsBlock::unknown())
+        } else {
+            file_system.and_then(crate::raster::heights::said_by_code)
+        };
+    }
     match (crs, file_crs) {
         (Some(_), _) => {}
         (None, Some(code)) => report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::AssumedCrs, format!(
@@ -163,7 +180,8 @@ fn read_with_limits(
         if let Some(n) = p.attribute("name") {
             named.insert(n.to_string(), (c, z));
         }
-        let z = points_lost.keep_height(z);
+        points_lost.heights += usize::from(z.is_some_and(f64::is_infinite));
+        let z = z.filter(|z| z.is_finite());
         points.push_next_shape(
             Some(with_heights(Geometry::Point(c), z.into_iter().collect())?),
             vec![attr("name"), attr("code"), attr("desc"), z.map(Value::Float).unwrap_or_default()],
@@ -205,7 +223,7 @@ fn read_with_limits(
                     return Endpoint::Absent;
                 };
                 match pt(&node) {
-                    Some((c, z)) => Endpoint::Present(c, lost.keep_height(z)),
+                    Some((c, z)) => Endpoint::Present(c, z.filter(|z| !z.is_nan())),
                     None => {
                         lost.references += 1;
                         Endpoint::Unreadable
@@ -222,6 +240,7 @@ fn read_with_limits(
                 pts.push_apart(c, z)?;
             }
         }
+        pts.finish_heights(lost)?;
         // Ends that two segments share, and points repeated or left out, leave room unused. More
         // than a quarter of what is kept, and the buffer shrinks in place to fit what is kept plus
         // the closing point.
@@ -347,15 +366,8 @@ fn read_with_limits(
                 skipped += 1;
                 continue;
             };
-            // A point can occur in several triangles. Count its unusable height once, and only
-            // for a face that made it through the cap, visibility and reference checks.
-            for (id, z) in ids.into_iter().zip([a.1, b.1, c.1]) {
-                if z.is_some_and(f64::is_infinite)
-                    && let Some((_, value)) = pnts.get_mut(id)
-                {
-                    *value = surfaces_lost.keep_height(*value);
-                }
-            }
+            // A face is an output feature. Count it only after the cap, visibility and reference checks.
+            surfaces_lost.heights += usize::from([a.1, b.1, c.1].into_iter().any(|z| z.is_some_and(f64::is_infinite)));
             let [za, zb, zc] = [a.1, b.1, c.1].map(|z| z.filter(|z| z.is_finite()));
             let z = za.zip(zb).zip(zc).map(|((a, b), c)| (a + b + c) / 3.0);
             let heights = if za.is_some() || zb.is_some() || zc.is_some() {
@@ -430,6 +442,7 @@ fn read_with_limits(
         // What the file as a whole said goes with its first layer only.
         let mut rep = if out.is_empty() { report.clone() } else { ReadReport::default() };
         ds.zm_dropped |= lost.heights > 0;
+        rep.messages.count_infinite_zm(lost.heights as u64);
         rep.messages.extend(lost.notes(&ds.name));
         if let Some((t, c)) = &transformer {
             // Kept as the file holds them, in its system; counted where they have no place in
@@ -441,7 +454,11 @@ fn read_with_limits(
             rep.messages.extend(crate::io::kept_unplaced_note("features", counted.unplaced, counted.placed == 0, *c));
             rep.messages.extend(crate::io::beyond_lonlat_note("features", counted.beyond, *c));
         }
-        ds.record_vertical(file_crs.and_then(crate::crs_block::CrsBlock::of_epsg));
+        ds.record_vertical(vertical.clone());
+        if changed_datum && ds.crs_block.is_some() {
+            rep.messages
+                .push(crate::raster::wkt::vertical_dropped("the source ellipsoid cannot be matched to the chosen horizontal datum"));
+        }
         out.push((ds, rep));
     }
     if out.is_empty() {

@@ -469,7 +469,7 @@ fn hostile_geometry_is_left_out_and_counted() {
     assert!(says(&out, "2 city objects couldn't be read"), "{:?}", messages_of(&out));
     assert!(says(&out, "1 city objects have attributes that aren't names and values"), "{:?}", messages_of(&out));
     assert!(says(&out, "geometries of unknown types are left out: Blob"), "{:?}", messages_of(&out));
-    // Vertices that aren't three numbers, or a number past what a float holds: the file is broken.
+    // Vertices must have three numbers, with X and Y in range.
     let e = read("m.city.json", &doc(json!([[0, 0]]), json!({})), None).unwrap_err().to_string();
     assert!(e.contains("invalid length"), "{e}");
     let far = br#"{"type":"CityJSON","version":"2.0","transform":{"scale":[1,1,1],"translate":[0,0,0]},"vertices":[[1e999,0,0]],"CityObjects":{}}"#;

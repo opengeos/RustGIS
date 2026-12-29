@@ -200,6 +200,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         // Every band in one file, from a raster of several bands that isn't a colour one.
         ("share.exportRaster", json!({"layer": "bands", "path": out("bands.tif"), "band": "all"})),
         ("share.exportMap", json!({"path": out("map.png"), "width": 64, "height": 48})),
+        ("share.exportMap", json!({"path": out("map.pdf"), "width": 64, "height": 48})),
         ("map.exportOrbit", json!({"path": out("orbit.zip"), "frames": 3, "width": 64, "height": 64, "dpi": 48})),
         ("map.exportBlock", json!({"path": out("block.glb"), "texture": 256})),
         ("animation.export", json!({"path": out("animation.zip"), "fps": 2, "width": 64, "height": 64})),
@@ -581,6 +582,25 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         "raster.georeference",
         &json!({"layer": dem, "transform": "affine", "name": "warped_file", "path": out("warped.tif"), "points": [[0, 0, 10.0, 45.0], [10, 0, 10.01, 45.0], [0, 10, 10.0, 44.99], [10, 10, 10.01, 44.99]]}),
     );
+    // The same file as a plain GeoTIFF, and a fitted scan's layer made and its file written in one job (#6172).
+    read(
+        &s,
+        "raster.georeference",
+        &json!({"layer": dem, "transform": "affine", "name": "plain_file", "cog": false, "path": out("plain.tif"), "points": [[0, 0, 10.0, 45.0], [10, 0, 10.01, 45.0], [0, 10, 10.0, 44.99], [10, 10, 10.01, 44.99]]}),
+    );
+    {
+        let mut fitted = Session::new(s.project.clone());
+        super::move_scan::add_scan(&mut fitted, 1);
+        let points = json!([[0, 0, 10, 22], [40, 0, 14, 22], [0, 20, 10, 20], [40, 20, 14, 20]]);
+        fitted
+            .run("raster.georeference", &json!({"layer": "portrait", "transform": "affine", "points": points, "keepSource": true}))
+            .unwrap();
+        read(
+            &fitted,
+            "raster.georeference",
+            &json!({"layer": "portrait", "transform": "affine", "name": "saved", "path": out("saved.tif"), "points": points}),
+        );
+    }
     // Turning a scan makes new pixels from its file on a thread, a Cancel reaching its rows and leaving the scan as it was.
     {
         let mut scanned = Session::new(s.project.clone());
@@ -790,8 +810,14 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         let _cache = super::zarr_cache_lock();
         let (dir, path) = super::zarr_store_over_time("cancel-reduce");
         read(&s, "zarr.reduce", &json!({"path": path, "variable": "t", "stat": "mean"}));
+        // And any data cube's summary and trend: a store's, and layers', a date each.
+        read(&s, "cube.reduce", &json!({"path": path, "variable": "t", "stat": "mean"}));
         let _ = std::fs::remove_dir_all(dir);
     }
+    let stack = json!([dem, "dem_later", dem, "dem_later"]);
+    let dates = json!(["2020-01-01", "2021-01-01", "2022-01-01", "2023-01-01"]);
+    read(&s, "cube.reduce", &json!({"layers": stack, "dates": dates, "stat": "first", "order": "-date"}));
+    read(&s, "cube.trend", &json!({"layers": stack, "dates": dates}));
     // Every layer's geometry projected, looking at Cancel between layers (#2008).
     read(&s, "cache.fill", &Value::Null);
     read(&s, "cache.auto", &json!({"on": true}));

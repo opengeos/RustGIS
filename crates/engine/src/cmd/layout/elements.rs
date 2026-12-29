@@ -425,8 +425,7 @@ pub(in crate::cmd::layout) fn element_anchor(p: &Value, l: &Layout, current: Opt
 pub(in crate::cmd::layout) const SHAPE_WIDTH: (f64, f64) = (0.0, 50.0);
 /// A line's or arrow's `width` in points: the least and the most a command keeps.
 pub(in crate::cmd::layout) const LINE_WIDTH: (f64, f64) = (0.1, 50.0);
-/// The most a rectangle's corners are rounded by, in millimetres.
-pub(in crate::cmd::layout) const MAX_CORNER_RADIUS: f64 = 50.0;
+pub(in crate::cmd::layout) use rustgis_map::layout::MAX_CORNER_RADIUS;
 
 /// A rectangle's `radius`: its corners rounded by up to [`MAX_CORNER_RADIUS`] mm; `d` when not given.
 pub(in crate::cmd::layout) fn corner_radius(p: &Value, d: f64) -> Result<f64, String> {
@@ -579,6 +578,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     let kind = ps(p, "kind").ok_or("kind is required")?;
     // What a new chart says of its form and of the keys its form doesn't read (#2860).
     let mut chart_said: Vec<String> = Vec::new();
+    // Whether a new colorbar's layer has a longer name than its title takes.
+    let mut title_cut = false;
     // A profile reads its own keys (#2863 part 2), several of them other kinds' too.
     if kind == "profile" {
         // A scale bar's division (#3741), even null, is no profile's: refused, not ignored.
@@ -636,6 +637,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     }
     if kind != "legend" && gives(p, "patchShape") {
         return Err(ONLY_LEGEND_PATCH_SHAPE.into());
+    }
+    if kind != "legend" && gives(p, "linePatch") {
+        return Err(ONLY_LEGEND_LINE_PATCH.into());
     }
     if kind != "legend" {
         only_legend_levels(p)?;
@@ -807,7 +811,12 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         }
         "legend" => {
             let frame = frame_of(l, p)?;
-            let title = crate::cmd::within("title", "a legend's title", given_name(p, "title", "text")?.unwrap_or("Legend"), 200)?;
+            let title = crate::cmd::within(
+                "title",
+                "a legend's title",
+                given_name(p, "title", "text")?.unwrap_or("Legend"),
+                rustgis_map::layout::MAX_TITLE_CHARS,
+            )?;
             let all_classes = b(p, "allClasses").unwrap_or(false);
             let hide_other = b(p, "hideOther").unwrap_or(false);
             let show_no_data = b(p, "showNoData").unwrap_or(false);
@@ -847,6 +856,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let patch_width = legend_patch_width_param(p)?.unwrap_or(rustgis_map::layout::LEGEND_PATCH_WIDTH_PT);
             let patch_height = legend_patch_height_param(p)?.unwrap_or(rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT);
             let patch_shape = legend_patch_shape_param(p)?.unwrap_or_default();
+            let line_patch = legend_line_patch_param(p)?.unwrap_or_default();
             let wrap_width = legend_wrap_width_param(p)?.flatten();
             let one_row = legend_one_row_param(p)?.unwrap_or(false);
             columns_set_elsewhere(one_row, (&column_breaks, true), (columns, true), (fit, true))?;
@@ -884,6 +894,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     patch_width,
                     patch_height,
                     patch_shape,
+                    line_patch,
                     wrap_width,
                     font,
                     font_name,
@@ -897,8 +908,14 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let named = given_layer_in(frame_map(s, l, frame)?, p, COLORBAR_LAYER_NAMES)?;
             let layer = colorbar_layer(s, l, frame, named)?;
             let title = match given_name(p, "title", "text")? {
-                Some(t) => crate::cmd::within("title", "a colorbar's title", t, 200)?,
-                None => layer.clone().unwrap_or_default(),
+                Some(t) => crate::cmd::within("title", "a colorbar's title", t, rustgis_map::layout::MAX_TITLE_CHARS)?,
+                None => {
+                    // The layer's name, as far as a title goes (one from an import may be longer).
+                    let name = layer.clone().unwrap_or_default();
+                    let title: String = name.chars().take(rustgis_map::layout::MAX_TITLE_CHARS).collect();
+                    title_cut = title.len() < name.len();
+                    title
+                }
             };
             let orientation = orientation(p)?.unwrap_or_default();
             let rect = match orientation {
@@ -1196,7 +1213,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let Some(ElementKind::MapFrame { sections, center, map, scale, .. }) = l.element(frame).map(|e| &e.kind) else {
                 return Err(format!("element {frame} isn't a map frame"));
             };
-            let on = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)).map(|m| (m, *scale));
+            let on = s.project.maps.iter().find(|m| m.is_called(map)).map(|m| (m, *scale));
             if sections.len() >= MAX_SECTIONS {
                 return Err(format!("a map frame holds at most {MAX_SECTIONS} section lines"));
             }
@@ -1263,6 +1280,13 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     }
     if kind == "legend" {
         say_raster_keys(s, i, id);
+    }
+    if title_cut {
+        let text = crate::notice_text::NoticeText::format(
+            "the colorbar's title is the first {n} characters of its layer's name",
+            [("n", rustgis_map::layout::MAX_TITLE_CHARS.to_string().into())],
+        );
+        s.notify_loss(rustgis_data::loss::LossCode::ChangedCut, text);
     }
     if kind == "chart" {
         for said in chart_said {
@@ -1893,6 +1917,7 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "patchWidth",
     "patchHeight",
     "patchShape",
+    "linePatch",
     "wrapWidth",
     "titleBold",
     "titleColor",
@@ -2538,7 +2563,7 @@ mod tests {
         let calls = [
             json!({"kind": "northArrow", "layout": 0, "frame": frame, "x": 10, "y": 10, "w": 15, "h": 20, "style": "compass", "fill": "#112233", "outline": "#445566", "font": "sans", "fallback": null, "background": {"fill": "#FFFFFF"}}),
             json!({"kind": "scaleBar", "frame": frame, "x": 10, "y": 10, "w": 60, "h": 12, "style": "stepped", "units": "miles", "divisions": 3, "subdivisions": 2, "divisionsBeforeZero": 1, "labelPosition": "below", "unitLabel": "mi", "unitLabelPosition": "afterBar", "fit": "adjustWidth", "decimals": 1, "textSize": 9, "color": "#112233", "fill": "#FFFFFF", "font": "sans", "fallback": null}),
-            json!({"kind": "legend", "frame": frame, "title": "T", "allClasses": true, "hideOther": true, "showNoData": true, "exclude": [], "layerOrder": [], "columns": 2, "labels": {}, "textSize": 8, "fit": "adjustSize", "showLayerNames": false, "showCounts": true, "sizes": "nested", "patchWidth": 20, "patchHeight": 12, "patchShape": "circle", "wrapWidth": 30, "titleBold": false, "titleColor": "#112233", "layerNameBold": true, "layerNameColor": "#112233", "labelBold": true, "labelColor": "#112233", "titleSizeFactor": 2, "layerNameSizeFactor": 1.5, "labelSizeFactor": 0.5, "color": "#112233"}),
+            json!({"kind": "legend", "frame": frame, "title": "T", "allClasses": true, "hideOther": true, "showNoData": true, "exclude": [], "layerOrder": [], "columns": 2, "labels": {}, "textSize": 8, "fit": "adjustSize", "showLayerNames": false, "showCounts": true, "sizes": "nested", "patchWidth": 20, "patchHeight": 12, "patchShape": "circle", "linePatch": "straight", "wrapWidth": 30, "titleBold": false, "titleColor": "#112233", "layerNameBold": true, "layerNameColor": "#112233", "labelBold": true, "labelColor": "#112233", "titleSizeFactor": 2, "layerNameSizeFactor": 1.5, "labelSizeFactor": 0.5, "color": "#112233"}),
             json!({"kind": "bivariate", "frame": frame, "x": 10, "y": 10, "w": 40, "h": 40, "layer": "Countries", "xTitle": "X", "yTitle": "Y", "xClasses": [2, 1], "yClasses": ["1", "2"], "shares": true, "color": "#112233", "textSize": 9, "rotation": 15, "background": {"fill": "#FFFFFF"}}),
             json!({"kind": "colorbar", "frame": frame, "title": "T", "orientation": "vertical", "ticks": 3, "tickSide": "left", "reverse": true, "color": "#112233"}),
             json!({"kind": "text", "text": "A", "size": 14, "color": "#112233", "bold": true, "italic": true, "align": "center", "letterSpacing": 1, "font": "Some Family", "fallback": "serif", "rotation": 90, "wrap": true, "valign": "middle", "markup": true, "literal": true, "lineSpacing": 1.5, "case": "upper", "name": "ignored"}),

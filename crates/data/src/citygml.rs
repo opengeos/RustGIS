@@ -244,7 +244,14 @@ fn read_with(file_name: &str, bytes: &[u8], given: Option<Crs>, keep_named: bool
     // member's links read is by the member's; the points implicit geometries place, by as many as
     // the file could write out ([`POINT_BYTES`]).
     let (link_bytes, placing) = (text.len().saturating_mul(LINK_READS), text.len() / POINT_BYTES);
-    let mut reading = Reading { budget: MAX_FILE_FACES, swap, link_bytes, placing, ..Reading::default() };
+    let mut reading = Reading {
+        budget: MAX_FILE_FACES,
+        swap,
+        link_bytes,
+        placing,
+        model_vertical: index.model_vertical.as_deref().and_then(line_vertical_code),
+        ..Reading::default()
+    };
     reading.said.appearances = index.appearances;
     reading.said.versions = index.versions;
     reading.said.links = index.links;
@@ -358,8 +365,7 @@ fn read_with(file_name: &str, bytes: &[u8], given: Option<Crs>, keep_named: bool
         ));
     }
     notes.extend(said.notes(index.cut));
-    let vertical = line_vertical_in(index.line_vertical, named, crs, &rows, &mut notes);
-    finish(file_name, stem, rows, built, counts, notes, crs, vertical)
+    finish(file_name, stem, rows, built, counts, notes, crs, None)
 }
 
 /// Most vertical systems a file's `srsName`s name that are said one by one, so crafted names can't
@@ -388,7 +394,8 @@ struct Index {
     /// Whether an `srsName` names a vertical part, in metres or not: its unit is the heights', so
     /// the horizontal system's isn't said as theirs.
     vertical_named: bool,
-    line_vertical: Option<crate::crs_block::CrsBlock>,
+    /// The root or its envelope's system, inherited by lines without a local name.
+    model_vertical: Option<String>,
     /// A system is given in place of those the file names, so `srsName`s that disagree are kept to
     /// the first rather than refused.
     overridden: bool,
@@ -807,6 +814,9 @@ impl Index {
             if prototype.is_none()
                 && let Some(srs) = start_attribute(e, "srsName").filter(|s| !s.trim().is_empty())
             {
+                if index.model_vertical.is_none() && (depth == 0 || depth == 2 && e.local_name().into_inner() == "Envelope") {
+                    index.model_vertical = Some(srs.trim().to_string());
+                }
                 index.see_system(file_name, srs.trim())?;
             }
             if prototype.is_none() && !empty && prototype_name(e.local_name().into_inner(), index.three) {
@@ -881,12 +891,6 @@ impl Index {
     fn see_system(&mut self, file_name: &str, srs: &str) -> Result<()> {
         if self.system.as_deref() == Some(srs) {
             return Ok(());
-        }
-        let candidate = line_vertical(srs);
-        if self.system.is_none() {
-            self.line_vertical = candidate;
-        } else if self.line_vertical != candidate {
-            self.line_vertical = Some(crate::crs_block::CrsBlock::unknown());
         }
         let named = vertical(srs);
         self.vertical_named |= named.is_some();
@@ -1784,6 +1788,8 @@ struct Root {
 /// The reading of a document's objects.
 #[derive(Default)]
 struct Reading {
+    model_vertical: Option<u32>,
+    last_line_system: Option<(u32, bool)>,
     counts: Counts,
     said: Said,
     budget: usize,
@@ -2329,9 +2335,21 @@ impl Reading {
             self.counts.dropped_rings += faces.dropped_rings;
             parts.surfaces.push(Surface { lod: lod.clone(), rank, faces });
         }
-        lines.retain(|l| !l.is_empty());
+        lines.retain(|(line, _)| !line.is_empty());
+        for (line, code) in &mut lines {
+            if let Some(n) = code.or(self.model_vertical).filter(|_| line.iter().any(|p| p[2].is_finite())) {
+                let known = match self.last_line_system {
+                    Some((last, known)) if last == n => known,
+                    _ => vertical_of_code(n).is_some(),
+                };
+                self.last_line_system = Some((n, known));
+                *code = known.then_some(n);
+            } else {
+                *code = None;
+            }
+        }
         if !lines.is_empty() {
-            parts.lines.add_lines(rank, || lod.clone(), lines);
+            parts.lines.add_named_lines(rank, || lod.clone(), lines);
         }
         if !points.is_empty() {
             parts.points.add_points(rank, || lod, points);
@@ -2390,7 +2408,7 @@ struct Got {
     faces: Faces,
     /// It holds surfaces, kept or not.
     surface: bool,
-    lines: Vec<Vec<P3>>,
+    lines: Vec<(Vec<P3>, Option<u32>)>,
     /// Its points, each with whether it is an implicit geometry's reference point.
     points: Vec<(P3, bool)>,
     /// The positions given with a height, which an object's heights come from (not an implicit
@@ -2436,35 +2454,32 @@ impl Got {
             lines: self
                 .lines
                 .iter()
-                .map(|line| {
-                    line.iter()
-                        .map(|p| {
-                            let [x, y, z] = *p;
-                            if z.is_nan() {
-                                // Place the XY as for a planar prototype. An absent Z stays absent.
-                                let [x, y, _] = place.place(&[x, y, 0.0])?;
-                                Some([x, y, f64::NAN])
-                            } else {
-                                place.place(p)
-                            }
-                        })
-                        .collect::<Option<Vec<_>>>()
+                .map(|(line, code)| {
+                    let line = line.iter().map(|p| place.place_line_vertex(p)).collect::<Option<Vec<_>>>()?;
+                    Some((line, *code))
                 })
                 .collect::<Option<Vec<_>>>()?,
             points: self.points.iter().map(|(p, reference)| Some((place.place(p)?, *reference))).collect::<Option<_>>()?,
-            heights: self.heights.iter().filter(|p| !p[2].is_nan()).map(|p| place.place(p)).collect::<Option<_>>()?,
+            heights: self.heights.iter().filter(|p| !p[2].is_nan()).map(|p| place.place_line_vertex(p)).collect::<Option<_>>()?,
             solid: self.solid,
         })
     }
 
     /// The points placing it costs: those of its rings and lines, its points and its heights.
     fn size(&self) -> usize {
-        self.faces.rings().chain(&self.lines).map(Vec::len).sum::<usize>() + self.points.len() + self.heights.len()
+        self.faces.rings().chain(self.lines.iter().map(|(line, _)| line)).map(Vec::len).sum::<usize>()
+            + self.points.len()
+            + self.heights.len()
     }
 
     /// Takes its points into the file's reach.
     fn reach(&self, reach: &mut Reach) {
-        self.faces.rings().chain(&self.lines).flatten().chain(self.points.iter().map(|(p, _)| p)).for_each(|p| reach.add(p));
+        self.faces
+            .rings()
+            .chain(self.lines.iter().map(|(line, _)| line))
+            .flatten()
+            .chain(self.points.iter().map(|(p, _)| p))
+            .for_each(|p| reach.add(p));
     }
 }
 
@@ -2597,7 +2612,7 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
                     return Some(());
                 }
                 let line = self.line_positions(g)?;
-                self.got.lines.push(line);
+                self.add_line(g, line);
                 self.drawn += 1;
             }
             "MultiCurve" | "CompositeCurve" => self.members(g, &["curveMember"], "curveMembers")?,
@@ -2615,7 +2630,7 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
                 if attribute(g, "orientation").map(str::trim) == Some("-") {
                     line.reverse();
                 }
-                self.got.lines.push(line);
+                self.add_line(g, line);
                 self.drawn += 1;
             }
             "Polygon" | "Triangle" | "Rectangle" | "PolygonPatch" => self.face(g)?,
@@ -2789,6 +2804,18 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
     /// none is left (an arc given by its centre gives no points on the curve).
     fn positions(&mut self, n: &Node) -> Option<Vec<P3>> {
         Some(self.tagged(n)?.into_iter().map(|(p, _)| p).collect())
+    }
+
+    fn add_line(&mut self, geometry: &Node, line: Vec<P3>) {
+        let code = if self.local {
+            None
+        } else {
+            geometry
+                .descendants()
+                .find_map(|n| attribute(&n, "srsName").and_then(line_vertical_code))
+                .or_else(|| geometry.ancestors().skip(1).find_map(|n| attribute(&n, "srsName").and_then(line_vertical_code)))
+        };
+        self.got.lines.push((line, code));
     }
 
     fn line_positions(&mut self, node: &Node) -> Option<Vec<P3>> {

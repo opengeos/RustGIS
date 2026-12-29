@@ -37,7 +37,7 @@ fn drawing_and_city_line_heights_follow_the_vertices() {
 }
 
 #[test]
-fn landxml_keeps_distinct_closing_heights_and_counts_only_used_surface_points() {
+fn landxml_keeps_distinct_closing_heights_and_counts_only_retained_faces() {
     let xml = br#"<LandXML><CoordinateSystem epsgCode="4326"/>
       <Parcels><Parcel><CoordGeom><IrregularLine><Start>0 0 1</Start><End>0 0 9</End>
         <PntList3D>0 0 9 1 0 6 1 1 5 0 0 1</PntList3D></IrregularLine></CoordGeom></Parcel></Parcels>
@@ -57,5 +57,110 @@ fn landxml_keeps_distinct_closing_heights_and_counts_only_used_surface_points() 
         .filter(|note| note.loss == Some(rustgis_data::loss::LossCode::DroppedZm))
         .map(|note| note.as_str())
         .collect();
-    assert_eq!(notices, ["survey surfaces: 1 infinite elevation was left empty"]);
+    assert_eq!(notices, ["2 features had infinite Z or M values (heights or measures), which are read as missing"]);
+}
+
+#[test]
+fn landxml_counts_a_path_with_infinite_heights_once() {
+    let xml = br#"<LandXML><CoordinateSystem epsgCode="4326"/>
+      <Alignments><Alignment name="bank"><CoordGeom>
+        <Line><Start>1 2 0</Start><End>2 3 INF</End></Line>
+        <Line><Start>2 3 INF</Start><End>3 4 5</End></Line>
+      </CoordGeom></Alignment></Alignments>
+    </LandXML>"#;
+    let layers = landxml::read("shared.xml", xml, None).unwrap();
+    let (layer, report) = &layers[0];
+    let z = heights(layer).unwrap();
+    assert_eq!(z.len(), 3);
+    assert!(z[1].is_nan());
+    let notices: Vec<_> = report
+        .messages
+        .iter()
+        .filter(|note| note.loss == Some(rustgis_data::loss::LossCode::DroppedZm))
+        .map(|note| note.as_str())
+        .collect();
+    assert_eq!(notices, ["1 feature had infinite Z or M values (heights or measures), which are read as missing"]);
+}
+
+#[test]
+fn landxml_checks_the_ellipsoid_against_the_horizontal_override() {
+    use rustgis_data::crs_block::CrsBlock;
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::Crs;
+
+    let xml = br#"<LandXML><CoordinateSystem epsgCode="4979"/>
+      <CgPoints><CgPoint name="spot">40 -90 5</CgPoint></CgPoints>
+    </LandXML>"#;
+    let wgs84 = landxml::read("spot.xml", xml, Some(Crs::LonLat)).unwrap();
+    assert_eq!(wgs84[0].0.crs_block, Some(CrsBlock::ellipsoidal()));
+    assert!(!wgs84[0].1.messages.iter().any(|note| note.loss == Some(LossCode::DroppedVerticalCrs)));
+    let nad83 = landxml::read("spot.xml", xml, Crs::from_epsg(4269)).unwrap();
+    assert_eq!(heights(&nad83[0].0), Some(vec![5.0]));
+    assert_eq!(nad83[0].0.crs_block, Some(CrsBlock::unknown()));
+    assert!(nad83[0].1.messages.iter().any(|note| note.loss == Some(LossCode::DroppedVerticalCrs)));
+}
+
+#[test]
+fn citygml_records_vertical_systems_of_retained_lines() {
+    use rustgis_data::crs_block::CrsBlock;
+    use rustgis_data::loss::LossCode;
+
+    let line = |id, height_code| {
+        format!(
+            r#"<core:cityObjectMember><bldg:Building gml:id="{id}">
+            <bldg:lod1MultiCurve><gml:MultiCurve><gml:curveMember>
+            <gml:LineString srsName="urn:ogc:def:crs,crs:EPSG::32633,crs:EPSG::{height_code}">
+                <gml:posList srsDimension="3">500000 4600000 0 500010 4600010 5</gml:posList>
+            </gml:LineString></gml:curveMember></gml:MultiCurve></bldg:lod1MultiCurve>
+            </bldg:Building></core:cityObjectMember>"#
+        )
+    };
+    let read = |members: String| {
+        let xml = format!(
+            r#"<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0"
+            xmlns:bldg="http://www.opengis.net/citygml/building/2.0" xmlns:gml="http://www.opengis.net/gml">
+            <gml:boundedBy><gml:Envelope srsName="EPSG:32633">
+                <gml:lowerCorner>500000 4600000</gml:lowerCorner><gml:upperCorner>500010 4600010</gml:upperCorner>
+            </gml:Envelope></gml:boundedBy>
+            {members}</core:CityModel>"#
+        );
+        citygml::read("model.gml", xml.as_bytes(), None).unwrap().remove(0)
+    };
+    let (layer, report) = read(line("a", 5773));
+    assert_eq!(layer.crs_block, CrsBlock::of_epsg(5773));
+    assert!(!report.messages.iter().any(|note| note.loss == Some(LossCode::DroppedVerticalCrs)));
+
+    let (layer, report) = read(line("a", 5773) + &line("b", 3855));
+    assert_eq!(layer.crs_block, Some(CrsBlock::unknown()));
+    assert_eq!(heights(&layer), Some(vec![0.0, 5.0]));
+    let notices: Vec<_> = report.messages.iter().filter(|note| note.loss == Some(LossCode::DroppedVerticalCrs)).collect();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("2 retained lines name different vertical systems"));
+}
+
+#[test]
+fn dxf_and_city_models_read_overflowing_heights_as_missing() {
+    use rustgis_data::loss::LossCode;
+
+    let drawing = b"0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n1\n20\n2\n30\n1e400\n11\n3\n21\n4\n31\n-7\n0\nENDSEC\n0\nEOF\n";
+    let drawing = dxf::read("a.dxf", drawing, &dxf::Options::default()).unwrap();
+    let xml = br#"<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0"
+        xmlns:bldg="http://www.opengis.net/citygml/building/2.0" xmlns:gml="http://www.opengis.net/gml">
+        <core:cityObjectMember><bldg:Building gml:id="line">
+        <bldg:lod1MultiCurve><gml:MultiCurve srsName="EPSG:4326"><gml:curveMember><gml:LineString>
+        <gml:posList srsDimension="3">1 2 1e400 3 4 -7</gml:posList>
+        </gml:LineString></gml:curveMember></gml:MultiCurve></bldg:lod1MultiCurve>
+        </bldg:Building></core:cityObjectMember></core:CityModel>"#;
+    let city = citygml::read("model.gml", xml, None).unwrap();
+    let json = br#"{"type":"CityJSON","version":"2.0",
+        "transform":{"scale":[1,1,1],"translate":[0,0,0]},
+        "CityObjects":{"road":{"type":"Road","geometry":[{"type":"MultiLineString","lod":"1","boundaries":[[0,1]]}]}},
+        "vertices":[[1,2,1e400],[3,4,-7]]}"#;
+    let json = cityjson::read("model.city.json", json, None).unwrap();
+    for (ds, report) in drawing.iter().chain(&city).chain(&json) {
+        let z = heights(ds).unwrap();
+        assert!(z[0].is_nan());
+        assert_eq!(&z[1..], &[-7.0]);
+        assert!(report.messages.iter().any(|note| note.loss == Some(LossCode::DroppedZm) && note.contains("1 feature had infinite")));
+    }
 }

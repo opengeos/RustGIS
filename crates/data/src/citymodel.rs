@@ -96,6 +96,7 @@ pub(crate) struct Row {
     pub(crate) family: Family,
     pub(crate) geometry: Option<Geometry>,
     line_z: Option<Vec<f64>>,
+    line_references: LineReferences,
     /// Its object, in [`Built`].
     pub(crate) object: usize,
     /// The level of detail its geometry came from.
@@ -112,7 +113,17 @@ impl Row {
     /// The row of an object with no geometry of its own: its attributes stay, and its children, in
     /// their own rows, are where it is drawn.
     pub(crate) fn without_geometry(object: usize) -> Row {
-        Row { family: Family::Polygon, geometry: None, line_z: None, object, lod: None, z_dropped: false, unconverted: false, draws: false }
+        Row {
+            family: Family::Polygon,
+            geometry: None,
+            line_z: None,
+            line_references: LineReferences::default(),
+            object,
+            lod: None,
+            z_dropped: false,
+            unconverted: false,
+            draws: false,
+        }
     }
 }
 
@@ -404,12 +415,56 @@ const OTHER_VERTICALS: [(u32, &str, bool); 10] = [
 
 /// The named vertical system or geographic 3D height axis, independent of horizontal axis order.
 pub(crate) fn line_vertical(system: &str) -> Option<crate::crs_block::CrsBlock> {
-    let code = crate::ogc::warp::epsg_of(crate::gml::vertical(system).unwrap_or(system))?;
+    vertical_of_code(line_vertical_code(system)?)
+}
+
+pub(crate) fn line_vertical_code(system: &str) -> Option<u32> {
+    crate::ogc::warp::epsg_of(crate::gml::vertical(system).unwrap_or(system))
+}
+
+pub(crate) fn vertical_of_code(code: u32) -> Option<crate::crs_block::CrsBlock> {
     let vertical = crate::crs_block::CrsBlock::of_code(code)?;
     if vertical.is_ellipsoidal() {
         return Crs::from_epsg(code).and_then(crate::raster::heights::said_by_code);
     }
     Some(vertical)
+}
+
+/// A layer has room for one vertical system. Count the lines that explicitly name one.
+#[derive(Default)]
+struct LineReferences {
+    first: Option<u32>,
+    count: usize,
+    mixed: bool,
+}
+
+impl LineReferences {
+    fn add(&mut self, other: Self) {
+        if let Some(code) = other.first {
+            let first = *self.first.get_or_insert(code);
+            self.mixed |= other.mixed || first != code;
+            self.count += other.count;
+        }
+    }
+
+    fn block(self, crs: Crs, report: &mut ReadReport) -> Option<crate::crs_block::CrsBlock> {
+        use crate::crs_block::CrsBlock;
+        use crate::raster::wkt::vertical_dropped;
+        if self.mixed {
+            report.messages.push(vertical_dropped(&format!("{} retained lines name different vertical systems", self.count)));
+            return Some(CrsBlock::unknown());
+        }
+        let code = self.first?;
+        let vertical = vertical_of_code(code)?;
+        if vertical.is_ellipsoidal() && Crs::from_epsg(code).and_then(Crs::geographic_code) != crs.geographic_code() {
+            report.messages.push(vertical_dropped(&format!(
+                "{} retained lines have ellipsoidal heights in a different datum than the chosen horizontal system",
+                self.count
+            )));
+            return Some(CrsBlock::unknown());
+        }
+        Some(vertical)
+    }
 }
 
 /// A file's ellipsoidal heights belong to the named datum. A horizontal override in another
@@ -732,13 +787,17 @@ impl<T> Highest<T> {
     }
 }
 
-impl Highest<Vec<P3>> {
+impl Highest<(Vec<P3>, Option<u32>)> {
     /// Adds a geometry's lines, which the caller has found aren't empty. They draw when one has two
     /// different points.
     pub(crate) fn add_lines(&mut self, rank: f64, lod: impl FnOnce() -> Option<String>, lines: Vec<Vec<P3>>) {
-        let usable = lines.iter().flatten().all(usable_xy);
+        self.add_named_lines(rank, lod, lines.into_iter().map(|line| (line, None)).collect());
+    }
+
+    pub(crate) fn add_named_lines(&mut self, rank: f64, lod: impl FnOnce() -> Option<String>, lines: Vec<(Vec<P3>, Option<u32>)>) {
+        let usable = lines.iter().flat_map(|(line, _)| line).all(usable_xy);
         // Two points that differ, told apart only by X and Y that are numbers: NaN differs from itself.
-        let drawable = lines.iter().any(|line| {
+        let drawable = lines.iter().any(|(line, _)| {
             let mut points = line.iter().filter(|p| !p[0].is_nan() && !p[1].is_nan());
             points.next().is_some_and(|first| points.any(|p| first[..2] != p[..2]))
         });
@@ -788,12 +847,22 @@ impl Placement {
         self.at
     }
 
+    fn placed(&self, [x, y, z]: P3) -> P3 {
+        let out = self.rows.map(|r| r[0] * x + r[1] * y + r[2] * z + r[3]);
+        [out[0] + self.at[0], out[1] + self.at[1], out[2] + self.at[2]]
+    }
+
     /// A prototype's point where it is placed; None when that isn't a finite number.
     pub(crate) fn place(&self, p: &P3) -> Option<P3> {
-        let [x, y, z] = *p;
-        let out = self.rows.map(|r| r[0] * x + r[1] * y + r[2] * z + r[3]);
-        let placed = [out[0] + self.at[0], out[1] + self.at[1], out[2] + self.at[2]];
+        let placed = self.placed(*p);
         placed.iter().all(|v| v.is_finite()).then_some(placed)
+    }
+
+    /// Places a line's XY even when its Z is absent or unusable. Keep an infinite Z
+    /// until the output layer counts it and leaves its slot empty.
+    pub(crate) fn place_line_vertex(&self, &[x, y, z]: &P3) -> Option<P3> {
+        let [x, y, height] = self.placed([x, y, if z.is_finite() { z } else { 0.0 }]);
+        (x.is_finite() && y.is_finite()).then_some([x, y, if z.is_finite() { height } else { z }])
     }
 }
 
@@ -824,7 +893,7 @@ impl Heights {
 #[derive(Default)]
 pub(crate) struct ObjectParts {
     pub(crate) surfaces: Vec<Surface>,
-    pub(crate) lines: Highest<Vec<P3>>,
+    pub(crate) lines: Highest<(Vec<P3>, Option<u32>)>,
     pub(crate) points: Highest<(P3, bool)>,
     pub(crate) heights: Heights,
     pub(crate) solid: bool,
@@ -848,30 +917,35 @@ pub(crate) fn object_rows(parts: ObjectParts, object: usize, counts: &mut Counts
     // One that would have drawn was left out, and what is kept draws nothing: not shapeless, so said
     // apart.
     let mut lost = false;
-    let mut push =
-        |family: Family, lod: Option<String>, geometry: Option<Geometry>, line_z: Option<Vec<f64>>, z_dropped: bool, drawable: bool| {
-            shapeless |= geometry.is_none();
-            let draws = drawable && geometry.is_some();
-            rows.push(Row { family, geometry, line_z, object, lod, z_dropped, unconverted: false, draws });
-        };
+    let mut push = |family: Family,
+                    lod: Option<String>,
+                    geometry: Option<Geometry>,
+                    line_z: Option<Vec<f64>>,
+                    line_references: LineReferences,
+                    z_dropped: bool,
+                    drawable: bool| {
+        shapeless |= geometry.is_none();
+        let draws = drawable && geometry.is_some();
+        rows.push(Row { family, geometry, line_z, line_references, object, lod, z_dropped, unconverted: false, draws });
+    };
     if !surfaces.is_empty() {
         let (geometry, lod, passed_unusable) = object_footprint(surfaces, counts, budget);
         unusable |= passed_unusable;
-        push(Family::Polygon, lod, geometry, None, false, true);
+        push(Family::Polygon, lod, geometry, None, LineReferences::default(), false, true);
     }
     let coords = |p: &[P3]| p.iter().map(|p| Coord::new(p[0], p[1])).collect::<Vec<_>>();
     let lines_lost = lines.lost_unusable();
     let Highest { lod: line_lod, parts: lines, drawable: lines_draw, usable: lines_usable, .. } = lines;
     if !lines.is_empty() {
-        let geometry = lines_usable.then(|| Geometry::Line(lines.iter().map(|l| coords(l)).collect()));
+        let geometry = lines_usable.then(|| Geometry::Line(lines.iter().map(|(line, _)| coords(line)).collect()));
         lost |= lines_lost && geometry.is_some();
         let mut z = None;
-        if lines_usable && lines.iter().flatten().any(|p| p[2].is_finite()) {
+        if lines_usable && lines.iter().flat_map(|(line, _)| line).any(|p| p[2].is_finite()) {
             let mut values = Vec::new();
             values
-                .try_reserve_exact(lines.iter().map(Vec::len).sum())
+                .try_reserve_exact(lines.iter().map(|(line, _)| line.len()).sum())
                 .map_err(|_| DataError::Format("not enough memory for city model line heights".into()))?;
-            for (i, &[_, _, h]) in lines.iter().flatten().enumerate() {
+            for (i, &[_, _, h]) in lines.iter().flat_map(|(line, _)| line).enumerate() {
                 if i.is_multiple_of(4096) {
                     crate::progress::check()?;
                 }
@@ -879,8 +953,16 @@ pub(crate) fn object_rows(parts: ObjectParts, object: usize, counts: &mut Counts
             }
             z = Some(values);
         }
-        let dropped = lines_usable && lines.iter().flatten().any(|p| p[2].is_infinite());
-        push(Family::Line, line_lod, geometry, z, dropped, lines_draw);
+        let dropped = lines_usable && lines.iter().flat_map(|(line, _)| line).any(|p| p[2].is_infinite());
+        let mut references = LineReferences::default();
+        if z.is_some() {
+            for (_, code) in &lines {
+                if let Some(code) = code {
+                    references.add(LineReferences { first: Some(*code), count: 1, mixed: false });
+                }
+            }
+        }
+        push(Family::Line, line_lod, geometry, z, references, dropped, lines_draw);
     }
     let Highest { lod: point_lod, parts: points, usable: points_usable, .. } = points;
     // Only those drawn: a point row kept without geometry draws no instance.
@@ -893,7 +975,7 @@ pub(crate) fn object_rows(parts: ObjectParts, object: usize, counts: &mut Counts
             [p] => Geometry::Point(Coord::new(p[0], p[1])),
             many => Geometry::MultiPoint(coords(many)),
         });
-        push(Family::Point, point_lod, geometry, None, heights_differ(points.iter()), true);
+        push(Family::Point, point_lod, geometry, None, LineReferences::default(), heights_differ(points.iter()), true);
     }
     counts.no_footprint += usize::from(shapeless);
     counts.unusable_passed += usize::from(unusable);
@@ -1117,8 +1199,11 @@ fn layers(
             }
         }
         let mut ds = Dataset::new(&name, kind, order.iter().filter_map(|&i| fields.get(i).cloned()).collect());
-        let z_dropped = rows.iter().filter(|(r, _)| r.z_dropped).count();
+        let z_dropped = rows.iter().filter(|(r, _)| r.z_dropped && r.family != Family::Line).count();
+        let infinite_z = rows.iter().filter(|(r, _)| r.z_dropped && r.family == Family::Line).count();
+        let mut references = LineReferences::default();
         for (row, b) in rows {
+            references.add(row.line_references);
             let mut attrs = vec![Value::Null; fields.len()];
             for (k, v) in &properties(b, row.lod.as_deref(), &renames) {
                 let i = schema.index(k);
@@ -1144,8 +1229,10 @@ fn layers(
         }
         ds.crs = (crs != Crs::LonLat).then_some(crs);
         ds.held_in = crs;
-        ds.record_vertical(vertical.clone());
+        ds.record_vertical(references.block(crs, &mut report).or_else(|| vertical.clone()));
         ds.drop_zm(&mut report, z_dropped);
+        ds.zm_dropped |= infinite_z > 0;
+        report.messages.count_infinite_zm(infinite_z as u64);
         out.push((ds, report));
     }
     if total > MAX_LAYERS
