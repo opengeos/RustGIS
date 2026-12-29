@@ -29,7 +29,7 @@ pub fn commands() -> Vec<C> {
     vec![
         C::new("layer.addData", "Add Data", "Home › Add", add_data).inputs(add_data_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .read_ahead("Add Data", false, add_data_prepare)
-            .params(r#"{"path": "string; an Arc/Info binary grid (a folder holding hdr.adf, or that hdr.adf; integer cells, no CCITT blocks, read as WGS 84 longitude/latitude) is a raster layer; a File Geodatabase (a .gdb folder; not in the browser) added whole puts the layers of each feature dataset in a group of its name, and leaves out its network datasets' internal tables; an ArcGIS package (.ppkx, .mpkx, .lpkx, .mpk, .lpk; not in the browser) is unpacked to the packages folder (RustGIS/Packages among the documents, or RUSTGIS_PACKAGES_DIR), or the folder an earlier open unpacked it to is reused, and the data in its commondata/ and its newest version folder (p30, v107) is added, what isn't data said; in the desktop and phone apps a large tiled GeoTIFF on this computer can answer before its overview is read, with \"pending\": true and null width and height, while the map draws its tiles (the command line and Python wait for it)", "name"?: "string; for a PDF opened as its layers, or a CityJSON or CityGML model added by itself that gives several layers, the group's (its layers keep their names; in a zip it goes to the first layer)", "layer"?: "GeoPackage, GDAL, DuckDB or DXF layer, or a PDF's page number (the first when left out or blank); for a GeoParquet of several geometry columns, one of them, as info.fileLayers lists them (the main one when left out; needed when that one can't be read), read as a layer named after the file and the column, its other geometry columns left out as for the main one; for an ArcGIS package, a dataset by its path inside it (p30/chile.gdb) or one of its layers (p30/chile.gdb/roads), as info.fileLayers lists them (every dataset when left out); for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (read whole, its .aux.xml applied)", "layers"?: "[strings]: several layers by those names (as \"layer\" takes them), added in one request, so one Undo step takes them all away; one that isn't found or fails is said and the others are added; not together with \"layer\". Not in the browser, which takes one \"layer\" at a time. For a GeoPackage, File Geodatabase, DuckDB database, GeoParquet of several geometry columns or file GDAL reads, and for datasets or layers of an ArcGIS package, which is looked through once, the datasets named sized together (each file once, as every dataset of a package is; one dataset named by itself isn't)", "pdfLayers"?: "bool: a PDF page with layers (optional content groups) as a group of them, one raster each, true by default; false opens the page as one picture", "paperSpace"?: "bool: a DXF's layout entities too", "blocks"?: "bool: a DXF's block (图块) contents, true by default", "stream"?: "bool: true links the file instead of copying it (read in place, a view at a time; the project keeps its path, not its features), false copies it into the project; left out, decided by its size or feature count; a zipped Shapefile linked in a zip past 8 MiB (desktop) is unpacked once to a private cache folder and read there, the project keeping the zip's path", "as"?: "scan" (a TIFF, PNG, JPEG or PDF page, even a photo with a GPS position, a GeoTIFF (whatever its GeoTIFF tags say, one whose system can't be placed too) or a GeoPDF, as a picture with no coordinates; a JPEG with no GPS position and no world file opens as a scan with no coordinates), "crs"?: "EPSG:… (or WKT, or ENGINEERING for a local engineering drawing in metres, which goes in a map of its own) for Shapefile coordinates (overrides .prj), an ESRI ASCII grid (.asc: overrides its .prj, said when that names another system; kept when the project reopens), LAS or LAZ coordinates (overrides the file's CRS; for a virtual point cloud (.vpc) of LAS or LAZ tiles, every tile's), a CSV, a DXF (which never says), a CityJSON or CityGML model (it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows), a GeoTIFF (.tif, also uploaded) that names no coordinate system or only a local one (LOCAL_CS) that can't be placed (read in it, said; a file naming its own usable system keeps it, and the one given is said set aside; kept when the project reopens; not with \"as\": \"scan\"), a GeoParquet (its coordinates read in it whatever the file declares, a system the file declares that differs said set aside; kept when the project reopens), or a GDAL or DuckDB file that doesn't say (GDAL takes an authority code such as EPSG:2263 or the exact names WGS84, WGS72, NAD27, NAD83, not WKT or a file)", "encoding"?: "dBASE text code page name or number (such as Shift_JIS or 932), overriding .cpg and the DBF language driver, for Shapefiles and .dbf tables, including in ZIP", "x"?: "CSV or workbook x/longitude column (in a zip, for each CSV and workbook member that has it)", "y"?: "CSV or workbook y/latitude column (as x)", "wkt"?: "CSV or workbook WKT geometry column (as x)", "delimiter"?: ","|";"|"\\t"|"|", "fields"?: "[column names]: of a Parquet file with no geometry column (a standalone table), read only these, in this order (the others are never decoded)", "columns"?: "[paths]: of a GeoParquet, nested columns read as fields too, kept with the layer: a struct's field by its dotted path (names.primary), and a list, map or struct by its path (address_levels) as one Text field holding the value's JSON text; a path the file hasn't, or a column that can't be read, is said", "qgisStyle"?: "bool: a QGIS style (.qml) of the file's base name beside it (roads.qml beside roads.shp) is applied to the layers it adds, as QGIS applies it, true by default; false leaves it unapplied; in the browser, where a picked file has no folder to look in, a .qml picked with the file is given to layer.addDataBytes or addDataText as qgisStyleText", "scaled"?: "bool: a raster's bands with a scale and offset (in its GDAL metadata or a .aux.xml sidecar) have them applied, so its values are in the units the file says they mean (Float32), true by default; false keeps the values as stored. A raster read in place is scaled too (its overview, the map, identify and tools). A dated series and a data cube's file (tile layers) keep their stored values unless given true (their range then in physical units, map.setTiles switching them), and say so; embeddings keep theirs", "undef"?: "bool: a GrADS descriptor's (.ctl) cells equal to its UNDEF are no data, true by default; false keeps them as values, the grid then having no no-data value, and the notice counting them says they are kept. The layer keeps the choice when any cell was UNDEF, so a saved project reads them so again. Said ignored for any other file", "ctl"?: "a GrADS descriptor's text (what a .ctl file holds, at most 1 MiB) for a data file published without one (.bin, .dat, .grd…): the file is read with it whole at its first variable, level and time, its DSET line and OPTIONS template set aside (said), \"undef\" applying as to a .ctl, and kept in the project as a GeoTIFF (the file and the text aren't kept); null is the same as left out; refused for a .ctl, a file of another format RustGIS reads (GDAL's rasters too; .dat and .grd are read with it), or with any of \"as\", \"bbox\", \"bytes\", \"cog\", \"cube\", \"dates\", \"service\", \"allPages\", \"coverage\", \"layers\" or \"stream\" given (and not false); \"x\", \"y\", \"wkt\", \"delimiter\", \"where\", \"cellSize\", \"paperSpace\", \"blocks\", \"pdfLayers\", \"start\", \"end\", \"unit\", \"interval\", \"format\", \"bounds\" and \"coverageCrs\" given are said ignored, as are \"layer\", \"crs\" and \"scaled\""}"#),
+            .params(r#"{"path": "string; an Arc/Info binary grid (a folder holding hdr.adf, or that hdr.adf; integer cells, no CCITT blocks, read as WGS 84 longitude/latitude) is a raster layer; a File Geodatabase (a .gdb folder; not in the browser) added whole puts the layers of each feature dataset in a group of its name, and leaves out its network datasets' internal tables; an ArcGIS package (.ppkx, .mpkx, .lpkx, .mpk, .lpk; not in the browser) is unpacked to the packages folder (RustGIS/Packages among the documents, or RUSTGIS_PACKAGES_DIR), or the folder an earlier open unpacked it to is reused, and the data in its commondata/ and its newest version folder (p30, v107) is added, what isn't data said; in the desktop and phone apps a large tiled GeoTIFF on this computer can answer before its overview is read, with \"pending\": true and null width and height, while the map draws its tiles (the command line and Python wait for it)", "name"?: "string; for a PDF opened as its layers, or a CityJSON or CityGML model added by itself that gives several layers, the group's (its layers keep their names; in a zip it goes to the first layer)", "layer"?: "GeoPackage, GDAL, HDF4 (.hdf, such as MODIS), DuckDB or DXF layer, or a PDF's page number (the first when left out or blank); for a GeoParquet of several geometry columns, one of them, as info.fileLayers lists them (the main one when left out; needed when that one can't be read), read as a layer named after the file and the column, its other geometry columns left out as for the main one; for an ArcGIS package, a dataset by its path inside it (p30/chile.gdb) or one of its layers (p30/chile.gdb/roads), as info.fileLayers lists them (every dataset when left out); for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (read whole, its .aux.xml applied)", "layers"?: "[strings]: several layers by those names (as \"layer\" takes them), added in one request, so one Undo step takes them all away; one that isn't found or fails is said and the others are added; not together with \"layer\". Not in the browser, which takes one \"layer\" at a time. For a GeoPackage, File Geodatabase, DuckDB database, GeoParquet of several geometry columns or file GDAL reads, and for datasets or layers of an ArcGIS package, which is looked through once, the datasets named sized together (each file once, as every dataset of a package is; one dataset named by itself isn't)", "pdfLayers"?: "bool: a PDF page with layers (optional content groups) as a group of them, one raster each, true by default; false opens the page as one picture", "paperSpace"?: "bool: a DXF's layout entities too", "blocks"?: "bool: a DXF's block (图块) contents, true by default", "stream"?: "bool: true links the file instead of copying it (read in place, a view at a time; the project keeps its path, not its features), false copies it into the project; left out, decided by its size or feature count; a zipped Shapefile linked in a zip past 8 MiB (desktop) is unpacked once to a private cache folder and read there, the project keeping the zip's path", "as"?: "scan" (a TIFF, PNG, JPEG or PDF page, even a photo with a GPS position, a GeoTIFF (whatever its GeoTIFF tags say, one whose system can't be placed too) or a GeoPDF, as a picture with no coordinates; a JPEG with no GPS position and no world file opens as a scan with no coordinates), "crs"?: "EPSG:… (or WKT, or ENGINEERING for a local engineering drawing in metres, which goes in a map of its own) for Shapefile coordinates (overrides .prj), an ESRI ASCII grid (.asc: overrides its .prj, said when that names another system; kept when the project reopens), LAS or LAZ coordinates (overrides the file's CRS; for a virtual point cloud (.vpc) of LAS or LAZ tiles, every tile's), a CSV, a DXF (which never says), a CityJSON or CityGML model (it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows), a GeoTIFF (.tif, also uploaded) that names no coordinate system or only a local one (LOCAL_CS) that can't be placed (read in it, said; a file naming its own usable system keeps it, and the one given is said set aside; kept when the project reopens; not with \"as\": \"scan\"), a GeoParquet (its coordinates read in it whatever the file declares, a system the file declares that differs said set aside; kept when the project reopens), or a GDAL or DuckDB file that doesn't say (GDAL takes an authority code such as EPSG:2263 or the exact names WGS84, WGS72, NAD27, NAD83, not WKT or a file)", "encoding"?: "dBASE text code page name or number (such as Shift_JIS or 932), overriding .cpg and the DBF language driver, for Shapefiles and .dbf tables, including in ZIP", "x"?: "CSV or workbook x/longitude column (in a zip, for each CSV and workbook member that has it)", "y"?: "CSV or workbook y/latitude column (as x)", "wkt"?: "CSV or workbook WKT geometry column (as x)", "delimiter"?: ","|";"|"\\t"|"|", "fields"?: "[column names]: of a Parquet file with no geometry column (a standalone table), read only these, in this order (the others are never decoded)", "columns"?: "[paths]: of a GeoParquet, nested columns read as fields too, kept with the layer: a struct's field by its dotted path (names.primary), and a list, map or struct by its path (address_levels) as one Text field holding the value's JSON text; a path the file hasn't, or a column that can't be read, is said", "qgisStyle"?: "bool: a QGIS style (.qml) of the file's base name beside it (roads.qml beside roads.shp) is applied to the layers it adds, as QGIS applies it, true by default; false leaves it unapplied; in the browser, where a picked file has no folder to look in, a .qml picked with the file is given to layer.addDataBytes or addDataText as qgisStyleText", "scaled"?: "bool: a raster's bands with a scale and offset (in its GDAL metadata or a .aux.xml sidecar) have them applied, so its values are in the units the file says they mean (Float32), true by default; false keeps the values as stored. A raster read in place is scaled too (its overview, the map, identify and tools). A dated series and a data cube's file (tile layers) keep their stored values unless given true (their range then in physical units, map.setTiles switching them), and say so; embeddings keep theirs", "undef"?: "bool: a GrADS descriptor's (.ctl) cells equal to its UNDEF are no data, true by default; false keeps them as values, the grid then having no no-data value, and the notice counting them says they are kept. The layer keeps the choice when any cell was UNDEF, so a saved project reads them so again. Said ignored for any other file", "ctl"?: "a GrADS descriptor's text (what a .ctl file holds, at most 1 MiB) for a data file published without one (.bin, .dat, .grd…): the file is read with it whole at its first variable, level and time, its DSET line and OPTIONS template set aside (said), \"undef\" applying as to a .ctl, and kept in the project as a GeoTIFF (the file and the text aren't kept); null is the same as left out; refused for a .ctl, a file of another format RustGIS reads (GDAL's rasters too; .dat and .grd are read with it), or with any of \"as\", \"bbox\", \"bytes\", \"cog\", \"cube\", \"dates\", \"service\", \"allPages\", \"coverage\", \"layers\" or \"stream\" given (and not false); \"x\", \"y\", \"wkt\", \"delimiter\", \"where\", \"cellSize\", \"paperSpace\", \"blocks\", \"pdfLayers\", \"start\", \"end\", \"unit\", \"interval\", \"format\", \"bounds\" and \"coverageCrs\" given are said ignored, as are \"layer\", \"crs\" and \"scaled\""}"#),
         C::new("layer.addPhotos", "Add Photos", "Home › Add", add_photos).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .read_ahead("Add Photos", true, prepare_add_photos)
             .params(
@@ -69,7 +69,7 @@ pub fn commands() -> Vec<C> {
             .read_ahead("Load All Features", false, prepare_load_all)
             .params(r#"{"layer"?: name|id}"#),
         C::new("layer.addUrl", "Add Data From URL", "Home › Add › Add Data", add_url).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.las|.laz|.zip|.dbf|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.asc (ESRI ASCII grid: crs supplies its coordinate system)|.grb|.grib|.grb2|.grib2 (GRIB)|.ctl (GrADS descriptor: the data file its DSET ^name names fetched beside it, whole, or with \"bbox\" in degrees only its rows that hold the box, by range; the first variable, level and time are read)|.hdf (HDF4, such as MODIS: layer names one of its rasters, else the first; crs is used when it names no system)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the headers (a bitmap with them) and the rows of the box are downloaded from a record of simple packing, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX; for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (the member read whole, its .aux.xml applied; with \"bbox\", a window of one stored uncompressed, its tiles read by range); of a zip whose server answers byte ranges, only the members the layer comes from are fetched, and in other cases (among them a server without ranges) the archive is downloaded whole", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive ignores zoom and is framed on its bounds unless it covers the whole world)", "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?: "scan" (a TIFF, PNG, JPEG or PDF as a picture with no coordinates; without it a JPEG address with a GPS position is read as a photo), "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData: a GeoParquet, read in place or whole; with bbox on a GeoParquet, read as fields of the features in the box), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place, and a zip whole instead of only the members its layer comes from (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[min x, min y, max x, max y] for a FlatGeobuf or GeoParquet address, in the file's coordinate system (for a GeoParquet given \"crs\", in that one, whatever the file declares): an ordinary vector layer with whole features whose bounds meet the box, read by range through the file's spatial index or bbox covering, else downloaded whole within a size cap and cut to the box; otherwise [west, south, east, north] in degrees | 'view': a cloud-optimised GeoTIFF's window as a raster layer (or of a GeoTIFF stored uncompressed in a zip, named by \"layer\") (in the web app read off the page's frame and answered pending, as a download), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches, also across the antimeridian (west greater than east)", "where"?: sql (with a vector bbox: definition query applied before the feature limit), "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "allPages"?: "bool: a web service's features (an ArcGIS query, WFS GetFeature, OGC API Features items): read every page, up to the limit, as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says; without it the first answer only is added, and a cut one is said", "service"?: "bool: the older name of allPages", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)", "scaled"?: "bool (as layer.addData; with bbox, the window's values)", "undef"?: "bool (as layer.addData; with false, the GeoTIFF the project keeps of a .ctl's grid with UNDEF cells has no no-data value)", "ctl"?: "a GrADS descriptor's text (as layer.addData) for a data file's address (.bin…), downloaded whole and read with it; refused for a .ctl address or another format's, and with the same parameters as there (\"as\", \"bbox\", \"bytes\", \"cog\", \"cube\", \"dates\", \"service\", \"allPages\", \"coverage\", \"layers\", \"stream\")"}"#,
+            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.las|.laz|.zip|.dbf|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.asc (ESRI ASCII grid: crs supplies its coordinate system)|.grb|.grib|.grb2|.grib2 (GRIB)|.ctl (GrADS descriptor: the data file its DSET ^name names fetched beside it, whole, or with \"bbox\" in degrees only its rows that hold the box, by range; the first variable, level and time are read)|.hdf (HDF4, such as MODIS: layer names one of its rasters, else the first; crs is used when it names no system)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the headers (a bitmap with them) and the rows of the box are downloaded from a record of simple packing, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX; for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (the member read whole, its .aux.xml applied; with \"bbox\", a window of one stored uncompressed, its tiles read by range); of a zip whose server answers byte ranges, only the members the layer comes from are fetched, and in other cases (among them a server without ranges) the archive is downloaded whole", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive is framed on its bounds unless it covers the whole world or zoom is false)", "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?: "scan" (a TIFF, PNG, JPEG or PDF as a picture with no coordinates; without it a JPEG address with a GPS position is read as a photo), "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData: a GeoParquet, read in place or whole; with bbox on a GeoParquet, read as fields of the features in the box), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place, and a zip whole instead of only the members its layer comes from (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[min x, min y, max x, max y] for a FlatGeobuf or GeoParquet address, in the file's coordinate system (for a GeoParquet given \"crs\", in that one, whatever the file declares): an ordinary vector layer with whole features whose bounds meet the box, read by range through the file's spatial index or bbox covering, else downloaded whole within a size cap and cut to the box; otherwise [west, south, east, north] in degrees | 'view': a cloud-optimised GeoTIFF's window as a raster layer (or of a GeoTIFF stored uncompressed in a zip, named by \"layer\") (in the web app read off the page's frame and answered pending, as a download), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches, also across the antimeridian (west greater than east)", "where"?: sql (with a vector bbox: definition query applied before the feature limit), "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "allPages"?: "bool: a web service's features (an ArcGIS query, WFS GetFeature, OGC API Features items): read every page, up to the limit, as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says; without it the first answer only is added, and a cut one is said", "service"?: "bool: the older name of allPages", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)", "scaled"?: "bool (as layer.addData; with bbox, the window's values)", "undef"?: "bool (as layer.addData; with false, the GeoTIFF the project keeps of a .ctl's grid with UNDEF cells has no no-data value)", "ctl"?: "a GrADS descriptor's text (as layer.addData) for a data file's address (.bin…), downloaded whole and read with it; refused for a .ctl address or another format's, and with the same parameters as there (\"as\", \"bbox\", \"bytes\", \"cog\", \"cube\", \"dates\", \"service\", \"allPages\", \"coverage\", \"layers\", \"stream\")"}"#,
         ),
         C::new("layer.addDownload", "Add Downloaded Data", "Home › Add", add_download).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files))
             .params(r#"{"id": a download the app finished (Home › Add › Add Data › From URL), "url": its address, "name"?: text, "layer"?: "as layer.addUrl", "zoom"?: bool, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData; kept for a vector area the app has read), "service"?: bool (a service's features: their axes (when they came as GeoJSON) and paging are checked, and the address is kept as the layer's source), "bounds"?: [west, south, east, north] (with service: the layer's longitude/latitude bounds from its capabilities, which its axes are checked against; without bounds they are left as they come; ignored without service), "coverage"?: bool (a WCS coverage: a GeoTIFF, else the service's error, and its request kept as the layer's source), "coverageCrs"?: "EPSG:<code>" (internal, with coverage: the system service.coverage's request asks it in (its coverageCrs), for an answer that doesn't say its own, when the address doesn't say it), "drawingInfo"?: object (internal, with service: an ArcGIS layer's drawingInfo from its description, which the layer is drawn with), "geolibreProject"?: bool (internal: downloaded project JSON), "geolibreLayer"?: {"token", "record"} (internal: reserved imported layer and its saved style), "geolibreZarr"?: bool (internal: an imported Zarr slice as GeoTIFF), "connection"?: "as layer.addUrl", "anonymous"?: bool (internal: preserves a plugin-origin download's anonymous reads), "request"?: number (internal: the download a plugin command left to the app, #1202), "bbox"?: "[min x, min y, max x, max y] (internal: requires a vector area the app has already read; use layer.addUrl to start the read)", "where"?: sql (internal: the filter applied to that finished vector area), "window"?: {"bbox", "cellSize"?, "cog"?} (internal: what a cloud-optimised GeoTIFF's window the app read off the frame asked for, for a task to read it again, #1330), "scaled"?: bool (as layer.addData), "undef"?: "bool (as layer.addUrl)", "ctl"?: "text (as layer.addUrl)", "cellSize"?, "start"?, "end"?, "unit"?, "interval"?, "format"? (internal, with ctl: forwarded from ui.addUrl so the GrADS notice names them)}"#),
@@ -7834,23 +7834,35 @@ fn add_database(s: &mut Session, p: &Value) -> CmdResult {
             ps(p, "crs").map(super::count_typed_crs).transpose()?;
         }
         // Probed on a thread of its own by the desktop app ([`add_database_ahead`]).
-        // A read placed for this add is a PostGIS probe or a DuckDB file's conversion, by its kind.
+        // A read placed for this add is a server's probe or a DuckDB file's conversion, by its kind.
         if matches!(db, rustgis_data::source::duckdb::Database::File(_)) {
             if let Some(converted) = super::reads::take::<PreparedFile>(s, &database_key(p)) {
                 return land_file_tables(s, p, &db, converted?);
             }
         } else if let Some(prepared) = super::reads::take::<PreparedDatabase>(s, &database_key(p)) {
-            let (live, listed, probed, _reservations) = prepared?;
-            return land_live(s, p, &db, &live, probed, listed);
+            let added = land_prepared(s, p, &db, prepared?)?;
+            // Only once added: a cancelled or failed add allows no later sign-in as the Windows user.
+            if let rustgis_data::source::duckdb::Database::Sqlserver(address) = &db {
+                rustgis_data::source::sqlserver::allow_integrated(address);
+            }
+            return Ok(added);
         }
         add_tables(s, p, &db)
     }
 }
 
-/// A PostGIS database's tables listed and probed ahead: the connection, the tables kept and
-/// each probed, or the add's error.
+/// What a database on a server gives an add, read ahead or where the command runs, or the add's
+/// error.
 #[cfg(not(target_arch = "wasm32"))]
-type PreparedDatabase = Result<(LiveDb, Listed, Vec<Probed>, Vec<crate::LivePostgisReservation>), String>;
+type PreparedDatabase = Result<Prepared, String>;
+
+#[cfg(not(target_arch = "wasm32"))]
+enum Prepared {
+    /// The connection, the tables kept and each probed, with PostGIS's reservations of them.
+    Layers { live: LiveDb, listed: Listed, probed: Vec<Probed>, _reservations: Vec<crate::LivePostgisReservation> },
+    /// A registered table of an enterprise geodatabase, read whole.
+    Table(Box<(rustgis_data::Dataset, rustgis_data::ReadReport)>),
+}
 
 /// A DuckDB file's tables converted ahead (#4605), or the add's error.
 #[cfg(not(target_arch = "wasm32"))]
@@ -7899,27 +7911,24 @@ fn database_key(p: &Value) -> String {
     format!("database:{}:{keyed:016x}", json!([shown, ps(p, "layer"), ps(p, "crs")]))
 }
 
-/// Whether the app runs `layer.addDatabase` with `p` on its read queue: a PostGIS database is
+/// Whether the app runs `layer.addDatabase` with `p` on its read queue: a database on a server is
 /// connected to and its tables probed there, and a DuckDB file's tables converted there
-/// ([`add_database_ahead`], #4605); MySQL, MariaDB and SQL Server where it runs. Only the address
-/// is read: nothing is remembered before the command is let run.
+/// ([`add_database_ahead`], #4605). Only that an address is given is looked at: nothing is
+/// remembered before the command is let run.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn reads_database_ahead(p: &Value) -> bool {
-    let Some(d) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()) else { return false };
-    matches!(
-        rustgis_data::source::duckdb::Database::parse_secret(d).0,
-        rustgis_data::source::duckdb::Database::Postgres(_) | rustgis_data::source::duckdb::Database::File(_)
-    )
+    ps(p, "database").is_some_and(|d| !d.trim().is_empty())
 }
 
-/// What `layer.addDatabase` reads of a PostGIS database, made by the desktop app on a thread of
-/// its own: connecting, listing its tables and probing each (its geometry types, SRID, extent,
-/// count and columns), several tables at once; a database of many tables over a slow link held
-/// the window for as long (#4302). The layers are added where the command runs. Other
-/// databases, and a script or the command line, read where the command runs. Cancel is looked
-/// at after connecting, after listing and between tables; connecting (its timeout, 10 seconds
-/// unless the connection says) and listing (one statement, within the statement timeout) are
-/// single steps without a check. It connects with the password this add was given (kept with
+/// What `layer.addDatabase` reads of a PostGIS, MySQL, MariaDB or SQL Server database, made by the
+/// desktop app on a thread of its own: connecting, listing its tables and probing each (its
+/// geometry types, SRID, extent, count and columns), several PostGIS tables at once; a database of
+/// many tables over a slow link held the window for as long (#4302, #4605). The layers are added
+/// where the command runs. A script or the command line reads where the command runs. Cancel is looked
+/// at after connecting, after listing and between tables; connecting and listing are steps without a
+/// check, each held to the server's timeouts: 10 seconds to connect to PostGIS unless the connection
+/// says; signing in to MySQL and each statement (an enterprise geodatabase's listing makes several)
+/// up to about the statement timeout. It connects with the password this add was given (kept with
 /// the read, as another add of the database may be queued behind it), which the command then
 /// remembers for the session as it lands.
 #[cfg(not(target_arch = "wasm32"))]
@@ -7938,8 +7947,7 @@ fn add_database_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) 
         return Ok(Some(work).into());
     }
     ps(p, "crs").map(super::count_typed_crs).transpose()?;
-    let Some((db @ Database::Postgres(_), inline)) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()).map(Database::parse_secret)
-    else {
+    let Some((db, inline)) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()).map(Database::parse_secret) else {
         return Ok(super::reads::Preparation::default());
     };
     // As `database_param` takes them: the `password` given over one in the address.
@@ -7949,31 +7957,10 @@ fn add_database_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) 
     let live_postgis = s.live_postgis.clone();
     let work = super::reads::ahead("Add Data From Database", database_key(p), move || -> PreparedDatabase {
         let label = db.short();
-        let original = db.label();
-        let err = |e: rustgis_data::DataError| e.with_context(&label);
-        let Database::Postgres(dsn) = &db else { return Err(format!("{label}: not a database read live")) };
-        let live = LiveDb::Postgis(rustgis_data::source::postgis::connect_given(dsn, password.as_deref()).map_err(err)?);
-        rustgis_data::progress::check().map_err(err)?;
-        let tables = list_live(&live, wanted.as_deref()).map_err(err)?;
-        rustgis_data::progress::check().map_err(err)?;
-        let mut listed = Listed::new(tables, 0, Vec::new(), &label)?;
-        // Reserve every PostGIS table fail-closed (`server_id: None`) before `probe_live` opens
-        // its source so a concurrent `pg.exportLayer(replace: true)` cannot slip between probe and
-        // `land_live` (#4975).
-        let reservations: Vec<_> = listed
-            .tables
-            .iter()
-            .map(|t| {
-                crate::LivePostgisReservation::new(
-                    live_postgis.clone(),
-                    t.label(),
-                    rustgis_map::source::PostgisOrigin { database: original.clone(), table: t.label(), family: None, crs: crs.clone() },
-                    None,
-                )
-            })
-            .collect();
-        let probed = probe_live(&live, std::mem::take(&mut listed.tables), crs.as_deref()).map_err(err)?;
-        Ok((live, listed, probed, reservations))
+        let live = LiveDb::connect_given(&db, password.as_deref())
+            .ok_or_else(|| format!("{label}: not a database read live"))?
+            .map_err(|e| e.with_context(&label))?;
+        prepare_live(&db, live, wanted.as_deref(), crs.as_deref(), &live_postgis)
     });
     Ok(Some(work).into())
 }
@@ -8164,6 +8151,17 @@ impl LiveDb {
             Database::Postgres(dsn) => Some(postgis::connect(dsn, true).map(LiveDb::Postgis)),
             Database::Mysql(address) => Some(mysql::connect(address, true).map(LiveDb::Mysql)),
             Database::Sqlserver(address) => Some(sqlserver::connect(address, true).map(LiveDb::Sqlserver)),
+            Database::File(_) => None,
+        }
+    }
+
+    /// [`LiveDb::connect`], with the `password` typed for this add when one was.
+    fn connect_given(db: &rustgis_data::source::duckdb::Database, password: Option<&str>) -> Option<rustgis_data::Result<LiveDb>> {
+        use rustgis_data::source::{duckdb::Database, mysql, postgis, sqlserver};
+        match db {
+            Database::Postgres(dsn) => Some(postgis::connect_given(dsn, password).map(LiveDb::Postgis)),
+            Database::Mysql(address) => Some(mysql::connect_given(address, password).map(LiveDb::Mysql)),
+            Database::Sqlserver(address) => Some(sqlserver::connect_given(address, password).map(LiveDb::Sqlserver)),
             Database::File(_) => None,
         }
     }
@@ -8408,25 +8406,6 @@ fn table_rows() -> usize {
     rustgis_data::memory::planned(TABLE_ROWS_FLOOR, rustgis_data::source::sqlserver::MAX_EDITABLE, TABLE_ROW_BYTES)
 }
 
-/// Adds a registered non-spatial table of an enterprise geodatabase as a standalone table,
-/// loaded whole (through its versioned view when it has one), up to [`table_rows`]: one copy of
-/// its rows, as any loaded table holds. It runs on the calling thread as the rest of
-/// `layer.addDatabase` does: the work is one bounded statement the server answers or times out,
-/// with no loop of its own between whose items Cancel could be looked at.
-#[cfg(not(target_arch = "wasm32"))]
-fn add_geodatabase_table(
-    s: &mut Session,
-    p: &Value,
-    conn: &rustgis_data::source::sqlserver::Conn,
-    item: &rustgis_data::source::geodatabase::Item,
-    label: &str,
-) -> CmdResult {
-    let read = rustgis_data::source::sqlserver::read_table(conn, item, table_rows()).map_err(|e| e.with_context(label))?;
-    let rows = read.0.features.len();
-    let added = add_read(s, p, read, None)?;
-    Ok(table_result(&added["id"], rows))
-}
-
 /// What adding a registered table answers with: no layer, the table's id, and the rows read as
 /// its `features`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -8451,11 +8430,46 @@ fn named_fallback(
 /// whole. A column of mixed geometry types becomes a layer per type.
 #[cfg(not(target_arch = "wasm32"))]
 fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Database, live: rustgis_data::Result<LiveDb>) -> CmdResult {
+    let given = |key: &str| ps(p, key).map(str::trim).filter(|v| !v.is_empty());
+    let live = live.map_err(|e| e.with_context(db.short()))?;
+    let prepared = prepare_live(db, live, given("layer"), given("crs"), &s.live_postgis)?;
+    land_prepared(s, p, db, prepared)
+}
+
+/// Adds what [`prepare_live`] read, where the command runs: the window's thread in the desktop
+/// app, as the session's layers change here. It doesn't look at Cancel. The rows of a table small
+/// enough to load are still read here, as its layer is added; reading those ahead too is left for
+/// a change of its own (#4605).
+#[cfg(not(target_arch = "wasm32"))]
+fn land_prepared(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Database, prepared: Prepared) -> CmdResult {
+    match prepared {
+        Prepared::Layers { live, listed, probed, _reservations } => land_live(s, p, db, &live, probed, listed),
+        Prepared::Table(read) => {
+            let rows = read.0.features.len();
+            let added = add_read(s, p, *read, None)?;
+            Ok(table_result(&added["id"], rows))
+        }
+    }
+}
+
+/// Lists the tables of `live` to add (the one `wanted` names, or all with a geometry column) and
+/// probes each, without the session: where the command runs, or on the desktop's read thread
+/// ([`add_database_ahead`]).
+///
+/// A registered non-spatial table of an enterprise geodatabase is read whole instead (through its
+/// versioned view when it has one), up to [`table_rows`]: one copy of its rows, as any loaded table
+/// holds. Cancel is looked at as its rows are made, not while the server answers or times out.
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_live(
+    db: &rustgis_data::source::duckdb::Database,
+    live: LiveDb,
+    wanted: Option<&str>,
+    crs: Option<&str>,
+    live_postgis: &std::sync::Arc<std::sync::Mutex<Vec<crate::LivePostgisLayer>>>,
+) -> PreparedDatabase {
     let label = db.short();
     let err = |e: rustgis_data::DataError| e.with_context(&label);
-    let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
-    let live = live.map_err(err)?;
-    let wanted = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty());
+    rustgis_data::progress::check().map_err(err)?;
     // An enterprise geodatabase: a registered table is added whole, as a standalone table; all
     // its classes are added without a name, and the tables it registers are left to be named.
     // A class that can't be read, or is read from another column than its shape column, is said.
@@ -8466,7 +8480,9 @@ fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Datab
             let table = rustgis_data::source::sqlserver::geodatabase(conn)
                 .and_then(|catalog| catalog.find(l).filter(|i| i.kind == rustgis_data::source::geodatabase::ItemKind::Table).cloned());
             if let Some(item) = table {
-                return add_geodatabase_table(s, p, conn, &item, &label);
+                let read = rustgis_data::source::sqlserver::read_table(conn, &item, table_rows()).map_err(err)?;
+                super::missing_codes::look_through([&read]);
+                return Ok(Prepared::Table(Box::new(read)));
             }
             let found = live.find(l).map_err(err)?;
             // A column asked for by name is the one wanted, so only the class's own choice is said.
@@ -8491,30 +8507,25 @@ fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Datab
         },
         _ => list_live(&live, wanted).map_err(err)?,
     };
+    rustgis_data::progress::check().map_err(err)?;
     let mut listed = Listed::new(tables, unadded, said, &label)?;
+    // Reserve every PostGIS table fail-closed (`server_id: None`) before `probe_live` opens its
+    // source so a concurrent `pg.exportLayer(replace: true)` cannot slip between probe and
+    // `land_live` (#4975).
     let _reservations: Vec<_> = if matches!(live, LiveDb::Postgis(_)) {
         let original = db.label();
-        listed
-            .tables
-            .iter()
-            .map(|t| {
-                s.reserve_live_postgis(
-                    t.label(),
-                    rustgis_map::source::PostgisOrigin {
-                        database: original.clone(),
-                        table: t.label(),
-                        family: None,
-                        crs: crs.map(str::to_string),
-                    },
-                    None,
-                )
-            })
-            .collect()
+        let origin = |t: &LiveTable| rustgis_map::source::PostgisOrigin {
+            database: original.clone(),
+            table: t.label(),
+            family: None,
+            crs: crs.map(str::to_string),
+        };
+        listed.tables.iter().map(|t| crate::LivePostgisReservation::new(live_postgis.clone(), t.label(), origin(t), None)).collect()
     } else {
         Vec::new()
     };
     let probed = probe_live(&live, std::mem::take(&mut listed.tables), crs).map_err(err)?;
-    land_live(s, p, db, &live, probed, listed)
+    Ok(Prepared::Layers { live, listed, probed, _reservations })
 }
 
 /// The tables of a database named `wanted`, or all of them with a geometry column.
@@ -10246,7 +10257,8 @@ pub(crate) fn add_url(s: &mut Session, p: &Value) -> CmdResult {
             _ => crate::sources::message_with_address(url, &e),
         }
     })?;
-    s.check_continuation(&owner)?;
+    // Not the map: the add itself may go on another than the one in view, as beside a drawing.
+    s.check_continuation_origin(&owner)?;
     Ok(out)
 }
 
@@ -10584,7 +10596,7 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         if scan {
             return Err(format!("{url}: a PMTiles archive is tiles, not a picture: it can't be opened as a scan"));
         }
-        let mut q = json!({"url": url, "kind": "pmtiles", "top": true});
+        let mut q = json!({"url": url, "kind": "pmtiles", "top": true, "zoom": p.get("zoom")});
         if let Some(n) = ps(p, "name") {
             q["name"] = json!(n);
         }
@@ -11917,10 +11929,13 @@ fn add_remote(s: &mut Session, p: &Value, url: &str, src: Box<dyn rustgis_data::
     s.notify(format!("{unique}: {count} features, read in place by range from its address, a view at a time"), false);
     // Framed when it is the map's first layer, unless told to keep the view (a catalog's data for
     // the view, such as Overture's).
-    if b(p, "zoom").unwrap_or(empty_before) && !info.extent.is_empty() {
-        s.zoom_to(&info.extent);
+    let zoomed = b(p, "zoom").unwrap_or(empty_before) && !info.extent.is_empty() && s.zoom_to(&info.extent);
+    let mut out = json!({"layer": id, "layers": [id], "features": info.count, "streamed": true, "inPlace": true});
+    // Said when asked for: a file whose header has no extent goes on a new map without framing it.
+    if b(p, "zoom") == Some(true) {
+        out["zoomed"] = json!(zoomed);
     }
-    Ok(json!({"layer": id, "layers": [id], "features": info.count, "streamed": true, "inPlace": true}))
+    Ok(out)
 }
 
 /// The name of the layer the map's terrain takes its heights from, when it has one.

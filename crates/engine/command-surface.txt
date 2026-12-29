@@ -336,7 +336,7 @@ layout.update layout? element x? y? w? h? name? visible? locked? text? size? col
 lidar.grid input grid? cellSize? radius
 locator.find locator? text limit? zoom?
 map.activate name
-map.addTiles url kind? name? bounds? attribution? minZoom? maxZoom? tileSize? singleImage? tms? subdomains? layers? styleLayers? opacity? blend? resampling? overlay? top? replace? id? view? start? end? unit? interval? dates? legend? connection? anonymous? mask?
+map.addTiles url kind? name? bounds? attribution? minZoom? maxZoom? tileSize? singleImage? tms? subdomains? layers? styleLayers? opacity? blend? resampling? overlay? top? replace? id? view? zoom? start? end? unit? interval? dates? legend? connection? anonymous? mask?
 map.basemap name keepTiles? color?
 map.bodies
 map.body name? basemap?
@@ -417,7 +417,9 @@ nldi.navigate comid? lon? lat? mode? distance? source? name? answer?
 nldi.sources comid? lon? lat? mode? answer?
 notebook.activate notebook
 notebook.addCell notebook? kind? source? at?
+notebook.clearOutputs notebook? cell?
 notebook.editCell notebook? cell source
+notebook.moveCell notebook? cell to
 notebook.new name?
 notebook.open path? text? data?
 notebook.remove notebook?
@@ -586,7 +588,7 @@ service.layers url type? text? documents? connection? filter? anonymous?
 service.refresh group? layer? text? documents? responses? connection? anonymous?
 share.analyzeGeoLens layer? connection item? asNew? target? map? includeHidden?
 share.dataStore name? path? remove?
-share.export3d layer? path heightField? height? zScale?
+share.export3d layer? path format? heightField? height? zScale?
 share.exportLayer layer? path crs? mode? tableName? geoparquet? covering? spatialOrder?
 share.exportMap path width? height? dpi? fit? cog?
 share.exportRaster layer? path band? cog? dataType? noData? tiles? bbox? zoom?
