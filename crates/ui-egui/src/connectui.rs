@@ -245,11 +245,23 @@ fn shell_arg(text: &str) -> String {
 /// A saved agent must launch the AppImage again, never a file from its temporary mount.
 /// The connection test still uses the running app's sibling.
 fn cli() -> String {
+    let exe = std::env::current_exe().ok();
     #[cfg(target_os = "linux")]
-    if let Some(image) = std::env::var_os("RUSTGIS_APPIMAGE") {
-        return appimage_command(Path::new(&image)).to_owned();
+    {
+        cli_with(std::env::var_os("RUSTGIS_APPIMAGE").as_deref(), exe.as_deref())
     }
-    installed_cli(std::env::current_exe().ok().as_deref()).map_or_else(|| CLI_NAME.to_string(), |p| p.display().to_string())
+    #[cfg(not(target_os = "linux"))]
+    {
+        installed_cli(exe.as_deref()).map_or_else(|| CLI_NAME.to_string(), |p| p.display().to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cli_with(appimage: Option<&std::ffi::OsStr>, app_exe: Option<&Path>) -> String {
+    if let Some(image) = appimage {
+        return appimage_command(Path::new(image)).to_owned();
+    }
+    installed_cli(app_exe).map_or_else(|| CLI_NAME.to_string(), |p| p.display().to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -1795,22 +1807,35 @@ echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
             std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let launch = |args: &[&str]| {
-            let result = std::process::Command::new("/bin/sh")
-                .arg(&run)
-                .args(args)
-                .env("APPIMAGE", "/opt/My GIS/RustGIS.AppImage")
-                .output()
-                .unwrap();
+        let launch = |appimage: Option<&str>, args: &[&str]| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg(&run).args(args).env_remove("RUSTGIS_APPIMAGE");
+            match appimage {
+                Some(path) => {
+                    cmd.env("APPIMAGE", path);
+                }
+                None => {
+                    cmd.env_remove("APPIMAGE");
+                }
+            }
+            let result = cmd.output().unwrap();
             assert!(result.status.success());
             String::from_utf8(result.stdout).unwrap()
         };
-        let saved = launch(&[]);
-        let image = appimage_command(Path::new(&saved));
-        assert_eq!(launch(&["mcp", "--attach", "9000"]), "mcp --attach 9000");
-        assert_eq!(launch(&["mcp-register", "--client", "claude"]), "mcp-register --client claude");
+        let saved = launch(Some("/opt/My GIS/RustGIS.AppImage"), &[]);
+        let image = cli_with(Some(std::ffi::OsStr::new(&saved)), Some(&bin.join("rustgis")));
+        assert_eq!(image, "/opt/My GIS/RustGIS.AppImage");
+        assert_eq!(launch(Some("/opt/My GIS/RustGIS.AppImage"), &["mcp", "--attach", "9000"]), "mcp --attach 9000");
+        assert_eq!(launch(Some("/opt/My GIS/RustGIS.AppImage"), &["mcp-register", "--client", "claude"]), "mcp-register --client claude");
+        // An extracted AppDir run directly without APPIMAGE leaves RUSTGIS_APPIMAGE unset and uses the sibling CLI.
+        assert_eq!(launch(None, &[]), "");
+        assert_eq!(cli_with(None, Some(&bin.join("rustgis"))), bin.join("rustgis-cli").display().to_string());
+        // If RUSTGIS_APPIMAGE is set to an invalid or relative value, never leak a temporary mount sibling.
+        assert_eq!(cli_with(Some(std::ffi::OsStr::new("")), Some(&bin.join("rustgis"))), CLI_NAME);
+        assert_eq!(cli_with(Some(std::ffi::OsStr::new("relative/RustGIS.AppImage")), Some(&bin.join("rustgis"))), CLI_NAME);
         drop(mount);
-        for line in register_commands(image, &copied_attach_args(9000)) {
+        assert!(!run.exists(), "temporary AppImage mount must be gone before checking saved commands");
+        for line in register_commands(&image, &copied_attach_args(9000)) {
             assert!(line.ends_with("'/opt/My GIS/RustGIS.AppImage' mcp --attach 9000"), "{line}");
         }
         assert_eq!(appimage_command(Path::new("")), CLI_NAME);

@@ -6,11 +6,10 @@ case "$0" in
     *) dir="." ;;
 esac
 bin="$dir/usr/bin"
-if [ "${1-}" = mcp ] && [ "${2-}" = --attach ]; then
-    exec "$bin/rustgis-cli" "$@"
+case "${1-}:${2-}" in
+    mcp:--attach | mcp-register:*) exec "$bin/rustgis-cli" "$@" ;;
+esac
+if [ -n "${APPIMAGE-}" ]; then
+    export RUSTGIS_APPIMAGE="$APPIMAGE"
 fi
-if [ "${1-}" = mcp-register ]; then
-    exec "$bin/rustgis-cli" "$@"
-fi
-export RUSTGIS_APPIMAGE="${APPIMAGE-}"
 exec "$bin/rustgis" "$@"
