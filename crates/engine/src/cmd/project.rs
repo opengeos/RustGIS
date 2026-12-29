@@ -17,8 +17,9 @@ pub fn commands() -> Vec<C> {
         C::new("project.sample", "World Atlas Sample", "Project", sample).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces)).view(),
         C::new("project.open", "Open Project", "Project", open).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces).with(crate::policy::Effect::Files)).key("Mod+O").view().read_ahead("Open Project", true, open_ahead).params(r#"{"path": string}"#),
         C::new("project.openText", "Open Project (from text)", "Project", open_text).roles(&[crate::ParamRole { key: "text", role: crate::Role::Document(crate::Document::Project) }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces).with(crate::policy::Effect::Network)).view().params(r#"{"text": project JSON, "fileName"?: string, "package"?: "true for package contents: never restore saved layer secrets"}"#),
-        C::new("project.save", "Save Project", "Project", save).inputs(save_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+S").view().export("Save Project", save_work).params(r#"{"path"?: string}"#),
-        C::new("project.saveAs", "Save Project As", "Project", save_as).inputs(save_as_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+Shift+S").view().export("Save Project As", save_as_work).params(r#"{"path": string}"#),
+        // An agent's save is made where it runs: the window allows one save at a time, its own.
+        C::new("project.save", "Save Project", "Project", save).inputs(save_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+S").view().export("Save Project", save_work).scoped_read(crate::ScopedRead::None).params(r#"{"path"?: string}"#),
+        C::new("project.saveAs", "Save Project As", "Project", save_as).inputs(save_as_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+Shift+S").view().export("Save Project As", save_as_work).scoped_read(crate::ScopedRead::None).params(r#"{"path": string}"#),
         C::new("project.rename", "Rename Project", "Project", rename).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"name": string}"#),
         C::new("project.coordinateSystem", "Project Coordinate System", "Project", coordinate_system).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
@@ -2301,11 +2302,6 @@ mod conversion_loss_tests {
         Note::tallied(code, Tally::new(Finder::Gdal, Counted::OtherGeometryType, count))
     }
 
-    fn zm(layer: &str, count: u64) -> Note {
-        Note::loss(LossCode::DroppedZm, format!("GDAL: '{layer}' contains Z or M coordinates on {count} source feature(s)"))
-            .with_tally(Tally::new(Finder::Gdal, Counted::ZmDropped, Some(count)))
-    }
-
     fn texts(notes: &[Note]) -> Vec<&str> {
         notes.iter().map(|n| n.text.as_str()).collect()
     }
@@ -2325,13 +2321,6 @@ mod conversion_loss_tests {
         assert_eq!(
             ConversionLoss::new("First", other(Some(3)), Some(3), false).notice().text,
             "First: GDAL: 3 features of another geometry type were left out"
-        );
-
-        let mut loss = ConversionLoss::new("First", zm("a", 3), Some(3), false);
-        loss.add(Some(5), Some(LossCode::DroppedZm));
-        assert_eq!(
-            loss.notice().text,
-            "2 layers: GDAL: 8 source feature(s) had Z or M coordinates; conversion keeps only XY coordinates; first: First"
         );
     }
 
@@ -2392,14 +2381,14 @@ mod conversion_loss_tests {
                     .into_iter()
                     .zip(1u64..)
                     .map(|(name, n)| {
-                        let notes: Notes = [other(Some(n)), zm(name, n * 10), crs(name), duckdb(n)].into_iter().map(reworded).collect();
+                        let notes: Notes = [other(Some(n)), crs(name), duckdb(n)].into_iter().map(reworded).collect();
                         (name.to_string(), notes)
                     })
                     .collect::<Vec<_>>()
             };
         let said = conversion_notices(layers(false));
         let reworded = conversion_notices(layers(true));
-        assert_eq!(said.len(), 4, "{:?}", texts(&said));
+        assert_eq!(said.len(), 3, "{:?}", texts(&said));
         assert_eq!(said, reworded, "grouped notices are said from their tallies");
         assert!(texts(&said).contains(&"3 layers: GDAL: 6 features of another geometry type were left out; first: A"));
         assert!(texts(&said).contains(&"3 layers: DuckDB: 6 rows of another geometry type were left out; first: A"));

@@ -201,7 +201,7 @@ loss_codes! {
         "dropped.zm",
         Dropped,
         "Z (height) or M (measure) values were not kept.",
-        "Keep the source file where heights or measures matter: only those of a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server table or an ArcGIS layer, and the heights of GeoJSON, TopoJSON, LandXML, supported DXF entities and city-model lines, are kept so far (not those of a SQL Server table's curves, or its geographies larger than a hemisphere). To export features with them, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0 or PostGIS table, or GeoJSON or GeoParquet 1.1 for heights alone."
+        "Keep the source file where heights or measures matter. GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server tables, ArcGIS layers, CSV and workbook WKT columns, and sources read through GDAL or DuckDB keep both where the geometry supports them. Exceptions include File Geodatabase multipatches, SQL Server curves and geographies larger than a hemisphere, and the measures and some heights of layers with curves read through GDAL. GeoJSON and TopoJSON keep heights. LandXML, supported DXF entities and city-model lines also keep vertex heights. To export features with both, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT. GeoJSON and GeoParquet 1.1 keep heights on export."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",
@@ -392,7 +392,7 @@ loss_codes! {
     DroppedQgisExport => (
         "dropped.qgis-export",
         Dropped,
-        "A layer's look was exported as a QGIS style (.qml) without part of it: settings a style written by RustGIS doesn't hold yet (label callouts, other places tried round a point and every label drawn where they crowd, labels moved by hand, which QGIS keeps beside its style, classes of an empty value, diagrams, colours, outline widths and angles from expressions (and a field's angle under one) on a marker of several marks, colours and widths from expressions (widths by a field's range of values too) on a line of several strokes or a polygon of several fills, sizes from fields or expressions on marks of no size or of a symbol of no size, and masks), that a QGIS style doesn't hold (definition queries, which QGIS keeps on the layer as its filter rather than in its style, and time windows), that QGIS has no setting for (hexagon and square bins, display filters, draw priority, an extrusion's base and its walls facing away, labels' viewing distances, two lines or smaller sizes tried where a label doesn't fit, an order by expression, room kept round a label, duplicates left out, crowded labels moved apart, labels curved along or turned square to another layer's lines, names fitted to their lines, and other places tried along a line or inside a polygon), that a QGIS style can't keep undrawn (Merge features or Fill outside polygons, a heat map, clusters or displacement on a layer that isn't of points, clusters or displacement under a heat map, or an extrusion on a layer that isn't of polygons, or sizes, fill colours and angles from fields or expressions on layers RustGIS doesn't draw them on, each kept but not drawn), or that a QGIS renderer can't hold (an extrusion of a layer with classes or proportional symbols, in degrees, or of a height QGIS's 2.5D renderer can't take, written flat, and the point symbols kept under a heat map).",
+        "A layer's look was exported as a QGIS style (.qml) without part of it: settings a style written by RustGIS doesn't hold yet (label callouts, other places tried round a point and every label drawn where they crowd, labels moved by hand, which QGIS keeps beside its style, classes of an empty value, diagrams, colours, outline widths and angles from expressions (and a field's angle under one) on a marker of several marks, colours and widths from expressions (widths by a field's range of values too) on a line of several strokes or a polygon of several fills, sizes from fields or expressions on marks of no size or of a symbol of no size, and masks), that a QGIS style doesn't hold (definition queries, which QGIS keeps on the layer as its filter rather than in its style, time windows, and the heading over a layer's classes in the Layers pane), that QGIS has no setting for (hexagon and square bins, display filters, draw priority, an extrusion's base and its walls facing away, labels' viewing distances, two lines or smaller sizes tried where a label doesn't fit, an order by expression, room kept round a label, duplicates left out, crowded labels moved apart, labels curved along or turned square to another layer's lines, names fitted to their lines, and other places tried along a line or inside a polygon), that a QGIS style can't keep undrawn (Merge features or Fill outside polygons, a heat map, clusters or displacement on a layer that isn't of points, clusters or displacement under a heat map, or an extrusion on a layer that isn't of polygons, or sizes, fill colours and angles from fields or expressions on layers RustGIS doesn't draw them on, each kept but not drawn), or that a QGIS renderer can't hold (an extrusion of a layer with classes or proportional symbols, in degrees, or of a height QGIS's 2.5D renderer can't take, written flat, and the point symbols kept under a heat map).",
         "Set what was left out again in QGIS after loading the style, or keep the layer's own look in a RustGIS project, which holds all of it.",
     ),
     DroppedArrowLine => (
@@ -556,6 +556,12 @@ loss_codes! {
         Dropped,
         "Tables or views of a database file were left out because they have no geometry column.",
         "Join the table to one with a geometry column in an SQL query (`layer.addSql`), or export it to CSV and add that as a table.",
+    ),
+    DroppedTableLimit => (
+        "dropped.table-limit",
+        Dropped,
+        "Tables of a database added together were left out because they didn't fit in memory beside those loaded before them.",
+        "Add a table left out by its name (`\"layer\"` in `layer.addDatabase` or `layer.addData`), read the tables in place with `\"stream\": true`, or raise the whole-read cap if one is set.",
     ),
     ChangedRepaired => (
         "changed.repaired",
@@ -1280,10 +1286,15 @@ pub enum Counted {
     OtherGeometryType,
     /// Rows without a geometry, left out.
     RowsWithoutGeometry,
-    /// Features whose Z or M values were dropped.
-    ZmDropped,
     /// Features with an infinite Z or M value, read as missing.
     InfiniteZm,
+    /// Features with curves, whose Z or M values GDAL loses as it makes them straight.
+    CurveZm,
+    /// Lines and polygons that may have been such, where a field hides the types of the shapes.
+    HiddenCurveZm,
+    /// Features with Z or M values read in x and y only, as GDAL makes the curves of a collection among
+    /// them straight only so.
+    CollectionZm,
     /// Rows that couldn't be read while checking a replacement.
     UnreadableRows,
     /// A layer with no declared coordinate system, left unprojected: its count is 1.
@@ -1325,14 +1336,26 @@ impl Tally {
                 Some(_) => format!("{n} rows without a geometry were left out"),
                 None => format!("{n} rows without a geometry may have been left out"),
             },
-            (Counted::ZmDropped, Finder::Gdal) => match self.count {
-                Some(_) => format!("{n} source feature(s) had Z or M coordinates; conversion keeps only XY coordinates"),
-                None => format!("{n} source feature(s) may have had Z or M coordinates dropped; conversion keeps only XY coordinates"),
-            },
-            (Counted::ZmDropped, _) => crate::zm_note(self.count),
             (Counted::InfiniteZm, _) => {
                 let features = if self.count == Some(1) { "feature" } else { "features" };
                 format!("{n} {features} had infinite Z or M values (heights or measures), which are read as missing")
+            }
+            (Counted::CurveZm, _) => {
+                let features = if self.count == Some(1) { "feature" } else { "features" };
+                format!("{n} {features} with curves lost Z or M values (heights or measures) as the curves were made straight")
+            }
+            (Counted::HiddenCurveZm, _) => {
+                let features = if self.count == Some(1) { "feature" } else { "features" };
+                format!(
+                    "{n} {features} lost Z or M values (heights or measures): a field named OGR_GEOMETRY hides which shapes had curves, whose values can't be trusted"
+                )
+            }
+            (Counted::CollectionZm, _) => {
+                let features = if self.count == Some(1) { "feature" } else { "features" };
+                let lost = if self.count.is_some() { "lost" } else { "may have lost" };
+                format!(
+                    "{n} {features} {lost} Z or M values (heights or measures), because a collection with curves in the layer is converted in x and y only"
+                )
             }
             (Counted::UnreadableRows, _) => format!("{n} rows could not be read while checking the replacement"),
             // Said of each layer that has none, so with no count.

@@ -221,6 +221,8 @@ enum Completion {
     Designer(Then, Vec<(String, u64)>),
     Arrived(crate::Slot<Landed>),
     ShapeConversion(Option<u64>),
+    #[cfg(not(target_arch = "wasm32"))]
+    StacCube(u64),
     WorkflowSimilar(u64),
     WorkflowRoute(u64),
     WorkflowSimulation(u64),
@@ -249,6 +251,8 @@ impl Completion {
                 *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
             }
             Self::ShapeConversion(request) => crate::shapeconvert::landed(app, request, result),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::StacCube(setup) => crate::stacui::cube_landed(app, setup, result),
             Self::WorkflowSimilar(request) => crate::analysispane::similar_ran(app, request, result),
             Self::WorkflowRoute(request) => crate::analysispane::route_ran(app, request, result),
             Self::WorkflowSimulation(request) => crate::analysispane::simulation_ran(app, request, result),
@@ -308,6 +312,19 @@ pub fn run(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Valu
     run_then(app, command, p, None)
 }
 
+/// Runs `command` as [`run_then`] when the app reads off the frame, else here and now, `then` told
+/// either way.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_and_tell(app: &mut RustGisApp, command: &'static str, p: Value, then: Then) {
+    if app.reads_off_frame {
+        // An error starting it is given to `then` too.
+        let _ = run_then(app, command, p, Some(then));
+    } else {
+        let result = app.run(command, p);
+        then(app, Landed::Ran(result));
+    }
+}
+
 /// [`run`], then `then` with what the command answered once it ran, here or as it lands, or why
 /// it never ran.
 pub fn run_then(app: &mut RustGisApp, command: &'static str, p: Value, then: Option<Then>) -> Result<Value, String> {
@@ -328,6 +345,12 @@ pub(crate) fn run_with_reply(app: &mut RustGisApp, command: &'static str, p: Val
 pub(crate) fn run_shape_conversion(app: &mut RustGisApp, p: Value) -> Result<Value, String> {
     let request = p.get("request").and_then(Value::as_u64);
     run_presented(app, "edit.previewShapeConversion", p, Some(Completion::ShapeConversion(request)), None, None)
+}
+
+/// Tells the STAC dialog as it was set up when it asked for a time series.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_stac_cube(app: &mut RustGisApp, p: Value, setup: u64) -> Result<Value, String> {
+    run_presented(app, "stac.addCube", p, Some(Completion::StacCube(setup)), None, None)
 }
 
 /// Gives the final ranking to the pane request that asked for it, rather than its queue receipt.
@@ -452,6 +475,13 @@ fn run_presented(
     let holds_after_open = then.is_none() || matches!(then, Some(Completion::DelimitedText(_)));
     if command == "layer.addData" && holds_after_open && presentation.is_none() && opening(app) {
         return hold_for_open_with(app, command, p, then);
+    }
+    // Their buttons ask here rather than through `RustGisApp::run`, which refuses what would go
+    // into the project the open replaces.
+    if matches!(command, "layer.addZarr" | "stac.addCube" | "cube.open") && opening(app) {
+        let why = app.refused_while_opening(command);
+        not_run(app, then, why.clone());
+        return Err(why);
     }
     #[cfg(test)]
     if let Some(answer) = app.probed_background_start(command) {
@@ -820,6 +850,9 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "zarr.reduce") => tl_raw!("Summarise Zarr Over Time"),
         (true, "cube.reduce") => tl_raw!("Summarise a Data Cube over Time"),
         (true, "cube.trend") => tl_raw!("Trend Analysis"),
+        (true, "layer.addZarr") => tl_raw!("Add Zarr Variable"),
+        (true, "stac.addCube") => tl_raw!("Add STAC Data Cube"),
+        (true, "cube.open") => tl_raw!("Open a Data Cube"),
         (true, "layer.zoomTo") => tl_raw!("Zoom To Layer"),
         (true, "map.zoomFull") => tl_raw!("Full Extent"),
         (true, "layout.frameZoom") => tl_raw!("Zoom Frame"),
@@ -1286,7 +1319,17 @@ fn land_reads(app: &mut RustGisApp) -> bool {
             crate::graphicformat::commit_drafts(app);
         }
         let waiting_left = job.cancel_waiting && job.control.is_cancelled();
+        // An export that finished stays (its file, or the item it published), whatever was
+        // cancelled or changed since: the engine says what became of its delivery.
+        let wrote = done.as_ref().is_ok_and(reads::Read::exported);
         match (job.gone, placed(app, &job.asked)) {
+            _ if wrote => {
+                let p = job.asked.params.clone();
+                let _ = complete_here(app, job.asked, p, done);
+                if waiting_left {
+                    leave_waiting(app);
+                }
+            }
             (Some(why), _) | (None, Err(why)) => {
                 leave(app, &mut left, &job.asked, why);
                 if waiting_left {
@@ -1383,7 +1426,33 @@ pub fn stop(app: &mut RustGisApp, wait: std::time::Duration) {
         while job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() && !ended() && std::time::Instant::now() < end {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        abandon_asked(app, &job.asked, why.clone());
+        let done = job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        match done {
+            // An export that wrote its file: its agent hears so.
+            Some(Ok(read)) if read.exported() => {
+                // Begun before it lands, so the losses it says are in the agent's answer.
+                if let Some(relay) = &job.asked.relay {
+                    relay.begin_archive_landing(&mut app.session);
+                }
+                let said = match reads::read_land(&mut app.session, read) {
+                    Ok(answer) => crate::i18n::fmt("{why}: {answer}", &[("why", &why), ("answer", &answer.to_string())]),
+                    Err(refused) => crate::i18n::fmt("{why}: {refused}", &[("why", &why), ("refused", &refused)]),
+                };
+                abandon_begun(app, &job.asked, said);
+            }
+            // Still putting its file in place, or publishing, which nothing here will hear of.
+            None if rustgis_engine::cmd::exports::runs_in_background(job.asked.command).is_some() => {
+                // Its file or folder; a layer published names the layer, whose own source it writes.
+                let given = |key| job.asked.params.get(key).and_then(Value::as_str);
+                let what = given("path").or_else(|| given("folder")).unwrap_or(&job.asked.what);
+                let said = crate::i18n::fmt(
+                    "{why}: {tool} may still finish: {what}",
+                    &[("why", &why), ("tool", tl_raw!(job.name)), ("what", what)],
+                );
+                abandon_asked(app, &job.asked, said);
+            }
+            _ => abandon_asked(app, &job.asked, why.clone()),
+        }
     }
     for asked in &waiting {
         abandon_asked(app, asked, why.clone());
@@ -1393,9 +1462,16 @@ pub fn stop(app: &mut RustGisApp, wait: std::time::Duration) {
 /// `asked` will never run: its `then` is told, and a relay's agent is answered with `why` for the
 /// command and everything after it in its message, none of which runs.
 fn abandon_asked(app: &mut RustGisApp, asked: &Asked, why: String) {
-    not_run(app, asked.then.clone(), why.clone());
     if let Some(relay) = &asked.relay {
         relay.begin_archive_landing(&mut app.session);
+    }
+    abandon_begun(app, asked, why);
+}
+
+/// [`abandon_asked`], its relay's landing already begun.
+fn abandon_begun(app: &mut RustGisApp, asked: &Asked, why: String) {
+    not_run(app, asked.then.clone(), why.clone());
+    if let Some(relay) = &asked.relay {
         relay.abandon_archive_read(&mut app.session, why);
     }
 }
@@ -3819,6 +3895,31 @@ mod tests {
         let steps = app.ws.recording.clone().unwrap();
         let named: Vec<_> = steps.iter().filter(|s| s.command == "zarr.reduce").map(|s| s.params.get("layer").cloned()).collect();
         assert_eq!(named, [Some(json!("rain")), None]);
+        // A variable added, a slice or one that follows the slider, is read there too; the slider
+        // moved meanwhile, the layer comes to its step. One that isn't there says why.
+        for time in [false, true] {
+            let name = if time { "followed" } else { "slice" };
+            app.run("time.set", json!({"dates": ["2001-01-01", "2001-02-01"], "date": "2001-01-01"})).unwrap();
+            app.run("layer.addZarr", json!({"path": store, "variable": "t", "name": name, "time": time})).unwrap();
+            assert!(app.reads.job.is_some() && app.session.map().layer_by_name(name).is_none(), "{name}: on its thread");
+            app.session.run("time.set", &json!({"date": "2001-02-01"})).unwrap();
+            landed(&mut app, 60);
+            assert!(app.session.map().layer_by_name(name).is_some(), "{:?}", app.session.notices.last().map(|n| &n.text));
+        }
+        let shown = |app: &RustGisApp| {
+            let layer = app.session.map().layer_by_name("followed").and_then(|l| l.raster.as_ref())?;
+            layer.time_zarr.as_ref()?.shown
+        };
+        let until = web_time::Instant::now() + std::time::Duration::from_secs(60);
+        while shown(&app) != Some(1) {
+            assert!(web_time::Instant::now() < until, "the slider's step, not the one read: {:?}", shown(&app));
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the step is read on a thread of its own
+            app.session.follow_time_landed();
+        }
+        let before = app.session.map().layers.len();
+        app.run("layer.addZarr", json!({"path": store, "variable": "gone"})).unwrap();
+        landed(&mut app, 60);
+        assert!(app.session.notices.last().is_some_and(|n| n.error) && app.session.map().layers.len() == before);
         // A data cube's summary too, of the layer active when it was asked, and one that fails says
         // why there; a run a pane worked out is added here and now.
         app.session.active_layer = layer.as_u64().map(|id| id as u32);
@@ -4283,6 +4384,27 @@ mod tests {
         assert_eq!(app.session.path.as_deref(), Some(dir.path().join("Towns.rgis").as_path()));
         assert!(app.session.notices.iter().any(|n| n.text == "Opened Towns"), "{:?}", app.session.notices);
         assert!(!app.session.dirty());
+    }
+
+    /// A cube or Zarr slice its pane asks for while a project opens is refused, as from anywhere
+    /// else, and the pane is told: it would land in the project that replaces this one (#2008).
+    #[test]
+    fn a_cube_asked_for_while_a_project_opens_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = saved_project(dir.path(), "Towns");
+        for command in ["layer.addZarr", "stac.addCube", "cube.open"] {
+            let mut app = RustGisApp::with_sample();
+            app.reads_off_frame = true;
+            app.run("project.open", params.clone()).unwrap();
+            run_and_tell(&mut app, command, json!({}), |app, landed| {
+                assert!(matches!(&landed, Landed::NotRun(why) if why.starts_with("A project is opening")));
+                app.session.notify("told", false);
+            });
+            assert!(app.session.notices.iter().any(|n| n.text == "told"), "{command}");
+            assert!(!app.reads.waiting.iter().any(|asked| asked.command == command), "{command}");
+            landed(&mut app, 60);
+            assert_eq!(app.session.project.name, "Towns");
+        }
     }
 
     /// A project changed while another is read to replace it isn't replaced: what was changed
@@ -6142,6 +6264,79 @@ mod tests {
         BufReader::new(client).read_line(&mut text).unwrap();
         assert!(text.contains("sign in to Earth Engine first"), "{text}");
         relay.stop();
+    }
+
+    /// Waits for the read under way to leave its result, not landed yet.
+    fn written(app: &RustGisApp) {
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while app.reads.job.as_ref().is_some_and(|j| j.slot.lock().unwrap().is_none()) {
+            assert!(std::time::Instant::now() < end, "the export never ended");
+            std::thread::sleep(Duration::from_millis(5)); // test-wait: polls the export's worker
+        }
+    }
+
+    /// RustGIS closing tells an MCP client what became of the export it waits for (#2008): the file
+    /// written, with the code of what it lost and none when it lost nothing, or the file one still
+    /// under way may yet write.
+    #[test]
+    fn a_client_hears_of_its_export_as_rustgis_closes() {
+        use std::io::{BufRead, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        // The map is small enough to leave some of the view out.
+        let map = json!({"width": 64, "height": 48});
+        let layer = json!({"layer": "Countries"});
+        for (command, given, name, ended, lost) in [
+            ("share.exportMap", map, "map.png", true, true),
+            ("share.exportLayer", layer.clone(), "clean.geojson", true, false),
+            ("share.exportLayer", layer, "late.geojson", false, false),
+        ] {
+            let file = dir.path().join(name);
+            let mut app = RustGisApp::with_sample();
+            app.reads_off_frame = true;
+            let mut p = given;
+            p["path"] = json!(file);
+            let (relay, _grant, client, ahead) = paused_relay(&mut app, relay_command(1, command, p));
+            admitted(&mut app, ahead, relay.clone());
+            written(&app);
+            if !ended {
+                app.reads.job.as_mut().unwrap().slot = Default::default();
+            }
+            stop(&mut app, Duration::ZERO);
+            let mut text = String::new();
+            BufReader::new(client).read_line(&mut text).unwrap();
+            assert!(text.contains("RustGIS is closing") && text.contains(name), "{text}");
+            assert_eq!(text.contains("may still finish"), !ended, "{text}");
+            assert_eq!(text.contains("dropped.view-extent"), lost, "{text}");
+            relay.stop();
+        }
+    }
+
+    /// An MCP client's export is written on the queue's thread, and its reply waits for the file
+    /// (#2008). One written before a Cancel reached it is said to be there, not cancelled.
+    #[test]
+    fn a_relay_export_is_written_off_the_window() {
+        use std::io::{BufRead, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        for cancelled in [false, true] {
+            let file = dir.path().join(format!("countries-{cancelled}.geojson"));
+            let mut app = RustGisApp::with_sample();
+            app.reads_off_frame = true;
+            let p = json!({"layer": "Countries", "path": file});
+            let (relay, _grant, client, ahead) = paused_relay(&mut app, relay_command(1, "share.exportLayer", p));
+            assert!(!file.exists(), "nothing is written on the window's thread");
+            admitted(&mut app, ahead, relay.clone());
+            assert!(busy(&app));
+            if cancelled {
+                written(&app);
+                app.reads.cancel_for_tests();
+            }
+            landed(&mut app, 60);
+            assert!(file.exists());
+            let mut text = String::new();
+            BufReader::new(client).read_line(&mut text).unwrap();
+            assert!(text.contains(&format!("countries-{cancelled}.geojson")) && text.contains("\"isError\":false"), "{text}");
+            relay.stop();
+        }
     }
 
     /// Stopping Record Task (`ui.taskRecord`) is blocked while a recorded mutating readjob is
