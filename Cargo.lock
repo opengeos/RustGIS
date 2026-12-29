@@ -6602,8 +6602,8 @@ dependencies = [
 
 [[package]]
 name = "terrio"
-version = "0.15.0"
-source = "git+https://github.com/opengeos/terrio?rev=3f8798cfcc00585630aa84458df45821bd1b0c55#3f8798cfcc00585630aa84458df45821bd1b0c55"
+version = "0.16.1"
+source = "git+https://github.com/opengeos/terrio?rev=38961cbcd139b194dad0c8b7aaa414b06eb13a8a#38961cbcd139b194dad0c8b7aaa414b06eb13a8a"
 dependencies = [
  "bytemuck",
  "encoding_rs",
@@ -6635,8 +6635,8 @@ dependencies = [
 
 [[package]]
 name = "terrio-crs"
-version = "0.5.0"
-source = "git+https://github.com/opengeos/terrio?rev=3f8798cfcc00585630aa84458df45821bd1b0c55#3f8798cfcc00585630aa84458df45821bd1b0c55"
+version = "0.6.1"
+source = "git+https://github.com/opengeos/terrio?rev=38961cbcd139b194dad0c8b7aaa414b06eb13a8a#38961cbcd139b194dad0c8b7aaa414b06eb13a8a"
 dependencies = [
  "geographiclib-rs",
  "libc",

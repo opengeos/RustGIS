@@ -11,6 +11,7 @@
 //! upload, the browser) is copied for the reader each time it is opened, one copy at a time; a file
 //! on disk is read by range.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use terrio::raster::RasterData;
@@ -31,6 +32,10 @@ const CHUNK_BYTES: usize = 256 << 20;
 const HDF5_SIGNATURE: &[u8] = b"\x89HDF\r\n\x1a\n";
 /// Most names listed in a message.
 const NAMED: usize = 20;
+/// Most parts left out that a message describes, each with its reason.
+const LEFT_OUT_NAMED: usize = 5;
+/// Most characters of each: a name in the file can be 65,535 bytes long.
+const LEFT_OUT_TEXT: usize = 200;
 /// Where a band's scale, offset and name come from, for what is said of them.
 const ATTRIBUTES: &str = "its HDF4 attributes";
 
@@ -74,7 +79,7 @@ pub fn read_path(path: &Path, layer: Option<&str>, crs: Option<&str>) -> Result<
     let full = std::path::absolute(path)?;
     let full = full.to_str().ok_or_else(|| bad(format!("{}: the path is not valid UTF-8", path.display())))?;
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
-    let mut read = read(stem, layer, crs, |name| {
+    let mut read = read(stem, full, layer, crs, |name| {
         // Opened by path, and again for a chosen raster: the run's guard is asked each time.
         crate::open_guard::check(Path::new(full))?;
         terrio::hdf4::open(name.unwrap_or(full)).map_err(bad)
@@ -93,7 +98,7 @@ pub fn read_bytes(file_name: &str, bytes: &[u8], layer: Option<&str>, crs: Optio
     if !is_hdf4(bytes) {
         return Err(bad("this isn't an HDF4 file"));
     }
-    read(stem_of(file_name), layer, crs, |name| terrio::hdf4::open_bytes(bytes.to_vec(), name.unwrap_or(file_name)).map_err(bad))
+    read(stem_of(file_name), file_name, layer, crs, |name| terrio::hdf4::open_bytes(bytes.to_vec(), name.unwrap_or(file_name)).map_err(bad))
 }
 
 /// The subdataset of `raster`, just read from the file `file_name` held in memory: its name after
@@ -115,7 +120,87 @@ fn short(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name).trim_matches('"')
 }
 
-fn read(stem: &str, layer: Option<&str>, crs: Option<&str>, open: impl Fn(Option<&str>) -> Result<LazyRaster>) -> Result<Read> {
+/// What terrio left out of a file as it opened it, which it says only as warnings, kept for the
+/// thread: a dataset that is damaged, or of a type it doesn't know, isn't in the file's list.
+#[derive(Default)]
+struct LeftOut {
+    /// What was left out and why, the datasets and images apart from the rest (an attribute, a
+    /// group). Each once: a file is opened again for a chosen raster.
+    datasets: Vec<String>,
+    parts: Vec<String>,
+    /// What else it said.
+    said: Vec<String>,
+}
+
+impl LeftOut {
+    /// Takes the warnings of the opening of `file` just made on this thread.
+    fn take(&mut self, file: &str) {
+        let mut seen: HashSet<String> = self.datasets.iter().chain(&self.parts).chain(&self.said).cloned().collect();
+        for warning in terrio::warnings::take() {
+            let text = warning.strip_prefix(file).and_then(|w| w.strip_prefix(": ")).unwrap_or(&warning).to_string();
+            if !seen.insert(text.clone()) {
+                continue;
+            }
+            let list = match text.contains(" was left out: ") {
+                true if text.starts_with("the dataset ") || text.starts_with("the image ") => &mut self.datasets,
+                true => &mut self.parts,
+                false => &mut self.said,
+            };
+            list.push(text);
+        }
+    }
+
+    /// One notice for each kind, with its count.
+    fn notes(&self) -> Vec<Note> {
+        let of = |list: &[String], what: &str| {
+            let short = |t: &String| match t.char_indices().nth(LEFT_OUT_TEXT) {
+                Some((end, _)) => format!("{}…", t.get(..end).unwrap_or_default()),
+                None => t.clone(),
+            };
+            let shown = list.iter().take(LEFT_OUT_NAMED).map(short).collect::<Vec<_>>().join("; ");
+            let more = list.len().saturating_sub(LEFT_OUT_NAMED);
+            let more = if more > 0 { format!("; and {more} more") } else { String::new() };
+            (!list.is_empty()).then(|| format!("{what}: {shown}{more}"))
+        };
+        let datasets = of(&self.datasets, &format!("{} variable(s) of the file couldn't be read", self.datasets.len()));
+        let parts = of(&self.parts, &format!("{} part(s) of the file that describe its variables couldn't be read", self.parts.len()));
+        let lost = [datasets, parts].into_iter().flatten().map(|t| Note::loss(LossCode::DroppedFeature, t));
+        lost.chain(of(&self.said, "of the file's structure").map(Note::plain)).collect()
+    }
+
+    /// `e`, with the datasets left out: one of them may be what was asked for.
+    fn explain(&self, e: DataError) -> DataError {
+        match (e, self.datasets.is_empty()) {
+            (DataError::Format(e), false) => {
+                let why: Vec<String> = self.notes().into_iter().take(1).map(|n| n.text).collect();
+                DataError::Format(format!("{e}; {}", why.join("")))
+            }
+            (e, _) => e,
+        }
+    }
+}
+
+/// Reads `layer` of `file`, the name `open` gives it when it opens it alone.
+fn read(stem: &str, file: &str, layer: Option<&str>, crs: Option<&str>, open: impl Fn(Option<&str>) -> Result<LazyRaster>) -> Result<Read> {
+    let mut left_out = LeftOut::default();
+    let mut read = read_noting(stem, layer, crs, |name| {
+        // What an earlier read on this thread left there isn't this file's.
+        drop(terrio::warnings::take());
+        let opened = open(name);
+        left_out.take(file);
+        opened
+    })
+    .map_err(|e| left_out.explain(e))?;
+    read.raster.lost.extend(left_out.notes());
+    Ok(read)
+}
+
+fn read_noting(
+    stem: &str,
+    layer: Option<&str>,
+    crs: Option<&str>,
+    mut open: impl FnMut(Option<&str>) -> Result<LazyRaster>,
+) -> Result<Read> {
     crate::progress::check()?;
     let layer = layer.map(str::trim).filter(|l| !l.is_empty());
     // The file alone opens as its first raster, and lists them all.
@@ -406,6 +491,69 @@ mod tests {
         assert!(said.iter().any(|t| t.starts_with("it has 11 more variables (xy, byx,")), "{said:?}");
         // A sinusoidal system.
         assert!(!r.crs_assumed && !r.crs.is_geographic(), "{:?}", r.crs);
+    }
+
+    /// `grids.hdf` with the type of its first dataset (`yx`) one that doesn't exist.
+    fn damaged() -> Vec<u8> {
+        let mut data = GRIDS.to_vec();
+        // The type's record, where the directory says it is.
+        assert_eq!((&data[850..862], &data[47541..47545]), (&[0, 106, 0, 126, 0, 0, 0xb9, 0xb5, 0, 0, 0, 4][..], &[1, 22, 16, 1][..]));
+        data[47542] = 99;
+        data
+    }
+
+    #[test]
+    fn a_damaged_variable_left_out_is_said_once() {
+        let left_out = |r: &Raster| -> Vec<String> {
+            r.lost.iter().filter(|n| n.loss == Some(LossCode::DroppedFeature)).map(|n| n.text.clone()).collect()
+        };
+        let data = damaged();
+        for (layer, name) in [(None, "xy"), (Some("ll"), "ll")] {
+            let read = read_bytes("grids.hdf", &data, layer, None).unwrap();
+            assert_eq!(read.subdataset.as_deref(), Some(name));
+            let said = left_out(&read.raster);
+            assert!(
+                matches!(&said[..], [t] if t.starts_with("1 variable(s)") && t.contains("the dataset \"yx\" was left out")),
+                "{said:?}"
+            );
+            // A file with nothing wrong, read next on the same thread, says nothing of the kind.
+            assert_eq!(left_out(&read_bytes("grids.hdf", GRIDS, layer, None).unwrap().raster), [""; 0]);
+        }
+        // Asked for by name, it isn't just missing.
+        let e = read_bytes("grids.hdf", &data, Some("yx"), None).err().unwrap().to_string();
+        assert!(e.contains("no subdataset 'yx'") && e.contains("\"yx\" was left out"), "{e}");
+    }
+
+    #[test]
+    fn what_is_left_out_is_counted_and_shortened() {
+        let datasets = (0..7).map(|n| format!("the dataset \"{n}{}\" was left out: no", "é".repeat(60_000))).collect();
+        let left_out = LeftOut { datasets, parts: vec!["the attribute \"a\" was left out: no".into()], said: Vec::new() };
+        let notes = left_out.notes();
+        assert!(notes.len() == 2 && notes.iter().all(|n| n.loss == Some(LossCode::DroppedFeature) && n.text.len() < 3_000), "{notes:?}");
+        assert!(notes[0].text.starts_with("7 variable(s)") && notes[0].text.ends_with("and 2 more"), "{notes:?}");
+        assert!(LeftOut::default().notes().is_empty());
+    }
+
+    /// Each field keeps its grid's name: 200,000 letters by 10,000 fields would be over 12 GB, of a
+    /// file under 1 MB.
+    #[test]
+    fn a_long_grid_name_of_many_fields_is_refused() {
+        let field = "OBJECT=F\nDataFieldName=\"yx\"\nDimList=(\"YDim\",\"XDim\")\nEND_OBJECT=F\n".repeat(10_000);
+        let text = format!(
+            "GROUP=GridStructure\nGROUP=G\nGridName=\"{}\"\nXDim=12\nYDim=10\nGROUP=DataField\n{field}END_GROUP=DataField\nEND_GROUP=G\nEND_GROUP=GridStructure\nEND\n",
+            "p".repeat(200_000)
+        );
+        // Put at the end of the file, 32,000 bytes a record, in place of the structure it has.
+        let (mut data, records) = (GRIDS.to_vec(), text.len().div_ceil(32_000));
+        assert_eq!(data[1726..1730], [0x07, 0xab, 0, 162]);
+        let (start, len) = (data.len() as u32, 32_000 * records);
+        data[1730..1734].copy_from_slice(&start.to_be_bytes());
+        data[1734..1738].copy_from_slice(&(len as u32).to_be_bytes());
+        data[81503..81507].copy_from_slice(&(records as u32).to_be_bytes());
+        data.extend(text.as_bytes());
+        data.resize(GRIDS.len() + len, 0);
+        let e = read_bytes("grids.hdf", &data, None, None).err().unwrap().to_string();
+        assert!(e.contains("repeats names"), "{e}");
     }
 
     #[test]
