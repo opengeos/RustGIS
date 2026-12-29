@@ -2089,6 +2089,7 @@ fn legend_pin_map() -> Map {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
     let kind = || vec![Field::new("kind", FieldType::Text)];
     let mut map = Map::new("Pins");
