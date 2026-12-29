@@ -14278,8 +14278,8 @@ fn a_script_converts_labels_beside_a_layer_a_line_before_it_updated() {
         }
         landed.unwrap();
         let made = &s.map().layer_by_name(&format!("{converted} Annotation")).unwrap().dataset;
-        let mut said: Vec<_> =
-            made.features.rows().map(|row| format!("{:?}", row.values().collect::<Vec<_>>()).contains("\"2\"")).collect();
+        let text = made.field_index("TEXT").unwrap();
+        let mut said: Vec<_> = made.features.rows().map(|row| row.value(text) == rustgis_data::ValueRef::Text("2")).collect();
         said.sort_unstable();
         assert_eq!(said, [false, changed], "{converted}");
     }

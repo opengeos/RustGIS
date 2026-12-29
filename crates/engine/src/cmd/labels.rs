@@ -265,7 +265,9 @@ impl ChangedRows {
     /// no thread could have hashed them earlier, and the next line can't start before the answer.
     /// Only a layer the script changed is hashed, once for each time it did ([`kept_hash`]), on
     /// several threads (39 ms on 14, 0.35 s on one, for 500,000 lines of 100 fields in a release
-    /// build). Nothing cancels a landing.
+    /// build). `rows_hash` checks the caller's progress probe through `Pace`, so a probe cancels
+    /// it; the app installs no probe during a landing because it runs synchronously on the window's
+    /// thread, where no Cancel click can be read until it returns.
     fn same(&self, ds: &Dataset, kept: &mut RowHashes) -> rustgis_data::Result<bool> {
         Ok((&self.fields, self.kind, self.crs) == (&ds.fields, ds.geometry_type, ds.coord_crs()) && kept_hash(ds, kept)? == self.hash)
     }
@@ -330,6 +332,8 @@ impl DrawnGroup {
 struct Stamp {
     opened: u64,
     map: u64,
+    /// The datum grids' generation: a grid that arrives moves the drawing and the conversion.
+    grids: u64,
     view: (f64, f64),
     camera: rustgis_map::Camera,
     display: rustgis_map::LabelDisplay,
@@ -536,6 +540,7 @@ impl Stamp {
         Stamp {
             opened: s.opened,
             map: map.instance_id(),
+            grids: rustgis_data::raster::crs::grid_generation(),
             view: s.view_size,
             camera: map.camera,
             display: map.label_display,
@@ -636,6 +641,7 @@ impl Stamp {
         #[cfg(target_arch = "wasm32")]
         let map_identity = self.map == now.map;
         self.opened == now.opened
+            && self.grids == now.grids
             && map_identity
             && self.view == now.view
             && self.camera == now.camera
@@ -2965,6 +2971,9 @@ mod callout_line_tests {
         assert_eq!(kept.collect::<Vec<_>>(), [id], "only the layer changed is hashed");
         apart(&mut s, &|_| {});
         assert!(stamp.same_now(&mut s, id).unwrap(), "equal rows, not shared");
+        stamp.grids = stamp.grids.wrapping_add(1);
+        assert!(!stamp.same_now(&mut s, id).unwrap(), "a datum grid arrived: refused even for equal rows");
+        stamp.grids = stamp.grids.wrapping_sub(1);
         let changes: [&dyn Fn(&mut Vec<rustgis_data::Feature>); 2] =
             [&|rows| rows[3] = rustgis_data::Feature::new(rows[3].id, rows[3].geometry.clone(), vec![]), &|rows| {
                 rows[3] = rustgis_data::Feature::new(rows[3].id, None, rows[3].attrs.clone())
