@@ -2479,7 +2479,7 @@ click them on the map:
 | Process | Clips a raster to the view or to a polygon layer, or resamples it ([below](#zonal-statistics-and-polygon-clipping)) |
 | Mosaic Rasters | Joins tiles of one grid into one raster, in the order listed, and can write it to a GeoTIFF ([under Imagery](#imagery)) |
 | Suitability Modeler | Scores rasters 1–10 and adds them with weights |
-| Visibility Analysis | A viewshed from a point on an elevation raster, with the Earth's curvature and the refraction of visible light (1/7, as `gdal_viewshed`). The ground along each ray is the cell each point falls in by default; `heights: "bilinear"` (**Ground heights › Between cells (bilinear)** in the Workflows pane) reads it between the cells' centres instead. Both are estimates of the ground between cell centres; between cells is closer on ground that bulges (a hill seen from its top), where the nearest cell can hide cells just inside the horizon. With no radius, or one longer than the raster's diagonal, the viewshed covers the whole raster. The map's **Viewshed N km Here** reads the ground as the Workflows pane's **Ground heights** says. On a raster round the whole Earth the rays don't cross its east–west edge, which the analysis says when the radius reaches it and the way across is shorter: the ground just across the edge is left out, worked out the long way round where the radius reaches the far edge through the raster too (always with no radius), or partly both, near the observer's row and not farther from it. The observer's height must be from 0 to 10,000 m. Ground with no data hides nothing, and next to it bilinear heights take the nearest cell's height; the analysis says how many cells this touched, in a notice. The answer gives both counts (0 when there is nothing to say): `acrossNoData` counts the visible cells whose rays crossed ground with no data (a hidden cell stays hidden whatever that ground is, so it isn't counted, and 0 doesn't mean no ray crossed any); `readNearest` counts every cell, visible or hidden, whose ray took a nearest height next to no data in bilinear mode |
+| Visibility Analysis | A viewshed from a point on an elevation raster, with the Earth's curvature and the refraction of visible light (1/7, as `gdal_viewshed`). The ground along each ray is read between the cells' centres by default (`heights: "bilinear"`, **Ground heights › Between cells (bilinear)** in the Workflows pane); `heights: "nearest"` (**Ground heights › Nearest cell**) reads the cell each point falls in instead. Both are estimates of the ground between cell centres; between cells is closer on ground that bulges (a hill seen from its top), where the nearest cell can hide cells just inside the horizon. With no radius, or one longer than the raster's diagonal, the viewshed covers the whole raster. The map's **Viewshed N km Here** reads the ground as the Workflows pane's **Ground heights** says. On a raster round the whole Earth the rays don't cross its east–west edge, which the analysis says when the radius reaches it and the way across is shorter: the ground just across the edge is left out, worked out the long way round where the radius reaches the far edge through the raster too (always with no radius), or partly both, near the observer's row and not farther from it. The observer's height must be from 0 to 10,000 m. Ground with no data hides nothing, and next to it bilinear heights take the nearest cell's height; the analysis says how many cells this touched, in a notice. The answer gives both counts (0 when there is nothing to say): `acrossNoData` counts the visible cells whose rays crossed ground with no data (a hidden cell stays hidden whatever that ground is, so it isn't counted, and 0 doesn't mean no ray crossed any); `readNearest` counts every cell, visible or hidden, whose ray took a nearest height next to no data in bilinear mode |
 | Exploratory 3D Analysis | A line of sight between two points, split into seen and hidden parts, with the same curvature and refraction. The ground is read between the cells' centres (bilinear) at 400 points along the line, or at one more point than the line is cells long when that is more (counted along its longer axis on the grid, as the viewshed's rays step), so that each cell along its longer axis is read, as a viewshed's ray reads it (a line clipping a cell's corner can still miss that cell). The points are spread evenly in longitude and latitude; on a projected grid, where that path can bend (a parallel near a pole is an arc on a polar grid), more are read until no two are more than a cell apart. That is at most 10,000 points: a line 10,000 cells long or more on the grid reads them farther apart than a cell, as does a shorter one on a grid whose scale changes a lot along it (Web Mercator toward a pole) where its cells are smallest, and a ridge between two of them can be missed, which a notice ([`approximated.sight-line`](loss-codes.md#approximated.sight-line)) says with the spacing. Points off the raster or on no-data count as hidden and hide nothing behind them, and a notice under the same code says how many. On a raster read in place from a file on this computer, the part of the file under the line is read, at full resolution when it fits what a run holds, in the app on a thread of its own before the line is drawn; read from a coarser level of the file, or from the overview the layer holds where the line crosses 180° or the edge of a raster round the world, or runs on from it, or where the app couldn't read it first (a desktop script's line, the Assistant, or an agent attached to the app), a notice ([`approximated.overview`](loss-codes.md#approximated.overview)) says which level, its size and the raster's |
 | Geostatistical Wizard | An IDW surface from feature values, using 12 nearest neighbours by default |
 | Network Analysis | The shortest (or cheapest, by a cost field) route over a line layer |
@@ -3133,7 +3133,10 @@ commands described here aren't on the tab or part of the extension, and run whet
   is refused. The limit follows the free memory, counting a warp still under way, so a second warp may
   come out coarser than it would alone, or be refused. The result replaces the layer's raster, or
   becomes a new layer with `name`; `path` also writes it as a cloud-optimised GeoTIFF, which then is the layer's
-  file. A raster opened from an overview is warped at that reduced resolution, and the result says
+  file (`cog: false` writes a plain GeoTIFF instead). On a fitted scan, `name` with `path` makes the layer from the
+  scan's file and writes that file in one step, leaving the scan as it is. A `path` can't be a file the session reads:
+  the layer's own file, another layer's or table's source, or the open project.
+  A raster opened from an overview is warped at that reduced resolution, and the result says
   so. Class names are kept with `nearest`; under `bilinear` or `cubic` they are removed with a
   notice naming the affected bands, because the values can be mixed. Palette images use `nearest`.
   In the pane the control points are a table: **Add Row** adds a row (its box switches the point
@@ -3432,10 +3435,11 @@ and a **Mann–Kendall** test of whether the trend is significant.
     again. A file's no-data value is skipped, from its header or from its asset's metadata
     (`raster:bands` `nodata`). Where two tiles' files overlap on a date (items without a tile
     name are told apart by footprint), a cell is the mean of their values, while the data cube on
-    the map shows one of them. This source is given as parameters (a script, the assistant, the
-    command line); on the desktop, `cube.trend` waits for the search and the reads with no Cancel,
-    the app with it, as for a Zarr store's address, so keep the area and period small there, or
-    run a large one from the command line (see **Long runs** below). The web app reads it too
+    the map shows one of them. This source is given as parameters (Command Search, a script, the
+    assistant, the command line). In the desktop app, one run from Command Search searches and
+    reads on a thread of its own, with progress and **Cancel**, as for a Zarr store's address; from
+    a script or the assistant the app waits for it with no Cancel, so keep the area and period
+    small there, or run a large one from the command line (see **Long runs** below). The web app reads it too
     (see **In the web app** below).
   - an entry of the catalog of data cubes (see [Web data](web-data.md)), by its id: `{"cube":
     "bdc-mod13q1-ndvi", "bbox": [-46, -10.95, -40.35, -2.7], "start": "2001", "end": "2025"}`
@@ -3486,8 +3490,9 @@ and a **Mann–Kendall** test of whether the trend is significant.
   million values a piece, 50 million pairs of dates for a trend), the summaries waiting to be
   added hold at most 512 MB together, and the files' servers have to allow the browser's requests
   (CORS). A layer, a raster's bands or a Zarr variable is worked out in the call, as before.
-- **Long runs:** in the desktop app, a trend run from the Script pane or the assistant waits with no
-  Cancel, so it takes a tenth of the panes' limit on pairs compared (2 billion), as Python does.
+- **Long runs:** in the desktop app, a trend run from Command Search takes the panes' limit on
+  pairs compared (20 billion). One run from the Script pane or the assistant waits with no Cancel,
+  so it takes a tenth of that (2 billion), as Python does.
   `rustgis-cli run`, where nothing but a shell waits on it, takes the panes' limit (20 billion):
   Piauí's 576 composites at about 1 km with the seasonal test (about 4.4 billion pairs)
   run in one call there, and `rustgis-cli run` prints its progress (`cube.trend: 42%`). There, a
@@ -3602,7 +3607,8 @@ and firstDate is the data cube summary's only.
   cell, and 4 more for the best date's rank).
   `rustgis-cli run` takes a STAC collection's search up to
   10,000 items, as for a trend (the app and Python 2,000), and prints a summary's progress
-  (`cube.reduce: 42%`). The layers
+  (`cube.reduce: 42%`). In the desktop app, one run from Command Search reads on a thread of its
+  own, with progress and **Cancel**. The layers
   are named after what they hold (`NDVI mean 2001`, `NDVI mean 2001–2025 month 03`, or the
   `"name"` given and the group) and kept in the project as GeoTIFFs.
 

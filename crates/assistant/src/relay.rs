@@ -196,6 +196,8 @@ struct Shared {
     run_id: String,
     /// The port of MCP over HTTP beside the relay, while it runs ([`Relay::serve_http`]).
     http_port: Mutex<Option<u16>>,
+    /// The HTTP listener's thread, which holds the port until it ends.
+    http_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Each agent (by the token it attached with): its name in the undo history and the layer
     /// it last made active, kept apart from the user's selection.
     agents: Mutex<HashMap<String, AgentState>>,
@@ -245,6 +247,9 @@ struct Archive {
     /// The project and selected map at this pause, after the preceding batch segment ran.
     opened: u64,
     map: u64,
+    /// The user's active layer and the agent's as its command began to land
+    /// ([`Relay::begin_archive_landing`]), to be left again once it has ([`Relay::leave_agent`]).
+    entered: Option<(Option<u32>, Option<u32>)>,
 }
 
 impl Shared {
@@ -541,11 +546,11 @@ pub(crate) fn private_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// A fresh token for one relay run: 16 bytes from the operating system's random source, as 32
-/// hex characters.
-fn random_token() -> Result<String, String> {
+/// A new token no one can guess: 16 bytes from the operating system's random source, as 32 hex
+/// characters. For one relay run, and for a JupyterLab the app starts.
+pub fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|e| format!("the MCP relay could not read the operating system's random source: {e}"))?;
+    getrandom::fill(&mut bytes).map_err(|e| format!("could not read the operating system's random source: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -661,6 +666,7 @@ impl Relay {
             grant_ids: AtomicU64::new(0),
             run_id: random_token()?.chars().take(8).collect(),
             http_port: Mutex::new(None),
+            http_thread: Mutex::new(None),
             agents: Mutex::new(HashMap::new()),
             screen: AtomicBool::new(false),
             shot: Mutex::new(None),
@@ -809,9 +815,18 @@ impl Relay {
     }
 
     /// Starts the reply's change report at the moment the admitted command actually runs (or is
-    /// known never to run), so work the queue ran meanwhile is not attributed to the agent.
+    /// known never to run), so work the queue ran meanwhile is not attributed to the agent. The
+    /// command lands on the agent's own active layer, so a layer it adds is the agent's from then
+    /// on and the user keeps the one they had. [`Relay::finish_archive_read`] follows on the same
+    /// frame.
     pub fn begin_archive_landing(&self, s: &mut Session) {
+        let token = lock(&self.owner.shared.archive)
+            .as_ref()
+            .filter(|a| a.entered.is_none() && s.opened == a.opened && s.map().instance_id() == a.map)
+            .map(|a| a.req.token.clone());
+        let entered = token.map(|token| self.enter_agent(s, &token));
         if let Some(archive) = lock(&self.owner.shared.archive).as_mut() {
+            archive.entered = entered.or(archive.entered);
             archive.batch.begin_landing(s);
         }
     }
@@ -831,11 +846,21 @@ impl Relay {
     /// [`Relay::finish_archive_read`], or with `abandon` set the suffix is cancelled with that error.
     fn complete_archive_read(&self, s: &mut Session, result: Result<Value, String>, abandon: Option<&str>) {
         let Some(archive) = lock(&self.owner.shared.archive).take() else { return };
-        let Archive { req, batch, started, opened, map } = archive;
+        let Archive { req, batch, started, opened, map, entered } = archive;
         // Check before entering the agent: its remembered layer ID is only map-local, and a
         // stale continuation must not change the current actor, selection or stored agent state.
-        let same_context = abandon.is_none() && s.opened == opened && s.map().instance_id() == map;
-        let layers = same_context.then(|| self.enter_agent(s, &req.token));
+        let same_map = s.opened == opened && s.map().instance_id() == map;
+        let same_context = abandon.is_none() && same_map;
+        // Entered as the command began to land, unless it was never begun. What it left on another
+        // map or project isn't the agent's or the user's layer there.
+        let layers = match entered {
+            Some(_) if !same_map => {
+                s.actor = None;
+                None
+            }
+            Some(layers) => Some(layers),
+            None => same_context.then(|| self.enter_agent(s, &req.token)),
+        };
         let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if same_context {
                 (*batch).finish(s, result)
@@ -849,7 +874,8 @@ impl Relay {
                 if let Some(layers) = layers {
                     self.leave_agent(s, &req.token, layers, batch.picked());
                 }
-                *lock(&self.owner.shared.archive) = Some(Archive { req, batch, started, opened: s.opened, map: s.map().instance_id() });
+                *lock(&self.owner.shared.archive) =
+                    Some(Archive { req, batch, started, opened: s.opened, map: s.map().instance_id(), entered: None });
                 self.owner.shared.notify();
                 return;
             }
@@ -910,6 +936,11 @@ impl Relay {
     /// Sets the app's policy for connected agents, independent of client flags and ACP grants.
     pub fn set_connected_access(&self, level: AssistantAccess) {
         *lock(&self.owner.shared.connected_access) = Some(level);
+    }
+
+    /// What [`Relay::set_connected_access`] set.
+    pub fn connected_access(&self) -> Option<AssistantAccess> {
+        *lock(&self.owner.shared.connected_access)
     }
 
     /// Requests using the desktop relay's token, excluding requests shown in agent windows.
@@ -1100,7 +1131,8 @@ impl Relay {
                 crate::mcp::ArchiveStep::Done(out, picked) => (out, picked),
                 crate::mcp::ArchiveStep::Read(batch) => {
                     self.leave_agent(s, &req.token, layers, batch.picked());
-                    *lock(&self.owner.shared.archive) = Some(Archive { req, batch, started, opened: s.opened, map: s.map().instance_id() });
+                    *lock(&self.owner.shared.archive) =
+                        Some(Archive { req, batch, started, opened: s.opened, map: s.map().instance_id(), entered: None });
                     let mut queue = lock(&self.owner.shared.requests);
                     for rest in pending.rev() {
                         queue.push_front(rest);

@@ -1318,9 +1318,9 @@ pub fn preview(s: &mut Session, i: usize, page: usize, built: Option<std::sync::
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
     let (doc, pages) = &*built;
     let page = page.min(pages.len().saturating_sub(1));
-    let project = &mut s.project;
+    let layouts = page_layouts(pages.get(page).map_or(&[], std::slice::from_ref));
     let (drawn, shadows) = rustgis_render::shadows_said(|| {
-        rustgis_render::report::draw_page(doc, pages, page, PREVIEW_DPI, &project.layouts, &mut project.maps)
+        s.on_pages(&layouts, |s| rustgis_render::report::draw_page(doc, pages, page, PREVIEW_DPI, &s.project.layouts, &mut s.project.maps))
     });
     let (pixmap, _, _) = drawn?;
     Ok(ReportPreview { built, pixmap, page, shadows })
@@ -1502,9 +1502,25 @@ fn drawn_bytes(
             .max()
             .unwrap_or_default()
     };
-    let before = revision(s);
-    let result = super::share::saying_shadows(s, "The report", |s| report_pages_bytes(s, &doc, &pages, dpi, pdf, download));
-    before.finish_revision(revision(s), Some(result), "could not draw the report")?
+    s.on_pages(&page_layouts(&pages), |s| {
+        let before = revision(s);
+        let result = super::share::saying_shadows(s, "The report", |s| report_pages_bytes(s, &doc, &pages, dpi, pdf, download));
+        before.finish_revision(revision(s), Some(result), "could not draw the report")?
+    })
+}
+
+/// The layouts `pages` draw, each once, for [`Session::on_pages`].
+pub fn page_layouts(pages: &[rustgis_render::report::Page]) -> Vec<usize> {
+    let mut drawn: Vec<usize> = pages
+        .iter()
+        .filter_map(|page| match page {
+            rustgis_render::report::Page::Layout(li) => Some(*li),
+            _ => None,
+        })
+        .collect();
+    drawn.sort_unstable();
+    drawn.dedup();
+    drawn
 }
 
 fn report_pages_bytes(
@@ -2015,11 +2031,49 @@ fn export_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::In
     let root = index_input(input, p)?;
     let mut inputs = layer_inputs(input, p)?;
     let mut seen = vec![root];
-    report_dependencies(input, root, &mut inputs, &mut seen, 0);
+    let png = ps(p, "path").is_some_and(|p| p.to_ascii_lowercase().ends_with(".png"));
+    report_dependencies(input, root, &mut inputs, &mut seen, 0, !png);
+    // A PNG holds the first page only, though every record is read to lay it out.
+    if png && let Some(li) = first_page_layout(input.project, root) {
+        inputs.extend(super::layout::render_inputs_at(input, li));
+    }
     Ok(inputs)
 }
+/// The layout that is report `i`'s first page, as [`blocks`] orders its pages: a missing layout
+/// makes no page, and a title page or the records before any layout make the first one.
+fn first_page_layout(project: &crate::project::Project, i: usize) -> Option<usize> {
+    project
+        .reports
+        .get(i)?
+        .sections
+        .iter()
+        .find_map(|sec| match sec {
+            Section::Page { end: false, .. } => Some(None),
+            Section::Layout { layout, end: false } => project.layouts.iter().position(|l| l.name.eq_ignore_ascii_case(layout)).map(Some),
+            _ => None,
+        })
+        .flatten()
+}
+
+/// Report `i`'s first page's width and height in millimetres, without building it: a layout's own
+/// where the report starts with one.
+pub fn first_page_size(project: &crate::project::Project, i: usize) -> Option<(f64, f64)> {
+    match first_page_layout(project, i) {
+        Some(li) => project.layouts.get(li).map(|l| (l.width, l.height)),
+        None => project.reports.get(i).map(|r| (r.width, r.height)),
+    }
+}
+
 /// The same bounded related-report graph as blocks, without building rows or reading pictures.
-fn report_dependencies(input: &impl super::InputSource, i: usize, inputs: &mut super::Inputs, seen: &mut Vec<usize>, depth: usize) {
+/// `layouts`: with what every layout page draws.
+fn report_dependencies(
+    input: &impl super::InputSource,
+    i: usize,
+    inputs: &mut super::Inputs,
+    seen: &mut Vec<usize>,
+    depth: usize,
+    layouts: bool,
+) {
     let context = input.input_context();
     let s = &context;
     let Some(report) = s.project.reports.get(i) else { return };
@@ -2039,7 +2093,7 @@ fn report_dependencies(input: &impl super::InputSource, i: usize, inputs: &mut s
                     inputs.layers.push((map.instance_id(), layer.id));
                 }
             }
-            Section::Layout { layout, .. } => {
+            Section::Layout { layout, .. } if layouts => {
                 if let Some(li) = s.project.layouts.iter().position(|l| l.name.eq_ignore_ascii_case(layout)) {
                     inputs.extend(super::layout::render_inputs_at(input, li));
                 }
@@ -2049,7 +2103,7 @@ fn report_dependencies(input: &impl super::InputSource, i: usize, inputs: &mut s
                     && !seen.contains(&j)
                 {
                     seen.push(j);
-                    report_dependencies(input, j, inputs, seen, depth + 1);
+                    report_dependencies(input, j, inputs, seen, depth + 1, layouts);
                 }
             }
             _ => {}
