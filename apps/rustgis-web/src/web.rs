@@ -253,7 +253,8 @@ pub fn start() {
                 Ok(()) => el.remove(),
                 Err(e) => {
                     el.set_text_content(None);
-                    for line in [format!("RustGIS failed to start: {e:?}"), "A browser with WebGPU or WebGL2 is required.".into()] {
+                    let failed = rustgis_ui_egui::i18n::fmt("RustGIS failed to start: {error}", &[("error", &format!("{e:?}"))]);
+                    for line in [failed, rustgis_ui_egui::tl!("A browser with WebGPU or WebGL2 is required.").to_string()] {
                         if let Ok(p) = document.create_element("p") {
                             p.set_text_content(Some(&line));
                             let _ = el.append_child(&p);
