@@ -227,6 +227,10 @@ fn grid(stem: &str, source: &mut LazyRaster, crs: Option<&str>) -> Result<Raster
     if crs.is_geographic() && wraps(extent, Some(dx.abs())) {
         return Err(bad("the raster's longitudes run from 0 to 360, which isn't read"));
     }
+    let sample = source.data_type().size_bytes();
+    let block = source.block_size().unwrap_or((cols, 1));
+    let most = crate::memory::planned(CHUNK_BYTES, max_samples().saturating_mul(8), 1);
+    held_at_once(cols.saturating_mul(bands).max(block.0.saturating_mul(block.1)).saturating_mul(sample), most)?;
     let step = step_for(cols, rows, bands, max_samples()).ok_or_else(|| bad("the raster is too large to open"))?;
     let (width, height) = (cols.div_ceil(step), rows.div_ceil(step));
     let size = |n: usize| u32::try_from(n).map_err(|_| bad("the raster is too large to open"));
@@ -237,8 +241,8 @@ fn grid(stem: &str, source: &mut LazyRaster, crs: Option<&str>) -> Result<Raster
     }
     let mut rounded = vec![0u64; bands];
     // Whole rows of the file's chunks at a time, so none is decoded twice.
-    let chunk = source.block_size().map_or(1, |b| b.1).clamp(1, rows.max(1));
-    let strip = strip_rows(cols.saturating_mul(bands), chunk, source.data_type().size_bytes());
+    let chunk = block.1.clamp(1, rows.max(1));
+    let strip = strip_rows(cols.saturating_mul(bands), chunk, sample);
     crate::progress::begin(rows);
     let mut top = 0;
     while top < rows {
@@ -304,6 +308,20 @@ fn type_name(source: &LazyRaster) -> &'static str {
 /// The step at which `bands` bands of `cols` × `rows` samples fit in `max` samples between them.
 fn step_for(cols: usize, rows: usize, bands: usize, max: usize) -> Option<usize> {
     step_within(cols, rows, max / bands.max(1))
+}
+
+/// Refuses a raster of which one row, or one block of the file, takes `bytes` when `most` are
+/// planned for: neither is read in parts, and a small file can declare any size.
+fn held_at_once(bytes: usize, most: usize) -> Result<()> {
+    if bytes <= most {
+        return Ok(());
+    }
+    let mb = |n: usize| n.div_ceil(1_000_000);
+    Err(bad(format!(
+        "one row or block of the raster takes {} MB, more than the {} MB there is room for: convert it to a tiled GeoTIFF, or split it",
+        mb(bytes),
+        mb(most)
+    )))
 }
 
 /// The rows read at a time, of `width` samples of `size` bytes, from a file whose chunks have
@@ -505,6 +523,13 @@ mod tests {
         // The same bytes whatever the samples' type.
         assert_eq!([1, 2, 4, 8].map(|size| strip_rows(40_000, 40_000, size)), [6710, 3355, 1677, 838]);
         assert_eq!((strip_rows(0, 0, 0), strip_rows(usize::MAX, usize::MAX, 8)), (STRIP_SAMPLES, 1));
+    }
+
+    #[test]
+    fn a_row_or_block_too_large_to_hold_is_refused() {
+        assert!(held_at_once(CHUNK_BYTES, CHUNK_BYTES).is_ok());
+        let e = held_at_once(2_000_000_000, CHUNK_BYTES).unwrap_err().to_string();
+        assert!(e.contains("2000 MB") && e.contains("tiled GeoTIFF"), "{e}");
     }
 
     /// Every band is kept at the same step, so narrow rows of many bands count each band whole.
