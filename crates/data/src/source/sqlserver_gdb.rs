@@ -171,7 +171,10 @@ pub(super) enum Probe {
 /// kind; any other is probed through its reading (its versioned view or Default rows), not its
 /// base table, whose rows may still be in the delta tables.
 pub(super) fn probe(conn: &Conn, table: &Table) -> Result<Option<Probe>> {
-    let Some(catalog) = super::geodatabase(conn) else { return Ok(None) };
+    let Some(catalog) = super::geodatabase(conn) else {
+        crate::progress::check()?;
+        return Ok(None);
+    };
     let Some(item) = registered(&catalog, table)? else { return Ok(None) };
     if let Some(family) = known_family(item, &table.column) {
         return Ok(Some(Probe::Known(family)));
@@ -356,7 +359,10 @@ pub(super) fn listing_of(catalog: &Catalog, spatial: Vec<Table>) -> GdbListing {
 /// The geodatabase's listing; `None` when the database holds none (or its catalog can't be read:
 /// see [`super::geodatabase_problem`]).
 pub fn geodatabase_tables(conn: &Conn) -> Result<Option<GdbListing>> {
-    let Some(catalog) = super::geodatabase(conn) else { return Ok(None) };
+    let Some(catalog) = super::geodatabase(conn) else {
+        crate::progress::check()?;
+        return Ok(None);
+    };
     Ok(Some(listing_of(&catalog, super::tables(conn)?)))
 }
 

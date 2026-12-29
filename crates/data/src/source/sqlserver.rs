@@ -446,8 +446,21 @@ fn connect_blocking(config: &Config, password: Option<&str>) -> Result<(tokio::r
     super::tls_provider();
     let rt =
         tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().map_err(|e| DataError::Format(e.to_string()))?;
-    let (client, major, schema, compatibility) = open_on(&rt, config, password)?;
+    let opened = open_on(&rt, config, password);
+    let (rt, (client, major, schema, compatibility)) = or_let_go(rt, opened)?;
     Ok((rt, client, major, schema, compatibility))
+}
+
+/// `rt` with what it opened. After a failure it is let go without waiting: a name lookup runs on a
+/// thread of its own that nothing can stop, and dropping the runtime would wait for its answer.
+fn or_let_go<T>(rt: tokio::runtime::Runtime, opened: Result<T>) -> Result<(tokio::runtime::Runtime, T)> {
+    match opened {
+        Ok(opened) => Ok((rt, opened)),
+        Err(e) => {
+            rt.shutdown_background();
+            Err(e)
+        }
+    }
 }
 
 impl Conn {
@@ -1887,6 +1900,24 @@ mod tests {
         }
     }
 
+    /// A sign-in given up doesn't wait for a name lookup still running (#6214).
+    #[test]
+    fn a_failed_sign_in_does_not_wait_for_a_name_lookup() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().unwrap();
+        let (running, started) = std::sync::mpsc::channel();
+        let (answer, lookup) = std::sync::mpsc::channel::<()>();
+        // What a lookup is to the runtime: a blocking task, already on its thread.
+        let _looking = rt.spawn_blocking(move || {
+            running.send(()).unwrap();
+            let _ = lookup.recv_timeout(Duration::from_secs(20));
+        });
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let began = std::time::Instant::now();
+        assert!(matches!(or_let_go::<()>(rt, Err(DataError::Cancelled)), Err(DataError::Cancelled)));
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        drop(answer);
+    }
+
     /// Cancelling while the enterprise geodatabase catalog is being read does not permanently cache
     /// `None` or record `"cancelled"` as the geodatabase problem (#6214).
     #[test]
@@ -1918,7 +1949,7 @@ mod tests {
                     });
                     *conn.client.lock().unwrap() = Some(client.unwrap());
                     let _run = crate::progress::also_stop_when(stop);
-                    geodatabase(conn)
+                    geodatabase_tables(conn).map(|_| ())
                 })
                 .unwrap();
             let mut server = super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).unwrap();
@@ -1940,7 +1971,7 @@ mod tests {
             // `read_catalog`'s first query arrives, never answered; Cancel fires.
             read_message(&mut server);
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            assert!(asked.join().unwrap().is_none());
+            assert!(matches!(asked.join().unwrap(), Err(DataError::Cancelled)), "not a database without a geodatabase");
         });
         assert!(conn.geodatabase.get().is_none(), "cancelled catalog read must not poison the OnceLock");
         assert!(current_problem(&conn).is_none(), "cancelled catalog read must not record a problem");
