@@ -142,3 +142,54 @@ fn path_storage_is_reused_and_large_paths_are_not_retained() {
     crate::canvas::with_canvas(&mut image, |c| paths.draw(&ctx, c, &[vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]], &symbol, &strokes));
     assert!(paths.cached.is_some());
 }
+
+#[test]
+fn polygon_rings_are_drawn_as_closed_stacked_paths() {
+    let view = View {
+        width: 200.0,
+        height: 160.0,
+        pixels_per_point: 1.0,
+        camera: Camera { center: Coord::new(0.0, 0.0), res: 1.0, bearing: 0.0, pitch: 0.0 },
+        sky: false,
+    };
+    let ctx = Ctx {
+        view: &view,
+        ppp: 1.0,
+        wireframe: false,
+        cull: Extent::EMPTY,
+        past: 0.0,
+        globe: None,
+        sprites: Default::default(),
+        bursts: Default::default(),
+    };
+    let polygons = vec![vec![
+        vec![Coord::new(-60.0, -40.0), Coord::new(60.0, -40.0), Coord::new(60.0, 40.0), Coord::new(-60.0, 40.0)],
+        vec![Coord::new(-20.0, -10.0), Coord::new(-20.0, 10.0), Coord::new(20.0, 10.0), Coord::new(20.0, -10.0)],
+    ]];
+    let parts: Vec<Vec<Coord>> = polygons
+        .iter()
+        .flatten()
+        .map(|ring| {
+            let mut r = ring.clone();
+            r.push(ring[0]);
+            r
+        })
+        .collect();
+    let symbol = Symbol::default_for(rustgis_data::GeometryType::Polygon, 0);
+    let strokes = [LineStroke { color: Some(Rgba::rgb(220, 30, 40)), width: Some(3.0), ..Default::default() }];
+    let mut expected = Pixmap::new(200, 160).unwrap();
+    let mut actual = expected.clone();
+    crate::canvas::with_canvas(&mut expected, |c| {
+        let mut b = PathBuilder::new();
+        let mut starts = super::super::DashStarts::default();
+        for p in &parts {
+            ctx.ring_path_at(&mut b, p, true, &mut starts);
+        }
+        let path = b.finish();
+        ctx.stacked_path(c, path.as_ref(), &symbol, &strokes, &starts, &parts, Pass::Ink);
+    });
+    crate::canvas::with_canvas(&mut actual, |c| {
+        Paths::default().draw_polygon(&ctx, c, &polygons, &symbol, &strokes);
+    });
+    assert_eq!(actual.data(), expected.data());
+}

@@ -353,6 +353,10 @@ fn a_style_with_line_fields_applied_to_a_layer_without_them_drops_the_setting_an
         renderer: ann.renderer.clone(),
         labels: ann.labels.clone(),
         transparency: ann.transparency,
+        fill_layers: ann.fill_layers.clone(),
+        line_strokes: ann.line_strokes.clone(),
+        stroke_levels: ann.stroke_levels,
+        fill_outline_level: ann.fill_outline_level,
         levels_unread: 0,
         stroke_repairs: Default::default(),
     };
@@ -458,6 +462,10 @@ fn a_style_put_on_a_layer_with_no_fields_and_no_reader_drops_its_line_setting_an
         renderer: ann.renderer.clone(),
         labels: ann.labels.clone(),
         transparency: ann.transparency,
+        fill_layers: Vec::new(),
+        line_strokes: Vec::new(),
+        stroke_levels: false,
+        fill_outline_level: None,
         levels_unread: 0,
         stroke_repairs: Default::default(),
     };
