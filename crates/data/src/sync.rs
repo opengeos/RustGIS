@@ -386,14 +386,14 @@ pub fn native_digest(ds: &crate::Dataset) -> crate::Result<u64> {
 /// A hash of `rows` as they are in memory, to compare with another of this run and never saved:
 /// each row's id, geometry, heights, measures and values in order, numbers by their bits. Rows
 /// that hash the same are taken for the same ones, without keeping either beside the other. Made
-/// in pieces on several threads, the same however many there are; it stops once the run is
-/// cancelled, however many vertices its rows have.
+/// in pieces on several threads, the same however many there are; it looks at Cancel
+/// between rows, by the vertices and values hashed.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn rows_hash(rows: &crate::Features) -> crate::Result<u64> {
     rows_hash_on(rows, crate::threads::max())
 }
 
-/// The rows of a piece of [`rows_hash`]: fewer than two are hashed on the calling thread alone.
+/// Rows per piece of [`rows_hash`]. Fewer than two pieces are hashed on the calling thread alone.
 #[cfg(not(target_arch = "wasm32"))]
 const HASH_ROWS: usize = 4096;
 
