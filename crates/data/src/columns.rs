@@ -1338,13 +1338,17 @@ impl Part {
     }
 
     /// Keeps the selected rows, moving them out of buffers with no other owner. Their geometry is
-    /// copied out of its buffers: `copy` is told what the selected rows' copy takes, before it is
-    /// made, when another owner shares them.
+    /// copied out of its buffers, or left in them where nothing else holds them and the copy's
+    /// room is refused: `copy` is told what the selected rows' copy takes, before it is made, when
+    /// another owner shares them.
     fn kept(self, keep: &[bool], count: usize, copy: &mut dyn FnMut(usize)) -> (Vec<u64>, Shapes, Vec<Vec<Value>>) {
-        if Arc::strong_count(&self.geoms) > 1 {
-            copy(self.geoms.kept_bytes(keep, &allocation_block));
-        }
-        let geoms = self.geoms.kept(keep, count);
+        let geoms = match Arc::try_unwrap(self.geoms) {
+            Ok(owned) => owned.into_kept(keep, count),
+            Err(shared) => {
+                copy(shared.kept_bytes(keep, &allocation_block));
+                shared.kept(keep, count)
+            }
+        };
         (kept_values(self.ids, keep, count, copy), geoms, self.cols.into_iter().map(|col| kept_col(col, keep, count, copy)).collect())
     }
 
