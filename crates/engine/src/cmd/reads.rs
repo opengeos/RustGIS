@@ -85,9 +85,9 @@ pub struct Read {
 }
 
 impl Read {
-    /// Whether this is an export that wrote its file: neither a Cancel nor a changed project
-    /// takes that back, so it lands to say so.
-    pub fn wrote_file(&self) -> bool {
+    /// Whether this is an export that finished, its file written or its item published: neither a
+    /// Cancel nor a changed project takes that back, so it lands to say so.
+    pub fn exported(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         return self.export.as_ref().is_some_and(|export| export.1.is_ok());
         #[cfg(target_arch = "wasm32")]

@@ -1281,9 +1281,9 @@ fn land_reads(app: &mut RustGisApp) -> bool {
             crate::graphicformat::commit_drafts(app);
         }
         let waiting_left = job.cancel_waiting && job.control.is_cancelled();
-        // An export's file that is written stays, whatever was cancelled or changed since: the
-        // engine says it was, and what became of its delivery.
-        let wrote = done.as_ref().is_ok_and(reads::Read::wrote_file);
+        // An export that finished stays (its file, or the item it published), whatever was
+        // cancelled or changed since: the engine says what became of its delivery.
+        let wrote = done.as_ref().is_ok_and(reads::Read::exported);
         match (job.gone, placed(app, &job.asked)) {
             _ if wrote => {
                 let p = job.asked.params.clone();
@@ -1391,7 +1391,7 @@ pub fn stop(app: &mut RustGisApp, wait: std::time::Duration) {
         let done = job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         match done {
             // An export that wrote its file: its agent hears so.
-            Some(Ok(read)) if read.wrote_file() => {
+            Some(Ok(read)) if read.exported() => {
                 // Begun before it lands, so the losses it says are in the agent's answer.
                 if let Some(relay) = &job.asked.relay {
                     relay.begin_archive_landing(&mut app.session);
@@ -1402,12 +1402,12 @@ pub fn stop(app: &mut RustGisApp, wait: std::time::Duration) {
                 };
                 abandon_begun(app, &job.asked, said);
             }
-            // Still putting its file in place, which nothing here will hear of.
+            // Still putting its file in place, or publishing, which nothing here will hear of.
             None if rustgis_engine::cmd::exports::runs_in_background(job.asked.command).is_some() => {
-                let file = job.asked.params.get("path").and_then(Value::as_str).unwrap_or(&job.asked.what);
+                let what = job.asked.params.get("path").and_then(Value::as_str).unwrap_or(&job.asked.what);
                 let said = crate::i18n::fmt(
-                    "{why}: {tool} may still finish its file, {file}",
-                    &[("why", &why), ("tool", tl_raw!(job.name)), ("file", file)],
+                    "{why}: {tool} may still finish: {what}",
+                    &[("why", &why), ("tool", tl_raw!(job.name)), ("what", what)],
                 );
                 abandon_asked(app, &job.asked, said);
             }

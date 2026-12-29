@@ -243,10 +243,13 @@ pub struct Delegation {
     pub follow_up: bool,
 }
 
-/// What the engine says of the file an export wrote before its run was interrupted, or nothing
-/// when `read` wrote none.
+/// What the calls of a run are answered when its project or map went while one of them read.
+const INTERRUPTED: &str = "Interrupted: the project or active map changed while reading.";
+
+/// What the engine says of what an export gave before its run was interrupted, or nothing when
+/// `read` is none, or gave nothing.
 fn written_file(read: Result<rustgis_engine::cmd::reads::Read, String>, s: &mut Session) -> Option<String> {
-    let read = read.ok().filter(rustgis_engine::cmd::reads::Read::wrote_file)?;
+    let read = read.ok().filter(rustgis_engine::cmd::reads::Read::exported)?;
     Some(match rustgis_engine::cmd::reads::read_land(s, read) {
         Ok(answer) => answer.to_string(),
         Err(refused) => refused,
@@ -1282,16 +1285,24 @@ impl Agent {
                 // A file an export wrote is there all the same: the engine says so as it refuses
                 // the rest.
                 let said = match a.waiting_read() {
-                    Some(pending) if read.as_ref().is_ok_and(rustgis_engine::cmd::reads::Read::wrote_file) => {
+                    Some(pending) if read.as_ref().is_ok_and(rustgis_engine::cmd::reads::Read::exported) => {
                         // With what the landing says it lost, as the call's own answer would give it.
                         let mut completion = std::mem::replace(&mut pending.completion, tools::CommandCompletion::capture(s));
                         completion.resume(s);
                         let landed = read.and_then(|read| rustgis_engine::cmd::reads::read_land(s, read));
-                        Some(completion.finish_with_budget(s, landed, tokens).unwrap_or_else(|refused| refused))
+                        // Room left for what the answer says before it, so its end isn't cut.
+                        let room = tokens.min(tools::MAX_OUTPUT_TOKENS).saturating_sub((INTERRUPTED.len() + 32).div_ceil(4));
+                        Some(match completion.finish_with_budget(s, landed, room) {
+                            Ok(text) => {
+                                let result = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+                                serde_json::json!({"error": INTERRUPTED, "result": result})
+                            }
+                            Err(text) => serde_json::json!({"error": format!("{INTERRUPTED} {text}")}),
+                        })
                     }
                     _ => None,
                 };
-                a.interrupt_read_batch(said.as_deref());
+                a.interrupt_read_batch(said.as_ref());
                 return Step::Done;
             }
             if let Some(child) = &mut a.child {
@@ -1390,21 +1401,15 @@ impl Agent {
             .or_else(|| self.pending_read.as_ref().map(|pending| (pending.opened, pending.map)))
     }
 
-    /// `said`: what the call that waited did before the change, which its answer adds.
-    fn interrupt_read_batch(&mut self, said: Option<&str>) {
-        let why = "Interrupted: the project or active map changed while reading.";
+    /// `said`: the answer of the call that waited, when it did something before the change.
+    fn interrupt_read_batch(&mut self, said: Option<&serde_json::Value>) {
+        let why = INTERRUPTED;
         if let Some(child) = &mut self.child {
             child.interrupt_read_batch(said);
         }
         self.show_child();
         if let Some(pending) = self.pending_read.take() {
-            let answer = said.map_or_else(
-                || why.to_string(),
-                |said| {
-                    let answer = serde_json::json!({"error": format!("{why} {said}")});
-                    tools::bounded_json(&answer, self.config.tool_output_token_limit)
-                },
-            );
+            let answer = said.map_or_else(|| why.to_string(), |said| tools::bounded_json(said, self.config.tool_output_token_limit));
             self.record(pending.call, answer.clone(), answer, true, Vec::new());
         }
         while matches!(&self.state, State::Calls(q, _) if !q.is_empty()) {
@@ -2101,7 +2106,7 @@ mod tests {
         {
             let replaced = name.starts_with("true");
             let mut s = Session::new(rustgis_engine::sample::world_project());
-            let mut a = Agent::new(test_cfg(), &s);
+            let mut a = Agent::new(Config { tool_output_token_limit: 300, ..test_cfg() }, &s);
             let file = dir.path().join(&name);
             assert!(matches!(a.ask("export the countries", &s), Step::Send(_)));
             let mut params = given;
@@ -2127,6 +2132,7 @@ mod tests {
                 _ => None,
             });
             let (said, error) = said.expect("the call is answered");
+            assert!(said.len() <= tools::output_bytes(300), "{said}");
             assert!(said.contains(&name), "{said}");
             assert_eq!(said.contains("dropped.view-extent"), command == "share.exportMap", "{said}");
             assert_eq!(error, replaced, "{said}");

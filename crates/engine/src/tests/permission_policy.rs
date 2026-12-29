@@ -4789,7 +4789,7 @@ fn agents_exports_are_written_off_the_window() {
     let ahead = start(&mut s);
     assert!(ahead.reads() && !file.exists(), "nothing is written before its thread runs");
     let read = ahead.run(&Control::new()).unwrap();
-    assert!(read.wrote_file() && file.exists());
+    assert!(read.exported() && file.exists());
     let mark = s.notice_mark();
     let answer = crate::cmd::reads::read_land(&mut s, read).unwrap();
     assert_eq!(answer["path"], json!(file.display().to_string()));
@@ -4808,7 +4808,7 @@ fn agents_exports_are_written_off_the_window() {
     let stopped = Control::stoppable();
     stopped.cancel();
     let read = start(&mut s).run(&stopped).unwrap();
-    assert!(!read.wrote_file());
+    assert!(!read.exported());
     assert!(crate::cmd::reads::read_land(&mut s, read).is_err());
     assert_eq!(std::fs::read(&file).unwrap(), kept);
 
