@@ -441,6 +441,11 @@ fn same_vertical_code(a: u32, b: u32) -> bool {
         && (!va.is_ellipsoidal() || Crs::from_epsg(a).and_then(Crs::geographic_code) == Crs::from_epsg(b).and_then(Crs::geographic_code))
 }
 
+enum VerticalDrop {
+    Mixed(usize),
+    WrongDatum(usize),
+}
+
 /// A layer has room for one vertical system. Track both lines that name one and retained
 /// height-bearing lines whose vertical system is unknown, so a mixture resolves to unknown.
 #[derive(Default)]
@@ -464,29 +469,22 @@ impl LineReferences {
         self.unknown += other.unknown;
         if let Some(code) = other.first {
             let first = *self.first.get_or_insert(code);
-            self.mixed |= other.mixed || !same_vertical_code(first, code);
+            self.mixed |= other.mixed || (!self.mixed && !same_vertical_code(first, code));
             self.count += other.count;
         }
     }
 
-    fn block(self, crs: Crs, report: &mut ReadReport) -> Option<crate::crs_block::CrsBlock> {
+    fn block(self, crs: Crs) -> (Option<crate::crs_block::CrsBlock>, Option<VerticalDrop>) {
         use crate::crs_block::CrsBlock;
-        use crate::raster::wkt::vertical_dropped;
         if self.mixed || (self.first.is_some() && self.unknown > 0) {
-            let total = self.count + self.unknown;
-            report.messages.push(vertical_dropped(&format!("{total} retained lines name different vertical systems")));
-            return Some(CrsBlock::unknown());
+            return (Some(CrsBlock::unknown()), Some(VerticalDrop::Mixed(self.count + self.unknown)));
         }
-        let code = self.first?;
-        let vertical = vertical_of_code(code)?;
+        let Some(code) = self.first else { return (None, None) };
+        let Some(vertical) = vertical_of_code(code) else { return (None, None) };
         if vertical.is_ellipsoidal() && Crs::from_epsg(code).and_then(Crs::geographic_code) != crs.geographic_code() {
-            report.messages.push(vertical_dropped(&format!(
-                "{} retained lines have ellipsoidal heights in a different datum than the chosen horizontal system",
-                self.count
-            )));
-            return Some(CrsBlock::unknown());
+            return (Some(CrsBlock::unknown()), Some(VerticalDrop::WrongDatum(self.count)));
         }
-        Some(vertical)
+        (Some(vertical), None)
     }
 }
 
@@ -1194,6 +1192,7 @@ fn layers(
             .collect(),
     );
     let mut out = Vec::with_capacity(total.min(MAX_LAYERS));
+    let (mut mixed_lines, mut datum_lines) = (0usize, 0usize);
     for (((ty, family), rows), name) in sorted.into_iter().zip(names) {
         // A layer of volumes stands on its base, when one of them has a height to stand by, unless
         // every one of them stands in its parts.
@@ -1259,11 +1258,31 @@ fn layers(
         }
         ds.crs = (crs != Crs::LonLat).then_some(crs);
         ds.held_in = crs;
-        ds.record_vertical(references.block(crs, &mut report).or_else(|| vertical.clone()));
+        let (line_vertical, drop) = references.block(crs);
+        match drop {
+            Some(VerticalDrop::Mixed(n)) => mixed_lines += n,
+            Some(VerticalDrop::WrongDatum(n)) => datum_lines += n,
+            None => {}
+        }
+        ds.record_vertical(line_vertical.or_else(|| vertical.clone()));
         ds.drop_zm(&mut report, z_dropped);
         ds.zm_dropped |= infinite_z > 0;
         report.messages.count_infinite_zm(infinite_z as u64);
         out.push((ds, report));
+    }
+    if let Some((_, report)) = out.first_mut() {
+        let mut parts = Vec::new();
+        if mixed_lines > 0 {
+            parts.push(format!("{mixed_lines} retained lines name different or unrecognised vertical systems"));
+        }
+        if datum_lines > 0 {
+            parts.push(format!(
+                "{datum_lines} retained lines have ellipsoidal heights in a different datum than the chosen horizontal system"
+            ));
+        }
+        if !parts.is_empty() {
+            report.messages.push(crate::raster::wkt::vertical_dropped(&parts.join("; ")));
+        }
     }
     if total > MAX_LAYERS
         && let Some((_, report)) = out.first_mut()

@@ -582,11 +582,16 @@ fn written_dim(e: &BytesStart) -> Option<Box<str>> {
     Some(written_attribute("srsDimension", value).into())
 }
 
-/// An `srsName` as written, for the elements a copy wraps. Values past 256 bytes aren't repeated.
+/// An `srsName` as written, for the elements a copy wraps. A value past 256 bytes is written as
+/// `?` so copies record an unrecognised declaration rather than falling back to an ancestor's.
 fn written_srs(e: &BytesStart) -> Option<Box<str>> {
     let a = e.attributes().flatten().find(|a| a.key.local_name().into_inner() == "srsName")?;
     let value = a.value.trim();
-    (!value.is_empty() && value.len() <= 256).then(|| written_attribute("srsName", value).into())
+    if value.is_empty() {
+        return None;
+    }
+    let value = if value.len() <= 256 { value } else { "?" };
+    Some(written_attribute("srsName", value).into())
 }
 
 /// Whether the `<!` markup error at `at` is the text ending at `<!` (a cut), not markup that `<!`
@@ -678,6 +683,7 @@ impl Index {
         empty: bool,
         depth: usize,
         base: usize,
+        holder_srs: Option<&str>,
         scopes: &mut Scopes,
         open: &mut Vec<Open>,
     ) {
@@ -687,8 +693,9 @@ impl Index {
             return;
         }
         let name = e.local_name().into_inner();
-        let (around, dim, srs, prototype, hidden) =
-            open.last().map_or((base, None, None, false, false), |o| (o.scope, o.dim.clone(), o.srs.clone(), o.prototype, o.undrawn));
+        let (around, dim, srs, prototype, hidden) = open.last().map_or((base, None, holder_srs.map(Box::from), false, false), |o| {
+            (o.scope, o.dim.clone(), o.srs.clone(), o.prototype, o.undrawn)
+        });
         let kind = match () {
             _ if hidden || undrawn(name) || !linkable_name(name) => Kind::Other,
             _ if prototype => Kind::Prototype,
@@ -755,8 +762,9 @@ impl Index {
         let (mut depth, mut rooted) = (0usize, false);
         // The member being read: where it starts, and the depth its end tag brings back.
         let mut member: Option<(usize, usize)> = None;
-        // The `featureMembers` being read, by its place in `holders`.
+        // The `featureMembers` being read, by its place in `holders`, and any `srsName` it carries.
         let mut holder: Option<usize> = None;
+        let mut holder_srs: Option<Box<str>> = None;
         // The objects finished inside the member being read, and the one open now.
         let mut finished: Vec<(usize, usize)> = Vec::new();
         let mut child_start: Option<usize> = None;
@@ -804,6 +812,7 @@ impl Index {
                     }
                     if depth == 1 {
                         holder = None;
+                        holder_srs = None;
                         scopes.stack.truncate(1);
                         base = 0;
                     }
@@ -850,6 +859,7 @@ impl Index {
                         let tag = text.get(start..position(&reader)).unwrap_or_default().to_string();
                         index.holders.push((tag, format!("</{}>", e.name().into_inner())));
                         holder = Some(index.holders.len() - 1);
+                        holder_srs = written_srs(e);
                         if let Some(scope) = scopes.within(0, e) {
                             scopes.stack.push(scope);
                             base = scopes.stack.len() - 1;
@@ -872,7 +882,7 @@ impl Index {
                 _ => {}
             }
             if !index.named.is_empty() && member.is_some() {
-                index.spot(e, (start, position(&reader)), empty, depth, base, &mut scopes, &mut open);
+                index.spot(e, (start, position(&reader)), empty, depth, base, holder_srs.as_deref(), &mut scopes, &mut open);
             }
             if !empty {
                 depth += 1;
@@ -1652,9 +1662,9 @@ struct Pending<'a, 'i> {
     at: At,
     /// It is a solid's exterior: the solid is lost with what it points to.
     solid: bool,
-    /// An implicit geometry's: where its prototype is placed, and any vertical code declared on its
-    /// reference point (used only when the model itself declares none).
-    place: Option<(Placement, Option<u32>)>,
+    /// An implicit geometry's: where its prototype is placed, and any vertical reference declared
+    /// on its reference point (used only when the prototype line declares none).
+    place: Option<(Placement, DeclaredVertical)>,
 }
 
 /// A geometry of an object, by where it is written ([`place_in`]) and the level of detail it is read
@@ -1804,7 +1814,6 @@ struct Root {
 #[derive(Default)]
 struct Reading {
     model_vertical: Option<u32>,
-    last_line_system: Option<(u32, bool)>,
     counts: Counts,
     said: Said,
     budget: usize,
@@ -2155,7 +2164,7 @@ impl Reading {
         &mut self,
         link: Pending<'a, 'i>,
         place: Placement,
-        reference_vertical: Option<u32>,
+        reference_vertical: DeclaredVertical,
         targets: &mut Targets<'a, 'i>,
         parts: &mut ObjectParts,
         links: &mut Links<'a, 'i>,
@@ -2343,11 +2352,11 @@ impl Reading {
 
     /// A geometry read into the object's parts at `at`.
     fn add(&mut self, parts: &mut ObjectParts, at: At, got: Got) {
-        self.add_with_fallback(parts, at, got, None);
+        self.add_with_fallback(parts, at, got, DeclaredVertical::Absent);
     }
 
-    fn add_with_fallback(&mut self, parts: &mut ObjectParts, at: At, got: Got, instance_vertical: Option<u32>) {
-        let Got { faces, surface, mut lines, points, heights, solid } = got;
+    fn add_with_fallback(&mut self, parts: &mut ObjectParts, at: At, got: Got, instance_vertical: DeclaredVertical) {
+        let Got { faces, surface, lines, points, heights, solid } = got;
         parts.heights.add(&heights);
         parts.solid |= solid;
         let (rank, lod) = (at.rank(), at.lod.map(|l| l.to_string()));
@@ -2355,19 +2364,15 @@ impl Reading {
             self.counts.dropped_rings += faces.dropped_rings;
             parts.surfaces.push(Surface { lod: lod.clone(), rank, faces });
         }
-        lines.retain(|(line, _)| !line.is_empty());
-        for (line, code) in &mut lines {
-            if let Some(n) = code.or(self.model_vertical).or(instance_vertical).filter(|_| line.iter().any(|p| p[2].is_finite())) {
-                let known = match self.last_line_system {
-                    Some((last, known)) if last == n => known,
-                    _ => vertical_of_code(n).is_some(),
-                };
-                self.last_line_system = Some((n, known));
-                *code = known.then_some(n);
-            } else {
-                *code = None;
-            }
-        }
+        let model = self.model_vertical.map_or(DeclaredVertical::Absent, DeclaredVertical::Known);
+        let lines: Vec<(Vec<P3>, Option<u32>)> = lines
+            .into_iter()
+            .filter(|(line, _)| !line.is_empty())
+            .map(|(line, declared)| {
+                let code = if line.iter().any(|p| p[2].is_finite()) { declared.or(instance_vertical).or(model).known() } else { None };
+                (line, code)
+            })
+            .collect();
         if !lines.is_empty() {
             parts.lines.add_named_lines(rank, || lod.clone(), lines);
         }
@@ -2422,13 +2427,51 @@ fn place_in(n: &Node, wrap_at: (usize, usize), copies: &HashMap<usize, (usize, u
     }
 }
 
+/// Vertical reference declared by the nearest `srsName` on a geometry or its ancestors.
+#[derive(Clone, Copy, Default)]
+enum DeclaredVertical {
+    /// No non-empty `srsName` was found; fall back to an enclosing reference point or model.
+    #[default]
+    Absent,
+    /// The nearest `srsName` named no recognized vertical system (such as a horizontal-only CRS).
+    Unknown,
+    /// The nearest `srsName` named this recognized vertical or 3D geographic EPSG code.
+    Known(u32),
+}
+
+impl DeclaredVertical {
+    fn or(self, fallback: Self) -> Self {
+        match self {
+            Self::Absent => fallback,
+            declared => declared,
+        }
+    }
+
+    fn known(self) -> Option<u32> {
+        match self {
+            Self::Known(code) => Some(code),
+            Self::Absent | Self::Unknown => None,
+        }
+    }
+}
+
+fn nearest_vertical(node: &Node) -> DeclaredVertical {
+    let Some(srs) = node.ancestors().find_map(|n| attribute(&n, "srsName").map(str::trim).filter(|s| !s.is_empty())) else {
+        return DeclaredVertical::Absent;
+    };
+    match line_vertical_code(srs).filter(|&c| vertical_of_code(c).is_some()) {
+        Some(code) => DeclaredVertical::Known(code),
+        None => DeclaredVertical::Unknown,
+    }
+}
+
 /// What one geometry holds.
 #[derive(Default)]
 struct Got {
     faces: Faces,
     /// It holds surfaces, kept or not.
     surface: bool,
-    lines: Vec<(Vec<P3>, Option<u32>)>,
+    lines: Vec<(Vec<P3>, DeclaredVertical)>,
     /// Its points, each with whether it is an implicit geometry's reference point.
     points: Vec<(P3, bool)>,
     /// The positions given with a height, which an object's heights come from (not an implicit
@@ -2650,7 +2693,14 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
                 if attribute(g, "orientation").map(str::trim) == Some("-") {
                     line.reverse();
                 }
-                self.add_line(g, line);
+                let mut curve = elements(base).next().unwrap_or(base);
+                while local(&curve) == "OrientableCurve" {
+                    let Some(inner) = elements(curve).find(|c| local(c) == "baseCurve").and_then(|b| elements(b).next()) else {
+                        break;
+                    };
+                    curve = inner;
+                }
+                self.add_line(&curve, line);
                 self.drawn += 1;
             }
             "Polygon" | "Triangle" | "Rectangle" | "PolygonPatch" => self.face(g)?,
@@ -2750,9 +2800,7 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
             Some(rel) => elements(rel).next().map(To::Node),
             None => None,
         };
-        let reference_vertical = point
-            .ancestors()
-            .find_map(|n| attribute(&n, "srsName").and_then(line_vertical_code).filter(|&c| vertical_of_code(c).is_some()));
+        let reference_vertical = nearest_vertical(&point);
         match (place, to) {
             (Some(place), Some(to)) => {
                 self.links.push(Pending { to, wait: None, at: self.at, solid: false, place: Some((place, reference_vertical)) });
@@ -2832,14 +2880,8 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
     }
 
     fn add_line(&mut self, geometry: &Node, line: Vec<P3>) {
-        let code = if self.local {
-            None
-        } else {
-            geometry
-                .ancestors()
-                .find_map(|n| attribute(&n, "srsName").and_then(line_vertical_code).filter(|&c| vertical_of_code(c).is_some()))
-        };
-        self.got.lines.push((line, code));
+        let declared = if self.local { DeclaredVertical::Absent } else { nearest_vertical(geometry) };
+        self.got.lines.push((line, declared));
     }
 
     fn line_positions(&mut self, node: &Node) -> Option<Vec<P3>> {

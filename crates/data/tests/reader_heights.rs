@@ -135,7 +135,7 @@ fn citygml_records_vertical_systems_of_retained_lines() {
     assert_eq!(heights(&layer), Some(vec![0.0, 5.0]));
     let notices: Vec<_> = report.messages.iter().filter(|note| note.loss == Some(LossCode::DroppedVerticalCrs)).collect();
     assert_eq!(notices.len(), 1);
-    assert!(notices[0].contains("2 retained lines name different vertical systems"));
+    assert!(notices[0].contains("2 retained lines name different or unrecognised vertical systems"));
 
     // Equivalent vertical systems spelled differently (EPSG:7415 vs EPSG:28992+5709) agree.
     let nap_pair = r#"<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0"
@@ -185,6 +185,57 @@ fn citygml_records_vertical_systems_of_retained_lines() {
         </tran:lod1MultiCurve></tran:Road></core:cityObjectMember>
     </core:CityModel>"##;
     let out = citygml::read("linked.gml", inherited_and_linked.as_bytes(), None).unwrap();
+    let bldg = out.iter().find(|(ds, _)| ds.name.contains("Building")).unwrap();
+    let road = out.iter().find(|(ds, _)| ds.name.contains("Road")).unwrap();
+    assert_eq!(bldg.0.crs_block, CrsBlock::of_epsg(5773));
+    assert_eq!(road.0.crs_block, CrsBlock::of_epsg(5773));
+
+    // A horizontal-only LineString inside a compound MultiCurve stops at its nearest declaration
+    // (unknown), and an OrientableCurve inherits from its base LineString.
+    let nearest_and_oriented = r#"<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0"
+        xmlns:bldg="http://www.opengis.net/citygml/building/2.0"
+        xmlns:tran="http://www.opengis.net/citygml/transportation/2.0"
+        xmlns:gml="http://www.opengis.net/gml">
+        <gml:boundedBy><gml:Envelope srsName="EPSG:32633">
+            <gml:lowerCorner>500000 4600000</gml:lowerCorner><gml:upperCorner>500010 4600010</gml:upperCorner>
+        </gml:Envelope></gml:boundedBy>
+        <core:cityObjectMember><bldg:Building gml:id="b1"><bldg:lod1MultiCurve>
+            <gml:MultiCurve srsName="urn:ogc:def:crs,crs:EPSG::32633,crs:EPSG::5773"><gml:curveMember>
+                <gml:LineString srsName="EPSG:32633"><gml:posList srsDimension="3">500000 4600000 1 500010 4600010 5</gml:posList></gml:LineString>
+            </gml:curveMember></gml:MultiCurve>
+        </bldg:lod1MultiCurve></bldg:Building></core:cityObjectMember>
+        <core:cityObjectMember><tran:Road gml:id="r1"><tran:lod1MultiCurve>
+            <gml:MultiCurve><gml:curveMember><gml:OrientableCurve orientation="-"><gml:baseCurve>
+                <gml:LineString srsName="urn:ogc:def:crs,crs:EPSG::32633,crs:EPSG::5773">
+                    <gml:posList srsDimension="3">500000 4600000 1 500010 4600010 5</gml:posList>
+                </gml:LineString>
+            </gml:baseCurve></gml:OrientableCurve></gml:curveMember></gml:MultiCurve>
+        </tran:lod1MultiCurve></tran:Road></core:cityObjectMember>
+    </core:CityModel>"#;
+    let out = citygml::read("oriented.gml", nearest_and_oriented.as_bytes(), None).unwrap();
+    let bldg = out.iter().find(|(ds, _)| ds.name.contains("Building")).unwrap();
+    let road = out.iter().find(|(ds, _)| ds.name.contains("Road")).unwrap();
+    assert_eq!(bldg.0.crs_block, Some(CrsBlock::unknown()));
+    assert_eq!(road.0.crs_block, CrsBlock::of_epsg(5773));
+
+    // A featureMembers holder's srsName is preserved on cross-member linked copies too.
+    let holder_linked = r##"<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0"
+        xmlns:bldg="http://www.opengis.net/citygml/building/2.0"
+        xmlns:tran="http://www.opengis.net/citygml/transportation/2.0"
+        xmlns:gml="http://www.opengis.net/gml" xmlns:xlink="http://www.w3.org/1999/xlink">
+        <gml:boundedBy><gml:Envelope srsName="EPSG:32633">
+            <gml:lowerCorner>500000 4600000</gml:lowerCorner><gml:upperCorner>500010 4600010</gml:upperCorner>
+        </gml:Envelope></gml:boundedBy>
+        <gml:featureMembers srsName="urn:ogc:def:crs,crs:EPSG::32633,crs:EPSG::5773">
+            <bldg:Building gml:id="b1"><bldg:lod1MultiCurve><gml:MultiCurve><gml:curveMember>
+                <gml:LineString gml:id="fm-line"><gml:posList srsDimension="3">500000 4600000 1 500010 4600010 5</gml:posList></gml:LineString>
+            </gml:curveMember></gml:MultiCurve></bldg:lod1MultiCurve></bldg:Building>
+            <tran:Road gml:id="r1"><tran:lod1MultiCurve><gml:MultiCurve>
+                <gml:curveMember xlink:href="#fm-line"/>
+            </gml:MultiCurve></tran:lod1MultiCurve></tran:Road>
+        </gml:featureMembers>
+    </core:CityModel>"##;
+    let out = citygml::read("holder.gml", holder_linked.as_bytes(), None).unwrap();
     let bldg = out.iter().find(|(ds, _)| ds.name.contains("Building")).unwrap();
     let road = out.iter().find(|(ds, _)| ds.name.contains("Road")).unwrap();
     assert_eq!(bldg.0.crs_block, CrsBlock::of_epsg(5773));
