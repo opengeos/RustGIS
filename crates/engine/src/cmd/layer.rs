@@ -6907,7 +6907,9 @@ pub(super) fn read_gpkg_bytes(label: &str, bytes: &[u8], p: &Value) -> Result<Gp
     });
     for name in to_read {
         rustgis_data::progress::check().map_err(err)?;
-        let result = read.held.read_here(|| upload.read_table(&name));
+        read.held.next_table();
+        // Not `read_here`: a lone table read ahead is counted too while it waits to land.
+        let Some(result) = read.held.read(|| Some(upload.read_table(&name))) else { continue };
         // Here too, for the codes said as the table lands.
         super::missing_codes::look_through(result.as_ref().ok());
         read.tables.push((name, result));
@@ -8140,9 +8142,9 @@ pub(crate) struct ConvertedFile {
 #[cfg(not(target_arch = "wasm32"))]
 type ConvertedTable = (rustgis_data::source::duckdb::Output, Vec<PreparedSqlPart>);
 
-/// The rows read of a database's or a GeoPackage's tables that haven't landed yet, counted in what the process holds
-/// ([`rustgis_data::memory::held`]), as other work's limits plan for meanwhile. The tables of one
-/// add share an allowance ([`HeldRows::sharing`]).
+/// The rows read of a database's or a GeoPackage's tables, counted in what the process holds
+/// ([`rustgis_data::memory::held`]) until the add that read them ends, as other work's limits plan
+/// for. The tables of one add share an allowance ([`HeldRows::sharing`]).
 #[derive(Default)]
 pub(crate) struct HeldRows {
     held: rustgis_data::memory::Holding,
@@ -19654,6 +19656,7 @@ mod geodatabase_tests {
                 (out.unwrap(), s.map().layers.len(), s.project.tables.len(), said)
             })
         };
+        let mut added = Vec::new();
         for how in ["path", "ahead", "upload"] {
             let (out, layers, tables, said) = add(1 << 30, how, json!({}));
             assert_eq!((layers, tables, said.len()), (1, 12, 0), "{how}: they fit");
@@ -19662,6 +19665,7 @@ mod geodatabase_tests {
             assert_eq!(layers, 1, "{how}: the features come first");
             assert!((1..12).contains(&tables), "{how}: {tables} tables, {said:?}");
             assert_eq!(said.len(), 1, "{how}: {said:?}");
+            added.push(tables);
             let left = 12 - tables;
             let expected = format!("{at}: {left} table(s) not added, as the tables loaded at once may hold 12 MiB together: t{tables:02}");
             assert!(said[0].starts_with(&expected), "{how}: {said:?}");
@@ -19671,6 +19675,15 @@ mod geodatabase_tests {
             let (_, _, tables, said) = add(12 << 20, how, json!({"layer": "t11"}));
             assert_eq!((tables, said.len()), (1, 0), "{how}: by name");
         }
+        assert!(added.iter().all(|n| Some(n) == added.first()), "every way adds as many: {added:?}");
+        // An upload's only table is counted while it waits to land.
+        let mut one = Dataset::new("one", GeometryType::None, vec![Field::new("note", FieldType::Text)]);
+        one.push(None, vec![V::Text("a".repeat(400))]);
+        let lone = dir.join("lone.gpkg");
+        rustgis_data::io::write_path(&one, &lone).unwrap();
+        let waiting = super::read_gpkg_bytes("lone.gpkg", &std::fs::read(&lone).unwrap(), &json!({})).unwrap();
+        assert_eq!(waiting.tables.len(), 1);
+        assert!(waiting.held.held.bytes() > 0);
         // Two feature tables: the second is past what the first leaves, but can be read in place.
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
