@@ -51244,6 +51244,17 @@ fn a_fill_run_ahead_is_taken_by_the_layers() {
     s.run("map.projection", &json!({"type": "robinson"})).unwrap();
     read_land(&mut s, read).unwrap();
     assert!(s.map().layers.iter().filter(|l| !l.is_raster()).all(|l| l.is_cached("robinson")));
+    // A layer drawn from its own rows takes the worker's extents, and is counted like one filled.
+    let mut held = rustgis_data::Dataset::new("Held", rustgis_data::GeometryType::Point, vec![]);
+    held.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(9.0, 48.0))), vec![]);
+    held.hold_in(rustgis_data::raster::Crs::from_epsg(32632).unwrap()).unwrap();
+    let mut s = Session::new(Project::default());
+    crate::cmd::layer::add_dataset(&mut s, held);
+    s.map_mut().projection = rustgis_map::Projection::Custom("EPSG:32632".into());
+    s.run("cache.empty", &Value::Null).unwrap();
+    let read = read_ahead(&mut s, "cache.fill", &Value::Null).unwrap().run(&Control::new()).unwrap();
+    assert_eq!(read_land(&mut s, read).unwrap()["cached"], 1);
+    assert!(matches!(s.map().layers[0].projected_cache(), Shapes::Rows(_)));
 }
 
 /// A sheet's footer lines its right column up with a legend at the right of the frame, between

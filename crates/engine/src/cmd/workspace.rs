@@ -555,6 +555,7 @@ fn fill_ahead(_: &Session) -> Option<super::reads::ReadWork> {
 /// case where both copies are held until the fill is done.
 fn land_fill(s: &mut Session) -> Result<usize, String> {
     let mut filled = super::reads::take::<Result<Filled, String>>(s, FILLING).transpose()?;
+    let mut n = 0;
     if let Some(filled) = &mut filled {
         filled.layers.retain(|copy| {
             s.project.maps.iter().any(|m| {
@@ -569,11 +570,11 @@ fn land_fill(s: &mut Session) -> Result<usize, String> {
         for m in &mut s.project.maps {
             let key = m.projection.code();
             for l in m.layers.iter_mut().filter(|l| !l.is_raster()) {
-                filled.layers.iter().for_each(|copy| l.take_own_extents(copy, &key));
+                n += usize::from(filled.layers.iter().any(|copy| l.take_own_extents(copy, &key)));
             }
         }
     }
-    let n = fill_cache(s);
+    n += fill_cache(s);
     // Held until the layers have taken its copies.
     drop(filled);
     Ok(n)

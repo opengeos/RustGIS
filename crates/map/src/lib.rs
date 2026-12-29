@@ -2450,7 +2450,8 @@ impl Layer {
 
     /// Takes what [`Layer::projected_in`] worked out for `key` on `copy`, a copy of this layer
     /// drawn from its own rows: there is no projected copy to share then, only their extents.
-    pub fn take_own_extents(&mut self, copy: &Layer, key: &str) {
+    /// Whether it did.
+    pub fn take_own_extents(&mut self, copy: &Layer, key: &str) -> bool {
         let crs = self.dataset.coord_crs();
         if self.is_cached(key)
             || !copy.projected_own
@@ -2458,7 +2459,7 @@ impl Layer {
             || crs != copy.dataset.coord_crs()
             || !self.dataset.features.shares_geometry(&copy.dataset.features)
         {
-            return;
+            return false;
         }
         self.display = None;
         self.projected_own = true;
@@ -2466,6 +2467,7 @@ impl Layer {
         (self.projected_extents, self.projected_vertices) = (copy.projected_extents.clone(), copy.projected_vertices);
         self.flat_unplaced = Unplaced::new(self, Ok(0));
         self.after_fill(key, crs);
+        true
     }
 
     /// Web Mercator copies of every geometry (see [`Layer::projected_in`]).
