@@ -336,29 +336,42 @@ fn preview(app: &mut RustGisApp, ui: &mut Ui, i: usize, t: &Tokens) {
 /// source.
 const MAX_MARKDOWN: usize = 20_000;
 
-/// Saves the typing in every cell of every notebook, before cells change places.
+/// Whether a text cell of `source` shows as Markdown.
+fn shows_markdown(source: &str) -> bool {
+    !source.trim().is_empty() && source.chars().nth(MAX_MARKDOWN).is_none()
+}
+
+/// Saves the typing in every cell of every notebook, before cells change places or another is
+/// opened. A cell changed since it was typed in keeps its change, as when it is drawn.
 fn save_typing(app: &mut RustGisApp) {
     let typed: Vec<_> = app.docs.edits.drain().collect();
-    for ((n, c), (text, _)) in typed {
+    for ((n, c), (text, from)) in typed {
+        let now = app.session.project.notebooks.get(n).and_then(|nb| nb.cells.get(c)).map(|c| c.source.as_str());
+        if text == from || now != Some(from.as_str()) {
+            continue;
+        }
         run(app, "notebook.editCell", json!({"notebook": n, "cell": c, "source": text}));
     }
     app.docs.writing = None;
     app.docs.focus_cell = None;
 }
 
+/// Opens cell `k` of notebook `i` for writing, the typing in others saved.
+fn write_in(app: &mut RustGisApp, i: usize, k: usize) {
+    save_typing(app);
+    app.docs.writing = Some((i, k));
+    app.docs.focus_cell = Some((i, k));
+}
+
 /// Shift+Enter in cell `k` of notebook `i`, its typing saved: runs a command cell and goes on to
-/// the next one, adding it after the last cell, as Jupyter does.
+/// the next cell, adding one after the last, as Jupyter does.
 fn run_and_go_on(app: &mut RustGisApp, i: usize, k: usize, runs: bool) {
     let Some(nb) = app.session.project.notebooks.get(i) else { return };
-    let next = nb.cells.iter().enumerate().skip(k + 1).find(|(_, c)| c.kind == CellKind::Code).map(|(n, _)| n);
-    let last = k + 1 == nb.cells.len();
     // Added before the run, which on the desktop lands later: the cell it runs keeps its place.
-    let next = if runs && next.is_none() && last {
-        run(app, "notebook.addCell", json!({"notebook": i, "kind": "code"})).map(|_| k + 1)
-    } else {
-        next
-    };
-    app.docs.focus_cell = next.map(|n| (i, n));
+    let next = k + 1 < nb.cells.len() || (runs && run(app, "notebook.addCell", json!({"notebook": i, "kind": "code"})).is_some());
+    if next {
+        write_in(app, i, k + 1);
+    }
     if runs {
         run(app, "notebook.run", json!({"notebook": i, "cell": k}));
         app.map.invalidate();
@@ -428,7 +441,7 @@ pub fn notebook(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let shown = || if language.is_none() { rustgis_engine::cmd::notebook::readable_output(out) } else { out.to_string() };
             docs.outputs.entry((i, k)).or_insert_with(shown).clone()
         });
-        let as_markdown = cell.kind == CellKind::Markdown && !cell.source.trim().is_empty() && cell.source.len() <= MAX_MARKDOWN;
+        let as_markdown = cell.kind == CellKind::Markdown && shows_markdown(&cell.source);
         egui::Frame::NONE.stroke(egui::Stroke::new(1.0, t.border)).corner_radius(4).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             // What follows is drawn once every button that changes the cells was looked at.
@@ -440,7 +453,7 @@ pub fn notebook(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     (CellKind::Markdown, _) => tl!("Text").to_string(),
                 };
                 let kind = match cell.ran.filter(|_| cell.kind == CellKind::Code) {
-                    Some(count) => format!("{kind} [{count}]"),
+                    Some(count) => crate::i18n::fmt("{kind} [{count}]", &[("kind", &kind), ("count", &count.to_string())]),
                     None => kind,
                 };
                 let name = ui.label(egui::RichText::new(kind).small().color(t.text_dim)).id;
@@ -453,8 +466,7 @@ pub fn notebook(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     app.map.invalidate();
                 }
                 if as_markdown && ui.small_button(tl!("Edit")).clicked() {
-                    app.docs.writing = Some((i, k));
-                    app.docs.focus_cell = Some((i, k));
+                    write_in(app, i, k);
                 }
                 for (label, to) in [(tl!("Move Up"), k.checked_sub(1)), (tl!("Move Down"), Some(k + 1).filter(|to| *to < n))] {
                     if ui.add_enabled(to.is_some(), egui::Button::new(label).small()).clicked()
@@ -487,8 +499,7 @@ pub fn notebook(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 if ui.rect_contains_pointer(shown.rect)
                     && ui.input(|input| input.pointer.button_double_clicked(egui::PointerButton::Primary))
                 {
-                    app.docs.writing = Some((i, k));
-                    app.docs.focus_cell = Some((i, k));
+                    write_in(app, i, k);
                 }
                 return;
             }
@@ -868,6 +879,56 @@ mod tests {
                 assert!(button.rect().right() <= pane + 8.0, "{label}");
             }
         }
+    }
+
+    /// Going from cell to cell keeps what was typed: Shift+Enter opens a text cell next, opening
+    /// another saves the first, and a cell put before one typed in isn't written over (#1056).
+    #[test]
+    fn a_notebooks_typing_stays_with_its_cell() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.run("notebook.new", json!({"name": "Trip"})).unwrap();
+        for (kind, source) in [("markdown", "One"), ("markdown", "Two")] {
+            app.run("notebook.addCell", json!({"kind": kind, "source": source})).unwrap();
+        }
+        app.run("ui.pane.notebook", Value::Null).unwrap();
+        let builder = egui_kittest::Harness::builder().with_accessibility_check(false);
+        let mut h = builder.with_size(vec2(1440.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let source = |h: &egui_kittest::Harness<'_, RustGisApp>, k: usize| h.state().session.project.notebooks[0].cells[k].source.clone();
+        // From a text cell to the text cell after it.
+        super::write_in(h.state_mut(), 0, 2);
+        h.run_steps(3);
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(h.state().docs.writing, Some((0, 3)));
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.event(egui::Event::Text("Second".into()));
+        h.run_steps(2);
+        // The first text cell's Edit (the ribbon has one of its own, above).
+        let edits: Vec<_> = h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Edit").collect();
+        edits[edits.len() - 2].click();
+        h.run_steps(3);
+        assert_eq!((source(&h, 3).as_str(), h.state().docs.writing), ("Second", Some((0, 2))));
+
+        // Typing for a cell another has taken the place of, and typing back to what was there.
+        let app = h.state_mut();
+        let depth = app.session.undo_depth();
+        app.docs.edits.insert((0, 2), ("Mine".into(), "Before".into()));
+        app.docs.edits.insert((0, 3), ("Second".into(), "Second".into()));
+        super::save_typing(app);
+        assert_eq!((source(&h, 2).as_str(), source(&h, 3).as_str()), ("One", "Second"));
+        assert_eq!(h.state().session.undo_depth(), depth);
+
+        // The length is counted in characters.
+        assert!(super::shows_markdown(&"地".repeat(super::MAX_MARKDOWN)));
+        assert!(!super::shows_markdown(&"地".repeat(super::MAX_MARKDOWN + 1)));
     }
 
     /// Analyze keeps an item for what it lists, before anything is published.

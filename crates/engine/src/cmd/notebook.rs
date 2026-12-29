@@ -421,20 +421,33 @@ fn run_taking(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(ran) = super::reads::take::<super::gp::RanAheads>(s, NOTEBOOK_AHEAD) {
         s.item_name("notebook", p)?;
-        // Of one cell's run, only that cell: the next can be written meanwhile.
-        let what_ran = |item: &Option<(String, Value)>| {
-            let (name, content) = item.as_ref()?;
-            let cells = content.get("cells")?;
-            let cell = p.get("cell").and_then(Value::as_u64).and_then(|k| usize::try_from(k).ok());
-            let cells = if let Some(k) = cell { cells.get(k)? } else { cells };
-            Some((name.clone(), content.get("language").cloned(), cells.clone()))
-        };
-        if what_ran(&ran.item) != what_ran(&super::workflows::item_snapshot(s, NOTEBOOK_AHEAD, p)) {
+        let now = super::workflows::item_snapshot(s, NOTEBOOK_AHEAD, p);
+        let cell = p.get("cell").and_then(Value::as_u64).and_then(|k| usize::try_from(k).ok());
+        if !still_what_ran(ran.item.as_ref(), now.as_ref(), cell) {
             return Err("the notebook changed since it was prepared: run it again".into());
         }
         return super::gp::taking(s, ran, |s| run_trusted(s, p));
     }
     run_trusted(s, p)
+}
+
+/// Whether the notebook `now` is still the one that ran, both as [`super::workflows::item_snapshot`]
+/// takes them. Of one cell's run, only that cell: the next can be written meanwhile. One with the
+/// same source elsewhere could be in its place, so then no cell may have changed.
+#[cfg(not(target_arch = "wasm32"))]
+fn still_what_ran(ran: Option<&(String, Value)>, now: Option<&(String, Value)>, cell: Option<usize>) -> bool {
+    let (Some((name, ran)), Some((name_now, now))) = (ran, now) else { return ran.is_none() && now.is_none() };
+    if name != name_now || ran.get("language") != now.get("language") {
+        return false;
+    }
+    let the_only = |item: &Value| -> bool {
+        let Some(cells) = item.get("cells").and_then(Value::as_array) else { return false };
+        cell.and_then(|k| cells.get(k)).is_some_and(|c| cells.iter().filter(|other| *other == c).count() == 1)
+    };
+    match cell {
+        Some(k) if the_only(ran) && the_only(now) => ran.get("cells").and_then(|c| c.get(k)) == now.get("cells").and_then(|c| c.get(k)),
+        _ => ran.get("cells") == now.get("cells"),
+    }
 }
 
 /// [`run_cells`], under the narrowed authority of a notebook that isn't the user's own.

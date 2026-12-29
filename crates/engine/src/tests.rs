@@ -14032,6 +14032,15 @@ fn a_cell_worked_out_lands_after_another_cell_changed() {
         assert_eq!(landed.is_ok(), lands, "{change} {edit}: {landed:?}");
         assert_eq!(s.map().layers.len() > layers, lands, "{change} {edit}");
     }
+    // Another cell with its source isn't taken for it once it moved.
+    let mut s = world_with_items();
+    let source = s.project.notebooks.iter().find(|nb| nb.name == "Dots").unwrap().cells[2].source.clone();
+    s.run("notebook.addCell", &json!({"notebook": "Dots", "source": source, "at": 2})).unwrap();
+    let p = json!({"notebook": "Dots", "cell": 3});
+    let read = crate::cmd::reads::read_ahead(&mut s, "notebook.run", &p).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("notebook.moveCell", &json!({"notebook": "Dots", "cell": 3, "to": 0})).unwrap();
+    let landed = crate::cmd::reads::read_land(&mut s, read);
+    assert!(landed.is_err_and(|e| e.contains("changed since it was prepared")));
 }
 
 /// Cells move, count their runs and forget their outputs; a Jupyter file keeps the counts (#1056).
