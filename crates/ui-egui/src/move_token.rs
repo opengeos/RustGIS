@@ -26,10 +26,11 @@ fn box_id(form: Option<&'static str>) -> egui::Id {
 /// that came about, and before one opened anew is drawn (#6240). One that stays open, as after an
 /// add refused, keeps it.
 pub(crate) fn forget_closed(app: &mut RustGisApp, ctx: &egui::Context) {
-    let form = app.dialogs.open.filter(|form| matches!(*form, "addUrl" | "addTiles" | "addService"));
-    let shown = std::mem::replace(&mut app.dialogs.address_form, form);
+    let opened = app.dialogs.opened;
+    let form = app.dialogs.open.filter(|form| matches!(*form, "addUrl" | "addTiles" | "addService")).map(|form| (form, opened));
+    let shown = std::mem::replace(&mut app.ui.address_form, form);
     if shown != form {
-        for form in [shown, form].into_iter().flatten() {
+        for (form, _) in [shown, form].into_iter().flatten() {
             forget_undo(ctx, box_id(Some(form)));
         }
     }

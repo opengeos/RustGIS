@@ -165,8 +165,6 @@ pub struct Dialogs {
     /// The saved connection this dialog was opened on, by id (see `connectionui::picked`).
     pub connection: Option<String>,
     pub(crate) move_token: crate::move_token::Choice,
-    /// The form with an Address box shown last ([`crate::move_token::forget_closed`]).
-    pub(crate) address_form: Option<&'static str>,
     pub(crate) url_retry: Option<crate::move_token::Retry>,
     /// Choices found for the dialog (database or GeoPackage tables; delimited text columns).
     pub list: Vec<String>,
@@ -7912,6 +7910,24 @@ mod tests {
                 h.run_steps(3);
                 undo_address(&mut h, "");
             }
+            // Closed and opened again between two frames, as a download that failed does.
+            let mut h = type_move_address(which, url);
+            let d = &mut h.state_mut().dialogs;
+            d.opened = d.opened.wrapping_add(1);
+            d.text.clear();
+            h.run_steps(3);
+            undo_address(&mut h, "");
+            // Another dialog in its place: forgotten then, not only as the form is next opened.
+            let mut h = type_move_address(which, url);
+            let id = crate::move_token::address_id(h.state());
+            let can_undo = |h: &egui_kittest::Harness<'static, RustGisApp>| {
+                let state = egui::text_edit::TextEditState::load(&h.ctx, id).unwrap();
+                state.undoer().has_undo(&(state.cursor.char_range().unwrap_or_default(), String::new()))
+            };
+            assert!(can_undo(&h), "{which}");
+            h.state_mut().run("ui.dialog", json!({"name": "bookmark"})).unwrap();
+            h.run_steps(3);
+            assert!(!can_undo(&h), "{which}");
             let mut h = type_move_address(which, url);
             h.state_mut().dialogs.error = Some("refused".into());
             h.run_steps(3);
