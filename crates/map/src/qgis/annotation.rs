@@ -100,6 +100,7 @@ struct Reading {
     expressions: usize,
     reference_scale: usize,
     along_lines: usize,
+    ordinates: usize,
     rect_aligned: usize,
     fixed_size: usize,
     relative: usize,
@@ -141,6 +142,14 @@ impl Reading {
                     "an annotation's symbol with an arrow line, drawn as one plain line in its top layer's colour and width (an arrow as wide as its body), without heads, outline, offset, dashes, markers or the layers under it",
                     "annotations' symbols with an arrow line, drawn as one plain line in their top layer's colour and width (an arrow as wide as its body), without heads, outline, offset, dashes, markers or the layers under it",
                 ),
+            );
+        }
+        if self.ordinates > 0 {
+            report.lost(
+                layer,
+                NoteKind::Skipped,
+                LossCode::DroppedZm,
+                n(self.ordinates, "an annotation's vertex heights or measures", "annotations' vertex heights or measures"),
             );
         }
         let mut skipped = |text: String| report.skipped(layer, text);
@@ -316,7 +325,12 @@ fn item_graphics(item: Node, dir: &str, layer: &str, read: &mut Reading, report:
         read.callouts += 1;
     }
     let point = || Some(Geometry::Point(Coord::new(num(item, "x")?, num(item, "y")?)));
-    let wkt = || item.attribute("wkt").and_then(|w| rustgis_data::interop::parse_wkt(w).ok()).and_then(|(g, _)| g);
+    let wkt = || {
+        let (shape, _, dropped) = rustgis_data::interop::parse_wkt_zm(item.attribute("wkt")?).ok()?;
+        let (g, zm) = shape?.into_parts();
+        let has_values = zm.is_some_and(|values| [values.z(), values.m()].into_iter().flatten().flatten().any(|v| v.is_finite()));
+        Some((g, dropped || has_values))
+    };
     let one = |g: Graphic| vec![Annotation { graphic: g, picture: None, keep_aspect: false }];
     let symbol_of = |want: &str, report: &mut Report| {
         item.children()
@@ -326,8 +340,8 @@ fn item_graphics(item: Node, dir: &str, layer: &str, read: &mut Reading, report:
     };
     match kind {
         "marker" | "linestring" | "polygon" => {
-            let geometry = if kind == "marker" { point() } else { wkt() };
-            let Some(geometry) = geometry else {
+            let geometry = if kind == "marker" { point().map(|g| (g, false)) } else { wkt() };
+            let Some((geometry, ordinates)) = geometry else {
                 read.bad_geometry += 1;
                 return Vec::new();
             };
@@ -344,6 +358,7 @@ fn item_graphics(item: Node, dir: &str, layer: &str, read: &mut Reading, report:
                 "linestring" => ("line", "line"),
                 _ => ("polygon", "fill"),
             };
+            read.ordinates += usize::from(ordinates);
             let mut g = Graphic::new(shape, geometry);
             if let Some(c) = symbol_of(want, report) {
                 let s = c.symbol;
@@ -389,7 +404,7 @@ fn item_graphics(item: Node, dir: &str, layer: &str, read: &mut Reading, report:
             text.map_or_else(Vec::new, one)
         }
         "linetext" => {
-            let Some(Geometry::Line(parts)) = wkt() else {
+            let Some((Geometry::Line(parts), ordinates)) = wkt() else {
                 read.bad_geometry += 1;
                 return Vec::new();
             };
@@ -398,7 +413,9 @@ fn item_graphics(item: Node, dir: &str, layer: &str, read: &mut Reading, report:
                 return Vec::new();
             };
             read.along_lines += 1;
-            text_graphic(item, Geometry::Point(middle), TextAlign::Center, layer, read, report).map_or_else(Vec::new, one)
+            let graphic = text_graphic(item, Geometry::Point(middle), TextAlign::Center, layer, read, report);
+            read.ordinates += usize::from(ordinates && graphic.is_some());
+            graphic.map_or_else(Vec::new, one)
         }
         "recttext" | "picture" => boxed(item, kind, dir, layer, read, report),
         other => {
