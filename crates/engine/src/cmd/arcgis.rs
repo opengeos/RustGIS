@@ -76,10 +76,18 @@ fn revocation() -> Value {
     out
 }
 
-/// The browser doesn't revoke portal tokens on a background thread.
+/// The browser forgets sessions locally without revoking tokens at the portal; tracks whether a
+/// sign-out happened in this session so `arcgis.signOut` and `arcgis.status` say so explicitly.
+#[cfg(target_arch = "wasm32")]
+static WASM_NOT_REVOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(target_arch = "wasm32")]
 fn revocation() -> Value {
-    Value::Null
+    if WASM_NOT_REVOKED.load(std::sync::atomic::Ordering::Relaxed) {
+        json!({"state": "notRevoked", "note": NOT_REVOKED})
+    } else {
+        Value::Null
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -185,7 +193,12 @@ fn sign_out(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = (s, revocations);
+    if gone > 0 {
+        WASM_NOT_REVOKED.store(true, std::sync::atomic::Ordering::Relaxed);
+        if !revocations.is_empty() {
+            s.notify(NOT_REVOKED, false);
+        }
+    }
     let mut out = json!({"signedOut": gone, "sessions": status()["sessions"]});
     if gone > 0 {
         out["signOut"] = revocation();
