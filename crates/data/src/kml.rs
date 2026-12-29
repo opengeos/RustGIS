@@ -512,9 +512,10 @@ impl Heights {
         self.counts.add(part.counts);
     }
 
-    fn append_geometry(&mut self, mut part: Self, node: &Node) {
+    fn append_geometry(&mut self, mut part: Self, node: &Node, inherited_mode: Option<&str>) {
         let count = part.values.iter().filter(|z| z.is_finite()).count();
-        match child_text(node, "altitudeMode").as_deref() {
+        let own_mode = child_text(node, "altitudeMode");
+        match own_mode.as_deref().or(inherited_mode) {
             Some("absolute") => part.counts.absolute = count,
             Some("relativeToGround" | "relativeToSeaFloor") => part.counts.relative = count,
             _ if part.values.iter().any(|z| z.is_finite() && *z != 0.0) => part.counts.clamped = count,
@@ -695,7 +696,7 @@ struct Parts {
 
 /// Adds a geometry element's parts to `out` (MultiGeometry flattened, to `MAX_DEPTH`), marking
 /// altitudes and counting discarded coordinate tuples, holes and line parts.
-fn geometry(n: &Node, out: &mut Parts, depth: usize) {
+fn geometry(n: &Node, out: &mut Parts, depth: usize, inherited_mode: Option<&str>) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -722,7 +723,7 @@ fn geometry(n: &Node, out: &mut Parts, depth: usize) {
             if let Some((p, alt)) = first {
                 let mut part = Heights::default();
                 part.push(alt);
-                point_z.append_geometry(part, n);
+                point_z.append_geometry(part, n, None);
                 out.points.push(p);
             }
         }
@@ -731,7 +732,7 @@ fn geometry(n: &Node, out: &mut Parts, depth: usize) {
             let text = child_text(n, "coordinates");
             let (c, z) = text.as_deref().map(|c| coords(c, &lines.unreadable)).unwrap_or_default();
             if c.len() >= 2 {
-                line_z.append_geometry(z, n);
+                line_z.append_geometry(z, n, None);
                 out.lines.push(c);
             } else if text.is_some() {
                 lines.short_lines += 1;
@@ -760,7 +761,7 @@ fn geometry(n: &Node, out: &mut Parts, depth: usize) {
                 }
             }
             if let Some((rings, alt)) = kept {
-                polygon_z.append_geometry(alt, n);
+                polygon_z.append_geometry(alt, n, None);
                 out.polygons.push(rings);
             } else if has_coordinates {
                 polygons.polygons += 1;
@@ -799,16 +800,23 @@ fn geometry(n: &Node, out: &mut Parts, depth: usize) {
                 }
             }
             if c.len() >= 2 {
-                line_z.append_geometry(z, n);
+                line_z.append_geometry(z, n, inherited_mode);
                 out.lines.push(c);
                 count_elements(n, "track", |c| TRACK_DETAILS.contains(&local(c)) && holds_something(c), &mut out.left_out);
             } else if has_coordinates {
                 lines.short_lines += 1;
             }
         }
-        "MultiGeometry" | "MultiTrack" => {
+        "MultiGeometry" => {
             for c in n.children().filter(|c| c.is_element()) {
-                geometry(&c, out, depth + 1);
+                geometry(&c, out, depth + 1, None);
+            }
+        }
+        "MultiTrack" => {
+            let mode = child_text(n, "altitudeMode");
+            let effective = mode.as_deref().or(inherited_mode);
+            for c in n.children().filter(|c| c.is_element()) {
+                geometry(&c, out, depth + 1, effective);
             }
         }
         _ => {}
@@ -972,7 +980,7 @@ impl Reader {
     fn placemark(&mut self, pm: &Node, strings: &HashSet<(&str, &str)>, folders: &[String]) {
         let mut parts = Parts::default();
         for g in pm.children().filter(|c| c.is_element()) {
-            geometry(&g, &mut parts, 0);
+            geometry(&g, &mut parts, 0, None);
         }
         // A placemark left out whole is said as one; only a kept one's parts left out are its
         // geometry's loss.

@@ -79,4 +79,76 @@ fn gml_records_the_system_of_retained_heights_and_counts_losses() {
             .collect::<Vec<_>>(),
         ["review: 2 Z or M values were left out"]
     );
+
+    let bad_vertical = r#"<gml:Point srsName="urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::999999"><gml:pos>48 10 5</gml:pos></gml:Point>"#;
+    let (layer, report) = read(&[bad_vertical]);
+    assert_eq!(layer.crs_block, Some(CrsBlock::unknown()));
+    assert!(!layer.zm_dropped);
+    let dropped_vertical: Vec<_> = report
+        .messages
+        .iter()
+        .filter(|note| note.loss == Some(rustgis_data::loss::LossCode::DroppedVerticalCrs))
+        .map(|note| note.as_str())
+        .collect();
+    assert_eq!(
+        dropped_vertical,
+        ["review: 1 feature named a vertical system for heights ('crs:EPSG::999999') that can't be read; heights are read as they are"]
+    );
+    let valid_vertical = r#"<gml:Point srsName="urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::5773"><gml:pos>48 10 5</gml:pos></gml:Point>"#;
+    let (clean_layer, clean_report) = read(&[valid_vertical]);
+    assert_eq!(clean_layer.crs_block, CrsBlock::of_epsg(5773));
+    assert!(clean_report.messages.iter().all(|note| note.loss != Some(rustgis_data::loss::LossCode::DroppedVerticalCrs)));
+}
+
+#[test]
+fn kml_multitrack_inherits_altitude_mode_whole_and_streamed() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, xml, expected_z, expected_crs) in [
+        (
+            "zero.kml",
+            br#"<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2">
+                <Placemark><gx:MultiTrack>
+                    <altitudeMode>absolute</altitudeMode>
+                    <gx:Track><gx:coord>1 2 0</gx:coord><gx:coord>2 3 0</gx:coord></gx:Track>
+                </gx:MultiTrack></Placemark></kml>"#
+                .as_slice(),
+            &[0.0, 0.0][..],
+            CrsBlock::of_epsg(5773),
+        ),
+        (
+            "nonzero.kml",
+            br#"<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2">
+                <Placemark><gx:MultiTrack>
+                    <altitudeMode>absolute</altitudeMode>
+                    <gx:Track><gx:coord>1 2 10</gx:coord><gx:coord>2 3 25</gx:coord></gx:Track>
+                </gx:MultiTrack></Placemark></kml>"#
+                .as_slice(),
+            &[10.0, 25.0][..],
+            CrsBlock::of_epsg(5773),
+        ),
+        (
+            "override.kml",
+            br#"<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2">
+                <Placemark><gx:MultiTrack>
+                    <altitudeMode>absolute</altitudeMode>
+                    <gx:Track><altitudeMode>relativeToGround</altitudeMode><gx:coord>1 2 10</gx:coord><gx:coord>2 3 25</gx:coord></gx:Track>
+                </gx:MultiTrack></Placemark></kml>"#
+                .as_slice(),
+            &[10.0, 25.0][..],
+            Some(CrsBlock::unknown()),
+        ),
+    ] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, xml).unwrap();
+        for layers in [kml::read(name, xml).unwrap(), kml::read_layers(&file).unwrap()] {
+            let ds = &layers[0].dataset;
+            let zm = ds.features.zm(0).expect(name);
+            assert_eq!(zm.z(), Some(expected_z), "{name}");
+            assert_eq!(ds.crs_block, expected_crs, "{name}");
+            assert!(!ds.zm_dropped, "{name}");
+            if name == "override.kml" {
+                assert!(layers[0].report.messages.iter().any(|m| m.as_str().contains("relative to the ground")));
+            }
+        }
+    }
 }

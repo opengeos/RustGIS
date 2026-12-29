@@ -144,6 +144,7 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
     ("GML", "more than 500 property names", Loses(DroppedOverLimit), Cases(&["GML: more than 500 property names"])),
     ("GML", "more than 64 feature types", Loses(DroppedOverLimit), Unchecked(ZIP_LAYERS)),
     ("GML", "a coordinate system RustGIS doesn't know", Loses(AssumedCrs), Cases(&["GML: a coordinate system RustGIS doesn't know"])),
+    ("GML", "a vertical coordinate system RustGIS can't read", Loses(DroppedVerticalCrs), Cases(&["GML: a vertical system it can't read"])),
     ("GML", "no srsName, with coordinates that aren't longitude/latitude", Loses(AssumedCrs), Cases(&["GML: no srsName, with coordinates that aren't longitude/latitude"])),
     ("GML", "text written as Null", Loses(AssumedNullMarker), Cases(&["GML: text written as Null"])),
     ("GML", "features with no place in longitude/latitude", Loses(DroppedGeometry), Cases(&["GML: a feature with no place in longitude/latitude"])),

@@ -183,28 +183,53 @@ fn agree(past: &mut HeightAgreement, next: HeightAgreement) {
     }
 }
 
+/// What an `srsName` says about heights: a known system, an unreadable named vertical system, or none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerticalLookup<'a> {
+    Known(HeightSystem),
+    Unreadable(&'a str),
+    None,
+}
+
 /// Reuse the last lookup without allocating for each name in a hostile file.
 #[derive(Default)]
 struct HeightSystems<'a> {
-    last: Option<(Option<&'a str>, Option<HeightSystem>)>,
+    last: Option<(Option<&'a str>, VerticalLookup<'a>)>,
 }
 
 impl<'a> HeightSystems<'a> {
-    fn of(&mut self, name: Option<&'a str>) -> Option<HeightSystem> {
+    fn of(&mut self, name: Option<&'a str>) -> VerticalLookup<'a> {
         if let Some((previous, system)) = self.last
             && previous == name
         {
             return system;
         }
         let parse = |n: &str| n.rsplit([':', '/', '#']).next()?.trim().parse::<u32>().ok();
-        let system = name.and_then(|name| {
-            if let Some(part) = vertical(name) {
-                return parse(part).map(HeightSystem::Vertical);
+        let system = match name {
+            None => VerticalLookup::None,
+            Some(name) => {
+                if let Some(part) = vertical(name) {
+                    match parse(part).filter(|&code| CrsBlock::of_epsg(code).is_some()) {
+                        Some(code) => VerticalLookup::Known(HeightSystem::Vertical(code)),
+                        None => VerticalLookup::Unreadable(part),
+                    }
+                } else if let Some(code) = parse(name) {
+                    if let Some(block) = CrsBlock::of_code(code) {
+                        if block.is_ellipsoidal() {
+                            VerticalLookup::Known(HeightSystem::Ellipsoidal(code))
+                        } else {
+                            block.epsg().map_or(VerticalLookup::None, |v| VerticalLookup::Known(HeightSystem::Vertical(v)))
+                        }
+                    } else if terrio_crs::SpatialRef::from_epsg(code).ok().and_then(|s| s.compound_parts()).is_some() {
+                        VerticalLookup::Unreadable(name)
+                    } else {
+                        VerticalLookup::None
+                    }
+                } else {
+                    VerticalLookup::None
+                }
             }
-            let code = parse(name)?;
-            let block = CrsBlock::of_code(code)?;
-            if block.is_ellipsoidal() { Some(HeightSystem::Ellipsoidal(code)) } else { block.epsg().map(HeightSystem::Vertical) }
-        });
+        };
         self.last = Some((name, system));
         system
     }
@@ -217,6 +242,7 @@ struct Heights {
     vertices: usize,
     dropped: usize,
     vertical: HeightAgreement,
+    unreadable_vertical: Option<String>,
 }
 
 impl Heights {
@@ -249,6 +275,9 @@ impl Heights {
         self.vertices += other.vertices;
         self.dropped += other.dropped;
         agree(&mut self.vertical, other.vertical);
+        if self.unreadable_vertical.is_none() {
+            self.unreadable_vertical = other.unreadable_vertical;
+        }
     }
 
     fn only_first(&mut self) {
@@ -324,7 +353,16 @@ fn coords_with_heights<'a>(n: &Node<'a, '_>, mut systems: Option<&mut HeightSyst
             })
         {
             let name = c.ancestors().find_map(|n| n.attribute("srsName"));
-            agree(&mut heights.vertical, Some(systems.of(name)));
+            match systems.of(name) {
+                VerticalLookup::Known(system) => agree(&mut heights.vertical, Some(Some(system))),
+                VerticalLookup::None => agree(&mut heights.vertical, Some(None)),
+                VerticalLookup::Unreadable(bad) => {
+                    agree(&mut heights.vertical, Some(None));
+                    if heights.unreadable_vertical.is_none() {
+                        heights.unreadable_vertical = Some(bad.to_string());
+                    }
+                }
+            }
         }
     }
     out.iter().all(|c| c.is_finite()).then_some((out, heights))
@@ -600,6 +638,9 @@ struct Kind {
     rows: Vec<(Option<crate::Shape>, BTreeMap<String, String>)>,
     /// The system shared by the retained heights in this layer.
     vertical: HeightAgreement,
+    /// Features whose retained heights named an unreadable vertical system, and the first name seen.
+    unreadable_vertical: Option<String>,
+    unreadable_vertical_count: usize,
     /// Z or M values left out of retained features.
     zm: usize,
     /// Properties not read (a nested record, a time, a shape past the one kept): how many, and the
@@ -827,6 +868,10 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
                         zm = dims.dropped;
                         rings_lost += lost.get();
                         agree(&mut kind.vertical, dims.vertical);
+                        if let Some(bad) = dims.unreadable_vertical {
+                            kind.unreadable_vertical.get_or_insert(bad);
+                            kind.unreadable_vertical_count += 1;
+                        }
                         let shape = if !dims.z.is_empty() || !dims.m.is_empty() {
                             let z = (!dims.z.is_empty()).then_some(dims.z);
                             let m = (!dims.m.is_empty()).then_some(dims.m);
@@ -1047,6 +1092,17 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
                 None => Some(CrsBlock::unknown()),
             };
             ds.record_vertical(vertical);
+        }
+        if let Some(vertical) = kind.unreadable_vertical {
+            let what = if kind.unreadable_vertical_count == 1 { "feature" } else { "features" };
+            let shown = crate::raster::wkt::clip(&vertical);
+            rep.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedVerticalCrs,
+                format!(
+                    "{}: {} {what} named a vertical system for heights ('{shown}') that can't be read; heights are read as they are",
+                    ds.name, kind.unreadable_vertical_count
+                ),
+            ));
         }
         if zm > 0 {
             ds.zm_dropped = true;

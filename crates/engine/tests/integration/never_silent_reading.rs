@@ -598,6 +598,13 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             Expect::Classified(LossCode::DroppedZm, "2 Z or M values were left out"),
         ),
         case(
+            "GML: a vertical system it can't read",
+            "a.gml",
+            gml(r#"<gml:Point srsName="urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::5773"><gml:pos>48 10 5</gml:pos></gml:Point>"#),
+            gml(r#"<gml:Point srsName="urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::999999"><gml:pos>48 10 5</gml:pos></gml:Point>"#),
+            Expect::Classified(LossCode::DroppedVerticalCrs, "vertical system for heights"),
+        ),
+        case(
             "GML: an arc",
             "a.gml",
             gml(gml_line),
