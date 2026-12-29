@@ -4,8 +4,8 @@ use super::*;
 use rustgis_map::effects::{HeatMap, heat_colour};
 use rustgis_map::ground::Ground;
 use rustgis_map::layout::{
-    ClassDetails, ClassLabels, HiddenClasses, LayerPatches, LegendHeading, LegendLevel, LegendPatch, LegendPatches, LegendSizes,
-    LegendStyles,
+    ClassDetails, ClassLabels, HiddenClasses, LayerPatches, LegendHeading, LegendLevel, LegendPatch, LegendPatches, LegendScaling,
+    LegendSizes, LegendStyles,
 };
 
 /// Each visible layer's legend for what it draws at a scale denominator (#207), by layer id; a
@@ -353,7 +353,8 @@ pub(super) fn legend_line(
 
 /// How many times the default a legend of `text_size` points draws its text, rows, swatches and
 /// gaps (#2581): 1 at [`rustgis_map::layout::LEGEND_TEXT_PT`], as legends have always been drawn.
-/// A point symbol keeps the size the map draws it at, so a legend of sizes still matches the map.
+/// A point symbol keeps the size the map draws it at, so a legend of sizes still matches the map,
+/// unless the legend scales it ([`LegendScaling`]).
 pub(super) fn legend_size(text_size: f64) -> f32 {
     layout_text_scale(text_size, rustgis_map::layout::LEGEND_TEXT_PT) as f32
 }
@@ -361,6 +362,13 @@ pub(super) fn legend_size(text_size: f64) -> f32 {
 impl<'a> LegendOptions<'a> {
     pub(super) fn look(&self) -> Look {
         Look { patch: self.patch, face: self.face, styles: self.styles, wrap: self.wrap, flush: !self.names }
+    }
+
+    /// How many times its symbol's size the legend draws a row of `l`: the layer's own at the
+    /// frame's scale, and a point's as the legend scales it (#3736).
+    fn size_factor(&self, l: &rustgis_map::Layer) -> f32 {
+        let grown = if l.geometry_type() == GeometryType::Point { self.patch.scaling.points(self.size) } else { 1.0 };
+        l.size_factor(self.scale) * grown
     }
 
     /// What the legend shows for the layer named `name`: its label (by name, any case), or the
@@ -408,7 +416,7 @@ pub(super) enum LegendRow<'a> {
 
 impl LegendRow<'_> {
     /// The side of the square its point symbol takes at 1:`scale`, in points, as far as its marks
-    /// reach ([`point_marks::reach`]); 0 for any other row. No larger than a legend picture.
+    /// reach ([`point_marks::reach`]); 0 for any other row. What the legend draws is [`grown`] from it.
     pub(super) fn symbol_side(&self, scale: f64) -> f32 {
         #[cfg(test)]
         tests::SYMBOL_SIDES.with(|n| n.set(n.get() + 1));
@@ -447,22 +455,48 @@ impl LegendRow<'_> {
     /// ([`LegendRow::symbol_side`]); a line or polygon row holds its patch (#3559). A level drawn
     /// larger than usual makes its rows' text taller with it (#3676).
     fn height_beside(&self, side: f32, size: f32, look: Look) -> f32 {
-        let level = match self {
-            LegendRow::Class(..) | LegendRow::Sizes(..) | LegendRow::Heat(..) => look.styles.label,
-            _ => look.styles.layer,
-        };
-        let text = LEGEND_ROW * size * level.row_factor();
+        let text = self.text_height(size, look);
+        let points = look.patch.scaling.points(size);
         match self {
             LegendRow::Heading(_) => text * LEGEND_TITLE_ROWS,
             LegendRow::Picture(p, _) => picture_size(p).1 * size,
             LegendRow::Break | LegendRow::OneRow => 0.0,
-            LegendRow::Sizes(_, block) => nested::places(&nested::heights(block), nested::LINE * size * level.row_factor()).2,
+            LegendRow::Sizes(_, block) => {
+                let line = nested::LINE * size * look.styles.label.row_factor();
+                nested::places(&nested::heights(block, points), line).2
+            }
             LegendRow::Heat(..) => HEAT_ROWS * text,
             LegendRow::Plain(l, _, _) | LegendRow::Class(l, _, _) if l.geometry_type() != GeometryType::Point => {
                 look.patch.row(size).max(text)
             }
-            _ => text.max(side),
+            _ => text.max(grown(side, points)),
         }
+    }
+
+    /// The height its text alone gives it.
+    fn text_height(&self, size: f32, look: Look) -> f32 {
+        let level = match self {
+            LegendRow::Class(..) | LegendRow::Sizes(..) | LegendRow::Heat(..) => look.styles.label,
+            _ => look.styles.layer,
+        };
+        LEGEND_ROW * size * level.row_factor()
+    }
+
+    /// [`LegendRow::height_beside`] with the space the legend leaves between its rows (#3736): an
+    /// entry takes more or less of a row of text round it. Closer rows stop where their texts, or a
+    /// point round their symbols, would touch; those that touch already come no closer.
+    fn height_spaced(&self, side: f32, size: f32, look: Look) -> f32 {
+        let own = self.height_beside(side, size, look);
+        let least = match self {
+            LegendRow::Plain(l, ..) | LegendRow::Class(l, ..) => {
+                let point = l.geometry_type() == GeometryType::Point;
+                let symbol = if point { grown(side, look.patch.scaling.points(size)) } else { look.patch.height * size };
+                self.label(size, look).map_or(0.0, |(_, pt, _)| pt * 1.33).max(symbol + size)
+            }
+            LegendRow::Sizes(..) | LegendRow::Heat(..) => own,
+            _ => return own,
+        };
+        (own + (look.patch.scaling.row_gap as f32 - 1.0) * self.text_height(size, look)).max(least.min(own))
     }
 
     /// Its name or label as a legend `size` times the default drawn as `look` writes it, with its
@@ -651,11 +685,18 @@ fn heat_bar(pm: &mut Canvas, (x, y, w, h): (f32, f32, f32, f32), ramp: &rustgis_
 /// The side of the square a point layer's symbol `s` with its stacked `strokes` takes at
 /// 1:`scale`, in points ([`LegendRow::symbol_side`]).
 fn point_side(l: &rustgis_map::Layer, s: &rustgis_map::Symbol, strokes: &[rustgis_map::LineStroke], scale: f64) -> f32 {
-    (2.0 * point_marks::reach(s, strokes) * l.size_factor(scale)).min(MAX_LEGEND_SIDE as f32)
+    2.0 * point_marks::reach(s, strokes) * l.size_factor(scale)
 }
 
-/// The side of each of a legend's `rows`' point symbols at 1:`scale` ([`LegendRow::symbol_side`]),
-/// which no text size or column count changes, so it is measured once a legend.
+/// A point symbol's `side` in a legend that draws it `points` times its size on the map, no larger
+/// than a legend picture.
+fn grown(side: f32, points: f32) -> f32 {
+    (side * points).min(MAX_LEGEND_SIDE as f32)
+}
+
+/// The side of each of a legend's `rows`' point symbols at 1:`scale` ([`LegendRow::symbol_side`]) at
+/// their size on the map, which no text size or column count changes, so it is measured once a
+/// legend. Where a legend scales them ([`LegendScaling`]), [`grown`] gives the side they take.
 pub(super) fn symbol_sides(rows: &[LegendRow], scale: f64) -> Vec<f32> {
     rows.iter().map(|row| row.symbol_side(scale)).collect()
 }
@@ -686,7 +727,7 @@ impl RowSizes {
     pub(super) fn of(rows: &[LegendRow], sides: &[f32], size: f32, look: impl Into<Look>) -> Self {
         let look: Look = look.into();
         let (patch, flush) = (look.patch, look.flush);
-        let mut heights: Vec<f32> = rows.iter().zip(sides).map(|(row, &side)| row.height_beside(side, size, look)).collect();
+        let mut heights: Vec<f32> = rows.iter().zip(sides).map(|(row, &side)| row.height_spaced(side, size, look)).collect();
         let (lines, pitches): (Vec<Vec<String>>, Vec<f32>) =
             rows.iter().map(|row| if fit_cancelled() { Default::default() } else { row.broken_lines(size, look) }).unzip();
         let mut below: Vec<f32> = lines.iter().zip(pitches).map(|(lines, pitch)| lines.len().saturating_sub(1) as f32 * pitch).collect();
@@ -772,6 +813,12 @@ pub(super) struct Measured<'m, 'a> {
 }
 
 impl<'m, 'a> Measured<'m, 'a> {
+    /// The width of its column of swatches, in points ([`swatch_column`]).
+    fn swatches(self) -> f32 {
+        let points = self.patch.scaling.points(self.size);
+        swatch_column(self.sides.iter().map(|&side| grown(side, points)), (self.patch, self.size))
+    }
+
     /// `rows` beside their point symbols' `sides`, with their `sizes` at one size.
     pub(super) fn new(rows: &'m [LegendRow<'a>], sides: &'m [f32], sizes: &'m RowSizes) -> Self {
         Measured {
@@ -900,7 +947,7 @@ fn column_ranges(starts: &[usize], len: usize) -> impl Iterator<Item = std::ops:
 
 /// The widest of a column's rows `m`, in points.
 pub(super) fn widest(m: Measured) -> f32 {
-    let column = swatch_column(m.sides.iter().copied(), (m.patch, m.size));
+    let column = m.swatches();
     m.rows.iter().zip(m.texts).map(|(row, &text)| row.width(column, m.size, text, m.flush)).fold(0.0, f32::max)
 }
 
@@ -1227,7 +1274,8 @@ pub(super) const LEGEND_PATCH_HEIGHT: f32 = rustgis_map::layout::LEGEND_PATCH_HE
 
 /// How wide and how tall a legend draws the patch of a line or polygon row, in points at its
 /// default text size (#3559): [`LEGEND_SWATCH`] and [`LEGEND_PATCH_HEIGHT`] unless set, which they
-/// have always been. A legend of another text size draws them in proportion ([`legend_size`]).
+/// have always been. A legend of another text size draws them in proportion ([`legend_size`]). With
+/// them goes what else sizes its rows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Patch {
     pub(super) width: f32,
@@ -1236,6 +1284,8 @@ pub(super) struct Patch {
     pub(super) shape: rustgis_map::layout::LegendPatchShape,
     /// How a line row's is drawn (#3736).
     pub(super) line: rustgis_map::layout::LegendLinePatch,
+    /// How large the legend's point symbols are drawn and how far apart its rows are (#3736).
+    pub(super) scaling: LegendScaling,
     /// What the page shows behind it, which a code in it is read against (#5196).
     pub(super) paper: Rgba,
 }
@@ -1247,6 +1297,7 @@ impl Default for Patch {
             height: LEGEND_PATCH_HEIGHT,
             shape: Default::default(),
             line: Default::default(),
+            scaling: LegendScaling::USUAL,
             paper: Rgba::rgb(0xFF, 0xFF, 0xFF),
         }
     }
@@ -1650,7 +1701,7 @@ pub(super) fn column_widths(m: Measured, starts: &[usize]) -> Vec<f32> {
     while let Some(part) = parts.get(first) {
         let end = first + 1 + parts.iter().skip(first + 1).take_while(|part| goes_on(part)).count();
         if end > first + 1 {
-            let column = swatch_column(part.sides.iter().copied(), (part.patch, part.size));
+            let column = part.swatches();
             let (mut name, mut under) = (0.0f32, 0.0f32);
             for (row, &text) in part.rows.iter().zip(part.texts) {
                 let width = row.width(column, part.size, text, part.flush);
@@ -2389,7 +2440,7 @@ pub(super) fn legend_column(
     let mut y = r.y();
     let size = opts.size;
     let line = LEGEND_ROW * size * ppp;
-    let sw = swatch_column(m.sides.iter().copied(), (opts.patch, size)) * ppp;
+    let sw = m.swatches() * ppp;
     let (layer, label) = (opts.styles.layer, opts.styles.label);
     let name_px = LEGEND_NAME_PT * size * layer.factor() * 1.33 * ppp;
     let (layer_ink, label_ink) = (layer.color.unwrap_or(dark), label.color.unwrap_or(dark));
@@ -2482,13 +2533,13 @@ pub(super) fn legend_column(
             LegendRow::Plain(l, name, patch) => {
                 let s = l.renderer.symbol_for(&l.dataset, 0);
                 let cell = (r.x(), top, sw, own);
-                let placed = (cell, across, ppp * l.size_factor(opts.scale));
+                let placed = (cell, across, ppp * opts.size_factor(l));
                 let ((s, strokes, fills), gt) =
                     patched((s, l.line_strokes.as_slice(), l.fill_layers.as_slice()), *patch, l.geometry_type(), Some(placed));
                 // Its room: left of the column, and the gap before its name.
                 let room = (lead, LEGEND_INDENT * size * ppp);
                 if pass == Pass::Ink {
-                    swatch_as(pm, cell, (l, gt), (&s, &strokes, fills), map.layer_opacity(l), opts.scale, (ppp, across, room));
+                    swatch_as(pm, cell, (l, gt), (&s, &strokes, fills), map.layer_opacity(l), opts.size_factor(l), (ppp, across, room));
                 }
                 let x = r.x() + sw + LEGEND_INDENT * size * ppp;
                 write(pm, name, (x, top + own / 2.0), name_px, layer_ink, level_face(layer, opts.face, false));
@@ -2504,7 +2555,7 @@ pub(super) fn legend_column(
             LegendRow::Class(l, en, given) => {
                 if pass == Pass::Ink {
                     let cell = (r.x() + swatch_in, top, sw, own);
-                    let k = l.size_factor(opts.scale);
+                    let k = opts.size_factor(l);
                     let placed = (cell, across, ppp * k);
                     let ((s, strokes, fills), gt) =
                         patched((en.symbol, row_strokes(l, en), row_fills(l, en)), given.patch, l.geometry_type(), Some(placed));
@@ -2514,7 +2565,7 @@ pub(super) fn legend_column(
                         (l, gt),
                         (&s, &strokes, fills),
                         map.layer_opacity(l),
-                        opts.scale,
+                        k,
                         // Its room: its indent and what lies left of the column, and the gap before its label.
                         (ppp, across, (lead + swatch_in, label_in - swatch_in)),
                     );
@@ -2577,9 +2628,9 @@ pub(super) fn legend_column(
                 nested::draw(
                     pm,
                     // Its room left of the column: its indent and what lies left of the column.
-                    (r.x() + swatch_in, y, sw, lead + swatch_in),
+                    (r.x() + swatch_in, top, sw, lead + swatch_in),
                     (l, block.as_slice()),
-                    (map.layer_opacity(l), opts.scale),
+                    (map.layer_opacity(l), l.size_factor(opts.scale), opts.patch.scaling.points(size)),
                     (size, text),
                     (r.x() + sw + label_in, dark, label_ink, level_face(label, opts.face, false), label),
                 );
@@ -2698,6 +2749,7 @@ pub fn legend_sizes_in_columns_mm<const N: usize>(
         show_counts: false,
         sizes: Default::default(),
         patch: (rustgis_map::layout::LEGEND_PATCH_WIDTH_PT, rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT),
+        scaling: LegendScaling::USUAL,
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
@@ -2736,6 +2788,8 @@ pub struct LegendAsked<'a> {
     /// How wide and how tall its line and polygon patches are, in points at its default text
     /// size (#3559).
     pub patch: (f64, f64),
+    /// How large its point symbols are drawn and how far apart its rows are (#3736).
+    pub scaling: LegendScaling,
     /// The family of its texts, and the installed one it names (#3639).
     pub font: (rustgis_map::layout::FontFamily, Option<&'a str>),
     /// The weight and colour of each level of its texts (#3676).
@@ -2751,7 +2805,7 @@ impl LegendAsked<'_> {
     /// How its rows are measured: no shape of its patches, which changes no row's or column's size.
     fn look(&self) -> Look {
         Look {
-            patch: Patch::new(self.patch.0, self.patch.1),
+            patch: Patch { scaling: self.scaling.kept(), ..Patch::new(self.patch.0, self.patch.1) },
             face: legend_face(self.font.0, self.font.1),
             styles: self.styles,
             wrap: self.wrap,
@@ -2792,11 +2846,11 @@ fn asked_rows<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl FnOn
         patches,
         show_counts,
         sizes,
-        patch,
         font,
         styles,
         wrap,
         ground,
+        ..
     } = *asked;
     let env = Env::default();
     let drawn =
@@ -2822,7 +2876,7 @@ fn asked_rows<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl FnOn
         size,
         text_size,
         sizes,
-        patch: Patch::new(patch.0, patch.1),
+        patch: asked.look().patch,
         wrap,
         face: legend_face(font.0, font.1),
         styles,
