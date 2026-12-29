@@ -412,7 +412,14 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             "a.kml",
             kml(&["<Point><coordinates>1,2</coordinates></Point>"]),
             kml(&["<Point><coordinates>1,2,30</coordinates></Point>"]),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+            Expect::Kept,
+        ),
+        case(
+            "KML: an unreadable altitude",
+            "a.kml",
+            kml(&["<Point><coordinates>1,2,30</coordinates></Point>"]),
+            kml(&["<Point><coordinates>1,2,inf</coordinates></Point>"]),
+            Expect::Classified(LossCode::DroppedZm, "1 unreadable altitude was dropped"),
         ),
         case(
             "KML: a placemark without geometry",
@@ -557,7 +564,7 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             gml(
                 r#"<gml:LineString srsName="urn:ogc:def:crs:EPSG::4326"><gml:posList srsDimension="3">48 10 5 49 11 6</gml:posList></gml:LineString>"#,
             ),
-            Expect::Classified(LossCode::DroppedZm, "Z or M"),
+            Expect::Kept,
         ),
         case(
             // GML can't mark a 3-D position as XYM, so a measure comes with a height: a 4-D position.
@@ -567,6 +574,13 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             gml(
                 r#"<gml:LineString srsName="urn:ogc:def:crs:EPSG::4326"><gml:posList srsDimension="4">48 10 5 7 49 11 6 8</gml:posList></gml:LineString>"#,
             ),
+            Expect::Kept,
+        ),
+        case(
+            "GML: an infinite height",
+            "a.gml",
+            gml(r#"<gml:Point srsName="EPSG:4326"><gml:pos>10 48 0</gml:pos></gml:Point>"#),
+            gml(r#"<gml:Point srsName="EPSG:4326"><gml:pos>10 48 inf</gml:pos></gml:Point>"#),
             Expect::Classified(LossCode::DroppedZm, "Z or M"),
         ),
         case(

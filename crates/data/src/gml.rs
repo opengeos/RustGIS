@@ -55,8 +55,12 @@ fn srs(name: &str) -> Option<(Crs, bool)> {
     if up.ends_with("CRS84") {
         return Some((Crs::LonLat, false));
     }
-    let code: u32 = n.rsplit([':', '/', '#']).next()?.trim().parse().ok()?;
-    let crs = Crs::from_epsg(code)?;
+    let code: u32 = horizontal(n).rsplit([':', '/', '#']).next()?.trim().parse().ok()?;
+    let horizontal = terrio_crs::SpatialRef::from_epsg(code)
+        .ok()
+        .and_then(|spatial| spatial.compound_parts().map(|(xy, _)| xy))
+        .unwrap_or_else(|| crate::citymodel::horizontal_epsg(code));
+    let crs = Crs::from_epsg(horizontal)?;
     Some((crs, lat_first(n, crs)))
 }
 
@@ -158,17 +162,71 @@ fn is_shape(name: &str) -> bool {
     GEOMETRIES.contains(&name) || SHAPES_NOT_READ.contains(&name)
 }
 
+#[derive(Default)]
+struct Heights {
+    z: Vec<f64>,
+    m: Vec<f64>,
+    vertices: usize,
+    dropped: bool,
+}
+
+impl Heights {
+    fn push(&mut self, z: Option<f64>, m: Option<f64>, extra: bool) {
+        self.dropped |= extra || z.is_some_and(f64::is_infinite) || m.is_some_and(f64::is_infinite);
+        for (values, value) in [(&mut self.z, z), (&mut self.m, m)] {
+            if values.is_empty() && value.is_some() {
+                values.resize(self.vertices, f64::NAN);
+            }
+            if !values.is_empty() || value.is_some() {
+                values.push(value.filter(|v| v.is_finite()).unwrap_or(f64::NAN));
+            }
+        }
+        self.vertices += 1;
+    }
+
+    fn append(&mut self, mut other: Self) {
+        for (values, other_values) in [(&mut self.z, &mut other.z), (&mut self.m, &mut other.m)] {
+            if values.is_empty() && !other_values.is_empty() {
+                values.resize(self.vertices, f64::NAN);
+            }
+            if other_values.is_empty() {
+                if !values.is_empty() {
+                    values.resize(self.vertices + other.vertices, f64::NAN);
+                }
+            } else {
+                values.append(other_values);
+            }
+        }
+        self.vertices += other.vertices;
+        self.dropped |= other.dropped;
+    }
+
+    fn only_first(&mut self) {
+        self.dropped |= [&self.z, &self.m].into_iter().any(|v| v.iter().skip(1).any(|v| v.is_finite()));
+        self.z.truncate(1);
+        self.m.truncate(1);
+        self.vertices = 1;
+    }
+}
+
 /// The coordinates under a node: `gml:pos`/`gml:posList` (with `srsDimension`),
-/// `gml:coordinates` (`cs`, `ts`) or `gml:coord` (`X`, `Y`). `zm` is set when a third or fourth
-/// value (a height or measure) is dropped.
-fn coords(n: &Node, zm: &Cell<bool>) -> Option<Vec<Coord>> {
+/// `gml:coordinates` (`cs`, `ts`) or `gml:coord` (`X`, `Y`, `Z`), with their heights and measures.
+fn coords_with_heights(n: &Node) -> Option<(Vec<Coord>, Heights)> {
     let mut out = Vec::new();
-    // Only coordinates that parse count.
-    let mut extra = false;
-    for c in n.descendants().filter(|d| d.is_element() && is_gml(d)) {
+    let mut heights = Heights::default();
+    for (i, c) in n.descendants().filter(|d| d.is_element() && is_gml(d)).enumerate() {
+        if i.is_multiple_of(4096) && crate::progress::check().is_err() {
+            return None;
+        }
         match local(&c) {
             "pos" | "posList" | "lowerCorner" | "upperCorner" => {
-                let v: Vec<f64> = text_of(&c).split_whitespace().map(|t| t.parse().ok()).collect::<Option<_>>()?;
+                let mut v = Vec::<f64>::new();
+                for (i, token) in text_of(&c).split_whitespace().enumerate() {
+                    if i.is_multiple_of(4096) && crate::progress::check().is_err() {
+                        return None;
+                    }
+                    v.push(token.parse().ok()?);
+                }
                 // Without srsDimension, one position's dimension is its count (a 3D `pos`).
                 let one = local(&c) != "posList" && (2..=4).contains(&v.len());
                 let dim: usize = c
@@ -180,12 +238,10 @@ fn coords(n: &Node, zm: &Cell<bool>) -> Option<Vec<Coord>> {
                 if !v.len().is_multiple_of(dim) {
                     return None;
                 }
-                if dim > 2 && !v.is_empty() {
-                    extra = true;
+                for p in v.chunks(dim) {
+                    out.push(Coord::new(*p.first()?, *p.get(1)?));
+                    heights.push(p.get(2).copied(), p.get(3).copied(), false);
                 }
-                out.extend(
-                    v.chunks(dim).map(|p| Coord::new(p.first().copied().unwrap_or(f64::NAN), p.get(1).copied().unwrap_or(f64::NAN))),
-                );
             }
             "coordinates" => {
                 let cs = c.attribute("cs").unwrap_or(",");
@@ -195,46 +251,42 @@ fn coords(n: &Node, zm: &Cell<bool>) -> Option<Vec<Coord>> {
                     text.split(|ch: char| if ts == " " { ch.is_whitespace() } else { ts.contains(ch) }).filter(|t| !t.trim().is_empty())
                 {
                     let v: Vec<f64> = tuple.split(cs).map(|t| t.trim().parse().ok()).collect::<Option<_>>()?;
-                    if v.len() > 2 {
-                        extra = true;
-                    }
+                    heights.push(v.get(2).copied(), v.get(3).copied(), v.len() > 4);
                     out.push(Coord::new(*v.first()?, *v.get(1)?));
                 }
             }
             "coord" => {
                 let get =
                     |k: &str| c.children().find(|x| x.is_element() && local(x) == k).and_then(|x| text_of(&x).trim().parse::<f64>().ok());
-                if get("Z").is_some() {
-                    extra = true;
-                }
+                heights.push(get("Z"), None, false);
                 out.push(Coord::new(get("X")?, get("Y")?));
             }
             _ => {}
         }
     }
-    let ok = out.iter().all(|c| c.is_finite());
-    if ok && extra {
-        zm.set(true);
-    }
-    ok.then_some(out)
+    out.iter().all(|c| c.is_finite()).then_some((out, heights))
 }
 
-fn ring(mut r: Vec<Coord>) -> Option<Vec<Coord>> {
+fn coords(n: &Node) -> Option<Vec<Coord>> {
+    coords_with_heights(n).map(|(coords, _)| coords)
+}
+
+fn ring((mut r, mut z): (Vec<Coord>, Heights)) -> Option<(Vec<Coord>, Heights)> {
     if r.first() != r.last() {
         r.push(*r.first()?);
+        z.push(z.z.first().copied(), z.m.first().copied(), false);
     }
-    (r.len() >= 4).then_some(r)
+    (r.len() >= 4).then_some((r, z))
 }
 
 /// The rings kept of a polygon or surface patch: the first exterior (outerBoundaryIs) ring, `None`
 /// without one, then the interiors. Each comes with its boundary element and whether it had Z or M.
 /// `lost` counts the rings left out: too few points or unreadable, and exterior rings past the first.
-fn kept_rings(p: &Node, lost: &Cell<usize>) -> Option<Vec<(roxmltree::NodeId, Vec<Coord>, bool)>> {
+fn kept_rings(p: &Node, lost: &Cell<usize>) -> Option<Vec<(roxmltree::NodeId, Vec<Coord>, Heights)>> {
     // Each ring `ring` keeps: at least four positions once closed, closed if it wasn't.
-    let boundary = |names: &[&str]| -> Vec<(roxmltree::NodeId, Vec<Coord>, bool)> {
+    let boundary = |names: &[&str]| -> Vec<(roxmltree::NodeId, Vec<Coord>, Heights)> {
         let kept = |b: Node| {
-            let dims = Cell::new(false);
-            let r = coords(&b, &dims).and_then(ring).map(|r| (b.id(), r, dims.get()));
+            let r = coords_with_heights(&b).and_then(ring).map(|(r, z)| (b.id(), r, z));
             lost.set(lost.get() + usize::from(r.is_none()));
             r
         };
@@ -250,40 +302,64 @@ fn kept_rings(p: &Node, lost: &Cell<usize>) -> Option<Vec<(roxmltree::NodeId, Ve
 
 /// The rings of a polygon or surface patch, exterior first. Only the rings kept mark Z or M; `lost`
 /// counts the others ([`kept_rings`]).
-fn polygon(p: &Node, zm: &Cell<bool>, lost: &Cell<usize>) -> Option<Vec<Vec<Coord>>> {
+fn polygon(p: &Node, heights: &mut Heights, lost: &Cell<usize>) -> Option<Vec<Vec<Coord>>> {
     let rings = kept_rings(p, lost)?;
-    zm.set(zm.get() || rings.iter().any(|(_, _, d)| *d));
-    Some(rings.into_iter().map(|(_, r, _)| r).collect())
+    Some(
+        rings
+            .into_iter()
+            .map(|(_, r, z)| {
+                heights.append(z);
+                r
+            })
+            .collect(),
+    )
 }
 
-/// A GML geometry element as a geometry; `zm` is set when Z or M values are dropped, and `lost`
+/// A GML geometry element as a geometry with its vertex ordinates. `lost`
 /// counts the rings and surface patches left out (too few points, or unreadable). Members of a
 /// multi-geometry left out are counted by `parts_lost`.
-fn geometry(g: &Node, zm: &Cell<bool>, lost: &Cell<usize>) -> Option<Geometry> {
+fn geometry(g: &Node, heights: &mut Heights, lost: &Cell<usize>) -> Option<Geometry> {
     let kids =
         |names: &[&str]| -> Vec<Node> { g.descendants().filter(|d| d.is_element() && is_gml(d) && names.contains(&local(d))).collect() };
     match local(g) {
-        "Point" => coords(g, zm)?.first().map(|c| Geometry::Point(*c)),
+        "Point" => {
+            let (xy, mut z) = coords_with_heights(g)?;
+            let point = *xy.first()?;
+            z.only_first();
+            heights.append(z);
+            Some(Geometry::Point(point))
+        }
         "MultiPoint" => {
-            let pts: Vec<Coord> = kids(&["Point"]).iter().filter_map(|p| coords(p, zm)?.first().copied()).collect();
+            let pts: Vec<Coord> = kids(&["Point"])
+                .iter()
+                .filter_map(|p| {
+                    let (xy, mut z) = coords_with_heights(p)?;
+                    let point = *xy.first()?;
+                    z.only_first();
+                    heights.append(z);
+                    Some(point)
+                })
+                .collect();
             (!pts.is_empty()).then_some(Geometry::MultiPoint(pts))
         }
         "LineString" | "Curve" | "LinearRing" => {
-            let c = coords(g, zm)?;
-            (c.len() >= 2).then_some(Geometry::Line(vec![c]))
+            let (c, z) = coords_with_heights(g)?;
+            (c.len() >= 2).then(|| {
+                heights.append(z);
+                Geometry::Line(vec![c])
+            })
         }
         "MultiLineString" | "MultiCurve" => {
             // Only a part kept (two points or more) marks Z or M.
             let kept = |l: &Node| {
-                let dims = Cell::new(false);
-                let c = coords(l, &dims).filter(|c| c.len() >= 2)?;
-                zm.set(zm.get() || dims.get());
+                let (c, z) = coords_with_heights(l).filter(|(c, _)| c.len() >= 2)?;
+                heights.append(z);
                 Some(c)
             };
             let parts: Vec<Vec<Coord>> = kids(&["LineString", "Curve"]).iter().filter_map(kept).collect();
             (!parts.is_empty()).then_some(Geometry::Line(parts))
         }
-        "Polygon" => Some(Geometry::Polygon(vec![polygon(g, zm, lost)?])),
+        "Polygon" => Some(Geometry::Polygon(vec![polygon(g, heights, lost)?])),
         "Surface" | "MultiPolygon" | "MultiSurface" => {
             let polys: Vec<Vec<Vec<Coord>>> = kids(&["Polygon", "PolygonPatch"])
                 .iter()
@@ -291,7 +367,7 @@ fn geometry(g: &Node, zm: &Cell<bool>, lost: &Cell<usize>) -> Option<Geometry> {
                     // A polygon left out whole counts once, not by its rings; a multi-geometry's
                     // member left out is counted by `parts_lost`, so only a surface's patch here.
                     let rings = Cell::new(0);
-                    let poly = polygon(p, zm, &rings);
+                    let poly = polygon(p, heights, &rings);
                     let whole = usize::from(!local(g).starts_with("Multi"));
                     lost.set(lost.get() + if poly.is_some() { rings.get() } else { whole });
                     poly
@@ -306,7 +382,8 @@ fn geometry(g: &Node, zm: &Cell<bool>, lost: &Cell<usize>) -> Option<Geometry> {
             (!polys.is_empty()).then_some(Geometry::Polygon(polys))
         }
         "Envelope" | "Box" => {
-            let c = coords(g, zm)?;
+            let (c, z) = coords_with_heights(g)?;
+            heights.dropped |= z.dropped || z.z.iter().chain(&z.m).any(|z| z.is_finite());
             let (a, b) = (c.first()?, c.get(1)?);
             let (w, e, s, n) = (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y));
             (w < e && s < n).then(|| {
@@ -330,7 +407,6 @@ fn parts_lost(g: &Node) -> usize {
     if !kind.starts_with("Multi") {
         return 0;
     }
-    let scratch = Cell::new(false);
     let leaf = |x: &Node| {
         x.is_element()
             && is_gml(x)
@@ -342,9 +418,9 @@ fn parts_lost(g: &Node) -> usize {
             )
     };
     let gives = |x: &Node| match kind {
-        "MultiPoint" => coords(x, &scratch).is_some_and(|c| !c.is_empty()),
-        "MultiLineString" | "MultiCurve" => coords(x, &scratch).is_some_and(|c| c.len() >= 2),
-        _ => polygon(x, &scratch, &Cell::new(0)).is_some(),
+        "MultiPoint" => coords(x).is_some_and(|c| !c.is_empty()),
+        "MultiLineString" | "MultiCurve" => coords(x).is_some_and(|c| c.len() >= 2),
+        _ => polygon(x, &mut Heights::default(), &Cell::new(0)).is_some(),
     };
     // A member nested in a part (a composite's `surfaceMember`) that is only a reference.
     let reference = |x: &Node| x.is_element() && is_gml(x) && local(x).ends_with("Member") && !x.children().any(|c| c.is_element());
@@ -391,7 +467,6 @@ fn parts_lost(g: &Node) -> usize {
 /// other than `LineStringSegment` count. The curves of a ring or a multi-curve part that isn't kept
 /// don't: those are said as lost.
 fn approximated(g: &Node) -> Vec<String> {
-    let scratch = Cell::new(false);
     let surface = matches!(local(g), "Polygon" | "Surface" | "MultiPolygon" | "MultiSurface");
     let multi = matches!(local(g), "MultiCurve" | "MultiLineString");
     let is = |n: &Node, name: &str| n.is_element() && is_gml(n) && local(n) == name;
@@ -405,7 +480,7 @@ fn approximated(g: &Node) -> Vec<String> {
     // multi-curve, with at least two coordinates. (`ancestors` starts at the node itself.)
     let kept = |c: &Node| {
         if !surface {
-            return !multi || coords(c, &scratch).is_some_and(|v| v.len() >= 2);
+            return !multi || coords(c).is_some_and(|v| v.len() >= 2);
         }
         let boundary = c
             .ancestors()
@@ -450,7 +525,9 @@ const MAX_COLUMNS: usize = 500;
 #[derive(Default)]
 struct Kind {
     columns: Vec<String>,
-    rows: Vec<(Option<Geometry>, BTreeMap<String, String>)>,
+    rows: Vec<(Option<crate::Shape>, BTreeMap<String, String>)>,
+    /// The named EPSG vertical system and whether the features with heights agree.
+    vertical: Option<Option<u32>>,
     /// Features whose Z or M values were dropped.
     zm: usize,
     /// Properties not read (a nested record, a time, a shape past the one kept): how many, and the
@@ -666,15 +743,38 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
                         None => unknown = Some(s.to_string()),
                     }
                 }
-                let (dims, lost) = (Cell::new(false), Cell::new(0));
-                match geometry(&g, &dims, &lost) {
+                let (mut dims, lost) = (Heights::default(), Cell::new(0));
+                let read = geometry(&g, &mut dims, &lost);
+                crate::progress::check()?;
+                match read {
                     Some(gm) => {
                         if unknown.is_some() {
                             unknown_srs = unknown;
                         }
-                        zm = dims.get();
+                        zm = dims.dropped;
                         rings_lost += lost.get();
-                        geom = Some(gm);
+                        if !dims.z.is_empty() {
+                            let system = s.and_then(|name| {
+                                let parse = |n: &str| n.rsplit([':', '/', '#']).next()?.trim().parse::<u32>().ok();
+                                vertical(name)
+                                    .and_then(parse)
+                                    .or_else(|| crate::crs_block::CrsBlock::of_epsg(parse(name)?).and_then(|c| c.epsg()))
+                            });
+                            kind.vertical = Some(match kind.vertical {
+                                None => system,
+                                Some(previous) if previous == system => system,
+                                Some(_) => None,
+                            });
+                        }
+                        let shape = if !dims.z.is_empty() || !dims.m.is_empty() {
+                            let z = (!dims.z.is_empty()).then_some(dims.z);
+                            let m = (!dims.m.is_empty()).then_some(dims.m);
+                            let values = crate::Zm::new(z, m).map_err(|e| DataError::Format(e.to_string()))?;
+                            crate::Shape::with_zm(gm, values).map_err(|e| DataError::Format(e.to_string()))?
+                        } else {
+                            crate::Shape::flat(gm)
+                        };
+                        geom = Some(shape);
                         kind.parts_lost += parts_lost(&g);
                         let (centred, approx): (Vec<String>, Vec<String>) =
                             approximated(&g).into_iter().partition(|n| n.ends_with("ByCenterPoint"));
@@ -788,13 +888,17 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
         let generation = crate::raster::crs::grid_generation();
         for (g, attrs) in kind.rows {
             crate::progress::check()?;
-            let g = g.map(|g| match &transform {
-                Some((_, true)) => g.map_coords(&|c| Coord::new(c.y, c.x)),
-                _ => g,
+            let g = g.map(|shape| {
+                if matches!(&transform, Some((_, true))) {
+                    let swapped = shape.geometry().map_coords(&|c| Coord::new(c.y, c.x));
+                    crate::Shape::carrying(swapped, shape.zm())
+                } else {
+                    shape
+                }
             });
             // Converted, its places are counted once the rows are read; else its box as it is.
             if !matches!(&transform, Some((Some(_), _)))
-                && let Some(e) = g.as_ref().map(crate::Geometry::extent).filter(|e| !e.is_empty())
+                && let Some(e) = g.as_ref().map(|g| g.geometry().extent()).filter(|e| !e.is_empty())
             {
                 outside |= e.min_x < -180.0 || e.max_x > 180.0 || e.min_y < -90.0 || e.max_y > 90.0;
             }
@@ -811,7 +915,7 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
                     None => Value::Null,
                 })
                 .collect();
-            ds.push_next(g, row);
+            ds.push_next_shape(g, row);
         }
         // A place that can't be given in longitude/latitude is kept as the file holds it, and
         // counted: its feature doesn't draw, and each step that needs longitude/latitude leaves it
@@ -874,6 +978,10 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
                 "{}: {} {what} left out: too few points, unreadable coordinates, a patch with no exterior ring or of a kind not read, or an exterior ring past the first",
                 ds.name, kind.lost
             )));
+        }
+        if let Some(system) = kind.vertical {
+            let vertical = system.and_then(crate::crs_block::CrsBlock::of_epsg).unwrap_or_else(crate::crs_block::CrsBlock::unknown);
+            ds.record_vertical(Some(vertical));
         }
         if zm > 0 {
             ds.zm_dropped = true;
@@ -1284,15 +1392,16 @@ mod tests {
         // feature, its point read.
         let gml = r#"<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs/2.0" xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:app="http://example.com/app">
 <wfs:member><app:wells gml:id="w.1"><app:member><app:person>Ann</app:person></app:member>
-  <app:geom><gml:Point srsName="EPSG:4326"><gml:pos>10 48 312</gml:pos></gml:Point></app:geom></app:wells></wfs:member>
+  <app:geom><gml:Point srsName="urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::5773"><gml:pos>48 10 312</gml:pos></gml:Point></app:geom></app:wells></wfs:member>
 </wfs:FeatureCollection>"#;
         let layers = read("n.gml", gml.as_bytes()).unwrap();
         assert_eq!(layers.len(), 1, "{:?}", layers.iter().map(|l| &l.0.name).collect::<Vec<_>>());
         let (ds, rep) = &layers[0];
         assert_eq!((ds.features.len(), rep.skipped), (1, 0));
         assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(10.0, 48.0))));
-        // Its height is dropped, and said; so is the nested `member` property, not an attribute.
-        assert!(ds.zm_dropped && rep.messages.iter().any(|m| m.contains("Z or M values")), "{:?}", rep.messages);
+        assert_eq!(ds.features.zm(0).as_deref().and_then(crate::Zm::z), Some([312.0].as_slice()));
+        assert!(!ds.zm_dropped);
+        assert_eq!(ds.crs_block, crate::crs_block::CrsBlock::of_epsg(5773));
         assert!(
             rep.messages
                 .iter()
