@@ -347,9 +347,9 @@ fn a_plain_file_too_large_for_memory_is_refused_with_a_way_out() {
     let (s, dir) = fitted();
     clean_after(&dir, || {
         let raster = crate::cmd::imagery::raster(&s, &json!({"layer": "portrait"}), "test fixture").unwrap();
-        let said = crate::cmd::raster::plain_bytes(&raster, 0, "out.tif", 1).unwrap_err();
+        let said = crate::cmd::raster::plain_bytes(&raster, 0, false, "out.tif", 1).unwrap_err();
         assert!(said.contains("out.tif") && said.contains("memory") && said.contains("cog"), "{said}");
-        let bytes = crate::cmd::raster::plain_bytes(&raster, 0, "out.tif", 64 << 20).unwrap();
+        let bytes = crate::cmd::raster::plain_bytes(&raster, 0, false, "out.tif", 64 << 20).unwrap();
         assert_eq!(bytes, rustgis_data::raster::geotiff::write(&raster, 0).unwrap());
         // The command holds to it, here and ahead: nothing is written or added, and a cloud-optimised file, written in pieces,
         // still is.
@@ -421,5 +421,17 @@ fn a_grey_scan_keeps_its_transparency_in_a_plain_file_as_in_a_cloud_optimised_on
         for (name, file) in &read {
             assert_eq!(bits(file), bits(&read[0].1), "{name}: the same pixels as the cloud-optimised file");
         }
+        // Past the memory the plain file is planned, a grey scan's too is refused with the way out of this command (there is no
+        // band to give here), here and ahead, and nothing is written.
+        let before = listing(&dir);
+        crate::cmd::raster::PLAIN_ROOM.with(|room| room.set(Some(1)));
+        let big = ask("too_big", false);
+        let here = s.run("raster.georeference", &big).unwrap_err();
+        let said = ahead(&mut s, &big).unwrap_err();
+        crate::cmd::raster::PLAIN_ROOM.with(|room| room.set(None));
+        for e in [&here, &said] {
+            assert!(e.contains("too_big.tif") && e.contains("memory") && e.contains("cog") && !e.contains("\"band\""), "{e}");
+        }
+        assert_eq!(listing(&dir), before, "nothing was written");
     });
 }

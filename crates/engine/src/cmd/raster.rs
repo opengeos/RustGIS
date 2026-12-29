@@ -4897,11 +4897,13 @@ pub(crate) fn every_band_bytes(r: &Raster, path: &str, most: usize) -> Result<Ve
     })
 }
 
-/// The plain file of band `bi` of `r`, encoded in memory for `path` and held to `most` bytes (what the memory plans for:
-/// [`plain_room`]): a raster too large for it is refused with the way out, not left to run the computer out of memory.
-pub(crate) fn plain_bytes(r: &Raster, bi: usize, path: &str, most: usize) -> Result<Vec<u8>, String> {
+/// The plain file of band `bi` of `r` (every band when `every`), encoded in memory for `path` and held to `most` bytes (what the
+/// memory plans for: [`plain_room`]): a raster too large for it is refused with the way out, not left to run the computer out
+/// of memory.
+pub(crate) fn plain_bytes(r: &Raster, bi: usize, every: bool, path: &str, most: usize) -> Result<Vec<u8>, String> {
     let limit = Limit::new(most);
-    raster::geotiff::write_within(r, bi, &limit).map_err(|why| {
+    let encoded = if every { raster::geotiff::write_all_within(r, &limit) } else { raster::geotiff::write_within(r, bi, &limit) };
+    encoded.map_err(|why| {
         if limit.passed() {
             format!(
                 "{path}: a plain GeoTIFF would take more than the {} MiB there is memory for; leave cog out for a cloud-optimised file, which is written in pieces, or write a smaller raster",
@@ -4927,8 +4929,7 @@ pub(crate) fn plain_room() -> usize {
 /// the other layouts are written as [`plain_bytes`] writes them.
 pub(crate) fn plain_file(r: &Raster, path: &str) -> Result<(Vec<u8>, bool), String> {
     let every = matches!(r.color, rustgis_data::raster::ColorHint::GrayAlpha);
-    let bytes = if every { every_band_bytes(r, path, plain_room())? } else { plain_bytes(r, 0, path, plain_room())? };
-    Ok((bytes, every))
+    Ok((plain_bytes(r, 0, every, path, plain_room())?, every))
 }
 
 #[cfg(test)]
