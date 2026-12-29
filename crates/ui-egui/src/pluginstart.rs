@@ -336,6 +336,15 @@ mod tests {
         assert_eq!(csv(&mut app), raster);
         assert_eq!(app.session.map().layers.len(), 2);
         assert!(app.ui.data_links.is_empty());
+        // An archive that goes on another map than the one in view, a drawing's, has moved
+        // nothing yet: the points still zoom.
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.run("layer.addDataText", json!({"text": "longitude,latitude\n1,2\n", "fileName": "drawing.csv"})).unwrap();
+        app.session.map_mut().projection = rustgis_engine::map::Projection::Engineering;
+        app.add_link_data(["other.pmtiles", "west-o.csv"].map(|f| format!("https://example.org/{f}")).to_vec(), true);
+        assert_eq!(app.session.project.maps.len(), 2, "{:?}", app.session.notices);
+        let waiting = app.session.map().camera;
+        assert_ne!(csv(&mut app), waiting);
         // The points first: the raster leaves theirs. (Its probe isn't looked at meanwhile.)
         let mut app = started(&["place-b.tif", "west-b.csv"]);
         let waiting = std::mem::take(&mut app.ui.cog_probes);

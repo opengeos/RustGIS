@@ -9580,15 +9580,22 @@ impl RustGisApp {
             .is_some_and(|l| l.zoomed || l.framing.is_some_and(|(on, camera)| on == map.instance_id() && camera != map.camera))
     }
 
+    /// The map in view (by instance) and its view.
+    fn view_now(&self) -> (u64, rustgis_engine::map::Camera) {
+        let map = self.session.map();
+        (map.instance_id(), map.camera)
+    }
+
     /// Notes that a file of the `link`-th web link was added to be read in place with `zoom`, the
-    /// map's view being `before`: it moved the map, or may once its header is read.
-    fn link_file_in_place(&mut self, link: Option<usize>, zoom: bool, before: rustgis_engine::map::Camera) {
-        let (map, camera) = (self.session.map().instance_id(), self.session.map().camera);
+    /// add answering `added` and the view being `before`: it moved the map, or may once its header
+    /// is read. A file may go on another map than the one in view, whose view is no sign of it.
+    fn link_file_in_place(&mut self, link: Option<usize>, zoom: bool, before: (u64, rustgis_engine::map::Camera), added: &Value) {
+        let now = self.view_now();
         if zoom && let Some(link) = link.and_then(|i| self.ui.data_links.get_mut(i)) {
-            if camera == before {
-                link.framing = Some((map, camera));
-            } else {
+            if added.get("zoomed").and_then(Value::as_bool) == Some(true) || (now.0 == before.0 && now.1 != before.1) {
                 link.zoomed = true;
+            } else {
+                link.framing = Some(now);
             }
         }
     }
@@ -9701,14 +9708,14 @@ impl RustGisApp {
                 if link.is_some() {
                     q["zoom"] = json!(zoom);
                 }
-                let view = self.session.map().camera;
+                let view = self.view_now();
                 let result = if let Some(id) = claim {
                     self.run_with_prepared("layer.addUrl", q, AppDispatch::InPlace(id))
                 } else {
                     self.run("layer.addUrl", q)
                 };
-                if result.is_ok() {
-                    self.link_file_in_place(link, zoom, view);
+                if let Ok(added) = &result {
+                    self.link_file_in_place(link, zoom, view, added);
                     connectiontree::name_recent(self, before, origin.as_deref());
                 } else if let Err(error) = &result {
                     self.session.request_failed(p, error);
@@ -10016,7 +10023,7 @@ impl RustGisApp {
                     if link.is_some() {
                         p["zoom"] = json!(zoom);
                     }
-                    let view = self.session.map().camera;
+                    let view = self.view_now();
                     let pending = p.clone();
                     let added = if let Some(id) = claim {
                         self.run_with_prepared("layer.addUrl", p, AppDispatch::InPlace(id))
@@ -10024,8 +10031,8 @@ impl RustGisApp {
                         self.run("layer.addUrl", p)
                     };
                     match added {
-                        Ok(_) => {
-                            self.link_file_in_place(link, zoom, view);
+                        Ok(added) => {
+                            self.link_file_in_place(link, zoom, view, &added);
                             connectiontree::name_recent(self, before, origin.as_deref());
                             self.map.invalidate();
                             self.landed_in_dialog(&pending, Ok(()));

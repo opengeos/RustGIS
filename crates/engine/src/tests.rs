@@ -59181,3 +59181,13 @@ fn rock_hachures_are_set_saved_and_refused_where_they_cant_be_drawn() {
         s.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
     );
 }
+
+/// Data added by address while a drawing's map is in view goes on a map of its own, as data
+/// from a file does, rather than being refused as another map's (#5183).
+#[test]
+fn an_address_added_beside_a_drawing_goes_on_a_map_of_its_own() {
+    let mut s = world();
+    s.map_mut().projection = rustgis_map::Projection::Engineering;
+    s.run("layer.addUrl", &json!({"url": "https://example.invalid/tiles.pmtiles"})).unwrap();
+    assert_eq!((s.project.maps.len(), s.map().tiles.first().map(|t| t.kind.code())), (2, Some("pmtiles")));
+}

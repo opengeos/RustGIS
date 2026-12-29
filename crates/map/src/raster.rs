@@ -6099,10 +6099,6 @@ mod tests {
         Arc::new(Stop(std::sync::atomic::AtomicBool::new(now)))
     }
 
-    /// Files are read whole off the window one at a time: another waits its turn, let go by
-    /// Cancel as it waits. A read asked to stop gives its turn up, and its end leaves the turn
-    /// taken since to the read that took it.
-    #[cfg(not(target_arch = "wasm32"))]
     /// A failure said before Undo is kept while the restored layer waits for its read, so the
     /// read's failing the same way isn't said again; failing otherwise is.
     #[test]
@@ -6123,6 +6119,10 @@ mod tests {
         assert_eq!(restored.error_unsaid().as_deref(), Some("refused"));
     }
 
+    /// Files are read whole off the window one at a time: another waits its turn, let go by
+    /// Cancel as it waits. A read asked to stop gives its turn up, and its end leaves the turn
+    /// taken since to the read that took it.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn files_read_whole_off_the_window_take_turns() {
         let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());

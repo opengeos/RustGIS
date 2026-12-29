@@ -10246,7 +10246,8 @@ pub(crate) fn add_url(s: &mut Session, p: &Value) -> CmdResult {
             _ => crate::sources::message_with_address(url, &e),
         }
     })?;
-    s.check_continuation(&owner)?;
+    // Not the map: the add itself may go on another than the one in view, as beside a drawing.
+    s.check_continuation_origin(&owner)?;
     Ok(out)
 }
 
