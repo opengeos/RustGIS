@@ -507,8 +507,9 @@ fn lines(parts: &[Vec<Coord>], metres: f64) -> MultiPolygon<f64> {
         return MultiLineString::new(parts.iter().map(|p| crate::convert::ring(p)).collect()).buffer_with_style(buffer_style(d));
     }
     let all: Vec<Coord> = parts.iter().flatten().copied().collect();
-    let Some(centre) = spherical_centre(&all) else { return MultiPolygon::new(vec![]) };
-    if fits(&all, centre) {
+    if let Some(centre) = spherical_centre(&all)
+        && fits(&all, centre)
+    {
         let plane = Plane::new(centre, all.first().map_or(centre.x, |c| c.x));
         return plane
             .back(&MultiLineString::new(parts.iter().map(|p| plane.line(p)).collect()).buffer_with_style(buffer_style(metres)), metres);
@@ -866,6 +867,10 @@ mod tests {
             Geometry::Line(vec![zigzag(2), zigzag(PIECE_EDGES + 1), zigzag(PIECE_EDGES + 2)]),
             Geometry::Line(vec![zigzag(100)]),
             Geometry::Line(vec![crossing]),
+            Geometry::Line(vec![
+                vec![Coord::new(-120.0, 0.0), Coord::new(0.0, 0.0), Coord::new(120.0, 0.0)],
+                vec![Coord::new(10.0, 10.0), Coord::new(10.01, 10.0)],
+            ]),
         ] {
             let (pieces, _) = geodesic_buffer_in_pieces(&g, 1_000.0).unwrap().unwrap();
             let whole = geodesic_buffer(&g, 1_000.0).unwrap();

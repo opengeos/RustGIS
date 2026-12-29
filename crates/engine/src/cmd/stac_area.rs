@@ -131,15 +131,22 @@ pub fn makes_ahead(command: &str, p: &Value) -> bool {
 }
 
 /// The area made ahead on a thread, with Cancel, for the command to take as it lands: of the shapes
-/// there are as it is asked, so a selection changed meanwhile doesn't change it. A request that is
-/// wrong prepares nothing: the command says why.
+/// there are as it is asked, so a selection changed meanwhile doesn't change it. A capture failure
+/// is kept for landing so a queued request reports that error rather than recapturing later state.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn ahead(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     let asked = if ctx.command == "stac.area" { Asked::of_area } else { Asked::of_search };
     if !makes_ahead(ctx.command, p) {
         return Ok(Default::default());
     }
-    Ok(asked(s, p).ok().flatten().map(|asked| super::reads::ahead(MAKING, MAKING.into(), move || asked.make())).into())
+    match asked(s, p) {
+        Ok(Some(asked)) => Ok(Some(super::reads::ahead(MAKING, MAKING.into(), move || asked.make())).into()),
+        Ok(None) => Ok(Default::default()),
+        Err(error) => Ok(super::reads::Preparation {
+            ready: Some(super::reads::Ready { key: MAKING.into(), value: Box::new(Made { notes: Vec::new(), area: Err(error) }) }),
+            ..Default::default()
+        }),
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -591,5 +598,14 @@ mod tests {
         s.map_mut().layer_mut(id).unwrap().selection = [1].into_iter().collect();
         assert_eq!(read_land(&mut s, read).unwrap(), here);
         assert_ne!(s.run("stac.area", &q).unwrap(), here);
+
+        // A failed capture (such as an empty selection) stays an error on landing even if
+        // features are selected while the request waits in the queue.
+        s.map_mut().layer_mut(id).unwrap().selection.clear();
+        let read = read_ahead(&mut s, "stac.area", &q).unwrap();
+        assert!(!read.reads());
+        let read = read.run(&Control::new()).unwrap();
+        s.map_mut().layer_mut(id).unwrap().selection = [1].into_iter().collect();
+        assert!(read_land(&mut s, read).unwrap_err().contains("select the features to search with first"));
     }
 }
