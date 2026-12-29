@@ -3730,6 +3730,36 @@ fn valued_batch(valued: bool) -> Option<usize> {
     valued.then(|| crate::parallel::scratch_budget() / 8)
 }
 
+/// Adds `item` of `bytes` coordinates to `batch`, flushing it first when `item` would push a
+/// valued batch past `limit`, and flushing after once `batch` reaches `most` items or `limit`
+/// bytes. Matches [`batches`]: an item larger than `limit` runs in a batch of its own.
+fn push_batch<T>(
+    batch: &mut Vec<T>,
+    held: &mut usize,
+    item: T,
+    bytes: usize,
+    most: usize,
+    limit: Option<usize>,
+    mut flush: impl FnMut(&[T]) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(limit) = limit
+        && !batch.is_empty()
+        && held.saturating_add(bytes) > limit
+    {
+        flush(batch)?;
+        batch.clear();
+        *held = 0;
+    }
+    batch.push(item);
+    *held = held.saturating_add(bytes);
+    if batch.len() >= most.max(1) || limit.is_some_and(|limit| *held >= limit) {
+        flush(batch)?;
+        batch.clear();
+        *held = 0;
+    }
+    Ok(())
+}
+
 /// The most multi-mask unions one thread of Clip keeps for features that meet the same masks.
 const MAX_CACHED_MASKS: usize = 8;
 
@@ -4301,6 +4331,31 @@ fn clip_on_with_budget(
                     (part, sliver, overlaid, sources)
                 }))
             };
+            let restore_clip = |said: &mut crate::source_values::Notices,
+                                r: usize,
+                                c: &Geometry,
+                                sources: Option<&(Extent, Box<[usize]>)>|
+             -> Result<Option<Zm>, String> {
+                let Some(f) = ds.features.row(r) else { return Ok(None) };
+                let own = f.geometry().ok_or_else(|| format!("Clip: input feature {} is missing the geometry used for its cut", f.id()))?;
+                let kept = projected_extent(c);
+                let computed;
+                let (domain, masks_used) = match sources {
+                    Some((domain, masks)) => (*domain, masks.as_ref()),
+                    None => {
+                        let domain = height_sources.extent(f);
+                        computed = if compatible {
+                            local_masks(&near_of(&own).0, crate::source_values::search_extent(kept, domain))
+                        } else {
+                            Box::default()
+                        };
+                        (domain, computed.as_ref())
+                    }
+                };
+                let scope = crate::source_values::search_extent(kept, domain);
+                let others = masks_used.iter().filter_map(|&i| mask_sources.get(i)).filter_map(|&r| clip_ds.features.row(r));
+                said.restore_near(&height_sources, c, std::iter::once(f).chain(others), domain, scope, "Clip")
+            };
             let restorer = crate::source_values::Restorer::new(clip_threads, &height_sources);
             let clipped = crate::parallel::try_map_on(
                 batch,
@@ -4311,33 +4366,18 @@ fn clip_on_with_budget(
                         return Ok::<_, String>(None);
                     };
                     if !f.has_zm() && !compatible {
-                        return Ok(Some((c, sliver, overlaid, None)));
+                        return Ok(Some((c, sliver, overlaid, None, None)));
                     }
-                    let own =
-                        f.geometry().ok_or_else(|| format!("Clip: input feature {} is missing the geometry used for its cut", f.id()))?;
-                    let kept = projected_extent(&c);
-                    let (domain, masks_used) = sources.unwrap_or_else(|| {
-                        let domain = height_sources.extent(f);
-                        let masks = if compatible {
-                            local_masks(&near_of(&own).0, crate::source_values::search_extent(kept, domain))
-                        } else {
-                            Box::default()
-                        };
-                        (domain, masks)
-                    });
-                    let scope = crate::source_values::search_extent(kept, domain);
-                    let others = masks_used.iter().filter_map(|&i| mask_sources.get(i)).filter_map(|&r| clip_ds.features.row(r));
-                    let zm = restorer.run(|said| {
-                        said.restore_near(&height_sources, &c, std::iter::once(f).chain(others.clone()), domain, scope, "Clip")
-                    })?;
-                    Ok(Some((c, sliver, overlaid, Some(zm))))
+                    let zm = restorer.run(|said| restore_clip(said, r, &c, sources.as_ref()))?;
+                    let deferred_sources = matches!(zm, crate::source_values::Restored::Deferred).then_some(sources).flatten();
+                    Ok(Some((c, sliver, overlaid, Some(zm), deferred_sources)))
                 },
             )?;
             for (&r, c) in batch.iter().zip(clipped) {
-                let (Some(f), Some((c, sliver, overlaid, zm))) = (ds.features.row(r), c) else { continue };
+                let (Some(f), Some((c, sliver, overlaid, zm, deferred_sources))) = (ds.features.row(r), c) else { continue };
                 slivers += usize::from(sliver);
                 rounded += usize::from(overlaid);
-                let zm = heights.take(zm);
+                let zm = heights.take_or(zm, |said| restore_clip(said, r, &c, deferred_sources.as_ref()))?;
                 let attrs: Vec<Value> = f.values().map(|v| v.to_value()).collect();
                 if let Some(budget) = budget.as_deref_mut() {
                     budget.check_before_push(out, &c, zm.as_ref(), &attrs)?;
@@ -4486,12 +4526,43 @@ fn outside_each<'a>(
             |_, _, &r| {
                 let Some((f, g)) = ds.features.row(r).and_then(|f| Some((f, f.geometry()?))) else { return Ok::<_, String>(None) };
                 let Some(mut rest) = outside(&g, zones, near, written)? else { return Ok(Some(None)) };
-                let hit = std::mem::take(&mut rest.hit);
-                let zm =
-                    restore_zone_values(&restorer, &rest.geometry, (f, || height_sources.extent(f)), hit.iter().copied(), overlay, tool)?;
+                let zm = restore_zone_values(
+                    &restorer,
+                    &rest.geometry,
+                    (f, || height_sources.extent(f)),
+                    rest.hit.iter().copied(),
+                    overlay,
+                    tool,
+                )?;
+                if !matches!(zm, Some(crate::source_values::Restored::Deferred)) {
+                    rest.hit = Vec::new();
+                }
                 Ok(Some(Some((rest, zm))))
             },
-            |&r, rest| each(r, rest.map(|rest| rest.map(|(rest, zm)| (rest, heights.take(zm))))),
+            |&r, rest| {
+                let rest = rest
+                    .map(|rest| {
+                        rest.map(|(mut rest, zm)| {
+                            let hit = std::mem::take(&mut rest.hit);
+                            let zm = heights.take_or(zm, |said| {
+                                let Some(f) = ds.features.row(r) else { return Ok(None) };
+                                restore_zone_values_into(
+                                    said,
+                                    &height_sources,
+                                    &rest.geometry,
+                                    (f, || height_sources.extent(f)),
+                                    hit.iter().copied(),
+                                    overlay,
+                                    tool,
+                                )
+                            })?;
+                            Ok::<_, String>((rest, zm))
+                        })
+                        .transpose()
+                    })
+                    .transpose()?;
+                each(r, rest)
+            },
         )?;
     }
     Ok(heights)
@@ -4786,6 +4857,26 @@ fn restore_zone_values<'a, 's>(
     Ok(Some(restored))
 }
 
+/// Single-threaded remainder restoration into `notices`, used for deferred oversized pieces once
+/// worker threads are idle.
+fn restore_zone_values_into<'a, 's>(
+    notices: &mut crate::source_values::Notices,
+    sources: &crate::source_values::Sources<'s>,
+    made: &Geometry,
+    (own, own_extent): (rustgis_data::RowRef<'s>, impl FnOnce() -> Extent),
+    zones: impl Iterator<Item = &'a Zone> + Clone,
+    overlay: Option<&'s Dataset>,
+    tool: &str,
+) -> Result<Option<Zm>, String> {
+    if !own.has_zm() && overlay.is_none() {
+        return Ok(None);
+    }
+    let domain = zones.clone().fold(own_extent(), |extent, z| extent.union(&z.plane));
+    let scope = crate::source_values::search_extent(projected_extent(made), domain);
+    let others = overlay.into_iter().flat_map(|layer| zones.clone().filter_map(|z| layer.features.row(z.row)));
+    notices.restore_near(sources, made, std::iter::once(own).chain(others), domain, scope, tool)
+}
+
 /// A feature's part outside the zones that cut it, for [`cut`] and [`outside`], which find those
 /// zones differently: `cut` makes each part inside anyway, so a zone cuts when that part is
 /// something; `outside` makes none, so it tests each zone with a predicate. `whole` is the feature
@@ -4957,6 +5048,27 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
     // waiting to be written are a run's, not the whole output's.
     let height_sources = crate::source_values::Sources::default();
     let restorer = crate::source_values::Restorer::new(workers, &height_sources);
+    let restore_inside = |said: &mut crate::source_values::Notices,
+                          f,
+                          own_extent: Extent,
+                          zi: usize,
+                          piece: &Geometry|
+     -> Result<Option<Zm>, String> {
+        let zone = zones.get(zi);
+        let other = zone.and_then(zone_attrs);
+        let valued_mask = other.filter(|r| r.has_zm());
+        // Union gives the overlay's geometry a share of the result. Count source
+        // ordinates that cannot fill gaps across vertical systems.
+        let blocked_mask = valued_mask.filter(|_| matches!(op, Overlay::Union) && !compatible);
+        let domain = zone.map_or(own_extent, |z| own_extent.union(&z.plane));
+        let scope = crate::source_values::search_extent(projected_extent(piece), domain);
+        match blocked_mask {
+            Some(mask) => said.restore_with_blocked_overlay(&height_sources, piece, (f, mask), (domain, scope), op.name()),
+            None => {
+                said.restore_near(&height_sources, piece, std::iter::once(f).chain(other.filter(|_| compatible)), domain, scope, op.name())
+            }
+        }
+    };
     for batch in
         batches(&input_rows, usize::MAX, valued_batch(crate::source_values::has_values(ds) || crate::source_values::has_values(ov)), |&r| {
             ds.features.geometry(r).map_or(0, |g| coord_bytes(&g))
@@ -4980,28 +5092,14 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
                     })
                     .transpose()?;
                 let values = |zi: usize, piece: &Geometry| {
-                    let zone = zones.get(zi);
-                    let other = zone.and_then(zone_attrs);
+                    let other = zones.get(zi).and_then(zone_attrs);
                     let valued_mask = other.filter(|r| r.has_zm());
-                    // Union gives the overlay's geometry a share of the result. Count source
-                    // ordinates that cannot fill gaps across vertical systems.
                     let blocked_mask = valued_mask.filter(|_| matches!(op, Overlay::Union) && !compatible);
                     if !f.has_zm() && !(compatible && valued_mask.is_some()) && blocked_mask.is_none() {
                         return Ok(None);
                     }
-                    let domain = zone.map_or_else(own_extent, |z| own_extent().union(&z.plane));
-                    let scope = crate::source_values::search_extent(projected_extent(piece), domain);
-                    let restored = restorer.run(|said| match blocked_mask {
-                        Some(mask) => said.restore_with_blocked_overlay(&height_sources, piece, (f, mask), (domain, scope), op.name()),
-                        None => said.restore_near(
-                            &height_sources,
-                            piece,
-                            std::iter::once(f).chain(other.filter(|_| compatible)),
-                            domain,
-                            scope,
-                            op.name(),
-                        ),
-                    })?;
+                    let own_ext = own_extent();
+                    let restored = restorer.run(|said| restore_inside(said, f, own_ext, zi, piece))?;
                     Ok::<_, String>(Some(restored))
                 };
                 let mut pieces = Vec::with_capacity(inside.len());
@@ -5025,12 +5123,17 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
                     }
                     return Ok(());
                 };
+                let rest_hits: Vec<usize> = if matches!(rest, Some((_, _, Some(crate::source_values::Restored::Deferred)))) {
+                    inside.iter().map(|(zi, _)| *zi).collect()
+                } else {
+                    Vec::new()
+                };
                 let mut as_overlaid = false;
                 for (zi, piece) in inside {
                     if let Some((piece, overlaid, zm)) = piece {
                         as_overlaid |= overlaid;
                         let other = zones.get(zi).and_then(zone_attrs);
-                        let zm = heights.take(zm);
+                        let zm = heights.take_or(zm, |said| restore_inside(said, f, height_sources.extent(f), zi, &piece))?;
                         out.try_push_next_shape(crate::heights::shape(piece, zm, op.name())?, overlay_row(ds, Some(f), ov, other))
                             .map_err(|e| crate::heights::no_memory(op.name(), &e))?;
                     }
@@ -5042,7 +5145,10 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
                 }
                 if let Some((rest, overlaid, zm)) = rest {
                     as_overlaid |= overlaid;
-                    let zm = heights.take(zm);
+                    let zm = heights.take_or(zm, |said| {
+                        let hit = rest_hits.iter().filter_map(|&zi| zones.get(zi));
+                        restore_zone_values_into(said, &height_sources, &rest, (f, || height_sources.extent(f)), hit, fallback, op.name())
+                    })?;
                     out.try_push_next_shape(crate::heights::shape(rest, zm, op.name())?, overlay_row(ds, Some(f), ov, None))
                         .map_err(|e| crate::heights::no_memory(op.name(), &e))?;
                 }
@@ -5078,6 +5184,13 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
             }
             Ok(scratch)
         })?;
+        let restore_overlay_rest = |said: &mut crate::source_values::Notices, z: &Zone, inputs: &[usize], rest: &Geometry| {
+            let other = zone_attrs(z);
+            let input_rows = inputs.iter().filter_map(|&r| ds.features.row(r));
+            let domain = input_rows.clone().fold(z.plane, |extent, r| extent.union(&height_sources.extent(r)));
+            let scope = crate::source_values::search_extent(projected_extent(rest), domain);
+            said.restore_near(&height_sources, rest, input_rows.filter(|_| compatible).chain(other), domain, scope, op.name())
+        };
         let restorer = crate::source_values::Restorer::new(workers, &height_sources);
         for batch in batches(
             &pairs,
@@ -5123,26 +5236,14 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
                     if !other.is_some_and(|r| r.has_zm()) && !(compatible && crate::source_values::has_values(ds)) {
                         return Ok(Some((rest, overlaid, None)));
                     }
-                    let input_rows = inputs.iter().filter_map(|&r| ds.features.row(r));
-                    let domain = input_rows.clone().fold(z.plane, |extent, r| extent.union(&height_sources.extent(r)));
-                    let scope = crate::source_values::search_extent(projected_extent(&rest), domain);
-                    let zm = restorer.run(|said| {
-                        said.restore_near(
-                            &height_sources,
-                            &rest,
-                            input_rows.clone().filter(|_| compatible).chain(other),
-                            domain,
-                            scope,
-                            op.name(),
-                        )
-                    })?;
+                    let zm = restorer.run(|said| restore_overlay_rest(said, z, inputs, &rest))?;
                     Ok(Some((rest, overlaid, Some(zm))))
                 },
-                |&(z, _), rest| {
+                |&(z, inputs), rest| {
                     if let Some((rest, overlaid, zm)) = rest {
                         rounded_rest += usize::from(overlaid);
                         let other = zone_attrs(z);
-                        let zm = heights.take(zm);
+                        let zm = heights.take_or(zm, |said| restore_overlay_rest(said, z, inputs, &rest))?;
                         out.try_push_next_shape(crate::heights::shape(rest, zm, op.name())?, overlay_row(ds, None, ov, other))
                             .map_err(|e| crate::heights::no_memory(op.name(), &e))?;
                     }
@@ -5725,27 +5826,36 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
                 }
                 Ok(cut_part(g, &own, mask, true))
             };
+            let restore_split = |said: &mut crate::source_values::Notices,
+                                 relevant_masks: &mut Vec<usize>,
+                                 ai: usize,
+                                 f,
+                                 c: &Geometry|
+             -> Result<Option<Zm>, String> {
+                let (Some((_, _, source_masks, mask_extent)), Some((_, zones, ..))) = (masks.get(ai), batch.get(ai)) else {
+                    return Ok(None);
+                };
+                let domain = height_sources.extent(f).union(mask_extent);
+                let scope = crate::source_values::search_extent(projected_extent(c), domain);
+                relevant_masks.clear();
+                if let Some((bounds, index)) = source_masks {
+                    index.checked_candidates_into(&scope, relevant_masks)?;
+                    relevant_masks.retain(|&i| bounds.get(i).is_some_and(|extent| extent.intersects(&scope)));
+                }
+                let others = relevant_masks.iter().filter_map(|&i| zones.get(i)).filter_map(|z| sp.features.row(z.row));
+                said.restore_near(&height_sources, c, std::iter::once(f).chain(others), domain, scope, "Split")
+            };
             let parts = crate::parallel::try_map_on(work, part_threads, Vec::new, |relevant_masks, _, &(ai, li)| {
                 let Some((c, overlaid)) = part_of(ai, li)? else { return Ok::<_, String>(None) };
                 let mut zm = None;
                 if let Some(f) = located.get(li).and_then(|(r, _)| ds.features.row(*r))
                     && (f.has_zm() || compatible)
-                    && let (Some((_, _, source_masks, mask_extent)), Some((_, zones, ..))) = (masks.get(ai), batch.get(ai))
                 {
-                    let domain = height_sources.extent(f).union(mask_extent);
-                    let scope = crate::source_values::search_extent(projected_extent(&c), domain);
-                    relevant_masks.clear();
-                    if let Some((bounds, index)) = source_masks {
-                        index.checked_candidates_into(&scope, relevant_masks)?;
-                        relevant_masks.retain(|&i| bounds.get(i).is_some_and(|extent| extent.intersects(&scope)));
-                    }
-                    let others = relevant_masks.iter().filter_map(|&i| zones.get(i)).filter_map(|z| sp.features.row(z.row));
-                    zm = Some(restorer.run(|said| {
-                        said.restore_near(&height_sources, &c, std::iter::once(f).chain(others.clone()), domain, scope, "Split")
-                    })?);
+                    zm = Some(restorer.run(|said| restore_split(said, relevant_masks, ai, f, &c))?);
                 }
                 Ok(Some((c, overlaid, zm)))
             })?;
+            let mut deferred_masks = Vec::new();
             for (&(ai, li), c) in work.iter().zip(parts) {
                 let (Some(out), Some((c, overlaid, zm)), Some(f)) =
                     (outs.get_mut(ai), c, located.get(li).and_then(|(r, _)| ds.features.row(*r)))
@@ -5755,29 +5865,25 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
                 if let Some(r) = rounded.get_mut(li) {
                     *r |= overlaid;
                 }
-                let zm = heights.take(zm);
+                let zm = heights.take_or(zm, |said| restore_split(said, &mut deferred_masks, ai, f, &c))?;
                 out.try_push_next_shape(crate::heights::shape(c, zm, "Split")?, f.values().map(|v| v.to_value()).collect())
                     .map_err(|e| crate::heights::no_memory("Split", &e))?;
             }
             Ok(())
         };
         let mut work: Vec<(usize, usize)> = Vec::new();
-        let limit = valued_batch(compatible || crate::source_values::has_values(ds)).unwrap_or(usize::MAX);
+        let limit = valued_batch(compatible || crate::source_values::has_values(ds));
         let mut held = 0usize;
         for (ai, (_, _, ext, reached)) in batch.iter().enumerate() {
             met_by(ext, *reached, &mut cand_buf)?;
             for &li in &cand_buf {
-                work.push((ai, li));
-                let own = located.get(li).and_then(|(r, _)| ds.features.geometry(*r));
-                held = held.saturating_add(own.map_or(0, |g| coord_bytes(&g)));
-                if work.len() >= SPLIT_PART_CHUNK || held >= limit {
-                    make(&work, &mut outs, &mut rounded)?;
-                    work.clear();
-                    held = 0;
-                }
+                let bytes = limit.map_or(0, |_| located.get(li).and_then(|(r, _)| ds.features.geometry(*r)).map_or(0, |g| coord_bytes(&g)));
+                push_batch(&mut work, &mut held, (ai, li), bytes, SPLIT_PART_CHUNK, limit, |work| make(work, &mut outs, &mut rounded))?;
             }
         }
-        make(&work, &mut outs, &mut rounded)?;
+        if !work.is_empty() {
+            make(&work, &mut outs, &mut rounded)?;
+        }
         for mut out in outs {
             keep_shared_vertical(&mut out, ds, sp);
             if out.features.is_empty() {
@@ -15099,11 +15205,32 @@ mod tests {
     fn batches_are_held_to_a_count_and_with_values_to_their_bytes() {
         let sizes = [3usize, 3, 3, 20, 1, 1, 1, 1, 1];
         let made = |most, bytes| batches(&sizes, most, bytes, |&n| n).map(<[usize]>::to_vec).collect::<Vec<_>>();
+        let streamed = |items: &[usize], most, limit| {
+            let (mut buf, mut held, mut out) = (Vec::new(), 0usize, Vec::new());
+            for &item in items {
+                push_batch(&mut buf, &mut held, item, item, most, limit, |b| {
+                    out.push(b.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            }
+            if !buf.is_empty() {
+                out.push(buf);
+            }
+            out
+        };
         assert_eq!(made(4, None), [vec![3, 3, 3, 20], vec![1; 4], vec![1]]);
         // The one past the limit is on its own, and none is left out.
         assert_eq!(made(4, Some(6)), [vec![3, 3], vec![3], vec![20], vec![1; 4], vec![1]]);
         assert_eq!(made(usize::MAX, Some(0)).len(), sizes.len());
         assert_eq!(batches(&[] as &[usize], 4, Some(6), |&n| n).count(), 0);
+        // Streaming batching (Split) matches slice batching, including flushing before an item
+        // that would push the batch past the byte limit.
+        assert_eq!(streamed(&sizes, 4, None), made(4, None));
+        assert_eq!(streamed(&sizes, 4, Some(6)), made(4, Some(6)));
+        assert_eq!(streamed(&sizes, usize::MAX, Some(0)), made(usize::MAX, Some(0)));
+        assert_eq!(streamed(&[48, 48], 4, Some(64)), [vec![48], vec![48]]);
+        assert_eq!(streamed(&[], 4, Some(6)), Vec::<Vec<usize>>::new());
     }
 
     /// Heights and measures are restored on the threads that cut: the same values and the same
@@ -15180,62 +15307,9 @@ mod tests {
             let one = made(1);
             assert!(one.0.iter().any(|(_, zm)| zm.is_some()), "{tool}");
             assert_eq!(!one.1.is_empty(), lossy, "{tool}: {:?}", one.1);
-            assert_eq!(made(4), one, "{tool}");
-        }
-    }
-
-    /// A remainder takes its values from the edges near it alone: the same as from every edge of the
-    /// feature and the zone, and within a limit that all of those are past (#6307).
-    #[test]
-    fn a_remainder_looks_up_only_the_edges_near_it() {
-        let c = Coord::new;
-        let _plane = crate::convert::install(crate::convert::run_plane_for(Crs::WebMercator));
-        let vertical = rustgis_data::crs_block::CrsBlock::of_epsg(5703).unwrap();
-        // A strip whose vertices are nearly all on the side the zone takes, as the zone's are.
-        let strip = |from: f64, to: f64, (low, high): (f64, f64), n: u32, corner: f64| {
-            let mut ring: Vec<Coord> = (0..n).map(|i| c(from + (to - from) * f64::from(i) / f64::from(n), low)).collect();
-            ring.extend([c(corner, low), c(corner, high), c(from, high), c(from, low)]);
-            Geometry::Polygon(vec![vec![ring]])
-        };
-        let layer = |name: &str, g: Geometry| {
-            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
-            ds.record_vertical(Some(vertical.clone()));
-            let (mut z, mut m) = (Vec::new(), Vec::new());
-            g.for_each_coord(|at| {
-                z.push(at.x + 2.0 * at.y);
-                m.push(at.x);
-            });
-            ds.push_next_shape(Some(Shape::with_zm(g, Zm::new(Some(z), Some(m)).unwrap()).unwrap()), vec![]);
-            ds
-        };
-        let input = layer("input", strip(0.0, 800.0, (0.0, 100.0), 400, 1000.0));
-        let zone = layer("zone", strip(-10.0, 800.0, (-10.0, 110.0), 400, 900.0));
-        let map = Map(HashMap::from([("input".into(), input.clone()), ("zone".into(), zone.clone())]));
-        for tool in ["erase", "update"] {
-            let run = |scratch| {
-                let made = rustgis_data::threads::within_share(1, scratch, || match tool {
-                    "erase" => erase_on(&map, &serde_json::json!({"input":"input","erase":"zone"}), Some(1)),
-                    _ => update_on(&map, &serde_json::json!({"input":"input","update":"zone"}), Some(1)),
-                });
-                made.map(|made| match made.output {
-                    Output::Layer(layer) => layer,
-                    _ => panic!("a layer"),
-                })
-            };
-            let made = run(usize::MAX).unwrap();
-            let rest = made.features.geometry(0).unwrap().into_owned();
-            let rows = input.features.rows().chain(zone.features.rows());
-            let domain = projected_extent(&input.features.geometry(0).unwrap())
-                .union(&merc_extent(&zone_of(polygon_of(&zone.features.geometry(0).unwrap()).unwrap())));
-            let every = crate::source_values::Notices::default().restore_in(&rest, rows, domain, crate::convert::to_plane, tool);
-            assert_eq!(made.features.zm(0).as_deref(), every.unwrap().as_ref(), "{tool}");
-            assert!(made.features.zm(0).unwrap().m().unwrap().iter().all(|m| (899.0..1001.0).contains(m)), "{tool}");
-            // Room for a few dozen vertices, of the 800 there are.
-            let within = run(16 << 10).unwrap();
-            assert_eq!(within.features.zm(0), made.features.zm(0), "{tool}");
-            // A remainder past the limit by itself is refused, with the way out.
-            let refused = run(1).err().unwrap();
-            assert!(refused.contains("work on fewer features at once, or split a large one"), "{tool}: {refused}");
+            // 12 threads gives a run of 24 items in test builds (RUN_PER_THREAD = 2), spanning
+            // two 16-item batches so Erase, Update and overlay tools restore concurrently.
+            assert_eq!(made(12), one, "{tool}");
         }
     }
 

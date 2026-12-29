@@ -7,7 +7,7 @@ use rustgis_data::loss::{LossCode, LossMessage};
 use rustgis_data::{Coord, Dataset, Geometry, HowMany, RowRef, Zm};
 use rustgis_geom::Extent;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::{borrow::Cow, cmp::Ordering};
 
 pub(crate) fn same_vertical(a: &Dataset, b: &Dataset) -> bool {
@@ -130,6 +130,9 @@ const LARGE: usize = if cfg!(test) { 8 } else { 4 * RUN };
 /// features, or is cut into many pieces, is looked up for each, and a piece needs only the edges
 /// near it (#6331): the box around each [`RUN`] of its vertices says which of them to pass over.
 /// They take a 128th of the coordinates' memory.
+///
+/// One `Sources` belongs to one projection (the run's working plane, [`crate::convert::to_plane`]):
+/// its cached extents and run boxes are stored in that plane without recording the projection.
 #[derive(Default)]
 pub(crate) struct Sources<'a> {
     /// By the address of the geometry, which its reference here keeps in place.
@@ -170,7 +173,7 @@ impl<'a> Sources<'a> {
 
 impl Large<'_> {
     /// The box around the edges that start at each [`RUN`] of the geometry's vertices, over all its
-    /// parts, from the second lookup on.
+    /// parts, from the second lookup on. Every lookup on a [`Sources`] must use the same `project`.
     fn runs(&self, project: impl Fn(Coord) -> Coord) -> Result<Option<&[Extent]>, String> {
         if self.seen.set(()).is_ok() {
             return Ok(None);
@@ -183,7 +186,7 @@ impl Large<'_> {
         let mut offset = 0;
         parts(self.geometry, |part, ring| {
             for i in 0..part.len() {
-                if i.is_multiple_of(4096) {
+                if (offset + i).is_multiple_of(4096) {
                     crate::control::check()?;
                 }
                 if let (Some(run), Some(edge)) = (runs.get_mut((offset + i) / RUN), edge_extent(part, i, ring, &project)) {
@@ -514,47 +517,58 @@ pub(crate) struct Notices {
 
 /// Restores values on the threads that make the pieces, so no piece waits with a list of its
 /// sources (#6331). The threads together plan for a quarter of the scratch memory. A piece that
-/// needs more than its thread's share is done with the whole limit, as on one thread, one
-/// such piece at a time.
+/// needs more than its thread's share is returned as [`Restored::Deferred`] and restored under the
+/// whole limit by the single-threaded writer once the cutting workers are idle.
 pub(crate) struct Restorer<'r, 'a> {
     pub(crate) sources: &'r Sources<'a>,
     share: Option<usize>,
-    large: Mutex<()>,
 }
 
-/// A piece's values, and what restoring them has to say.
-pub(crate) type Restored = (Option<Zm>, Notices);
+/// A piece's restored values and notices, or a deferral to the writer once workers are idle.
+pub(crate) enum Restored {
+    Done(Option<Zm>, Notices),
+    Deferred,
+}
 
 impl<'r, 'a> Restorer<'r, 'a> {
     pub(crate) fn new(threads: usize, sources: &'r Sources<'a>) -> Self {
         let share = (threads > 1).then(|| crate::parallel::scratch_budget() / 4 / threads);
-        Self { sources, share, large: Mutex::new(()) }
+        Self { sources, share }
     }
 
-    /// `restore`, a piece's lookup, run again under the whole limit if it doesn't fit the share.
-    pub(crate) fn run(&self, restore: impl Fn(&mut Notices) -> Result<Option<Zm>, String>) -> Result<Restored, String> {
+    /// `restore`, a piece's lookup: under the thread's share on several threads, returning
+    /// [`Restored::Deferred`] if it does not fit so the writer runs it under the whole limit once
+    /// the other workers of the batch have finished.
+    pub(crate) fn run(&self, restore: impl FnOnce(&mut Notices) -> Result<Option<Zm>, String>) -> Result<Restored, String> {
         let attempt = || {
             let mut said = Notices::default();
-            restore(&mut said).map(|zm| (zm, said))
+            restore(&mut said).map(|zm| Restored::Done(zm, said))
         };
         let Some(share) = self.share else { return attempt() };
         if let Ok(done) = rustgis_data::threads::within_share(1, share, attempt) {
             return Ok(done);
         }
-        // Any other error, and Cancel, comes back the same. The one holding the lock looks at
-        // Cancel, so the wait for it is short. A panic while it was held left nothing half made.
-        let _one = self.large.lock().unwrap_or_else(PoisonError::into_inner);
         crate::control::check()?;
-        attempt()
+        Ok(Restored::Deferred)
     }
 }
 
 impl Notices {
-    /// A piece's values, with what restoring them had to say added to these.
-    pub(crate) fn take(&mut self, restored: Option<Restored>) -> Option<Zm> {
-        let (zm, said) = restored?;
-        self.add(&said);
-        zm
+    /// A piece's values, with what restoring them had to say added to these; if the worker
+    /// deferred it for exceeding its thread's share, runs `fallback` now under the whole limit.
+    pub(crate) fn take_or(
+        &mut self,
+        restored: Option<Restored>,
+        fallback: impl FnOnce(&mut Self) -> Result<Option<Zm>, String>,
+    ) -> Result<Option<Zm>, String> {
+        match restored {
+            None => Ok(None),
+            Some(Restored::Done(zm, said)) => {
+                self.add(&said);
+                Ok(zm)
+            }
+            Some(Restored::Deferred) => fallback(self),
+        }
     }
 
     fn add(&mut self, other: &Self) {
@@ -1070,7 +1084,7 @@ mod tests {
         let runs = large.runs(|c| c).unwrap().unwrap();
         let row = rustgis_data::Feature::new(1, Some(own.clone()), vec![]);
         for _ in 0..2 {
-            assert_eq!(Sources::default().extent(row.as_row()), projected_extent(&own));
+            assert_eq!(sources.extent(row.as_row()), projected_extent(&own));
         }
         let found = |query: Extent, runs| {
             let projected = std::cell::Cell::new(0);
@@ -1100,8 +1114,9 @@ mod tests {
         assert!(met > 1000);
     }
 
-    /// A piece that needs more than its thread's share of the scratch memory is restored under the
-    /// whole limit, with its notices counted once (#6331).
+    /// A piece that needs more than its thread's share of the scratch memory is deferred by the
+    /// worker and restored under the whole limit once workers are idle, with its notices counted
+    /// once (#6331).
     #[test]
     fn a_piece_past_its_threads_share_is_restored_under_the_whole_limit() {
         let c = Coord::new;
@@ -1112,18 +1127,23 @@ mod tests {
         let made = Geometry::Line(vec![vec![c(0.5, 0.0), c(90.5, 0.0)]]);
         let sources = Sources::default();
         let runs = std::cell::Cell::new(0);
-        let restore = |share| {
-            let restorer = Restorer { sources: &sources, share, large: Mutex::new(()) };
-            restorer.run(|said| {
-                runs.set(runs.get() + 1);
-                said.restore_in(&made, ds.features.rows(), own.extent(), std::convert::identity, "Clip")
-            })
+        let lookup = |said: &mut Notices| {
+            runs.set(runs.get() + 1);
+            said.restore_in(&made, ds.features.rows(), own.extent(), std::convert::identity, "Clip")
         };
-        for (share, times) in [(None, 1), (Some(1), 2), (Some(1 << 20), 1)] {
+        let restore = |share| {
+            let restorer = Restorer { sources: &sources, share };
+            let restored = restorer.run(lookup)?;
+            let deferred = matches!(restored, Restored::Deferred);
+            let mut said = Notices::default();
+            let zm = said.take_or(Some(restored), lookup)?;
+            Ok::<_, String>((zm, said, deferred))
+        };
+        for (share, times, deferred) in [(None, 1, false), (Some(1), 2, true), (Some(1 << 20), 1, false)] {
             runs.set(0);
-            let (zm, said) = restore(share).unwrap();
+            let (zm, said, was_deferred) = restore(share).unwrap();
             assert_eq!(zm.unwrap().z().unwrap(), [0.5, 90.5], "{share:?}");
-            assert_eq!((said.interpolated, said.missing, runs.get()), (2, 0, times), "{share:?}");
+            assert_eq!((said.interpolated, said.missing, runs.get(), was_deferred), (2, 0, times, deferred), "{share:?}");
         }
         // What the whole limit doesn't allow either is still refused.
         let refused = rustgis_data::threads::within_share(1, 1, || restore(Some(1))).err().unwrap();
