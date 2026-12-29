@@ -793,6 +793,9 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         read(&s, "zarr.reduce", &json!({"path": path, "variable": "t", "stat": "mean"}));
         // And any data cube's summary and trend: a store's, and layers', a date each.
         read(&s, "cube.reduce", &json!({"path": path, "variable": "t", "stat": "mean"}));
+        // A variable added: a slice of it, or one that follows the time slider.
+        read(&s, "layer.addZarr", &json!({"path": path, "variable": "t"}));
+        read(&s, "layer.addZarr", &json!({"path": path, "variable": "t", "time": true}));
         let _ = std::fs::remove_dir_all(dir);
     }
     let stack = json!([dem, "dem_later", dem, "dem_later"]);

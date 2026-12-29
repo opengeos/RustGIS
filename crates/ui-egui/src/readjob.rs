@@ -815,6 +815,7 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "zarr.reduce") => tl_raw!("Summarise Zarr Over Time"),
         (true, "cube.reduce") => tl_raw!("Summarise a Data Cube over Time"),
         (true, "cube.trend") => tl_raw!("Trend Analysis"),
+        (true, "layer.addZarr") => tl_raw!("Add Zarr Variable"),
         (true, "layer.zoomTo") => tl_raw!("Zoom To Layer"),
         (true, "map.zoomFull") => tl_raw!("Full Extent"),
         (true, "layout.frameZoom") => tl_raw!("Zoom Frame"),
@@ -3813,6 +3814,31 @@ mod tests {
         let steps = app.ws.recording.clone().unwrap();
         let named: Vec<_> = steps.iter().filter(|s| s.command == "zarr.reduce").map(|s| s.params.get("layer").cloned()).collect();
         assert_eq!(named, [Some(json!("rain")), None]);
+        // A variable added, a slice or one that follows the slider, is read there too; the slider
+        // moved meanwhile, the layer comes to its step. One that isn't there says why.
+        for time in [false, true] {
+            let name = if time { "followed" } else { "slice" };
+            app.run("time.set", json!({"dates": ["2001-01-01", "2001-02-01"], "date": "2001-01-01"})).unwrap();
+            app.run("layer.addZarr", json!({"path": store, "variable": "t", "name": name, "time": time})).unwrap();
+            assert!(app.reads.job.is_some() && app.session.map().layer_by_name(name).is_none(), "{name}: on its thread");
+            app.session.run("time.set", &json!({"date": "2001-02-01"})).unwrap();
+            landed(&mut app, 60);
+            assert!(app.session.map().layer_by_name(name).is_some(), "{:?}", app.session.notices.last().map(|n| &n.text));
+        }
+        let shown = |app: &RustGisApp| {
+            let layer = app.session.map().layer_by_name("followed").and_then(|l| l.raster.as_ref())?;
+            layer.time_zarr.as_ref()?.shown
+        };
+        let until = web_time::Instant::now() + std::time::Duration::from_secs(60);
+        while shown(&app) != Some(1) {
+            assert!(web_time::Instant::now() < until, "the slider's step, not the one read: {:?}", shown(&app));
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the step is read on a thread of its own
+            app.session.follow_time_landed();
+        }
+        let before = app.session.map().layers.len();
+        app.run("layer.addZarr", json!({"path": store, "variable": "gone"})).unwrap();
+        landed(&mut app, 60);
+        assert!(app.session.notices.last().is_some_and(|n| n.error) && app.session.map().layers.len() == before);
         // A data cube's summary too, of the layer active when it was asked, and one that fails says
         // why there; a run a pane worked out is added here and now.
         app.session.active_layer = layer.as_u64().map(|id| id as u32);

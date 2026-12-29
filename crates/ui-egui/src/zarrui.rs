@@ -473,6 +473,25 @@ pub fn picker(app: &mut RustGisApp, ui: &mut egui::Ui) {
     });
 }
 
+/// Adds a variable the command reads itself, on a thread of its own: why it couldn't is said in the
+/// dialog as it lands.
+fn read_and_add(app: &mut RustGisApp, p: Value) {
+    fn added(app: &mut RustGisApp, result: crate::Landed) {
+        match result {
+            crate::Landed::Ran(Ok(_)) => app.map.invalidate(),
+            crate::Landed::Ran(Err(why)) | crate::Landed::NotRun(why) => app.ui.zarr.error = Some(why),
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.reads_off_frame {
+        // An error starting it is given to `added` too.
+        let _ = crate::readjob::run_then(app, "layer.addZarr", p, Some(added));
+        return;
+    }
+    let result = app.run("layer.addZarr", p);
+    added(app, crate::Landed::Ran(result));
+}
+
 /// Adds the slice: through the command for a folder, or fetches its chunks first for a web store.
 fn add(app: &mut RustGisApp, sel: zarr::Selection, labels: &[String]) {
     let owner = MapOwner::of(&app.session);
@@ -493,10 +512,7 @@ fn add(app: &mut RustGisApp, sel: zarr::Selection, labels: &[String]) {
         if !st.crs.trim().is_empty() {
             p["crs"] = json!(st.crs.trim());
         }
-        match app.run("layer.addZarr", p) {
-            Ok(_) => app.map.invalidate(),
-            Err(e) => app.ui.zarr.error = Some(e),
-        }
+        read_and_add(app, p);
         return;
     }
     if !st.web {
@@ -505,10 +521,7 @@ fn add(app: &mut RustGisApp, sel: zarr::Selection, labels: &[String]) {
         if !st.crs.trim().is_empty() {
             p["crs"] = json!(st.crs.trim());
         }
-        match app.run("layer.addZarr", p) {
-            Ok(_) => app.map.invalidate(),
-            Err(e) => app.ui.zarr.error = Some(e),
-        }
+        read_and_add(app, p);
         return;
     }
     let Some(store) = &st.store else { return };

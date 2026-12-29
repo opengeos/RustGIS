@@ -5801,6 +5801,10 @@ impl RustGisApp {
             {
                 return readjob::run(self, command, params);
             }
+            // A Zarr variable is read from its store, unless the dialog fetched the slice itself.
+            if id == "layer.addZarr" && params.get("ran").is_none_or(Value::is_null) {
+                return readjob::run(self, "layer.addZarr", params);
+            }
             // The ribbon's Cancel stops the fill it was pressed for as well as the automatic ones.
             if id == "cache.cancel" {
                 self.reads.cancel_fill();
