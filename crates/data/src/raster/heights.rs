@@ -39,6 +39,9 @@ pub enum HeightFault {
     Place,
     /// No transformation between the vertical systems applies to its height there.
     Height,
+    /// Whether its height went by its best model can't be told: a grid arrived during the save it
+    /// is converted for.
+    Untold,
 }
 
 /// Converts places with their heights: [`HeightConversion::new`].
@@ -440,8 +443,8 @@ impl Asked {
             approximated: self.approximated,
             heights: self.heights,
             layer: layer.into(),
-            from: from.label(),
-            to: to.label(),
+            from: from.full_label(),
+            to: to.full_label(),
         };
         let need = HeightNeed { crs, into, from: from.clone(), to: to.clone(), at: self.lacking_at() };
         super::crs::note_heights(&Arc::new(need), &said);
@@ -766,7 +769,7 @@ impl HeightsTo {
         };
         to.conversion()?.heights_of(g, zm).map_err(|fault| match fault {
             HeightFault::Place => format!("it has a place {} can't hold", to.to.label()),
-            HeightFault::Height => {
+            HeightFault::Height | HeightFault::Untold => {
                 format!("it has a height that can't be converted between the ellipsoids of {} and {}", to.from.label(), to.to.label())
             }
         })
@@ -838,6 +841,10 @@ impl Dataset {
     }
 }
 
+/// Why a save refuses a shape, or a row, whose heights can't be told ([`HeightFault::Untold`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const HEIGHTS_UNTOLD: &str = "a datum grid arrived while its heights were converted, so whether they went by the best model can't be told. Nothing was saved; save again";
+
 /// Between a layer's rows and those of the table they are saved to, each with its heights
 /// ([`crate::source::edits::HeldIn`]). Conversions are built lazily at the first row with a
 /// non-missing height, so edits to rows without heights are never refused for want of one.
@@ -848,10 +855,12 @@ pub(crate) struct TableHeights {
     table: Crs,
     theirs: CrsBlock,
     moves: bool,
-    made: std::sync::OnceLock<Result<Option<(HeightConversion, HeightConversion)>, String>>,
+    /// With the grids there when they were made ([`grid_generation`]).
+    made: std::sync::OnceLock<(u64, Result<Option<(HeightConversion, HeightConversion)>, String>)>,
     /// What tells the grids the best conversion to the table's needs, and what it told of the
-    /// heights written ([`Self::wrote`]).
+    /// heights written ([`Self::wrote`]): of the shape last converted, and of those the table took.
     best: std::sync::OnceLock<Option<terrio_crs::Transformer>>,
+    pending: std::sync::Mutex<Option<Asked>>,
     asked: std::sync::Mutex<Asked>,
 }
 
@@ -876,6 +885,7 @@ impl TableHeights {
             moves,
             made: std::sync::OnceLock::new(),
             best: std::sync::OnceLock::new(),
+            pending: std::sync::Mutex::default(),
             asked: std::sync::Mutex::default(),
         })
     }
@@ -886,15 +896,17 @@ impl TableHeights {
     }
 
     fn conversions(&self) -> Result<Option<&(HeightConversion, HeightConversion)>, HeightFault> {
-        let built = self.made.get_or_init(|| {
+        let (_, built) = self.made.get_or_init(|| {
+            let generation = grid_generation();
             let both = HeightConversion::new(self.table, &self.theirs, self.held, &self.own)
                 .and_then(|to_held| Ok((to_held, HeightConversion::new(self.held, &self.own, self.table, &self.theirs)?)));
-            match both {
+            let both = match both {
                 Ok(both) => Ok(Some(both)),
                 // The heights keep their numbers either way: x and y are converted alone.
                 Err(_) if !self.moves => Ok(None),
                 Err(e) => Err(e),
-            }
+            };
+            (generation, both)
         });
         match built {
             Ok(pair) => Ok(pair.as_ref()),
@@ -935,20 +947,37 @@ impl TableHeights {
         if in_own { self.held } else { self.table }
     }
 
-    /// [`Self::to_table`] for a shape that is written, its heights counted for [`Self::note`].
+    /// [`Self::to_table`] for a shape about to be written, its heights counted for [`Self::note`]
+    /// once [`Self::settle`] says the table took it.
     pub(crate) fn wrote(&self, g: &Geometry, zm: Option<&Zm>) -> Option<Result<(Geometry, Zm), HeightFault>> {
         let written = self.to_table(g, zm)?;
         // In one vertical system only the datum shift is there to be less accurate, which the
         // conversion of x and y notes.
         let Some(z) = zm.and_then(Zm::z).filter(|_| written.is_ok() && !self.own.same_system(&self.theirs)) else { return Some(written) };
         let best = self.best.get_or_init(|| best_grids((self.held, &self.own), (self.heights_into(), &self.theirs)));
-        let mut asked = self.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut asked = Asked::default();
         let told = best.as_ref().is_some_and(|best| asked.ask(best, g, z));
-        Some(if told { written } else { Err(HeightFault::Height) })
+        // A grid that arrived since the conversion was made is there when asked for, though the
+        // height went by another model.
+        if !told || self.made.get().is_none_or(|(generation, _)| *generation != grid_generation()) {
+            return Some(Err(HeightFault::Untold));
+        }
+        *self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(asked);
+        Some(written)
+    }
+
+    /// Whether the table took the row whose shape, if it had one to write, [`Self::wrote`] converted
+    /// last: a trigger can ignore it. After each row written.
+    pub(crate) fn settle(&self, taken: bool) {
+        let pending = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(asked) = pending.filter(|_| taken) {
+            self.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(asked);
+        }
     }
 
     /// Counts the heights written from none again: before a save, or one tried again.
     pub(crate) fn restart(&self) {
+        self.settle(false);
         *self.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Asked::default();
     }
 
@@ -1117,6 +1146,52 @@ mod tests {
         let one = told(&ds, 1).unwrap();
         assert_eq!(one.0, 257);
         assert_eq!(told(&ds, 7).unwrap(), one);
+    }
+
+    /// A save counts the heights of the rows the table took, and refuses one converted before a grid
+    /// arrived: what it lacked can't be told any more.
+    #[test]
+    fn a_save_counts_the_heights_the_table_took() {
+        let (own, theirs) = (vertical(6360), vertical(5703));
+        let held = crate::source::edits::HeldIn { crs: Crs::Epsg(4269), heights: Some(&own) };
+        let table = || TableHeights::between(held, Crs::Epsg(4269), Some(&theirs)).unwrap();
+        let g = Geometry::Point(Coord::new(-120.0, 38.0));
+        let zm = Zm::new(Some(vec![100.0]), None).unwrap();
+        // A grid another test brings may arrive in between: tried again then.
+        let counted = (0..20).any(|_| {
+            let heights = table();
+            let wrote = |taken| {
+                let ok = heights.wrote(&g, Some(&zm)).unwrap().is_ok();
+                heights.settle(taken);
+                ok
+            };
+            let all = wrote(true) && wrote(false) && wrote(true);
+            // A row without a shape to write.
+            heights.settle(true);
+            all && heights.asked.lock().unwrap().heights == 2
+        });
+        assert!(counted);
+        let heights = table();
+        assert!(heights.to_table(&g, Some(&zm)).unwrap().is_ok());
+        super::super::crs::grids_changed();
+        assert_eq!(heights.wrote(&g, Some(&zm)).unwrap().unwrap_err(), HeightFault::Untold);
+    }
+
+    /// A note carries the whole names of its systems, for the session to redact before it cuts them.
+    #[test]
+    fn a_note_of_heights_carries_whole_names() {
+        let mut json: serde_json::Value = serde_json::from_str(&vertical(5703).projjson().unwrap()).unwrap();
+        let name = format!("{} a login", "n".repeat(75));
+        json["name"] = name.clone().into();
+        json.as_object_mut().unwrap().remove("id");
+        let named = CrsBlock::vertical(&json.to_string()).unwrap();
+        assert_eq!(named.label().chars().count(), 80);
+        let asked = Asked { heights: 1, approximated: 1, lacks: vec![] };
+        let _ = super::super::crs::take_approximated();
+        asked.note("wells", (Crs::Epsg(4269), &named), (Crs::Epsg(4269), &vertical(5703)));
+        let noted = super::super::crs::take_approximated();
+        let said = noted.iter().find_map(|(_, label)| super::super::crs::HeightsSaid::read(label)).unwrap();
+        assert_eq!(said.from, name);
     }
 
     /// Two systems typed in, which share a label, don't share the key their missing grids are noted
