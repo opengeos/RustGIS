@@ -817,6 +817,25 @@ archive's `sourceLayers` once its header is read, and `map.setTiles` takes `"hid
 ["roads", …]`, the source layers switched off (`[]` or `null` shows them all again). Switching one
 off is an edit to undo, and a project keeps which are off.
 
+Right-click the archive and choose **Format source layers…**. Pick a source layer in **Format**
+to change its polygon fill and outline, line colour and width, point size (diameter in pixels),
+point fill and stroke, and the opacity of each rule. **Varies** means the value depends on
+the feature or zoom: edit it or click **Use value** to replace the expression with the
+fixed value shown. Other settings,
+including filters and labels, stay in place. Add a fill, stroke or points where the style has
+none for that source. **Reset archive style** removes the custom rules for the whole archive
+without switching any layers on or off. Undo reverses an edit; saving the project keeps it.
+
+`map.setTiles` can replace `layers` (up to 64 source names on a vector archive or tile template)
+and `styleLayers` (a MapLibre layer array, at most 256 rules and 64 KiB, on vector tiles).
+As with `map.addTiles`, archive styles can be set before the header arrives. They apply
+only to vector tiles. Once an archive is known to hold pictures, `map.setTiles` refuses
+vector styles. You can still clear an earlier choice with `"layers": null, "styleLayers": null`.
+The style takes precedence: `"styleLayers": null` returns to the named layers or, without those,
+the automatic style. An empty style array draws nothing. An omitted setting stays as it was.
+For example, to draw just one source as blue lines:
+`map.setTiles={"index":0,"styleLayers":[{"id":"roads","source-layer":"roads","type":"line","paint":{"line-color":"#156DB2","line-width":3}}]}`.
+
 Tiles load in the background and the map fills in as they arrive, with coarser tiles standing in
 meanwhile; exports and `rustgis-cli` wait for them. On the globe and in other projections the
 tiles are reprojected. From scripts: `map.addTiles`, `map.removeTiles`, `map.setTiles`,
@@ -1125,8 +1144,9 @@ and say so (`crs: "EPSG:4326"` still makes it in degrees). An export of a layer 
 its own (one drawn in longitude/latitude, say) is written in the project's system where the format
 can hold one (GeoPackage, Shapefile, FlatGeobuf, GeoParquet), and says so. Where that system also
 names what heights are in (`EPSG:7415`, RD New with NAP heights) and the layer's aren't known to be
-in it, the export is written in the horizontal part alone (`EPSG:28992`), and says so; ask for
-`EPSG:7415` to write it all the same. A geocentric project system holds no map
+in it, only the horizontal part (`EPSG:28992`) comes from the project. The [export](data-formats.md)
+can still record the layer's own named vertical system. Ask for `EPSG:7415` to write that system
+even when the heights don't match. A geocentric project system holds no map
 coordinates, so outputs and exports stay in longitude/latitude in it.
 
 **While it has none, take it from the first layer added**, on in a new project (**New Project**,

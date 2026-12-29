@@ -998,23 +998,22 @@ pub(crate) fn add_made(s: &mut Session, m: Made) -> CmdResult {
         Some((file, said)) => {
             let dest = file.destination().to_path_buf();
             let path = dest.display().to_string();
+            // What making it had to say goes with the error of one that isn't put in place.
+            let with_said = |error: String| if said.is_empty() { error } else { format!("{error} ({})", said.join("; ")) };
             // Check again at installation because a companion can appear after staging.
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let revision = pam::Revision::of(&dest).map_err(|e| {
                     let error = super::exports::io_error(&e, &path);
-                    format!("{error}; could not check for an .aux.xml sidecar. Choose another output name and retry")
+                    with_said(format!("{error}; could not check for an .aux.xml sidecar. Choose another output name and retry"))
                 })?;
                 if revision != pam::Revision::embedded_only() {
-                    return Err(format!(
+                    return Err(with_said(format!(
                         "{path}: an .aux.xml sidecar appeared during writing. Move it aside or choose another output name and retry"
-                    ));
+                    )));
                 }
             }
-            file.commit().map_err(|e| {
-                let error = super::exports::io_error(&e, &path);
-                if said.is_empty() { error } else { format!("{error} ({})", said.join("; ")) }
-            })?;
+            file.commit().map_err(|e| with_said(super::exports::io_error(&e, &path)))?;
             #[cfg(not(target_arch = "wasm32"))]
             let layer = installed(layer, &dest);
             layer
@@ -3850,12 +3849,6 @@ impl GridMeta {
     }
 }
 
-/// Per-distinct-value sample equivalent (in 4-byte `f32` samples) for `warp::mode_of`'s
-/// `HashMap<u32, usize>` frequency table during growth: `(u32, usize)` is 16 bytes plus 1 control
-/// byte per bucket, and while doubling at 7/8 load both the old and new tables exist (~3.43×
-/// buckets/entry, ~58.3 bytes/entry <= 15 `f32` samples).
-const MODE_TABLE_SAMPLES_PER_VALUE: usize = 15;
-
 /// Estimates the scratch samples (`values` and `weights` across all bands, plus one band's `shown`
 /// list and `mode_of`'s frequency table of up to the covered cell's values) that `mode` resampling
 /// (including `average` on a palette source) keeps across worker threads while projecting `src`
@@ -3892,7 +3885,7 @@ fn mode_scratch_samples_for_workers(
     }
     // Charge 2× capacity per growable `Vec<f32>` (`values` and `weights` per band, plus `shown`)
     // alongside the frequency table's growth peak.
-    let per_pixel = src.bands.checked_mul(4)?.checked_add(2)?.checked_add(MODE_TABLE_SAMPLES_PER_VALUE)?;
+    let per_pixel = rustgis_analysis::warp::mode_samples_per_pixel(src.bands);
     let per_worker = covered_pixels.checked_mul(per_pixel)?;
     let workers = (available_for_scratch / per_worker).clamp(1, default_workers.max(1));
     let total = per_worker.checked_mul(workers)?;

@@ -1778,7 +1778,9 @@ file (which may be a city model) isn't asked about: it is linked or copied by th
 as before. Files read whole are copied.
 
 On the desktop, **Load All Features** from the layer's menu in Layers reads its features in the
-background, with **Cancel** in the status bar; the layer stays streamed until they are all read.
+background, with **Cancel** in the status bar; the layer stays streamed until they are all read. It
+stays one layer: features that [mix geometry
+types](data-formats.md#features-that-mix-geometry-types) aren't split as in a copied file.
 
 On the desktop, opening a large Shapefile for the first time scans its record headers to build
 a disposable SQLite index outside the dataset directory. Reopening an unchanged file reuses
@@ -2765,7 +2767,8 @@ data may be included in the package. Where a block needs a unique layer name, th
 layers together so a duplicate name stays ambiguous.
 [Map themes](maps.md#map-themes) are left out of a mobile map package, with a notice.
 
-For phones and tablets the package simplifies geometry. It reports what simplifying changes
+For phones and tablets the package simplifies geometry. The vertices it keeps keep their heights and
+measures. It reports what simplifying changes
 or leaves alone (a latitude past a pole taken as the pole, a one-vertex line part left out,
 a feature left as it was or too intricate to
 simplify whole), as Simplify does. Styles can also be imported from the layers of a
