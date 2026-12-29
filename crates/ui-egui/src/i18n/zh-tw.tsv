@@ -2695,6 +2695,7 @@ Head thickness	頭部厚度
 Head/Tail Breaks	頭尾分割
 Header	表頭
 Header name	請求標頭名稱
+Heading	標題
 Headings	標題
 Headline figures	關鍵數字
 Heads	頭部
@@ -5680,6 +5681,7 @@ Showing {n} items ({s} catalog links were skipped)	顯示 {n} 個項目（已略
 Showing {n} of {m}	顯示 {m} 個中的 {n} 個
 Showing {n} of {m} items (narrow the search for others)	顯示 {m} 個項目中的 {n} 個（縮小搜尋範圍以檢視其他項目）
 Showing {n} of {total} on {portal}	顯示 {portal} 上 {total} 個中的 {n} 個
+Shown over the classes in the Layers pane. Clear it to show the field or expression again.	顯示在「圖層」窗格中各類別的上方。清除後將重新顯示欄位或運算式。
 Side by Side	並排
 Side labels	側邊標註
 Sign in	登入

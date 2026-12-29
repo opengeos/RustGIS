@@ -2691,6 +2691,7 @@ Head thickness	Πάχος αιχμής
 Head/Tail Breaks	Head/Tail Breaks
 Header	Κεφαλίδα
 Header name	Όνομα κεφαλίδας
+Heading	Επικεφαλίδα
 Headings	Επικεφαλίδες
 Headline figures	Βασικοί αριθμοί
 Heads	Αιχμές
@@ -5672,6 +5673,7 @@ Showing {n} items ({s} catalog links were skipped)	Εμφανίζονται {n} 
 Showing {n} of {m}	Εμφανίζονται {n} από {m}
 Showing {n} of {m} items (narrow the search for others)	Εμφανίζονται {n} από {m} στοιχεία (περιορίστε την αναζήτηση για τα υπόλοιπα)
 Showing {n} of {total} on {portal}	Εμφανίζονται {n} από {total} στο {portal}
+Shown over the classes in the Layers pane. Clear it to show the field or expression again.	Εμφανίζεται πάνω από τις κλάσεις στο πλαίσιο «Επίπεδα». Διαγράψτε την για να εμφανιστεί ξανά το πεδίο ή η έκφραση.
 Side by Side	Δίπλα-δίπλα
 Side labels	Πλευρικές ετικέτες
 Sign in	Σύνδεση

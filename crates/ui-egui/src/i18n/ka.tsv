@@ -2691,6 +2691,7 @@ Head thickness	წვერის სისქე
 Head/Tail Breaks	თავი/კუდის წყვეტები
 Header	თავსართი
 Header name	სათაურის სახელი
+Heading	სათაური
 Headings	სათაურები
 Headline figures	მთავარი მაჩვენებლები
 Heads	წვერები
@@ -5672,6 +5673,7 @@ Showing {n} items ({s} catalog links were skipped)	ნაჩვენები�
 Showing {n} of {m}	ნაჩვენებია {n} / {m}
 Showing {n} of {m} items (narrow the search for others)	ნაჩვენებია {n} / {m} ელემენტი (სხვების სანახავად დააზუსტეთ ძიება)
 Showing {n} of {total} on {portal}	ნაჩვენებია {n} / {total}, {portal}
+Shown over the classes in the Layers pane. Clear it to show the field or expression again.	ნაჩვენებია კლასების ზემოთ ფენების პანელში. გაასუფთავეთ, რომ კვლავ გამოჩნდეს ველი ან გამოსახულება.
 Side by Side	გვერდიგვერდ
 Side labels	გვერდითი წარწერები
 Sign in	შესვლა

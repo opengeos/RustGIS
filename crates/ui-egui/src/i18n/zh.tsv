@@ -2697,6 +2697,7 @@ Head thickness	头部厚度
 Head/Tail Breaks	头尾分割
 Header	表头
 Header name	请求头名称
+Heading	标题
 Headings	标题
 Headline figures	关键数字
 Heads	头部
@@ -5691,6 +5692,7 @@ Showing {n} items ({s} catalog links were skipped)	显示 {n} 个项目（已跳
 Showing {n} of {m}	显示 {m} 个中的 {n} 个
 Showing {n} of {m} items (narrow the search for others)	显示 {m} 个项目中的 {n} 个（缩小搜索范围以查看其他项目）
 Showing {n} of {total} on {portal}	显示 {portal} 上 {total} 个中的 {n} 个
+Shown over the classes in the Layers pane. Clear it to show the field or expression again.	显示在“图层”窗格中各类别的上方。清除后将重新显示字段或表达式。
 Side by Side	并排
 Side labels	边标签
 Sign in	登录

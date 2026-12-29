@@ -2691,6 +2691,7 @@ Head thickness	Spitzenbreite
 Head/Tail Breaks	Head/Tail Breaks
 Header	Kopfzeile
 Header name	Header-Name
+Heading	Überschrift
 Headings	Überschriften
 Headline figures	Schlüsselzahlen
 Heads	Pfeilspitzen
@@ -5672,6 +5673,7 @@ Showing {n} items ({s} catalog links were skipped)	{n} Elemente werden angezeigt
 Showing {n} of {m}	{n} von {m} werden angezeigt
 Showing {n} of {m} items (narrow the search for others)	{n} von {m} Elementen werden angezeigt (Suche eingrenzen für weitere)
 Showing {n} of {total} on {portal}	{n} von {total} auf {portal} werden angezeigt
+Shown over the classes in the Layers pane. Clear it to show the field or expression again.	Steht im Layer-Bereich über den Klassen. Leeren, um wieder das Feld oder den Ausdruck anzuzeigen.
 Side by Side	Nebeneinander
 Side labels	Seitenbeschriftungen
 Sign in	Anmelden

@@ -2691,6 +2691,7 @@ Head thickness	矢じりの厚み
 Head/Tail Breaks	ヘッド/テール分割
 Header	ヘッダー
 Header name	ヘッダー名
+Heading	見出し
 Headings	見出し
 Headline figures	注目の数値
 Heads	矢じり
@@ -5672,6 +5673,7 @@ Showing {n} items ({s} catalog links were skipped)	{n} 件のアイテムを表�
 Showing {n} of {m}	{m} 件中 {n} 件を表示
 Showing {n} of {m} items (narrow the search for others)	{m} 件中 {n} 件のアイテムを表示 (他を表示するには検索を絞り込んでください)
 Showing {n} of {total} on {portal}	{portal} の {total} 件中 {n} 件を表示
+Shown over the classes in the Layers pane. Clear it to show the field or expression again.	[レイヤー] ウィンドウでクラスの上に表示されます。クリアするとフィールドまたは式が再び表示されます。
 Side by Side	並べて表示
 Side labels	辺のラベル
 Sign in	サインイン

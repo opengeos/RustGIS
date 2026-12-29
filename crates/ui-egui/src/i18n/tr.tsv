@@ -2691,6 +2691,7 @@ Head thickness	Uç kalınlığı
 Head/Tail Breaks	Baş/Kuyruk Kırılımları
 Header	Üst bilgi
 Header name	Başlık adı
+Heading	Başlık
 Headings	Başlıklar
 Headline figures	Öne çıkan rakamlar
 Heads	Uçlar
@@ -5672,6 +5673,7 @@ Showing {n} items ({s} catalog links were skipped)	{n} öğe gösteriliyor ({s} 
 Showing {n} of {m}	{n} / {m} gösteriliyor
 Showing {n} of {m} items (narrow the search for others)	{n} / {m} öğe gösteriliyor (diğerleri için aramayı daraltın)
 Showing {n} of {total} on {portal}	{portal} üzerinde {n} / {total} gösteriliyor
+Shown over the classes in the Layers pane. Clear it to show the field or expression again.	Katmanlar panelinde sınıfların üzerinde gösterilir. Alanı veya ifadeyi yeniden göstermek için temizleyin.
 Side by Side	Yan Yana
 Side labels	Kenar etiketleri
 Sign in	Oturum aç

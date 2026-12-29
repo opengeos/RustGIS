@@ -2691,6 +2691,7 @@ Head thickness	Толщина наконечника
 Head/Tail Breaks	Разрывы «голова/хвост»
 Header	Заголовок
 Header name	Имя заголовка
+Heading	Заголовок
 Headings	Заголовки
 Headline figures	Ключевые показатели
 Heads	Наконечники
@@ -5672,6 +5673,7 @@ Showing {n} items ({s} catalog links were skipped)	Показано элемен
 Showing {n} of {m}	Показано {n} из {m}
 Showing {n} of {m} items (narrow the search for others)	Показано {n} из {m} элементов (сузьте поиск, чтобы увидеть другие)
 Showing {n} of {total} on {portal}	Показано {n} из {total} на {portal}
+Shown over the classes in the Layers pane. Clear it to show the field or expression again.	Показывается над классами на панели «Слои». Очистите его, чтобы снова показать поле или выражение.
 Side by Side	Рядом
 Side labels	Подписи сторон
 Sign in	Войти

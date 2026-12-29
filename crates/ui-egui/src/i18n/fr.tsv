@@ -2691,6 +2691,7 @@ Head thickness	Épaisseur de la pointe
 Head/Tail Breaks	Seuils tête/queue
 Header	En-tête
 Header name	Nom de l'en-tête
+Heading	Intertitre
 Headings	Intertitres
 Headline figures	Chiffres clés
 Heads	Pointes
@@ -5672,6 +5673,7 @@ Showing {n} items ({s} catalog links were skipped)	Affichage de {n} éléments (
 Showing {n} of {m}	{n} sur {m} affichés
 Showing {n} of {m} items (narrow the search for others)	{n} éléments sur {m} affichés (affinez la recherche pour les autres)
 Showing {n} of {total} on {portal}	{n} sur {total} affichés sur {portal}
+Shown over the classes in the Layers pane. Clear it to show the field or expression again.	Affiché au-dessus des classes dans le volet Couches. Effacez-le pour afficher à nouveau le champ ou l’expression.
 Side by Side	Côte à côte
 Side labels	Étiquettes latérales
 Sign in	Se connecter

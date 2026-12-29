@@ -2691,6 +2691,7 @@ Head thickness	ຄວາມໜາຫົວ
 Head/Tail Breaks	ການແບ່ງຊ່ວງ Head/Tail
 Header	ສ່ວນຫົວ
 Header name	ຊື່ header
+Heading	ຫົວຂໍ້
 Headings	ຫົວຂໍ້
 Headline figures	ຕົວເລກຫຼັກ
 Heads	ຫົວລູກສອນ
@@ -5672,6 +5673,7 @@ Showing {n} items ({s} catalog links were skipped)	ກຳລັງສະແດ�
 Showing {n} of {m}	ກຳລັງສະແດງ {n} ຈາກ {m}
 Showing {n} of {m} items (narrow the search for others)	ກຳລັງສະແດງ {n} ຈາກ {m} ລາຍການ (ຈຳກັດການຄົ້ນຫາໃຫ້ແຄບລົງເພື່ອເບິ່ງລາຍການອື່ນ)
 Showing {n} of {total} on {portal}	ກຳລັງສະແດງ {n} ຈາກ {total} ເທິງ {portal}
+Shown over the classes in the Layers pane. Clear it to show the field or expression again.	ສະແດງຢູ່ເທິງຄລາສໃນແຜງຊັ້ນຂໍ້ມູນ. ລຶບອອກເພື່ອສະແດງຟິວ ຫຼື ນິພົດຄືນໃໝ່.
 Side by Side	ຄຽງຄູ່ກັນ
 Side labels	ປ້າຍກຳກັບຂ້າງ
 Sign in	ເຂົ້າສູ່ລະບົບ

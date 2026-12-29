@@ -2691,6 +2691,7 @@ Head thickness	ضخامت نوک
 Head/Tail Breaks	شکست‌های سر/دم
 Header	سرآیند
 Header name	نام سرآیند
+Heading	سرعنوان
 Headings	سرعنوان‌ها
 Headline figures	اعداد کلیدی
 Heads	نوک‌ها
@@ -5672,6 +5673,7 @@ Showing {n} items ({s} catalog links were skipped)	نمایش {n} آیتم ({s} 
 Showing {n} of {m}	نمایش {n} از {m}
 Showing {n} of {m} items (narrow the search for others)	نمایش {n} از {m} آیتم (برای بقیه، جستجو را محدودتر کنید)
 Showing {n} of {total} on {portal}	نمایش {n} از {total} روی {portal}
+Shown over the classes in the Layers pane. Clear it to show the field or expression again.	بالای کلاس‌ها در پنل Layers نمایش داده می‌شود. برای نمایش دوباره فیلد یا عبارت، آن را پاک کنید.
 Side by Side	کنار هم
 Side labels	برچسب‌های کناری
 Sign in	ورود

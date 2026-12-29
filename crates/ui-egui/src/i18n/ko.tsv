@@ -2691,6 +2691,7 @@ Head thickness	화살촉 두께
 Head/Tail Breaks	헤드/테일 구분
 Header	헤더
 Header name	헤더 이름
+Heading	소제목
 Headings	소제목
 Headline figures	주요 수치
 Heads	화살촉
@@ -5672,6 +5673,7 @@ Showing {n} items ({s} catalog links were skipped)	항목 {n}개 표시 중(카�
 Showing {n} of {m}	{m}개 중 {n}개 표시
 Showing {n} of {m} items (narrow the search for others)	항목 {m}개 중 {n}개 표시(다른 항목을 보려면 검색 범위를 좁히세요)
 Showing {n} of {total} on {portal}	{portal}의 {total}개 중 {n}개 표시
+Shown over the classes in the Layers pane. Clear it to show the field or expression again.	레이어 창에서 클래스 위에 표시됩니다. 지우면 필드나 표현식이 다시 표시됩니다.
 Side by Side	나란히 보기
 Side labels	측면 라벨
 Sign in	로그인

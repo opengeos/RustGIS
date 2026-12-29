@@ -2722,6 +2722,7 @@ Head thickness	মাথার পুরুত্ব
 Head/Tail Breaks	Head/Tail Breaks
 Header	হেডার
 Header name	হেডারের নাম
+Heading	শিরোনাম
 Headings	শিরোনামসমূহ
 Headline figures	প্রধান পরিসংখ্যান
 Heads	মাথা
@@ -5752,6 +5753,7 @@ Showing {n} items ({s} catalog links were skipped)	{n}টি item দেখা�
 Showing {n} of {m}	{m}-এর মধ্যে {n} দেখানো হচ্ছে
 Showing {n} of {m} items (narrow the search for others)	{m}-এর মধ্যে {n}টি item দেখানো হচ্ছে (অন্যগুলো পেতে অনুসন্ধান সীমিত করুন)
 Showing {n} of {total} on {portal}	{portal}-এ মোট {total}-এর মধ্যে {n}টি দেখানো হচ্ছে
+Shown over the classes in the Layers pane. Clear it to show the field or expression again.	Layer প্যানেলে শ্রেণিগুলোর ওপরে দেখানো হয়। ক্ষেত্র বা এক্সপ্রেশন আবার দেখাতে এটি মুছুন।
 Side by Side	পাশাপাশি
 Side labels	পাশের label
 Sign in	সাইন ইন
