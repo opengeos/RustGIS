@@ -1153,7 +1153,8 @@ impl Features {
 
     /// Unused bytes the unfinished last part would hold after [`Features::try_push_row`] appends
     /// one row of `width` values and `geometry` with `zm` (its row slots, and room its geometry's
-    /// buffers grew by), computed before any growth allocation occurs.
+    /// buffers grew by), computed before any growth allocation occurs; for the row that fills the
+    /// part, the most fitting its vertices holds beside it during the push.
     pub fn next_push_spare_bytes(&self, width: usize, geometry: Option<&Geometry>, zm: Option<&Zm>) -> usize {
         Table::next_push_spare_bytes(&self.table, width, geometry, zm)
     }

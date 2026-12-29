@@ -3730,6 +3730,11 @@ fn coord_bytes(g: &Geometry) -> usize {
     g.coord_count().saturating_mul(std::mem::size_of::<geo::Coord<f64>>())
 }
 
+/// [`coord_bytes`] of row `r`'s geometry, counted where it is kept, building none: 0 without one.
+fn row_coord_bytes(ds: &Dataset, r: usize) -> usize {
+    ds.features.row(r).map_or(0, |f| f.coord_count().saturating_mul(std::mem::size_of::<geo::Coord<f64>>()))
+}
+
 /// Selects workers lazily: an explicit count, a small run or the single-threaded browser
 /// never pays for a geometry sizing pass. Estimation reports its own phase; actual work starts
 /// a fresh counted phase once the worker count is known.
@@ -3750,9 +3755,7 @@ fn largest_geometry_bytes(ds: &Dataset, rows: &[usize]) -> Result<usize, String>
     let mut largest = 0;
     for &row in rows {
         crate::control::check()?;
-        if let Some(g) = ds.features.geometry(row) {
-            largest = largest.max(coord_bytes(&g));
-        }
+        largest = largest.max(row_coord_bytes(ds, row));
         crate::control::advance(1);
     }
     Ok(largest)
@@ -3988,8 +3991,7 @@ fn clip_on_with_budget(
         threads.unwrap_or_else(|| crate::parallel::threads_for_scratch(n, PARALLEL_FEATURES, scratch.saturating_mul(2)))
     };
     let mask_rows = each_once(rows(inp, p, "clip", clip_ds));
-    let largest =
-        |ds: &Dataset, rows: &[usize]| rows.iter().filter_map(|&r| ds.features.geometry(r)).map(|g| coord_bytes(&g)).max().unwrap_or(0);
+    let largest = |ds: &Dataset, rows: &[usize]| rows.iter().map(|&r| row_coord_bytes(ds, r)).max().unwrap_or(0);
     let largest_mask = largest(clip_ds, &mask_rows);
     // Each mask is checked, and unioned unless it is valid: Cancel is looked at, and progress counted,
     // before each. A thread holds a mask's polygons and their union, or what checking one takes.

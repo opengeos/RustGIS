@@ -1798,8 +1798,12 @@ impl ReadBuilder {
                 // memory its values held is the next part's to use.
                 let geoms = Arc::make_mut(&mut part.geoms);
                 let before = geoms.heap_bytes(&allocation_block);
-                // A smaller buffer refused, it keeps its spare room, counted as it is.
-                let _ = geoms.try_fit();
+                // Fitting makes each smaller buffer beside the one it replaces, one at a time: only
+                // where the largest fits in what is left, and a smaller buffer refused, the part
+                // keeps its spare room, counted as it is.
+                if geoms.fit_peak_bytes(&allocation_block) <= headroom {
+                    let _ = geoms.try_fit();
+                }
                 held = held.saturating_sub(before.saturating_sub(geoms.heap_bytes(&allocation_block)));
                 held = part.encode_cols_counted(Some(headroom), held);
             }
@@ -2030,7 +2034,15 @@ impl Table {
             let whole: Vec<bool> =
                 part.iter().map(|f| f.geometry.as_ref().is_some_and(|g| Shapes::laid_whole(&mut at, g, f.zm()))).collect();
             let flat = || part.iter().zip(&whole).filter(|(_, whole)| !**whole).map(|(f, _)| f);
-            let has = |list: fn(&crate::Zm) -> Option<&[f64]>| usize::from(flat().any(|f| f.zm().and_then(list).is_some()));
+            // As `put_values` makes a list: at the first flat row given values once there are
+            // vertices, that row's included (one of no vertices before any makes none).
+            let has = |list: fn(&crate::Zm) -> Option<&[f64]>| {
+                let mut vertices = 0usize;
+                usize::from(flat().any(|f| {
+                    vertices = vertices.saturating_add(f.geometry.as_ref().map_or(0, Geometry::coord_count));
+                    vertices > 0 && f.zm().and_then(list).is_some()
+                }))
+            };
             let lists = has(crate::Zm::z) + has(crate::Zm::m);
             part.iter().zip(&whole).fold(n, |n, (f, whole)| {
                 let geometry = match (&f.geometry, whole) {
@@ -2167,7 +2179,9 @@ impl Table {
 
     /// Unused bytes the unfinished last part would hold right after [`Table::try_push_row`]
     /// appends one row of `width` values and `geometry` with `zm`, as [`Table::tail_spare_bytes`]
-    /// counts them, computed before the growth allocation happens. A table another owner shares is detached first, without its
+    /// counts them, computed before the growth allocation happens. For the row that fills the
+    /// part, which then holds none, the most fitting its vertices holds beside it instead, let go
+    /// once the push is done. A table another owner shares is detached first, without its
     /// reservation, so the row starts a part of its own of one row.
     pub(crate) fn next_push_spare_bytes(table: &Arc<Self>, width: usize, geometry: Option<&Geometry>, zm: Option<&crate::Zm>) -> usize {
         // A part of its own starts with no room for vertices: they get what the row grows them by.
@@ -2193,7 +2207,10 @@ impl Table {
         };
         let next_len = p.len().saturating_add(1);
         if next_len >= PART {
-            return 0;
+            // A full part keeps no spare room: its vertices are fitted (`push_entry`), each
+            // smaller buffer made beside the one it replaces, the largest of which is foretold
+            // here so it can be counted for the push.
+            return p.geoms.fit_peak_bytes_after(geometry, zm, &allocation_block);
         }
         // Each buffer as `tail_spare_bytes` counts it: grown to the part's new capacity if the row
         // doesn't fit (`reserve_rows`), as it is otherwise.
@@ -3018,7 +3035,19 @@ impl Table {
             let ids = Arc::unwrap_or_clone(p.ids);
             let mut cols: Vec<std::vec::IntoIter<Value>> =
                 p.cols.into_iter().map(|c| Arc::unwrap_or_clone(c).into_vec().into_iter()).collect();
-            for (id, shape) in ids.into_iter().zip(p.geoms.iter()) {
+            // Rows kept whole are moved out of a part nothing else holds, copied out of a shared one.
+            let (mut moved, mut copied);
+            let shapes: &mut dyn Iterator<Item = Option<Shape>> = match Arc::try_unwrap(p.geoms) {
+                Ok(owned) => {
+                    moved = owned.into_shapes();
+                    &mut moved
+                }
+                Err(shared) => {
+                    copied = (0..shared.len()).map(move |i| shared.shape(i));
+                    &mut copied
+                }
+            };
+            for (id, shape) in ids.into_iter().zip(shapes) {
                 let (geometry, zm) = Shape::into_feature(shape);
                 out.push(Feature { id, geometry, attrs: cols.iter_mut().map(|c| c.next().unwrap_or(Value::Null)).collect(), zm });
             }
@@ -3293,6 +3322,107 @@ mod tests {
         }
         let values = |on: bool| on.then(|| (0..n).map(|i| i as f64 + at).collect());
         Some(Shape::with_zm(line, crate::Zm::new(values(z), values(m)).unwrap()).unwrap())
+    }
+
+    /// A reader's full part is fitted only where the largest smaller buffer fitting makes fits in
+    /// what is left: with a budget that admits every push but not that copy, the read goes through
+    /// within it, the part keeping its spare room; with room to spare, the part is fitted.
+    #[test]
+    fn a_full_part_is_fitted_only_within_the_budget() {
+        let line = |i: usize| line_with(3, i as f64, false, false);
+        let too_large = || crate::DataError::Format("too large".into());
+        // With room to spare, what each push needs, and what fitting the full part holds beside it.
+        let mut roomy = ReadBuilder::new(&[]);
+        let mut most = 0;
+        for i in 0..PART - 1 {
+            let (needed, _) = roomy.needed(&roomy.growth(), line(i).as_ref(), &Vec::new());
+            most = most.max(needed);
+            roomy.push(i as u64 + 1, line(i), Vec::new(), usize::MAX, too_large).unwrap();
+        }
+        let last = PART - 1;
+        let growth = roomy.growth();
+        let (needed, payload) = roomy.needed(&growth, line(last).as_ref(), &Vec::new());
+        most = most.max(needed);
+        let held_at_fit = roomy.held + growth.added + payload;
+        let mut full = (*roomy.table.parts.last().unwrap().geoms).clone();
+        full.push(line(last));
+        let peak = full.fit_peak_bytes(&allocation_block);
+        assert!(peak > 0, "the full part has room to give back");
+        let left = held_at_fit + peak - 1;
+        assert!(most <= left, "every push fits the budget: {most} > {left}");
+        let mut tight = ReadBuilder::new(&[]);
+        for i in 0..PART {
+            tight.push(i as u64 + 1, line(i), Vec::new(), left, too_large).unwrap();
+        }
+        assert!(tight.held_bytes() <= left, "{} > {left}", tight.held_bytes());
+        let kept = &tight.table.parts.first().unwrap().geoms;
+        assert_eq!(kept.fit_peak_bytes(&allocation_block), peak, "the spare room is kept");
+        assert_eq!(tight.held_bytes(), held_at_fit, "and counted as it is");
+        roomy.push(PART as u64, line(last), Vec::new(), usize::MAX, too_large).unwrap();
+        assert_eq!(roomy.table.parts.first().unwrap().geoms.fit_peak_bytes(&allocation_block), 0, "fitted");
+        assert!(roomy.held_bytes() < held_at_fit);
+    }
+
+    /// The push that fills a part foretells the most fitting its vertices holds beside it.
+    #[test]
+    fn the_fit_a_full_part_makes_is_foretold() {
+        let mut features = crate::Features::default();
+        for i in 0..PART - 1 {
+            features.try_push_row(Feature::with_shape(i as u64 + 1, line_with(3, i as f64, false, false), Vec::new())).unwrap();
+        }
+        let row = Feature::with_shape(PART as u64, line_with(3, 0.5, true, false), Vec::new());
+        let mut full = (*features.table.parts().last().unwrap().geoms).clone();
+        full.push(line_with(3, 0.5, true, false));
+        let predicted = features.next_push_spare_bytes(0, row.geometry.as_ref(), row.zm());
+        assert_eq!(predicted, full.fit_peak_bytes(&allocation_block));
+        assert!(predicted > 0);
+        features.try_push_row(row).unwrap();
+        assert_eq!(features.tail_spare_bytes(), 0);
+    }
+
+    /// Heights (and measures) are charged as `put_values` makes their list, in row order: a row
+    /// of no vertices given them before any vertex makes none, after one makes one.
+    #[test]
+    fn heights_are_charged_as_their_list_is_made() {
+        let empty = || {
+            let shape = Shape::with_zm(Geometry::Line(Vec::new()), crate::Zm::new(Some(Vec::new()), Some(Vec::new())).unwrap()).unwrap();
+            Feature::with_shape(1, Some(shape), Vec::new())
+        };
+        let flat = |id: u64| Feature::with_shape(id, line_with(1_000, id as f64, false, false), Vec::new());
+        let first: Vec<Feature> = std::iter::once(empty()).chain((2..12).map(flat)).collect();
+        let last: Vec<Feature> = (2..12).map(flat).chain(std::iter::once(empty())).collect();
+        let (estimate_first, estimate_last) = (Table::held_bytes_for_rows(&first), Table::held_bytes_for_rows(&last));
+        let (held_first, held_last) = (Table::from_rows(first).bytes(), Table::from_rows(last).bytes());
+        assert!(held_last >= held_first + 10_000 * 16, "after the vertices, the lists are made");
+        assert!(estimate_first >= held_first && estimate_first < held_first + 10_000 * 8, "{estimate_first} vs {held_first}");
+        assert!(estimate_last >= held_last, "{estimate_last} < {held_last}");
+    }
+
+    /// Rows kept whole are moved out of a part nothing else holds, and copied out of a shared one,
+    /// whose other owner keeps its rows.
+    #[test]
+    fn rows_kept_whole_are_moved_out_of_an_owned_part() {
+        let vertices_at = |t: &Table| match t.part_of(0).map(|(p, i)| p.geoms.vertices(i)) {
+            Some(Err(Some(shape))) => match shape.geometry() {
+                Geometry::Line(parts) => parts.first().map(|p| p.as_ptr()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let row = || Feature::with_shape(1, line_with(1 << 16, 0.0, true, false), vec![Value::Int(1)]);
+        let owned = Table::from_rows(vec![row()]);
+        let at = vertices_at(&owned).unwrap();
+        let rows = owned.into_rows();
+        assert_eq!(rows, vec![row()]);
+        let moved = match rows.first().and_then(|f| f.geometry.as_ref()) {
+            Some(Geometry::Line(parts)) => parts.first().map(|p| p.as_ptr()),
+            _ => None,
+        };
+        assert_eq!(moved, Some(at), "moved, not copied");
+        let shared = Table::from_rows(vec![row()]);
+        let other = shared.clone();
+        assert_eq!(shared.into_rows(), vec![row()]);
+        assert_eq!(other.into_rows(), vec![row()], "the other owner keeps its rows");
     }
 
     /// A compaction that can't make room for the geometry it moves is skipped, with both parts as

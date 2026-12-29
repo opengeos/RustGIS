@@ -191,6 +191,16 @@ fn fits_in(len: (usize, usize, usize), n: (usize, usize, usize)) -> bool {
     fits(len.0, n.0) && fits(len.1, n.1) && fits(len.2, n.2)
 }
 
+/// Takes back the heights [`put_values`] gave a row before its measures were refused: the list
+/// as long as it was, or none where there was none (it padded the rows before with NaN).
+fn unput_heights(z: &mut Vec<f64>, before: usize, no_heights: bool) {
+    if no_heights {
+        *z = Vec::new();
+    } else {
+        z.truncate(before);
+    }
+}
+
 fn copied<T: Copy, R: Room>(from: &[T]) -> Result<Vec<T>, R::Err> {
     let mut v = Vec::new();
     R::reserve(&mut v, from.len())?;
@@ -283,37 +293,58 @@ impl Shapes {
     }
 
     /// The room its vertex buffers (offsets, places, heights, measures) hold beyond their rows'.
-    /// [`Shapes::spare_vertex_bytes`] once a row of `geometry` with `zm` is added, as
-    /// [`Shapes::try_reserve_for`] then [`Shapes::push`] grow the buffers, worked out before.
-    pub(crate) fn spare_vertex_bytes_after(&self, geometry: Option<&Geometry>, zm: Option<&Zm>) -> usize {
-        let Some(geometry) = geometry else { return self.spare_vertex_bytes() };
-        let n = counts(geometry);
-        let (z, m) = (zm.and_then(Zm::z), zm.and_then(Zm::m));
-        if self.whole(n) || !values_fit(z, n.2) || !values_fit(m, n.2) {
-            return self.spare_vertex_bytes();
-        }
+    /// Each vertex buffer's length and capacity (polygons, rings, vertices, heights, measures,
+    /// rows kept whole) once a row of `geometry` with `zm` is added, as
+    /// [`Shapes::try_reserve_for`] then [`Shapes::push`] grow them, with its element's size.
+    fn after_push(&self, geometry: Option<&Geometry>, zm: Option<&Zm>) -> [(usize, usize, usize); 6] {
+        let now = |len: usize, cap: usize, size: usize| (len, cap, size);
+        let mut polys = now(self.polys.len(), self.polys.capacity(), size_of::<u32>());
+        let mut rings = now(self.rings.len(), self.rings.capacity(), size_of::<u32>());
+        let mut coords = now(self.coords.len(), self.coords.capacity(), size_of::<Coord>());
+        let mut z_list = now(self.z.len(), self.z.capacity(), size_of::<f64>());
+        let mut m_list = now(self.m.len(), self.m.capacity(), size_of::<f64>());
+        let mut whole = now(self.spilled.len(), self.spilled.capacity(), size_of::<Shape>());
         // As `room` grows a buffer: to what is needed, twice what it held, or 4, the most.
-        let spare = |len: usize, cap: usize, more: usize| {
+        let grown = |(len, cap, size): (usize, usize, usize), more: usize| {
             let need = len.saturating_add(more);
-            if need <= cap { cap - need } else { need.max(cap.saturating_mul(2)).max(4) - need }
+            (need, if need <= cap { cap } else { need.max(cap.saturating_mul(2)).max(4) }, size)
         };
-        let before = self.coords.len();
-        let list = |list: &Vec<f64>, given: bool| {
-            if given || !list.is_empty() {
-                spare(list.len(), list.capacity(), before.saturating_sub(list.len()).saturating_add(n.2))
+        if let Some(geometry) = geometry {
+            let n = counts(geometry);
+            let (z, m) = (zm.and_then(Zm::z), zm.and_then(Zm::m));
+            if self.whole(n) || !values_fit(z, n.2) || !values_fit(m, n.2) {
+                whole = grown(whole, 1);
             } else {
-                list.capacity().saturating_sub(list.len())
+                let before = coords.0;
+                (polys, rings, coords) = (grown(polys, n.0), grown(rings, n.1), grown(coords, n.2));
+                for (list, given) in [(&mut z_list, z.is_some()), (&mut m_list, m.is_some())] {
+                    if given || list.0 > 0 {
+                        *list = grown(*list, before.saturating_sub(list.0).saturating_add(n.2));
+                    }
+                }
             }
-        };
-        [
-            spare(self.polys.len(), self.polys.capacity(), n.0).saturating_mul(size_of::<u32>()),
-            spare(self.rings.len(), self.rings.capacity(), n.1).saturating_mul(size_of::<u32>()),
-            spare(self.coords.len(), self.coords.capacity(), n.2).saturating_mul(size_of::<Coord>()),
-            list(&self.z, z.is_some()).saturating_mul(size_of::<f64>()),
-            list(&self.m, m.is_some()).saturating_mul(size_of::<f64>()),
-        ]
-        .into_iter()
-        .fold(0, usize::saturating_add)
+        }
+        [polys, rings, coords, z_list, m_list, whole]
+    }
+
+    /// [`Shapes::spare_vertex_bytes`] once a row of `geometry` with `zm` is added, worked out
+    /// before.
+    pub(crate) fn spare_vertex_bytes_after(&self, geometry: Option<&Geometry>, zm: Option<&Zm>) -> usize {
+        let [polys, rings, coords, z, m, _] = self.after_push(geometry, zm);
+        [polys, rings, coords, z, m]
+            .into_iter()
+            .fold(0, |n, (len, cap, size)| n.saturating_add(cap.saturating_sub(len).saturating_mul(size)))
+    }
+
+    /// [`Shapes::fit_peak_bytes`] once a row of `geometry` with `zm` is added, worked out before.
+    pub(crate) fn fit_peak_bytes_after(&self, geometry: Option<&Geometry>, zm: Option<&Zm>, block: &impl Fn(usize) -> usize) -> usize {
+        let rows = [(self.kinds.len(), self.kinds.capacity(), 1), (self.rows.len(), self.rows.capacity(), size_of::<u32>())];
+        rows.into_iter()
+            .map(|(len, cap, size)| (len.saturating_add(1), cap.max(len.saturating_add(1)), size))
+            .chain(self.after_push(geometry, zm))
+            .map(|(len, cap, size)| if cap > len { block(len.saturating_mul(size)) } else { 0 })
+            .max()
+            .unwrap_or(0)
     }
 
     /// Whether a chunk whose rows so far hold `at` polygons, rings and vertices keeps a row of
@@ -765,9 +796,10 @@ impl Shapes {
         room::<u32, R>(&mut self.rings, nr)?;
         room::<Coord, R>(&mut self.coords, nc)?;
         let before = self.coords.len();
+        let no_heights = self.z.is_empty();
         put_values::<R>(&mut self.z, before, nc, z)?;
         if let Err(e) = put_values::<R>(&mut self.m, before, nc, m) {
-            self.z.truncate(before);
+            unput_heights(&mut self.z, before, no_heights);
             return Err(e);
         }
         let ring = |coords: &mut Vec<Coord>, rings: &mut Vec<u32>, points: &[Coord]| {
@@ -866,9 +898,10 @@ impl Shapes {
         room::<u32, R>(&mut self.rings, rings.len())?;
         room::<Coord, R>(&mut self.coords, coords.len())?;
         let before = self.coords.len();
+        let no_heights = self.z.is_empty();
         put_values::<R>(&mut self.z, before, coords.len(), values(&from.z, coords.clone()))?;
         if let Err(e) = put_values::<R>(&mut self.m, before, coords.len(), values(&from.m, coords.clone())) {
-            self.z.truncate(before);
+            unput_heights(&mut self.z, before, no_heights);
             return Err(e);
         }
         self.kinds.extend_from_slice(from.kinds.get(rows.clone()).unwrap_or(&[]));
@@ -1250,6 +1283,33 @@ impl Shapes {
         fit(&mut self.spilled)
     }
 
+    /// The most [`Shapes::try_fit`] holds beside the chunk at once: it moves one buffer at a time
+    /// into a smaller one, so the largest of those, as `block` rounds it.
+    pub(crate) fn fit_peak_bytes(&self, block: &impl Fn(usize) -> usize) -> usize {
+        fn smaller<T>(v: &Vec<T>, block: &impl Fn(usize) -> usize) -> usize {
+            if v.capacity() > v.len() { block(v.len().saturating_mul(size_of::<T>())) } else { 0 }
+        }
+        [
+            smaller(&self.kinds, block),
+            smaller(&self.rows, block),
+            smaller(&self.polys, block),
+            smaller(&self.rings, block),
+            smaller(&self.coords, block),
+            smaller(&self.z, block),
+            smaller(&self.m, block),
+            smaller(&self.spilled, block),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+    }
+
+    /// Every row, in order, the rows kept whole moved out rather than copied.
+    pub(crate) fn into_shapes(mut self) -> impl Iterator<Item = Option<Shape>> {
+        let mut whole = std::mem::take(&mut self.spilled).into_iter();
+        (0..self.len()).map(move |i| if self.kind(i) == SPILLED { whole.next() } else { self.shape(i) })
+    }
+
     /// What a row of `geometry` with `zm` takes in a chunk beyond [`Shapes::ROW_BYTES`], without
     /// storing it: for an estimate of what rows hold once stored.
     /// `lists` counts the heights and the measures its chunk keeps, which it keeps for every
@@ -1563,6 +1623,35 @@ mod tests {
         let block = |n: usize| n.next_multiple_of(16);
         assert_eq!(s.kept_bytes(&keep, &block), kept.heap_bytes(&block));
         LIMIT.with(|l| l.set(u32::MAX as usize));
+    }
+
+    /// A push refused at any allocation leaves the chunk as it was: heights it began for the rows
+    /// before (a list there was none of) go with it when its measures are refused.
+    #[test]
+    fn a_refused_push_leaves_no_heights_behind() {
+        let tall = || {
+            let line = Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, 1.0)]]);
+            Some(Shape::with_zm(line, Zm::new(Some(vec![1.0, 2.0]), Some(vec![3.0, 4.0])).unwrap()).unwrap())
+        };
+        let mut refused = 0;
+        for left in 0.. {
+            assert!(left < 50, "the push never went through");
+            let mut s = Shapes::of(vec![Some(Shape::flat(Geometry::Line(vec![vec![c(0.0, 0.0), c(5.0, 5.0)]])))]);
+            s.fit();
+            let before = format!("{s:?}");
+            TRIES_LEFT.with(|n| n.set(left));
+            let pushed = s.try_push(tall());
+            TRIES_LEFT.with(|n| n.set(usize::MAX));
+            if pushed.is_err() {
+                refused += 1;
+                assert_eq!(format!("{s:?}"), before, "refused after {left}");
+                assert!(s.z.is_empty() && s.m.is_empty());
+                continue;
+            }
+            consistent(&s);
+            break;
+        }
+        assert!(refused > 0);
     }
 
     #[test]
