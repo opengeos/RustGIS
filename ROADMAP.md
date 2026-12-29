@@ -108,12 +108,13 @@ features build on.
 - Recovering a project with an invalid date
   ([#853](https://github.com/opengeos/RustGIS/issues/853) has the plan for dates; the date types,
   files, database providers and a time zone for a field's date-times without one are in).
-- Heights and measures in the formats and tools that still leave them out, the rest of Phase 1 of
+- Heights and measures in the formats and tools that still leave them out, and a way to convert a
+  layer's heights to another vertical system, the rest of Phase 1 of
   [#726](https://github.com/opengeos/RustGIS/issues/726) (projects, GeoPackage, FlatGeobuf,
   GeoParquet, Shapefile, File Geodatabase, PostGIS, SQL Server, ArcGIS layers and several tools keep
   both today, GeoJSON and TopoJSON heights only, and [Data formats](docs/user-guide/data-formats.md)
-  names the exceptions, such as multipatch measures and SQL Server curves; a layer's heights follow
-  it into another vertical system).
+  names the exceptions, such as multipatch measures and SQL Server curves; heights above the
+  ellipsoid are converted when a layer goes to another datum).
 - Persistent attribute joins and virtual fields. _Decide first_ (they change `Feature`; needs an
   issue).
 

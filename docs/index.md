@@ -49,11 +49,10 @@ Map operations are commands you can script from the command line, Python or the 
 
 -   **Analysis**
 
-    Overlay and proximity tools, run in the background on several cores on the desktop; batch runs,
-    Model Designer, SQL selection, network service areas, walking and transit travel times, hot
-    spots, imagery tools, kriging,
-    zonal statistics, data-cube trends, texture shading and elevation model checks, and over 1,000
-    tools through the optional GeoLibre/Whitebox suite.
+    Overlay and proximity tools, run in the background on several cores on the desktop; batch
+    runs, Model Designer, SQL selection, network service areas, walking and transit travel times,
+    hot spots, imagery tools, kriging, zonal statistics, data-cube trends, texture shading and
+    elevation model checks, and over 1,000 tools through the optional GeoLibre/Whitebox suite.
     [Analysis](user-guide/analysis.md) · [Expressions](user-guide/expressions.md)
 
 -   **Editing**
