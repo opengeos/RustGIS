@@ -14324,15 +14324,15 @@ mod tests {
     }
 
     use super::*;
+    use crate::geodesic::geodesic_buffer;
+    use rustgis_data::Feature;
+    use std::collections::HashMap;
 
     /// Rows of `geoms`, one a row, for a [`Located`] to read its geometry from.
     fn rows_of<'g>(geoms: impl IntoIterator<Item = &'g Geometry>) -> rustgis_data::Features {
         let rows: Vec<Feature> = geoms.into_iter().zip(1..).map(|(g, id)| Feature::new(id, Some(g.clone()), Vec::new())).collect();
         rows.into()
     }
-    use crate::geodesic::geodesic_buffer;
-    use rustgis_data::Feature;
-    use std::collections::HashMap;
 
     /// A feature's label point's latitude: the one scale Simplify took for a whole feature before
     /// it took each vertex's own.

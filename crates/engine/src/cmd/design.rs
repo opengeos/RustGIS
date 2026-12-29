@@ -2255,7 +2255,6 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
             parts.iter().all(|p| want.next().is_some_and(|w| w.len() == p.len())) && want.next().is_none()
         }
         Geometry::MultiPoint(points) => with_ids.iter().map(|(_, f)| f.coord_count()).sum::<usize>() == points.len(),
-
         _ => false,
     };
     let merged = if same_parts {

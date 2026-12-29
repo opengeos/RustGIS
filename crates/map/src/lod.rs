@@ -294,9 +294,21 @@ fn geometry_size(g: &Geometry) -> (usize, usize) {
     sized(g.kind(), (polys, rings, coords))
 }
 
-/// A layer's row's vertices and [`row_scratch`], from its counts: the row isn't read.
+/// A layer's row's vertices and [`row_scratch`], from its counts: the row isn't read. A row is
+/// built from where it is stored before it is read, so its scratch also holds that copy: its
+/// vertices and a list a part, as the level's copy has (a row kept whole is read in place, so
+/// that overstates it).
 fn row_size(row: rustgis_data::RowRef<'_>) -> (usize, usize) {
-    row.kind().map_or((0, 0), |kind| sized(kind, row.counts()))
+    row.kind().map_or((0, 0), |kind| {
+        let (coords, scratch) = sized(kind, row.counts());
+        let built = match kind {
+            rustgis_data::GeometryType::Point | rustgis_data::GeometryType::None => 0,
+            _ => scratch
+                .saturating_sub(coords.saturating_mul(SCRATCH_PER_VERTEX))
+                .saturating_add(coords.saturating_mul(std::mem::size_of::<Coord>())),
+        };
+        (coords, scratch.saturating_add(built))
+    })
 }
 
 /// The vertices and [`row_scratch`] of a geometry of `kind` with these polygons, rings and
@@ -706,6 +718,33 @@ mod tests {
         for g in [&empty_runs, &empty_rings] {
             assert!(row_scratch(g) >= 700_000 * SCRATCH_PER_PART);
             assert_eq!(threads_for(10_000_000, row_scratch(g), 16, 4 * row_scratch(g)), 5);
+        }
+    }
+
+    /// A layer's row is built from where it is stored before a level's copy of it is: its scratch
+    /// holds that copy too, a list a part and its vertices. A point is built without one.
+    #[test]
+    fn a_layer_rows_scratch_holds_the_row_it_builds() {
+        let ring = |n: usize| (0..n).map(|i| Coord::new(i as f64, (i % 2) as f64)).collect::<Vec<_>>();
+        let rows = [
+            Geometry::Line(vec![ring(10), ring(5)]),
+            Geometry::Polygon(vec![vec![ring(8), ring(4)], vec![ring(6)]]),
+            Geometry::Point(Coord::new(1.0, 2.0)),
+        ];
+        let features = rustgis_data::Features::from(
+            rows.iter().enumerate().map(|(i, g)| rustgis_data::Feature::new(i as u64 + 1, Some(g.clone()), vec![])).collect::<Vec<_>>(),
+        );
+        for (i, g) in rows.iter().enumerate() {
+            let (coords, scratch) = geometry_size(g);
+            let built = match g {
+                // Points, one or many, are never thinned: no copy is counted for them.
+                Geometry::Point(_) | Geometry::MultiPoint(_) => 0,
+                Geometry::Line(parts) => parts.len() * SCRATCH_PER_PART + coords * std::mem::size_of::<Coord>(),
+                Geometry::Polygon(polys) => {
+                    (polys.len() + polys.iter().map(Vec::len).sum::<usize>()) * SCRATCH_PER_PART + coords * std::mem::size_of::<Coord>()
+                }
+            };
+            assert_eq!(features.row(i).map(row_size), Some((coords, scratch + built)), "row {i}");
         }
     }
 

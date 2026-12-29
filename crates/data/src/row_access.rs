@@ -197,6 +197,17 @@ impl<'a> RowRef<'a> {
         }
     }
 
+    /// The heights and the measures of the geometry's vertices, each when the row has it, as
+    /// [`RowRef::zm`] has them, read where they are kept with no copy: for a pass over a row's
+    /// parts or vertices that reads them at each.
+    #[inline]
+    pub fn zm_lists(self) -> (Option<&'a [f64]>, Option<&'a [f64]>) {
+        match self.at {
+            At::Row(f) => f.zm().map_or((None, None), |zm| (zm.z(), zm.m())),
+            At::Part(p, i) => p.geoms.saved_lists(i),
+        }
+    }
+
     // What a whole-layer pass reads of a row's geometry without needing the geometry itself: a
     // layer's chunk keeps its geometry flat (#3903), and these read it there, where
     // [`RowRef::geometry`] builds one.

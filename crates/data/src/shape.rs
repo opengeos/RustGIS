@@ -1089,6 +1089,29 @@ mod tests {
     }
 
     #[test]
+    fn rows_an_undo_step_shares_are_counted_before_the_first_run_is_built() {
+        let mut features = runs_layer();
+        let shared = features.clone();
+        let (fired, seen) = (std::rc::Rc::new(std::cell::Cell::new(false)), std::rc::Rc::new(std::cell::Cell::new(false)));
+        let hook = {
+            let fired = fired.clone();
+            Box::new(move || fired.set(true))
+        };
+        let ((), called) = crate::before_rows_copy(hook, || {
+            features
+                .try_geometry_runs_within(1, |rows, _| {
+                    // As a copy of the shared rows would: before any run is built or changed.
+                    seen.set(seen.get() || !fired.get());
+                    moved_east(rows);
+                    Ok::<(), ()>(())
+                })
+                .unwrap()
+        });
+        assert!(called && !seen.get(), "the hook ran before the first run");
+        assert_eq!(shapes(&shared), shapes(&runs_layer()), "the step keeps its own rows");
+    }
+
+    #[test]
     fn an_error_in_a_later_run_leaves_every_row_as_it_was() {
         let mut features = runs_layer();
         let want = shapes(&features);

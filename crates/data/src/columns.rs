@@ -1644,16 +1644,17 @@ impl ReadBuilder {
     }
 
     /// What `left` must be for a push growing `growth`, and the row's payload.
-    /// The row's geometry is counted at what its part's flat buffers grow by, and the old buffer
-    /// one of them moves out of while it grows.
+    /// The row's geometry is counted at what its part's flat buffers grow by (their row slots are
+    /// in `growth`), the old buffer one of them moves out of while it grows, and, while it is
+    /// copied into them, the geometry as it came.
     fn needed(&self, growth: &Growth, geometry: Option<&Shape>, attrs: &Vec<Value>) -> (usize, usize) {
         let empty = Shapes::default();
         let geoms = self.table.parts.last().filter(|p| !growth.new_part && p.len() < PART).map_or(&empty, |p| &*p.geoms);
-        let (geometry_bytes, moving) = geoms.push_bytes(geometry, &allocation_block);
+        let (geometry_bytes, moving, copied) = geoms.push_bytes(geometry, growth.rows, &allocation_block);
         let payload = attrs.iter().fold(geometry_bytes, |n, v| n.saturating_add(v.heap_bytes(&allocation_block)));
         let row = allocation_block(attrs.capacity().saturating_mul(size_of::<Value>()));
         let resizing = growth.resizing.max(moving);
-        let needed = self.held.saturating_add(growth.added).saturating_add(payload).saturating_add(row).saturating_add(resizing);
+        let needed = [growth.added, payload, row, resizing, copied].into_iter().fold(self.held, usize::saturating_add);
         (needed, payload)
     }
 
@@ -2199,6 +2200,7 @@ impl Table {
         if extra == 0 {
             Self::try_reserve_rows(table, 1)?;
             let t = Arc::make_mut(table);
+            t.try_reserve_geometry(shape.as_ref(), copy)?;
             t.changing();
             t.push_entry(id, shape, attrs, copy);
             return Ok(());
@@ -2209,7 +2211,7 @@ impl Table {
             let t = Arc::make_mut(table);
             let old_ncols = t.ncols;
             t.ncols = attrs.len();
-            if let Err(e) = t.reserve_rows(1) {
+            if let Err(e) = t.reserve_rows(1).and_then(|()| t.try_reserve_geometry(shape.as_ref(), copy)) {
                 t.ncols = old_ncols;
                 return Err(e);
             }
@@ -2241,6 +2243,7 @@ impl Table {
             }
             let mut detached = Table { starts, parts, ncols: attrs.len(), uniform: table.uniform, ..Table::default() };
             detached.reserve_rows(1)?;
+            detached.try_reserve_geometry(shape.as_ref(), copy)?;
             detached.changing();
             detached.push_entry(id, shape, attrs, copy);
             *table = Arc::new(detached);
@@ -2258,7 +2261,7 @@ impl Table {
         for (p, extra_cols) in t.parts.iter_mut().zip(added) {
             p.cols.extend(extra_cols);
         }
-        if let Err(e) = t.reserve_rows(1) {
+        if let Err(e) = t.reserve_rows(1).and_then(|()| t.try_reserve_geometry(shape.as_ref(), copy)) {
             for p in &mut t.parts {
                 p.cols.truncate(old_ncols);
             }
@@ -2270,6 +2273,17 @@ impl Table {
         t.changing();
         t.push_entry(id, shape, attrs, copy);
         Ok(())
+    }
+
+    /// Reserves, fallibly, the geometry buffers of the part [`Table::push_entry`] will append
+    /// `shape` to, after the rows are reserved ([`Table::reserve_rows`]), so the push allocates
+    /// nothing for it; on an error the rows are as they were.
+    fn try_reserve_geometry(&mut self, shape: Option<&Shape>, copy: &mut dyn FnMut(usize)) -> Result<(), TryReserveError> {
+        let part = if self.appends_to_tail() { self.parts.last_mut() } else { self.spare.front_mut() };
+        match part {
+            Some(p) => make_shapes_mut(&mut p.geoms, copy).try_reserve_for(shape),
+            None => Ok(()),
+        }
     }
 
     /// Appends a row, giving it `ncols` values; more add columns of Null to the other rows.
@@ -2858,7 +2872,9 @@ impl Table {
     /// stored (one part at least), with the position of the run's first row; puts back the
     /// geometry and ids it leaves, row by row, its heights and measures with a geometry of as many
     /// vertices ([`Shape::of_feature`]). A part's geometry another owner holds stays with it, and
-    /// `copy` is told what is made in its place. Each part's new
+    /// `copy` is told what is made in its place, for every such part before the first run is
+    /// built, as a copy of them all would be (Undo history let go to make room is let go
+    /// then). Each part's new
     /// geometry is kept aside until every run is done, then put in its place, so an error from
     /// `f` (a refusal or a Cancel) leaves the table as it was. What is held meanwhile is the
     /// geometry as stored, the geometry made from it, and one run of rows built.
@@ -2868,6 +2884,11 @@ impl Table {
         budget: usize,
         mut f: impl FnMut(&mut [Feature], usize) -> Result<(), E>,
     ) -> Result<(), E> {
+        for p in &self.parts {
+            if Arc::strong_count(&p.geoms) > 1 {
+                copy(p.geoms.heap_bytes(&allocation_block));
+            }
+        }
         // Each part's new geometry, and its ids where `f` gave others.
         let mut made: Vec<(Shapes, Option<Vec<u64>>)> = Vec::with_capacity(self.parts.len());
         let (mut first, mut row) = (0usize, 0usize);
@@ -2906,9 +2927,6 @@ impl Table {
             first = end;
         }
         for (p, (geoms, ids)) in self.parts.iter_mut().zip(made) {
-            if Arc::strong_count(&p.geoms) > 1 {
-                copy(p.geoms.heap_bytes(&allocation_block));
-            }
             p.geoms = Arc::new(geoms);
             if let Some(ids) = ids {
                 p.ids = Arc::new(ids);
@@ -3837,6 +3855,41 @@ mod tests {
         assert!(encode > big_last.encode_bound(0));
         big_last.push(PART as u64, None, last_attrs, cost + encode, too_large).unwrap();
         assert!(big_last.table.parts()[0].cols[0].is_encoded());
+    }
+
+    /// A reader counts a row with a geometry at what its part grows by, its row slots once, and
+    /// needs room beside that for the geometry as it came while it is copied in, but not for a row
+    /// kept whole, whose vectors move in.
+    #[test]
+    fn a_geometry_row_is_counted_as_its_part_grows_with_its_copy_beside_it() {
+        let line = |n: usize| Some(Shape::flat(Geometry::Line(vec![(0..n).map(|i| Coord::new(i as f64, 0.0)).collect()])));
+        let too_large = || crate::DataError::Format("too large".into());
+        let part_bytes = |b: &ReadBuilder| {
+            b.table
+                .parts
+                .last()
+                .map_or(0, |p| allocation_block(p.ids.capacity() * size_of::<u64>()).saturating_add(p.geoms.heap_bytes(&allocation_block)))
+        };
+        let mut b = ReadBuilder::new(&[]);
+        b.push(1, line(2), vec![], usize::MAX, too_large).unwrap();
+        // Rows past the first part's first slots, and one of 65,536 vertices, kept whole.
+        for (i, n) in [3, 5, 2, 9, 4, 7, 1 << 16, 6, 8].into_iter().enumerate() {
+            let geometry = line(n);
+            let (held, bytes) = (b.held_bytes(), part_bytes(&b));
+            let (cost, _) = b.push_cost(&geometry, &vec![]);
+            assert!(!b.clone_cost_refused(i as u64 + 2, geometry.clone(), vec![], cost), "row {i} fits its cost");
+            assert!(b.clone_cost_refused(i as u64 + 2, geometry.clone(), vec![], cost - 1), "row {i} past its cost is refused");
+            let shape = geometry.as_ref().map_or(0, |g| CellBytes::heap_bytes(g, &allocation_block));
+            b.push(i as u64 + 2, geometry, vec![], cost, too_large).unwrap();
+            assert_eq!(b.held_bytes() - held, part_bytes(&b) - bytes, "row {i} is counted at what its part grew by");
+            let beside = cost - b.held_bytes();
+            if n < 1 << 16 {
+                assert!(beside >= shape, "row {i}'s geometry is counted while it is copied");
+            } else {
+                assert!(beside < shape, "a row kept whole is not counted again beside its vectors");
+            }
+        }
+        assert!(matches!(b.table.parts[0].geoms.geometry(7), Some(Cow::Borrowed(_))), "kept whole");
     }
 
     impl ReadBuilder {

@@ -1,7 +1,6 @@
 //! Geometry walks in stored coordinates: no projection, snapping or topology repair.
 use super::*;
 use crate::heights::{self, Taken};
-use std::borrow::Cow;
 
 /// The supported per-feature walks, kept exhaustive at their internal dispatch boundary.
 #[derive(Clone, Copy)]
@@ -571,16 +570,20 @@ impl Joined {
     /// every one of them has them, and likewise measures.
     fn shape(&mut self, line: Geometry, chain: &[(&Edge<'_>, bool)]) -> Result<rustgis_data::Shape, String> {
         const TOOL: &str = "Unsplit Line";
-        let all = |has: fn(&rustgis_data::Zm) -> Option<&[f64]>| {
-            !chain.is_empty() && chain.iter().all(|(edge, _)| edge.row.zm().as_deref().and_then(has).is_some())
-        };
-        let (z, m) = (all(rustgis_data::Zm::z), all(rustgis_data::Zm::m));
+        // Each line's heights and measures are read where its row keeps them, never copied: a
+        // row of many parts is read at each of them (#3903).
+        let all =
+            |has: fn((Option<&[f64]>, Option<&[f64]>)) -> bool| !chain.is_empty() && chain.iter().all(|(edge, _)| has(edge.row.zm_lists()));
+        let (z, m) = (all(|lists| lists.0.is_some()), all(|lists| lists.1.is_some()));
         let mut taken = Taken::new(z, m);
-        // The vertex the line so far ends at.
-        let mut end: Option<(Cow<'_, rustgis_data::Zm>, usize)> = None;
+        // The vertex the line so far ends at, and the heights and measures of its line.
+        let mut end: Option<((Option<&[f64]>, Option<&[f64]>), usize)> = None;
         for (edge, reverse) in chain {
-            let Some(zm) = edge.row.zm() else { continue };
-            self.dropped += usize::from((zm.z().is_some() && !z) || (zm.m().is_some() && !m));
+            let lists = edge.row.zm_lists();
+            if lists.0.is_none() && lists.1.is_none() {
+                continue;
+            }
+            self.dropped += usize::from((lists.0.is_some() && !z) || (lists.1.is_some() && !m));
             if !z && !m {
                 continue;
             }
@@ -593,15 +596,15 @@ impl Joined {
                 (true, true) => first..last,
             };
             let (start, stop) = if *reverse { (last, first) } else { (first, last) };
-            if let Some((before, at)) = &end {
-                let same = |kept: bool, has: fn(&rustgis_data::Zm) -> Option<&[f64]>| {
-                    let value = |zm: &rustgis_data::Zm, at: usize| has(zm).and_then(|v| v.get(at)).copied();
-                    !kept || crate::heights::same(value(before, *at), value(&zm, start))
+            if let Some((before, at)) = end {
+                let value = |list: Option<&[f64]>, at: usize| list.and_then(|v| v.get(at)).copied();
+                let same = |kept: bool, before: Option<&[f64]>, here: Option<&[f64]>| {
+                    !kept || crate::heights::same(value(before, at), value(here, start))
                 };
-                self.differ += usize::from(!same(z, rustgis_data::Zm::z) || !same(m, rustgis_data::Zm::m));
+                self.differ += usize::from(!same(z, before.0, lists.0) || !same(m, before.1, lists.1));
             }
-            taken.take(Some(&zm), own, *reverse, TOOL)?;
-            end = Some((zm, stop));
+            taken.take_lists(lists, own, *reverse, TOOL)?;
+            end = Some((lists, stop));
         }
         taken.shape(line, TOOL)
     }
