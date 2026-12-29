@@ -65,10 +65,11 @@ pub fn section(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 }
             });
         }
-        if let Some(portal) = sign_out
-            && let Err(e) = app.run("arcgis.signOut", json!({"portal": portal}))
-        {
-            app.ui.arcgis.error = Some(e);
+        if let Some(portal) = sign_out {
+            app.ui.arcgis.error = None;
+            if let Err(e) = app.run("arcgis.signOut", json!({"portal": portal})) {
+                app.ui.arcgis.error = Some(e);
+            }
         }
         form(app, ui, &t);
         if let Some(e) = &app.ui.arcgis.error {
@@ -204,6 +205,23 @@ fn start(app: &mut RustGisApp) {
         }
         Err(e) => app.ui.arcgis.error = Some(e),
     }
+}
+
+/// Surfaces any completed background sign-out revocation failure as a notice and in the dialog,
+/// and wakes the UI while a revocation request is still in flight.
+pub fn poll_revocation(app: &mut RustGisApp, ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(msg) = arcgis_auth::take_revocation_notice() {
+            app.session.notify(msg.clone(), true);
+            app.ui.arcgis.error = Some(msg);
+        }
+        if matches!(arcgis_auth::revoked(), Some(arcgis_auth::Revoked::Sending)) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, ctx);
 }
 
 #[cfg(test)]

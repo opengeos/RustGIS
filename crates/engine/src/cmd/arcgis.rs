@@ -40,10 +40,39 @@ fn info_json(i: &Info) -> Value {
     })
 }
 
-/// The sessions kept, and the sign-in under way or how the last one ended.
+/// What `arcgis.signOut` says of a static token's sign-out.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const NOT_REVOKED: &str = "the ArcGIS token was forgotten here, not revoked at the portal: it stays valid there until it expires";
+
+/// The sessions kept, the sign-in under way or how the last one ended, and how the last sign-out's
+/// portal revocation went.
 pub fn status() -> Value {
     let sessions: Vec<Value> = arcgis_auth::list().iter().map(info_json).collect();
-    json!({"sessions": sessions, "redirectUri": arcgis_auth::redirect_uri(arcgis_auth::PORT), "signIn": progress()})
+    json!({
+        "sessions": sessions,
+        "redirectUri": arcgis_auth::redirect_uri(arcgis_auth::PORT),
+        "signIn": progress(),
+        "signOut": revocation(),
+    })
+}
+
+/// How the last sign-out's revocation at the portal went; null when none was sent.
+#[cfg(not(target_arch = "wasm32"))]
+fn revocation() -> Value {
+    use arcgis_auth::Revoked;
+    match arcgis_auth::revoked() {
+        None => Value::Null,
+        Some(Revoked::Sending) => json!({"state": "revoking"}),
+        Some(Revoked::Done) => json!({"state": "revoked"}),
+        Some(Revoked::Failed(e)) => json!({"state": "failed", "error": e}),
+        Some(Revoked::NotRevoked) => json!({"state": "notRevoked", "note": NOT_REVOKED}),
+    }
+}
+
+/// The browser doesn't revoke portal tokens on a background thread.
+#[cfg(target_arch = "wasm32")]
+fn revocation() -> Value {
+    Value::Null
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -140,10 +169,20 @@ fn sign_out(s: &mut Session, p: &Value) -> CmdResult {
         crate::render::rustgis_tiles::cache::sign_out();
     }
     #[cfg(not(target_arch = "wasm32"))]
-    say_unrevoked(s, arcgis_auth::revoke_all(revocations));
+    if gone > 0 {
+        if revocations.is_empty() {
+            arcgis_auth::not_revoked();
+        } else {
+            say_unrevoked(s, arcgis_auth::revoke_all(revocations));
+        }
+    }
     #[cfg(target_arch = "wasm32")]
     let _ = (s, revocations);
-    Ok(json!({"signedOut": gone, "sessions": status()["sessions"]}))
+    let mut out = json!({"signedOut": gone, "sessions": status()["sessions"]});
+    if gone > 0 {
+        out["signOut"] = revocation();
+    }
+    Ok(out)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -165,5 +204,42 @@ mod tests {
         let mark = s.notice_mark();
         say_unrevoked(&mut s, Ok(()));
         assert!(s.notices_since(mark).is_empty());
+    }
+
+    /// Static token sign-out reports local sign-out with `notRevoked`; OAuth sign-out starts
+    /// remote revocation and reports failure when the portal cannot be reached.
+    #[test]
+    fn sign_out_distinguishes_local_forget_from_portal_revocation() {
+        let mut s = Session::new(crate::Project::default());
+        let server = "https://signout-token-test.invalid/server/rest/services/A/MapServer";
+        let root = arcgis_auth::add_token(server, "synthetic-signout-token").unwrap();
+        let out = s.run("arcgis.signOut", &json!({"portal": root})).unwrap();
+        assert_eq!(out["signedOut"], 1);
+        assert_eq!(out["signOut"]["state"], "notRevoked");
+        assert!(out["signOut"]["note"].as_str().is_some_and(|n| n.contains("forgotten here")));
+
+        let portal = "https://127.0.0.1:1/portal";
+        let grant = arcgis_auth::Grant {
+            access_token: "synthetic-access".into(),
+            refresh_token: Some("synthetic-refresh".into()),
+            expires_at: i64::MAX,
+            username: "ana".into(),
+        };
+        arcgis_auth::sign_in(portal, "client123", grant, arcgis_auth::scopes_for(portal, None, &[]));
+        let out = s.run("arcgis.signOut", &json!({"portal": portal})).unwrap();
+        assert_eq!(out["signedOut"], 1);
+        assert!(matches!(out["signOut"]["state"].as_str(), Some("revoking" | "failed")), "expected revoking or failed: {out}");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(15); // test-wait: bound the loopback refused-connection revocation reply
+        loop {
+            let st = s.run("arcgis.status", &json!({})).unwrap();
+            if st["signOut"]["state"] == "failed" {
+                assert!(st["signOut"]["error"].as_str().is_some_and(|e| e.contains("forgotten here")), "{st}");
+                break;
+            }
+            assert!(std::time::Instant::now() < end, "revocation stayed in {st}");
+            std::thread::yield_now();
+        }
+        // Drain the notice so other tests see a clean state.
+        let _ = arcgis_auth::take_revocation_notice();
     }
 }
