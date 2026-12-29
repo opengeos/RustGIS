@@ -3200,7 +3200,7 @@ commands described here aren't on the tab or part of the extension, and run whet
   image shows it by about the fit's residual when the points don't lie on the transformation. The orange image
   mark of a row can be dragged (Esc drops the drag) to move that point: letting go writes the column and row of
   the file's pixel under it, and Apply fits again. The blue square, the row's place on the map, is dragged the same
-  way and writes its x and y. A row's **Edit** button takes its two points again with two clicks on the map (the
+  way and writes its x and y. A row's pencil button takes its two points again with two clicks on the map (the
   image point, then the map point) without adding a row; Esc, another tool or the button again ends it. Hovering a
   row of the table rings its two marks and thickens its residual line, and hovering a mark highlights its row; a
   click on a mark selects its row, which stays emphasised until another mark is clicked, Esc is pressed (not
