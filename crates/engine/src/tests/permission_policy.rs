@@ -4819,17 +4819,83 @@ fn agents_exports_are_written_off_the_window() {
     assert!(said.contains("countries.geojson"), "{said}");
 }
 
-/// A declaration can opt an additional command into scoped preparation only deliberately.
+/// A bug while an export lands is said as one, with the file it wrote, and doesn't reach the
+/// window (#2008).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_panic_as_an_export_lands_is_an_error_that_names_its_file() {
+    use rustgis_analysis::control::Control;
+    let mut s = super::world();
+    let folder = TempFolder::new("panicked-export");
+    let file = folder.0.join("countries.geojson");
+    let call = Call::command("share.exportLayer", json!({"layer": "Countries", "path": file.display().to_string()}));
+    let (scope, _) = assistant(2008);
+    let permit = pending(&s, &scope, &call).allow();
+    let read = s.start_scoped_archive_read(scope.clone(), &call, Some(permit)).unwrap().run(&Control::new()).unwrap();
+    let (started, wrote) = read.into_export().ok().unwrap();
+    let mut wrote = wrote.unwrap();
+    wrote.then = Some(Box::new(|_, _| panic!("landing")));
+    let said = crate::cmd::exports::export_land(&mut s, started, Ok(wrote)).unwrap_err();
+    assert!(said.contains("failed unexpectedly") && said.contains("countries.geojson"), "{said}");
+    s.run("map.new", &json!({})).unwrap();
+}
+
+/// A declaration can opt an additional command into scoped preparation only deliberately. An
+/// export is one by its own declaration.
 #[test]
 fn scoped_background_read_declarations_have_the_reviewed_ids() {
-    let mut declared: Vec<_> =
-        // Every export is one, by its own declaration (`agents_exports_are_written_off_the_window`).
-        crate::cmd::all()
-            .into_iter()
-            .filter(|command| command.declares_scoped_read() && !matches!(command.scoped_read, crate::ScopedRead::Export))
-            .map(|command| command.id)
-            .collect();
-    declared.sort_unstable();
+    let (exports, declared): (Vec<_>, Vec<_>) = crate::cmd::all()
+        .into_iter()
+        .filter(|command| command.declares_scoped_read())
+        .partition(|command| matches!(command.scoped_read, crate::ScopedRead::Export));
+    let ids = |commands: Vec<crate::CommandSpec>| {
+        let mut ids: Vec<_> = commands.iter().map(|command| command.id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(
+        ids(exports),
+        [
+            "animation.export",
+            "data.convert",
+            "gp.package",
+            "imagery.hostedImagery",
+            "imagery.mesh",
+            "layer.save",
+            "layout.export",
+            "map.exportBlock",
+            "map.exportOrbit",
+            "map.package",
+            "map.save",
+            "offline.package",
+            "pg.exportLayer",
+            "presentation.export",
+            "project.package",
+            "report.export",
+            "share.analyzeGeoLens",
+            "share.export3d",
+            "share.exportLayer",
+            "share.exportMap",
+            "share.exportRaster",
+            "share.exportTable",
+            "share.geodataService",
+            "share.linkChart",
+            "share.locator",
+            "share.publishGeoLens",
+            "share.replaceWebLayer",
+            "share.saveWebLinkChart",
+            "share.saveWebMap",
+            "share.saveWebScene",
+            "share.upload",
+            "share.webLayer",
+            "share.webMap",
+            "share.webScene",
+            "source.publish",
+            "stac.download",
+            "time.export",
+        ]
+    );
+    let declared = ids(declared);
     assert_eq!(
         declared,
         [

@@ -1397,8 +1397,8 @@ pub fn stop(app: &mut RustGisApp, wait: std::time::Duration) {
                     relay.begin_archive_landing(&mut app.session);
                 }
                 let said = match reads::read_land(&mut app.session, read) {
-                    Ok(answer) => format!("{why}: {answer}"),
-                    Err(refused) => format!("{why}: {refused}"),
+                    Ok(answer) => crate::i18n::fmt("{why}: {answer}", &[("why", &why), ("answer", &answer.to_string())]),
+                    Err(refused) => crate::i18n::fmt("{why}: {refused}", &[("why", &why), ("refused", &refused)]),
                 };
                 abandon_begun(app, &job.asked, said);
             }

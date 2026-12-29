@@ -1371,10 +1371,18 @@ fn export_land_floored(s: &mut Session, started: Started, done: Result<Wrote, St
                 Err(why)
             }
         };
+        // The last resort a command run here has too: a bug says so, with what was written.
+        let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if sent { s.finish_sent(&owner, land) } else { s.finish_export(&owner, land) }
+        }))
+        .unwrap_or_else(|panic| {
+            let label = super::spec(command).map_or(command, |spec| spec.label);
+            Err(rustgis_data::incident::bug(label, panic.as_ref()))
+        });
         if sent {
-            return s.finish_sent(&owner, land).map_err(super::geolens::unconfirmed)?;
+            return finished.map_err(super::geolens::unconfirmed)?;
         }
-        s.finish_export(&owner, land).unwrap_or_else(|why| {
+        finished.unwrap_or_else(|why| {
             say_refused_losses(s, written_path.as_deref(), &losses);
             Err(completion_with_notes(command, written_path.as_deref(), &notes, why))
         })
