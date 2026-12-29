@@ -1268,6 +1268,7 @@ impl Agent {
     /// Completes only this run's pending call, then resumes its batch. Stopped conversations
     /// discard late reads before landing; the engine rechecks the original ingress owner.
     pub fn finish_read(&mut self, generation: u64, read: Result<rustgis_engine::cmd::reads::Read, String>, s: &mut Session) -> Step {
+        let tokens = self.config.tool_output_token_limit;
         self.guard(|a| {
             if generation != a.generation {
                 // The run was stopped or its project replaced. A file its export had written by
@@ -1280,7 +1281,16 @@ impl Agent {
             if a.read_owner().is_some_and(|(opened, map)| opened != s.opened || map != s.map().instance_id()) {
                 // A file an export wrote is there all the same: the engine says so as it refuses
                 // the rest.
-                let said = written_file(read, s);
+                let said = match a.waiting_read() {
+                    Some(pending) if read.as_ref().is_ok_and(rustgis_engine::cmd::reads::Read::wrote_file) => {
+                        // With what the landing says it lost, as the call's own answer would give it.
+                        let mut completion = std::mem::replace(&mut pending.completion, tools::CommandCompletion::capture(s));
+                        completion.resume(s);
+                        let landed = read.and_then(|read| rustgis_engine::cmd::reads::read_land(s, read));
+                        Some(completion.finish_with_budget(s, landed, tokens).unwrap_or_else(|refused| refused))
+                    }
+                    _ => None,
+                };
                 a.interrupt_read_batch(said.as_deref());
                 return Step::Done;
             }
@@ -1363,6 +1373,14 @@ impl Agent {
         };
         self.record(call, content.clone(), content, error, Vec::new());
         self.drain(s)
+    }
+
+    /// The call waiting for its read, a delegated child's included.
+    fn waiting_read(&mut self) -> Option<&mut PendingRead> {
+        match &mut self.child {
+            Some(child) if child.read_owner().is_some() => child.waiting_read(),
+            _ => self.pending_read.as_mut(),
+        }
     }
 
     fn read_owner(&self) -> Option<(u64, u64)> {
@@ -2073,12 +2091,22 @@ mod tests {
     #[test]
     fn an_export_is_written_off_the_window_and_said_once_the_project_changed() {
         let dir = tempfile::tempdir().unwrap();
-        for replaced in [false, true] {
+        for (command, given, name) in [
+            ("share.exportLayer", json!({"layer": "Countries"}), "countries.geojson"),
+            // Small enough to leave some of the view out, which its answer says with its code.
+            ("share.exportMap", json!({"width": 64, "height": 48}), "map.png"),
+        ]
+        .into_iter()
+        .flat_map(|(command, given, name)| [false, true].map(|replaced| (command, given.clone(), format!("{replaced}-{name}"))))
+        {
+            let replaced = name.starts_with("true");
             let mut s = Session::new(rustgis_engine::sample::world_project());
             let mut a = Agent::new(test_cfg(), &s);
-            let file = dir.path().join(format!("countries-{replaced}.geojson"));
+            let file = dir.path().join(&name);
             assert!(matches!(a.ask("export the countries", &s), Step::Send(_)));
-            let args = json!({"command": "share.exportLayer", "params": {"layer": "Countries", "path": file.display().to_string()}});
+            let mut params = given;
+            params["path"] = json!(file.display().to_string());
+            let args = json!({"command": command, "params": params});
             let response = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
                 {"id":"export","type":"function","function":{"name":"run_command","arguments":args.to_string()}}
             ]}}]});
@@ -2099,7 +2127,8 @@ mod tests {
                 _ => None,
             });
             let (said, error) = said.expect("the call is answered");
-            assert!(said.contains(&format!("countries-{replaced}.geojson")), "{said}");
+            assert!(said.contains(&name), "{said}");
+            assert_eq!(said.contains("dropped.view-extent"), command == "share.exportMap", "{said}");
             assert_eq!(error, replaced, "{said}");
         }
     }

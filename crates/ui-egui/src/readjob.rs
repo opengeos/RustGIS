@@ -1404,7 +1404,11 @@ pub fn stop(app: &mut RustGisApp, wait: std::time::Duration) {
             }
             // Still putting its file in place, which nothing here will hear of.
             None if rustgis_engine::cmd::exports::runs_in_background(job.asked.command).is_some() => {
-                let said = crate::i18n::fmt("{why}: {tool} may still finish its file", &[("why", &why), ("tool", tl_raw!(job.name))]);
+                let file = job.asked.params.get("path").and_then(Value::as_str).unwrap_or(&job.asked.what);
+                let said = crate::i18n::fmt(
+                    "{why}: {tool} may still finish its file, {file}",
+                    &[("why", &why), ("tool", tl_raw!(job.name)), ("file", file)],
+                );
                 abandon_asked(app, &job.asked, said);
             }
             _ => abandon_asked(app, &job.asked, why.clone()),
