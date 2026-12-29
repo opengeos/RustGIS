@@ -1393,7 +1393,7 @@ mod tests {
     #[test]
     fn each_layer_alone_says_its_own_losses() {
         let mixed = r#"<kml><Placemark><ExtendedData><Data name="a"><value>1</value></Data><Data name="a"><value>2</value></Data></ExtendedData>
-<MultiGeometry><Point><coordinates>1,2</coordinates></Point><LineString><coordinates>0,0,inf 1,1,5</coordinates></LineString></MultiGeometry></Placemark>
+<MultiGeometry><Point><coordinates>1,2</coordinates></Point><LineString><coordinates>0,0,bad 1,1,5</coordinates></LineString></MultiGeometry></Placemark>
 <Placemark><LineString><coordinates/></LineString></Placemark><Placemark/></kml>"#;
         let repeated = "a: 1 repeated ExtendedData entries in 1 placemarks were left out";
         let skipped = |n: usize| format!("a: {n} placemarks without a geometry RustGIS draws were skipped");
