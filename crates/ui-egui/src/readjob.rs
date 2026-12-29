@@ -1392,10 +1392,19 @@ pub fn stop(app: &mut RustGisApp, wait: std::time::Duration) {
         match done {
             // An export that wrote its file: its agent hears so.
             Some(Ok(read)) if read.wrote_file() => {
+                // Begun before it lands, so the losses it says are in the agent's answer.
+                if let Some(relay) = &job.asked.relay {
+                    relay.begin_archive_landing(&mut app.session);
+                }
                 let said = match reads::read_land(&mut app.session, read) {
                     Ok(answer) => format!("{why}: {answer}"),
                     Err(refused) => format!("{why}: {refused}"),
                 };
+                abandon_begun(app, &job.asked, said);
+            }
+            // Still putting its file in place, which nothing here will hear of.
+            None if rustgis_engine::cmd::exports::runs_in_background(job.asked.command).is_some() => {
+                let said = crate::i18n::fmt("{why}: {tool} may still finish its file", &[("why", &why), ("tool", tl_raw!(job.name))]);
                 abandon_asked(app, &job.asked, said);
             }
             _ => abandon_asked(app, &job.asked, why.clone()),
@@ -1409,9 +1418,16 @@ pub fn stop(app: &mut RustGisApp, wait: std::time::Duration) {
 /// `asked` will never run: its `then` is told, and a relay's agent is answered with `why` for the
 /// command and everything after it in its message, none of which runs.
 fn abandon_asked(app: &mut RustGisApp, asked: &Asked, why: String) {
-    not_run(app, asked.then.clone(), why.clone());
     if let Some(relay) = &asked.relay {
         relay.begin_archive_landing(&mut app.session);
+    }
+    abandon_begun(app, asked, why);
+}
+
+/// [`abandon_asked`], its relay's landing already begun.
+fn abandon_begun(app: &mut RustGisApp, asked: &Asked, why: String) {
+    not_run(app, asked.then.clone(), why.clone());
+    if let Some(relay) = &asked.relay {
         relay.abandon_archive_read(&mut app.session, why);
     }
 }

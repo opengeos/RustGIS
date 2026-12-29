@@ -209,12 +209,28 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((command, label)) = crate::cmd::exports::runs_in_background(command) {
             return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.check_export_command(command, params)?;
                 let (op, run) = self.capture_export(command, params)?;
                 Ok(crate::cmd::reads::ReadAhead::exporting(op, run))
             }))
             .unwrap_or_else(|payload| Err(crate::bug(label, payload.as_ref())));
         }
         self.capture_read(command, params)
+    }
+    /// What [`Session::run`] asks of a command before it authorizes it, for an export that is
+    /// prepared instead of run: its extension is on, its keys are ones it reads, and its
+    /// conditions hold for the layer it names.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_export_command(&mut self, command: &str, params: &Value) -> Result<(), String> {
+        let Some(&spec) = self.registry.get(command) else { return Err(self.unknown_command(command)) };
+        if let Some(why) = self.extensions.blocks(command) {
+            return Err(why);
+        }
+        self.unread_keys(&spec, params, true)?;
+        match self.conditions(&spec, params).0 {
+            Some(why) => Err(self.condition_error(&spec, params, why)),
+            None => Ok(()),
+        }
     }
     /// Private pre-handler capture shared by native reads and the exact scoped archive entry.
     /// Preparation runs outside command dispatch and needs its own last-resort panic guard.

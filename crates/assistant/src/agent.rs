@@ -243,6 +243,16 @@ pub struct Delegation {
     pub follow_up: bool,
 }
 
+/// What the engine says of the file an export wrote before its run was interrupted, or nothing
+/// when `read` wrote none.
+fn written_file(read: Result<rustgis_engine::cmd::reads::Read, String>, s: &mut Session) -> Option<String> {
+    let read = read.ok().filter(rustgis_engine::cmd::reads::Read::wrote_file)?;
+    Some(match rustgis_engine::cmd::reads::read_land(s, read) {
+        Ok(answer) => answer.to_string(),
+        Err(refused) => refused,
+    })
+}
+
 impl Agent {
     pub fn new(config: Config, s: &Session) -> Self {
         let base_system = system_prompt(s) + DELEGATE_PROMPT;
@@ -1260,16 +1270,17 @@ impl Agent {
     pub fn finish_read(&mut self, generation: u64, read: Result<rustgis_engine::cmd::reads::Read, String>, s: &mut Session) -> Step {
         self.guard(|a| {
             if generation != a.generation {
+                // The run was stopped or its project replaced. A file its export had written by
+                // then is there all the same: said to the user, and nothing goes on from it.
+                if let Some(said) = written_file(read, s) {
+                    a.transcript.push(Entry::Note(Note::with("An export finished after its run ended: {result}", [("result", said)])));
+                }
                 return Step::Done;
             }
             if a.read_owner().is_some_and(|(opened, map)| opened != s.opened || map != s.map().instance_id()) {
                 // A file an export wrote is there all the same: the engine says so as it refuses
                 // the rest.
-                let wrote = read.ok().filter(rustgis_engine::cmd::reads::Read::wrote_file);
-                let said = wrote.map(|read| match rustgis_engine::cmd::reads::read_land(s, read) {
-                    Ok(answer) => answer.to_string(),
-                    Err(refused) => refused,
-                });
+                let said = written_file(read, s);
                 a.interrupt_read_batch(said.as_deref());
                 return Step::Done;
             }
@@ -1369,7 +1380,13 @@ impl Agent {
         }
         self.show_child();
         if let Some(pending) = self.pending_read.take() {
-            let answer = said.map_or_else(|| why.to_string(), |said| format!("{why} {said}"));
+            let answer = said.map_or_else(
+                || why.to_string(),
+                |said| {
+                    let answer = serde_json::json!({"error": format!("{why} {said}")});
+                    tools::bounded_json(&answer, self.config.tool_output_token_limit)
+                },
+            );
             self.record(pending.call, answer.clone(), answer, true, Vec::new());
         }
         while matches!(&self.state, State::Calls(q, _) if !q.is_empty()) {
@@ -2085,6 +2102,33 @@ mod tests {
             assert!(said.contains(&format!("countries-{replaced}.geojson")), "{said}");
             assert_eq!(error, replaced, "{said}");
         }
+    }
+
+    /// A host that replaces the project ends the run at once; the file its export had written is
+    /// still said, in the conversation it was asked in, and nothing goes on from it (#2008).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_export_written_as_its_run_ended_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ended.geojson");
+        let mut s = Session::new(rustgis_engine::sample::world_project());
+        let mut a = Agent::new(test_cfg(), &s);
+        a.set_access(crate::AssistantAccess::Full);
+        assert!(matches!(a.ask("export the countries", &s), Step::Send(_)));
+        let args = json!({"command": "share.exportLayer", "params": {"layer": "Countries", "path": file.display().to_string()}});
+        let response = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+            {"id":"export","type":"function","function":{"name":"run_command","arguments":args.to_string()}}
+        ]}}]});
+        let reply = HttpResponse { status: 200, body: response.to_string().into_bytes(), headers: vec![] };
+        let generation = a.generation();
+        assert_eq!(a.receive(generation, Ok(reply), &mut s), Step::Read);
+        let read = a.take_read().unwrap().run(&rustgis_engine::analysis::control::Control::new());
+        s.run("project.new", &json!({})).unwrap();
+        a.project_replaced();
+        assert_eq!(a.finish_read(generation, read, &mut s), Step::Done);
+        let said = a.transcript.iter().any(|e| matches!(e, Entry::Note(n) if n.args.iter().any(|(_, v)| v.contains("ended.geojson"))));
+        assert!(said, "{:?}", a.transcript);
+        assert!(!a.busy());
     }
 
     /// A control point fit asks for nothing and reads no layer, and still waits for its read, made off the window's thread

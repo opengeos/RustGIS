@@ -4795,6 +4795,14 @@ fn agents_exports_are_written_off_the_window() {
     assert_eq!(answer["path"], json!(file.display().to_string()));
     assert!(s.notices_since(mark).iter().any(|n| n.text.contains("countries.geojson")), "{:?}", s.notices_since(mark));
 
+    // The command's conditions are asked before it is prepared, as they are before it runs.
+    let raster = json!({"layer": "Countries", "path": folder.0.join("no.tif").display().to_string()});
+    let unready = Call::command("share.exportRaster", raster);
+    let permit = pending(&s, &scope, &unready).allow();
+    let refused = s.start_scoped_archive_read(scope.clone(), &unready, Some(permit)).err().expect("refused before it is prepared");
+    let permit = pending(&s, &scope, &unready).allow();
+    assert_eq!(refused, s.run_permitted(scope.clone(), permit, &unready).unwrap_err().to_string());
+
     // Cancelled: nothing written, and the one there is kept.
     let kept = std::fs::read(&file).unwrap();
     let stopped = Control::stoppable();
