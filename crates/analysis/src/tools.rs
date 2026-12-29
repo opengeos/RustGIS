@@ -2592,7 +2592,8 @@ fn buffer_rows(
             // before growing its columns. As later rows fill those spare slots (or the full part
             // packs), the temporary spare-slot charge is returned to the budget.
             let row_slot = std::mem::size_of::<Feature>();
-            let next_spare = output.next_push_spare_bytes(fields);
+            // Its geometry goes in without heights or measures (`into_parts`).
+            let next_spare = output.next_push_spare_bytes(fields, feature.as_row().geometry().as_deref(), None);
             let add = row_slot.saturating_add(next_spare);
             let spare_after_charge = if add > charged_spare {
                 storage.charge(add - charged_spare)?;

@@ -92,12 +92,31 @@ impl Room for Grows {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many more allocations [`Tries`] makes before it refuses one, in tests.
+    pub(crate) static TRIES_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// In tests, a refusal once [`TRIES_LEFT`] runs out.
+#[cfg(test)]
+fn refused() -> Result<(), TryReserveError> {
+    if TRIES_LEFT.with(|left| left.replace(left.get().saturating_sub(1))) == 0 {
+        return Vec::<u8>::new().try_reserve(usize::MAX);
+    }
+    Ok(())
+}
+
 impl Room for Tries {
     type Err = TryReserveError;
     fn reserve<T>(v: &mut Vec<T>, additional: usize) -> Result<(), TryReserveError> {
+        #[cfg(test)]
+        refused()?;
         v.try_reserve_exact(additional)
     }
     fn copy(shape: &Shape) -> Result<Shape, TryReserveError> {
+        #[cfg(test)]
+        refused()?;
         shape.try_clone()
     }
     fn tall(geometry: Geometry, zm: Zm) -> Result<Shape, TryReserveError> {
@@ -264,6 +283,51 @@ impl Shapes {
     }
 
     /// The room its vertex buffers (offsets, places, heights, measures) hold beyond their rows'.
+    /// [`Shapes::spare_vertex_bytes`] once a row of `geometry` with `zm` is added, as
+    /// [`Shapes::try_reserve_for`] then [`Shapes::push`] grow the buffers, worked out before.
+    pub(crate) fn spare_vertex_bytes_after(&self, geometry: Option<&Geometry>, zm: Option<&Zm>) -> usize {
+        let Some(geometry) = geometry else { return self.spare_vertex_bytes() };
+        let n = counts(geometry);
+        let (z, m) = (zm.and_then(Zm::z), zm.and_then(Zm::m));
+        if self.whole(n) || !values_fit(z, n.2) || !values_fit(m, n.2) {
+            return self.spare_vertex_bytes();
+        }
+        // As `room` grows a buffer: to what is needed, twice what it held, or 4, the most.
+        let spare = |len: usize, cap: usize, more: usize| {
+            let need = len.saturating_add(more);
+            if need <= cap { cap - need } else { need.max(cap.saturating_mul(2)).max(4) - need }
+        };
+        let before = self.coords.len();
+        let list = |list: &Vec<f64>, given: bool| {
+            if given || !list.is_empty() {
+                spare(list.len(), list.capacity(), before.saturating_sub(list.len()).saturating_add(n.2))
+            } else {
+                list.capacity().saturating_sub(list.len())
+            }
+        };
+        [
+            spare(self.polys.len(), self.polys.capacity(), n.0).saturating_mul(size_of::<u32>()),
+            spare(self.rings.len(), self.rings.capacity(), n.1).saturating_mul(size_of::<u32>()),
+            spare(self.coords.len(), self.coords.capacity(), n.2).saturating_mul(size_of::<Coord>()),
+            list(&self.z, z.is_some()).saturating_mul(size_of::<f64>()),
+            list(&self.m, m.is_some()).saturating_mul(size_of::<f64>()),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+
+    /// Whether a chunk whose rows so far hold `at` polygons, rings and vertices keeps a row of
+    /// `geometry` with `zm` whole, as [`Shapes::push`] decides; `at` takes in a row laid flat.
+    pub(crate) fn laid_whole(at: &mut (usize, usize, usize), geometry: &Geometry, zm: Option<&Zm>) -> bool {
+        let n = counts(geometry);
+        let (z, m) = (zm.and_then(Zm::z), zm.and_then(Zm::m));
+        if n.2 >= WHOLE_VERTICES || !fits_in(*at, n) || !values_fit(z, n.2) || !values_fit(m, n.2) {
+            return true;
+        }
+        *at = (at.0.saturating_add(n.0), at.1.saturating_add(n.1), at.2.saturating_add(n.2));
+        false
+    }
+
     pub(crate) fn spare_vertex_bytes(&self) -> usize {
         let spare = |len: usize, cap: usize, size: usize| cap.saturating_sub(len).saturating_mul(size);
         [
@@ -817,8 +881,16 @@ impl Shapes {
 
     /// [`Shapes::extend_in`], giving an allocation error back with nothing added.
     pub(crate) fn try_extend_from(&mut self, from: &Shapes, rows: Range<usize>) -> Result<(), TryReserveError> {
-        let len = self.len();
-        self.extend_in::<Tries>(from, rows).inspect_err(|_| self.truncate(len))
+        let (len, z, m) = (self.len(), self.z.is_empty(), self.m.is_empty());
+        self.extend_in::<Tries>(from, rows).inspect_err(|_| {
+            self.truncate(len);
+            // A list of heights or measures the rows added began is let go with them.
+            for (list, was_empty) in [(&mut self.z, z), (&mut self.m, m)] {
+                if was_empty {
+                    *list = Vec::new();
+                }
+            }
+        })
     }
 
     /// Adds rows `rows` of `from` at the end.
@@ -843,14 +915,6 @@ impl Shapes {
         self.z.truncate(coords);
         self.m.truncate(coords);
         self.spilled.truncate(self.spilled.len().saturating_sub(cut));
-    }
-
-    /// Rows `at..` taken out into a chunk of their own.
-    fn split_off(&mut self, at: usize) -> Shapes {
-        let mut tail = Shapes::default();
-        tail.extend_from(self, at..self.len());
-        self.truncate(at);
-        tail
     }
 
     /// Sets row `i` to `shape`, giving back the one it had; `None`, and nothing changes, when
@@ -1016,36 +1080,32 @@ impl Shapes {
 
     /// Removes row `i`, moving those after it up in their buffers: nothing is allocated.
     pub(crate) fn remove(&mut self, i: usize) {
-        if i >= self.len() {
+        self.remove_rows(i..i.saturating_add(1));
+    }
+
+    /// Removes rows `rows` (those past the end are none), moving those after them up in their
+    /// buffers: nothing is allocated.
+    pub(crate) fn remove_rows(&mut self, rows: Range<usize>) {
+        let rows = clamped(rows, self.len());
+        if rows.is_empty() {
             return;
         }
-        let (polys, rings, coords) = self.ranges(i);
-        if self.kind(i) == SPILLED {
-            let at = self.spilled_before(i);
-            if at < self.spilled.len() {
-                self.spilled.remove(at);
-            }
-        }
-        self.kinds.remove(i);
-        if i < self.rows.len() {
-            self.rows.remove(i);
-        }
-        shift(self.rows.get_mut(i..).unwrap_or(&mut []), polys.len(), 0);
-        let after = polys.start;
+        let polys = start(&self.rows, rows.start)..start(&self.rows, rows.end);
+        let rings = start(&self.polys, polys.start)..start(&self.polys, polys.end);
+        let coords = start(&self.rings, rings.start)..start(&self.rings, rings.end);
+        let spilled = self.spilled_before(rows.start)..self.spilled_before(rows.end);
+        self.spilled.drain(clamped(spilled, self.spilled.len()));
+        self.kinds.drain(rows.clone());
+        self.rows.drain(clamped(rows.clone(), self.rows.len()));
+        shift(self.rows.get_mut(rows.start..).unwrap_or(&mut []), polys.len(), 0);
         self.polys.drain(clamped(polys.clone(), self.polys.len()));
-        shift(self.polys.get_mut(after..).unwrap_or(&mut []), rings.len(), 0);
+        shift(self.polys.get_mut(polys.start..).unwrap_or(&mut []), rings.len(), 0);
         self.rings.drain(clamped(rings.clone(), self.rings.len()));
         shift(self.rings.get_mut(rings.start..).unwrap_or(&mut []), coords.len(), 0);
         self.coords.drain(clamped(coords.clone(), self.coords.len()));
         for list in [&mut self.z, &mut self.m] {
             list.drain(clamped(coords.clone(), list.len()));
         }
-    }
-
-    /// The first `n` rows, moved out into a chunk of their own.
-    pub(crate) fn take_front(&mut self, n: usize) -> Shapes {
-        let tail = self.split_off(n.min(self.len()));
-        std::mem::replace(self, tail)
     }
 
     /// The rows `keep` selects (a row past its end is kept), `count` of them, in a chunk of their
@@ -1523,9 +1583,12 @@ mod tests {
         edited.remove(4);
         want.remove(4);
         all_same(&want, &edited);
-        let front = edited.take_front(3);
+        let mut front = Shapes::default();
+        front.try_extend_from(&edited, 0..3).unwrap();
+        edited.remove_rows(0..3);
         all_same(&want[..3], &front);
         all_same(&want[3..], &edited);
+        consistent(&edited);
         let keep: Vec<bool> = (0..rows.len()).map(|i| i % 3 != 1).collect();
         let kept: Vec<_> = rows.iter().zip(&keep).filter(|(_, k)| **k).map(|(r, _)| r.clone()).collect();
         all_same(&kept, &s.kept(&keep, kept.len()));

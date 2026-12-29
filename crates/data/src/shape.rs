@@ -661,6 +661,17 @@ impl Shape {
     }
 }
 
+impl Shape {
+    /// What the entry of a row of `geometry` with `zm` holds on the heap ([`CellBytes`]),
+    /// without making it: `zm` only where it is the geometry's ([`Shape::kept`]).
+    pub(crate) fn heap_bytes_of(geometry: &Geometry, zm: Option<&Zm>, block: &impl Fn(usize) -> usize) -> usize {
+        match Shape::kept(Some(geometry), zm) {
+            Some(zm) => block(size_of::<Tall>()).saturating_add(geometry.heap_bytes(block)).saturating_add(zm.heap_bytes(block)),
+            None => geometry.heap_bytes(block),
+        }
+    }
+}
+
 impl CellBytes for Shape {
     fn heap_bytes(&self, block: &impl Fn(usize) -> usize) -> usize {
         match &self.0 {

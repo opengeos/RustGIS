@@ -1151,10 +1151,11 @@ impl Features {
         self.table.tail_spare_bytes()
     }
 
-    /// Unused row-slot bytes the unfinished last part would hold after [`Features::try_push_row`]
-    /// appends one row of `width` values, computed before any growth allocation occurs.
-    pub fn next_push_spare_bytes(&self, width: usize) -> usize {
-        Table::next_push_spare_bytes(&self.table, width)
+    /// Unused bytes the unfinished last part would hold after [`Features::try_push_row`] appends
+    /// one row of `width` values and `geometry` with `zm` (its row slots, and room its geometry's
+    /// buffers grew by), computed before any growth allocation occurs.
+    pub fn next_push_spare_bytes(&self, width: usize, geometry: Option<&Geometry>, zm: Option<&Zm>) -> usize {
+        Table::next_push_spare_bytes(&self.table, width, geometry, zm)
     }
 
     /// Appends every row of `rows`, keeping their ids: whole parts at a time, so a reader's

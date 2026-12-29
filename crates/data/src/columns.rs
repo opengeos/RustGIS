@@ -1309,9 +1309,13 @@ impl Part {
                 return false;
             }
         }
+        // The geometry is copied first, its allocations refused rather than made (a refusal adds
+        // nothing, and leaves the compaction undone), then taken out of the right in its buffers.
+        if Arc::make_mut(&mut self.geoms).try_extend_from(&right.geoms, 0..take).is_err() {
+            return false;
+        }
+        Arc::make_mut(&mut right.geoms).remove_rows(0..take);
         move_prefix(&mut self.ids, &mut right.ids, take);
-        let moved = Arc::make_mut(&mut right.geoms).take_front(take);
-        Arc::make_mut(&mut self.geoms).extend_from(&moved, 0..take);
         for (left, right) in self.cols.iter_mut().zip(&mut right.cols) {
             Arc::make_mut(left).make_dense().extend(Arc::make_mut(right).make_dense().drain(..take));
         }
@@ -1794,7 +1798,8 @@ impl ReadBuilder {
                 // memory its values held is the next part's to use.
                 let geoms = Arc::make_mut(&mut part.geoms);
                 let before = geoms.heap_bytes(&allocation_block);
-                geoms.fit();
+                // A smaller buffer refused, it keeps its spare room, counted as it is.
+                let _ = geoms.try_fit();
                 held = held.saturating_sub(before.saturating_sub(geoms.heap_bytes(&allocation_block)));
                 held = part.encode_cols_counted(Some(headroom), held);
             }
@@ -2016,14 +2021,23 @@ impl Table {
         let part = size_of::<Part>().saturating_add(size_of::<usize>()).saturating_add(width.saturating_mul(size_of::<Arc<Col>>()));
         let buffers =
             row_bytes(width).saturating_mul(rows.len()).saturating_add(part.saturating_mul(parts)).saturating_add(size_of::<usize>());
+        let bytes = |n: usize| n;
         // Parts of `PART` rows, as `from_rows` makes them: a part keeps heights (or measures) for
-        // every vertex once one of its rows has them, and a part without them keeps none.
+        // every vertex of its rows laid flat once one of those has them, and none without. A row
+        // kept whole (as `Shapes::push` decides) keeps its own, in its entry, with its slot.
         rows.chunks(PART).fold(buffers, |n, part| {
-            let has = |list: fn(&crate::Zm) -> Option<&[f64]>| usize::from(part.iter().any(|f| f.zm().and_then(list).is_some()));
+            let mut at = (0, 0, 0);
+            let whole: Vec<bool> =
+                part.iter().map(|f| f.geometry.as_ref().is_some_and(|g| Shapes::laid_whole(&mut at, g, f.zm()))).collect();
+            let flat = || part.iter().zip(&whole).filter(|(_, whole)| !**whole).map(|(f, _)| f);
+            let has = |list: fn(&crate::Zm) -> Option<&[f64]>| usize::from(flat().any(|f| f.zm().and_then(list).is_some()));
             let lists = has(crate::Zm::z) + has(crate::Zm::m);
-            part.iter().fold(n, |n, f| {
-                n.saturating_add(Shapes::stored_bytes(f.geometry.as_ref(), lists))
-                    .saturating_add(f.attrs.iter().fold(0usize, |v, cell| v.saturating_add(cell.heap_bytes(&|bytes| bytes))))
+            part.iter().zip(&whole).fold(n, |n, (f, whole)| {
+                let geometry = match (&f.geometry, whole) {
+                    (Some(g), true) => size_of::<Shape>().saturating_add(Shape::heap_bytes_of(g, f.zm(), &bytes)),
+                    (g, _) => Shapes::stored_bytes(g.as_ref(), lists),
+                };
+                n.saturating_add(geometry).saturating_add(f.attrs.iter().fold(0usize, |v, cell| v.saturating_add(cell.heap_bytes(&bytes))))
             })
         })
     }
@@ -2151,13 +2165,15 @@ impl Table {
         spare_ids.saturating_add(spare_geoms).saturating_add(spare_cols)
     }
 
-    /// Unused row-slot bytes the unfinished last part would hold right after
-    /// [`Table::try_push_row`] appends one row of `width` values, computed before the growth
-    /// allocation happens. A table another owner shares is detached first, without its
+    /// Unused bytes the unfinished last part would hold right after [`Table::try_push_row`]
+    /// appends one row of `width` values and `geometry` with `zm`, as [`Table::tail_spare_bytes`]
+    /// counts them, computed before the growth allocation happens. A table another owner shares is detached first, without its
     /// reservation, so the row starts a part of its own of one row.
-    pub(crate) fn next_push_spare_bytes(table: &Arc<Self>, width: usize) -> usize {
+    pub(crate) fn next_push_spare_bytes(table: &Arc<Self>, width: usize, geometry: Option<&Geometry>, zm: Option<&crate::Zm>) -> usize {
+        // A part of its own starts with no room for vertices: they get what the row grows them by.
+        let fresh = || Shapes::default().spare_vertex_bytes_after(geometry, zm);
         if Arc::strong_count(table) > 1 {
-            return 0;
+            return fresh();
         }
         let ncols = table.ncols.max(width);
         // A wider row drops the reservation and may add to the last part again, whose new columns
@@ -2167,10 +2183,13 @@ impl Table {
         let Some(p) = tail else {
             if let Some(p) = table.spare.front().filter(|_| !widens) {
                 let cap = p.capacity().max(1);
-                return cap.saturating_sub(1).saturating_mul(row_bytes(ncols));
+                return cap
+                    .saturating_sub(1)
+                    .saturating_mul(row_bytes(ncols))
+                    .saturating_add(p.geoms.spare_vertex_bytes_after(geometry, zm));
             }
             // A fresh part starts with capacity 1, so its first row leaves no spare slots.
-            return 0;
+            return fresh();
         };
         let next_len = p.len().saturating_add(1);
         if next_len >= PART {
@@ -2186,7 +2205,8 @@ impl Table {
         cols.fold(
             spare(p.ids.capacity())
                 .saturating_mul(size_of::<u64>())
-                .saturating_add(spare(p.geoms.capacity()).saturating_mul(Shapes::ROW_BYTES)),
+                .saturating_add(spare(p.geoms.capacity()).saturating_mul(Shapes::ROW_BYTES))
+                .saturating_add(p.geoms.spare_vertex_bytes_after(geometry, zm)),
             |n, c| n.saturating_add(c.saturating_mul(size_of::<Value>())),
         )
     }
@@ -2858,8 +2878,9 @@ impl Table {
         // giving its prefix away. Trim the spare capacity in the owned buffers.
         for p in out.iter_mut().filter(|p| p.len() < PART / 2) {
             trim_buffer(&mut p.ids);
+            // As `trim_buffer`: a smaller buffer refused, it keeps its spare room.
             if let Some(geoms) = Arc::get_mut(&mut p.geoms) {
-                geoms.fit();
+                let _ = geoms.try_fit();
             }
             for c in &mut p.cols {
                 trim_col_buffer(c);
@@ -3262,6 +3283,107 @@ mod tests {
 
     fn rows(n: usize) -> Vec<Feature> {
         (0..n).map(|i| Feature::new(i as u64 + 1, None, vec![Value::Int(i as i64), Value::Text(format!("r{i}"))])).collect()
+    }
+
+    /// A row of `n` vertices along y = `at`, with heights and measures as asked.
+    fn line_with(n: usize, at: f64, z: bool, m: bool) -> Option<Shape> {
+        let line = Geometry::Line(vec![(0..n).map(|i| Coord::new(i as f64, at)).collect()]);
+        if !z && !m {
+            return Some(Shape::flat(line));
+        }
+        let values = |on: bool| on.then(|| (0..n).map(|i| i as f64 + at).collect());
+        Some(Shape::with_zm(line, crate::Zm::new(values(z), values(m)).unwrap()).unwrap())
+    }
+
+    /// A compaction that can't make room for the geometry it moves is skipped, with both parts as
+    /// they were, whichever allocation is refused; one that can moves the rows, those kept whole
+    /// and their heights and measures with them, as they were.
+    #[test]
+    fn a_refused_compaction_leaves_both_parts_as_they_were() {
+        let left_rows = || {
+            (0..PART - 3).map(|i| {
+                let shape = match i {
+                    0 => line_with(3, 0.0, false, false),
+                    5 => line_with(4, 5.0, true, false),
+                    _ => None,
+                };
+                (i as u64 + 1, shape, vec![Value::Int(i as i64)])
+            })
+        };
+        let right_rows = || {
+            [
+                line_with(1 << 16, 1.0, true, true),
+                None,
+                line_with(2, 2.0, false, true),
+                line_with(1, 3.0, true, false),
+                line_with(5, 4.0, false, false),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, shape)| (PART as u64 + i as u64, shape, vec![Value::Int(-(i as i64))]))
+        };
+        let rows = |p: &Part| (0..p.len()).map(|i| p.feature(i)).collect::<Vec<_>>();
+        let (want_left, want_right) = {
+            let all: Vec<_> = left_rows().chain(right_rows()).map(|(id, shape, attrs)| Feature::with_shape(id, shape, attrs)).collect();
+            (all[..PART].to_vec(), all[PART..].to_vec())
+        };
+        let mut refused = 0;
+        for left in 0.. {
+            assert!(left < 100, "a compaction never went through");
+            let mut l = Part::of_entries(left_rows(), 1);
+            let mut r = Part::of_entries(right_rows(), 1);
+            let (before_l, before_r) = (format!("{:?}", l.geoms), format!("{:?}", r.geoms));
+            let (rows_l, rows_r) = (rows(&l), rows(&r));
+            crate::shapes::TRIES_LEFT.with(|n| n.set(left));
+            let moved = l.fill_from(&mut r);
+            crate::shapes::TRIES_LEFT.with(|n| n.set(usize::MAX));
+            if !moved {
+                refused += 1;
+                assert_eq!((rows(&l), rows(&r)), (rows_l, rows_r), "refused after {left}");
+                assert_eq!((format!("{:?}", l.geoms), format!("{:?}", r.geoms)), (before_l, before_r), "refused after {left}");
+                continue;
+            }
+            let got = |p: &Part| rows(p).into_iter().map(Option::unwrap).collect::<Vec<_>>();
+            assert_eq!(got(&l), want_left);
+            assert_eq!(got(&r), want_right);
+            assert_eq!((l.ids.len(), r.ids.len()), (PART, 2));
+            break;
+        }
+        assert!(refused > 0);
+    }
+
+    /// A row kept whole keeps its heights in its own entry, not in its part's list: the part's
+    /// other rows aren't charged for heights, and the estimate stays at or above what the
+    /// installed table holds.
+    #[test]
+    fn a_row_kept_whole_takes_no_list_of_heights() {
+        let mut rows = vec![Feature::with_shape(1, line_with(1 << 16, 0.0, true, false), vec![])];
+        rows.extend((2..12).map(|id| Feature::with_shape(id, line_with(1_000, id as f64, false, false), vec![])));
+        let estimate = Table::held_bytes_for_rows(&rows);
+        let held = Table::from_rows(rows).bytes();
+        assert!(estimate >= held, "{estimate} < {held}");
+        // Charging the flat rows for heights would add 8 bytes for each of their 10,000 vertices.
+        assert!(estimate < held + 10_000 * 8, "{estimate} vs {held}");
+    }
+
+    /// The spare room after a push is foretold before it, the geometry's buffers included: rows
+    /// laid flat with and without heights and measures, and one kept whole.
+    #[test]
+    fn the_spare_room_a_push_leaves_is_foretold() {
+        let mut features = crate::Features::default();
+        let shapes = [
+            line_with(3, 0.0, false, false),
+            None,
+            line_with(40, 1.0, true, false),
+            line_with(2, 2.0, false, true),
+            line_with(1 << 16, 3.0, true, true),
+        ];
+        for (i, shape) in shapes.into_iter().cycle().take(23).enumerate() {
+            let row = Feature::with_shape(i as u64 + 1, shape, vec![Value::Int(i as i64)]);
+            let predicted = features.next_push_spare_bytes(1, row.geometry.as_ref(), row.zm());
+            features.try_push_row(row).unwrap();
+            assert_eq!(features.tail_spare_bytes(), predicted, "row {i}");
+        }
     }
 
     /// Heights in one part are charged to that part's vertices only: a part without them keeps
@@ -3727,7 +3849,7 @@ mod tests {
         let n = PART + 5;
         let mut features = crate::Features::default();
         for i in 0..n {
-            let predicted = features.next_push_spare_bytes(2);
+            let predicted = features.next_push_spare_bytes(2, None, None);
             features.try_push_row(row(i)).unwrap();
             assert_eq!(features.tail_spare_bytes(), predicted, "row {i}");
         }
@@ -3749,7 +3871,7 @@ mod tests {
 
         // So does a clone sharing the table: the next row starts a part of its own, of one row.
         let shared = features.clone();
-        let predicted = features.next_push_spare_bytes(3);
+        let predicted = features.next_push_spare_bytes(3, None, None);
         let after = Feature::new((n + 2) as u64, None, vec![Value::Int(1), Value::Text("E".into()), Value::Bool(false)]);
         features.try_push_row(after).unwrap();
         assert_eq!(features.tail_spare_bytes(), predicted, "after a clone");
@@ -3759,7 +3881,7 @@ mod tests {
         // Null regrow it, and a last part a reservation grew keeps its longer buffers.
         let wider = |id: u64, k: usize| Feature::new(id, None, (0..k).map(|i| Value::Int(i as i64)).collect());
         let check = |features: &mut crate::Features, row: Feature, what: &str| {
-            let predicted = features.next_push_spare_bytes(row.attrs.len());
+            let predicted = features.next_push_spare_bytes(row.attrs.len(), row.geometry.as_ref(), row.zm());
             features.try_push_row(row).unwrap();
             assert_eq!(features.tail_spare_bytes(), predicted, "{what}");
         };
