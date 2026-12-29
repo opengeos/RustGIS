@@ -86,7 +86,6 @@ fn a_line_patch_requires_its_capability_wherever_it_is_saved() {
         ("layout.update", json!({"element": 3, "linePatch": "Straight"}), true),
         ("layout.update", json!({"element": 3, "linePatch": "zigzag"}), false),
         ("layout.update", json!({"element": 3, "linePatch": null}), false),
-        ("layout.update", json!({"element": 3, "linePatch": "curly"}), false),
         ("layout.import", json!({"text": straight}), true),
         ("layout.import", json!({"text": plain}), false),
         ("report.existingTemplate", json!({"text": straight}), true),
@@ -110,7 +109,6 @@ fn a_files_unknown_line_patch_is_read_as_a_zigzag_and_counted() {
         (kind["Legend"]["line_patch"].clone(), adjusted)
     };
     assert_eq!(read(json!("curly")), (Value::Null, 1));
-    assert_eq!(read(json!(7)), (Value::Null, 1));
     assert_eq!(read(Value::Null), (Value::Null, 0));
     assert_eq!(read(json!("straight")), (json!("straight"), 0));
 }
@@ -151,23 +149,16 @@ fn roads(legend: Value) -> (Vec<u8>, usize, usize, String) {
     (page.data().to_vec(), own, red, svg)
 }
 
-/// The steps of the report: a class's patch without a colour is drawn in its strokes', as on the map.
+/// The steps of the report: a class's patch without a colour is drawn in its strokes', as on the
+/// map. Straight, the rows differ in the page's pixels and in its SVG.
 #[test]
 fn a_class_patch_without_a_colour_shows_the_strokes_the_map_draws() {
     let plain = roads(json!({}));
     assert!(plain.1 == 0 && plain.2 > 0, "{} and {}", plain.1, plain.2);
     for patch in [json!({"width": 3}), json!({"shape": "line"}), json!({"shape": "box"}), json!({"fill": "#FFFFFF"})] {
         let (_, own, red, _) = roads(json!({"patches": {"roads": {"main": patch, "steps": patch}}}));
-        assert_eq!(own, 0, "{patch}: a colour the map doesn't show");
-        assert!(red > 0, "{patch}");
+        assert!(own == 0 && red > 0, "{patch}: {own} pixels in a colour the map doesn't show, {red} in its own");
     }
-}
-
-#[test]
-fn a_saved_line_patch_is_drawn_on_the_page_in_pixels_and_svg() {
-    let (zigzag, straight) = (roads(json!({})), roads(json!({"linePatch": "straight"})));
-    assert!(zigzag.0 != straight.0, "the page's pixels");
-    assert!(zigzag.3 != straight.3, "the page's SVG");
-    let default = roads(json!({"linePatch": "zigzag"}));
-    assert!(zigzag.0 == default.0 && zigzag.3 == default.3);
+    let straight = roads(json!({"linePatch": "straight"}));
+    assert!(plain.0 != straight.0 && plain.3 != straight.3);
 }

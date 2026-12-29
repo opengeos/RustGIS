@@ -399,38 +399,22 @@ fn a_code_with_no_room_or_no_box_is_said() {
     let cramped = "the code of 1 class(es) isn't drawn, as its patch has no room for it: a larger one (patchWidth, patchHeight) or a shorter code gives it some";
     assert_eq!(one(&map, "NP3sg_mucajai", patched_to(24.0, 14.0)), (None, vec![cramped.to_string()]));
     assert_eq!(one(&map, "NP3sg_mucajai", patched_to(100.0, 14.0)), (Some(short), vec![]));
-    let lines = classed(GeometryType::Polyline, &[NAVY]);
+    let mut lines = classed(GeometryType::Polyline, &[NAVY]);
     let no_box = "the code of 1 class(es) isn't drawn, as a line or point row has no box to write it in";
     assert_eq!(one(&lines, "Q", patched_to(24.0, 14.0)), (None, vec![no_box.to_string()]));
     let mut patches = rustgis_map::layout::LegendPatches::default();
     let shape = Some(rustgis_map::layout::PatchForm::Box);
     let patch = rustgis_map::layout::LegendPatch { shape, ..Default::default() };
     patches.by_layer.insert("shapes".into(), rustgis_map::layout::LayerPatches::Layer(patch));
-    assert_eq!(one(&lines, "Q", LegendOptions { patches: &patches, ..patched_to(24.0, 14.0) }), (Some(short), vec![]));
-}
-
-/// A code written in the box a line is drawn as keeps clear of the strokes round it; where they
-/// leave it no room, it isn't written, and that is said.
-#[test]
-fn a_code_keeps_clear_of_the_strokes_round_a_line_drawn_as_a_box() {
-    let given = details("shapes", &[("a", ["Fe", "", ""])]);
-    let mut patches = rustgis_map::layout::LegendPatches::default();
-    let boxed = rustgis_map::layout::LegendPatch { shape: Some(rustgis_map::layout::PatchForm::Box), ..Default::default() };
-    patches.by_layer.insert("shapes".into(), rustgis_map::layout::LayerPatches::Layer(boxed));
-    let code = |strokes: &[rustgis_map::LineStroke]| {
-        let mut map = classed(GeometryType::Polyline, &[NAVY]);
-        map.layers[0].line_strokes = strokes.to_vec();
-        let o = LegendOptions { hide_other: true, patches: &patches, ..patched_to(24.0, 14.0) };
-        let (_, (written, said)) = drawn(&map, Some(&given), o, (100.0, 40.0, 1), WHITE);
-        (written.iter().any(|l| l.0 == "Fe"), said.len())
+    let mut boxed = |strokes: &[rustgis_map::LineStroke]| {
+        lines.layers[0].line_strokes = strokes.to_vec();
+        one(&lines, "Q", LegendOptions { patches: &patches, ..patched_to(24.0, 14.0) })
     };
-    assert_eq!(code(&[]), (true, 0), "the symbol's thin line");
-    assert_eq!(code(&[plain_stroke(NAVY, 2.0)]), (true, 0));
-    // A casing that leaves the code no room, or a line shifted into the box: left out, and said.
-    assert_eq!(code(&[plain_stroke(SAND, 11.0), plain_stroke(NAVY, 2.0)]), (false, 1));
-    assert_eq!(code(&[rustgis_map::LineStroke { offset: 5.0, ..plain_stroke(NAVY, 2.0) }]), (false, 1));
-    // Shifted out of it: written.
-    assert_eq!(code(&[rustgis_map::LineStroke { offset: -5.0, ..plain_stroke(NAVY, 2.0) }]), (true, 0));
+    assert_eq!(boxed(&[]), (Some(short), vec![]));
+    // Its strokes are on the box's edge, whatever their offset: a wide casing leaves no room.
+    let line = rustgis_map::LineStroke { offset: 5.0, ..plain_stroke(NAVY, 2.0) };
+    assert_eq!(boxed(&[line]), (Some(short), vec![]));
+    assert_eq!(boxed(&[plain_stroke(SAND, 11.0), line]), (None, vec![cramped.to_string()]));
 }
 
 /// A short code has room in the patch a legend has by default, in a circle, in a low one and beside

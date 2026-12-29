@@ -1729,7 +1729,8 @@ pub fn class_row_symbols(l: &rustgis_map::Layer) -> Vec<(String, rustgis_map::Sy
     }
     let line = l.geometry_type() == GeometryType::Polyline;
     let row = |e: LegendEntry| {
-        let symbol = if line { swatch::line_symbol(&e.symbol, &swatch::in_levels(l, row_strokes(l, &e))) } else { e.symbol };
+        let symbol =
+            if line { swatch::line_symbol(&e.symbol, &swatch::in_levels(l, row_strokes(l, &e))).unwrap_or(e.symbol) } else { e.symbol };
         (e.label, symbol)
     };
     entries.into_iter().map(row).collect()
@@ -1738,7 +1739,11 @@ pub fn class_row_symbols(l: &rustgis_map::Layer) -> Vec<(String, rustgis_map::Sy
 /// The symbol of the row of a layer drawn in one, as [`class_row_symbols`] gives a class's.
 pub fn layer_row_symbol(l: &rustgis_map::Layer) -> rustgis_map::Symbol {
     let s = l.renderer.symbol_for(&l.dataset, 0);
-    if l.geometry_type() == GeometryType::Polyline { swatch::line_symbol(&s, &swatch::in_levels(l, &l.line_strokes)) } else { s }
+    if l.geometry_type() == GeometryType::Polyline {
+        swatch::line_symbol(&s, &swatch::in_levels(l, &l.line_strokes)).unwrap_or(s)
+    } else {
+        s
+    }
 }
 
 /// [`legend_rows_headed`] under no headings, its rows alone.
@@ -2520,14 +2525,7 @@ pub(super) fn legend_column(
                         } else {
                             let face = level_face(label, opts.face, false);
                             let px = LEGEND_LABEL_PT * size * label.factor() * 1.33 * ppp;
-                            let edge = if l.geometry_type() == GeometryType::Polyline && !strokes.is_empty() {
-                                // Round the box a line is drawn as.
-                                2.0 * swatch::reach_inside(&s, &strokes) * ppp * k
-                            } else if s.stroke.a() > 0 {
-                                s.stroke_width.max(0.0) * ppp * k
-                            } else {
-                                0.0
-                            };
+                            let edge = if s.stroke.a() > 0 { s.stroke_width.max(0.0) * ppp * k } else { 0.0 };
                             if let Some((x, y, px)) = swatch::swatch_box(cell, across)
                                 .and_then(|area| details::code_at(code, (area, across.shape, edge), px, face))
                             {

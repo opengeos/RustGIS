@@ -118,7 +118,7 @@ pub(super) fn under_code(
     else {
         return over(s.fill);
     };
-    swatch::stacked_swatch(&mut c, cell, (l, GeometryType::Polygon), (s, &[], fills), (ppp, across), k);
+    swatch::stacked_swatch(&mut c, cell, l, (s, &[], fills), (ppp, across), k);
     let ((mx, my), (wide, high)) = code_room(area, across.shape, edge);
     let within = |v: usize, mid: f32, half: f32| (v as f32 + 0.5 - mid).abs() <= half.max(0.5);
     let columns = c.width() as usize;

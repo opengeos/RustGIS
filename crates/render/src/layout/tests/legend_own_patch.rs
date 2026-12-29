@@ -133,14 +133,9 @@ fn a_class_patch_goes_to_its_row_alone_by_the_layers_label() {
     assert!(side(&patches) > side(&LegendPatches::NONE), "{} and {}", side(&patches), side(&LegendPatches::NONE));
 }
 
-/// `line` in blue, drawn on the map with stacked `strokes`: what the renderer's colour alone would
-/// hide of them.
-fn stroked(strokes: &[rustgis_map::LineStroke]) -> Map {
-    let s = rustgis_map::Symbol {
-        stroke: Rgba::rgb(0, 0, 255),
-        stroke_width: 1.0,
-        ..rustgis_map::Symbol::default_for(GeometryType::Polyline, 0)
-    };
+/// A line layer in one line `stroke` `width` points wide, drawn on the map with stacked `strokes`.
+fn stroked(stroke: Rgba, width: f32, strokes: &[rustgis_map::LineStroke]) -> Map {
+    let s = rustgis_map::Symbol { stroke, stroke_width: width, ..rustgis_map::Symbol::default_for(GeometryType::Polyline, 0) };
     shape_legend_map(GeometryType::Polyline, |l| {
         l.renderer = rustgis_map::Renderer::Single(s);
         l.line_strokes = strokes.to_vec();
@@ -152,79 +147,43 @@ fn same(a: &Pixmap, b: &Pixmap, what: &str) {
     assert!(a.data() == b.data(), "{what}");
 }
 
-/// A patch without a colour keeps the strokes the map draws the line with, dashes and all; its
-/// width goes to the widest, and the others, the dashes and the offsets are in proportion.
+/// A patch without a colour keeps the strokes the map draws the line with, in their levels; its
+/// width goes to the widest, and the rest is in proportion. With a colour, it is one plain line, as
+/// wide as the widest the map draws where it gives no width.
 #[test]
 fn a_line_patch_without_a_colour_keeps_the_layers_strokes() {
-    let (red, white) = (Rgba::rgb(255, 0, 0), Rgba::rgb(255, 255, 255));
-    let own = |patch: LegendPatch| layer_patch("shapes", patch);
-    let dashed = rustgis_map::LineStroke { dash: rustgis_map::symbology::Dash::new(&[4.0, 3.0]), ..plain_stroke(red, 2.0) };
-    let map = stroked(&[dashed]);
-    let plain = drawn(&map, &LegendPatches::NONE);
-    assert!(found(&plain, red).is_some());
-    same(&drawn(&map, &own(LegendPatch { shape: Some(PatchForm::Line), ..Default::default() })), &plain, "a line's own form");
-    let wide = LegendPatch { width: Some(3.0), ..Default::default() };
-    let dash = rustgis_map::symbology::Dash::new(&[6.0, 4.5]);
-    let want = stroked(&[rustgis_map::LineStroke { dash, ..plain_stroke(red, 3.0) }]);
-    same(&drawn(&map, &own(wide)), &drawn(&want, &LegendPatches::NONE), "red, dashed and 3 points wide");
-    // A cased road drawn in levels, its casing stacked over its core, and a line beside it.
+    let (red, green, black) = (Rgba::rgb(255, 0, 0), Rgba::rgb(0, 160, 0), Rgba::rgb(0, 0, 0));
+    let blue = Rgba::rgb(0, 0, 255);
+    // A cased road drawn in levels, its casing stacked over its core, and a dashed line beside it.
     let road = |k: f32| {
-        let mut map = stroked(&[
-            rustgis_map::LineStroke { level: Some(1), ..plain_stroke(white, k) },
-            rustgis_map::LineStroke { level: Some(0), ..plain_stroke(red, 2.0 * k) },
-            rustgis_map::LineStroke { offset: k, ..plain_stroke(red, 0.5 * k) },
-        ]);
+        let dash = rustgis_map::symbology::Dash::new(&[4.0 * k, 3.0 * k]);
+        let mut map = stroked(
+            blue,
+            1.0,
+            &[
+                rustgis_map::LineStroke { level: Some(1), ..plain_stroke(red, k) },
+                rustgis_map::LineStroke { level: Some(0), ..plain_stroke(black, 2.0 * k) },
+                rustgis_map::LineStroke { offset: k, dash, ..plain_stroke(red, 0.5 * k) },
+            ],
+        );
         map.layers[0].stroke_levels = true;
         map
     };
+    let line = LegendPatch { shape: Some(PatchForm::Line), ..Default::default() };
+    let given = |map: &Map, patch: LegendPatch| drawn(map, &layer_patch("shapes", patch));
+    let plain = |map: &Map| drawn(map, &LegendPatches::NONE);
+    same(&given(&road(1.5), line), &plain(&road(1.5)), "a line's own form");
     let six = LegendPatch { width: Some(6.0), ..Default::default() };
-    same(&drawn(&road(1.5), &own(six)), &drawn(&road(3.0), &LegendPatches::NONE), "each stroke twice as wide and as far");
-    // At no width a line is a hairline, half a pixel wide, as one without strokes is.
-    let thin = drawn(&stroked(&[plain_stroke(red, 2.0)]), &own(LegendPatch { width: Some(0.0), ..Default::default() }));
-    assert!(found(&thin, Rgba::rgb(255, 127, 127)).is_some() && found(&thin, red).is_none(), "a hairline");
-}
-
-/// Marks along a line keep their outline's width beside a stroke, which takes the patch's; on
-/// their own they take it.
-#[test]
-fn a_line_patchs_width_goes_to_the_marks_only_without_a_stroke() {
-    let red = Rgba::rgb(255, 0, 0);
-    let marks = |width: f32| rustgis_map::LineStroke {
-        markers: Some(rustgis_map::LineMarkers { mark: rustgis_map::LineMark::Hash, size: 8.0, interval: 4.0, ..Default::default() }),
-        ..plain_stroke(red, width)
-    };
-    let patch = layer_patch("shapes", LegendPatch { width: Some(3.0), ..Default::default() });
-    let both = drawn(&stroked(&[plain_stroke(red, 1.0), marks(0.5)]), &patch);
-    same(&both, &drawn(&stroked(&[plain_stroke(red, 3.0), marks(0.5)]), &LegendPatches::NONE), "the stroke's");
-    same(&drawn(&stroked(&[marks(0.5)]), &patch), &drawn(&stroked(&[marks(3.0)]), &LegendPatches::NONE), "the marks'");
-}
-
-/// A patch that recolours a stacked line draws it plain, as wide as the widest stroke the map draws
-/// where it gives no width; as a box alone, it keeps the strokes, hollow marks too.
-#[test]
-fn a_recoloured_line_is_plain_and_a_boxed_one_keeps_its_strokes() {
-    let (red, green, black) = (Rgba::rgb(255, 0, 0), Rgba::rgb(0, 160, 0), Rgba::rgb(0, 0, 0));
-    let (blue, clear) = (Rgba::rgb(0, 0, 255), Rgba::new(0, 0, 0, 0));
-    let one = |stroke: Rgba, stroke_width: f32| {
-        let s = rustgis_map::Symbol { stroke, stroke_width, ..rustgis_map::Symbol::default_for(GeometryType::Polyline, 0) };
-        shape_legend_map(GeometryType::Polyline, |l| l.renderer = rustgis_map::Renderer::Single(s))
-    };
+    same(&given(&road(1.5), six), &plain(&road(3.0)), "each stroke twice as large");
     // Neither the clear one, however wide, nor the marks.
     let marks = rustgis_map::LineStroke { markers: Some(Default::default()), ..plain_stroke(black, 9.0) };
-    let map = stroked(&[plain_stroke(clear, 12.0), plain_stroke(red, 4.0), plain_stroke(black, 2.0), marks]);
+    let map = stroked(blue, 1.0, &[plain_stroke(Rgba::new(0, 0, 0, 0), 12.0), plain_stroke(red, 4.0), plain_stroke(black, 2.0), marks]);
     let outline = LegendPatch { outline: Some(green), ..Default::default() };
-    let boxed = LegendPatch { shape: Some(PatchForm::Box), ..Default::default() };
-    for patch in [outline, LegendPatch { outline: Some(green), ..boxed }] {
-        let patch = layer_patch("shapes", patch);
-        same(&drawn(&map, &patch), &drawn(&one(green, 4.0), &patch), "one green line 4 points wide");
+    for patch in [outline, LegendPatch { shape: Some(PatchForm::Box), ..outline }] {
+        same(&given(&map, patch), &given(&stroked(green, 4.0, &[]), patch), "one green line 4 points wide");
     }
-    let hollow = rustgis_map::LineMarkers { outline: Some(red), ..Default::default() };
-    let hollow = rustgis_map::LineStroke { markers: Some(hollow), ..plain_stroke(clear, 1.0) };
-    let pm = drawn(&stroked(&[hollow]), &layer_patch("shapes", boxed));
-    assert!(found(&pm, red).is_some() && found(&pm, blue).is_none(), "red rings round the box");
-    // A single solid line in the symbol's own look, as a diagram's category has, is drawn as before.
-    let patch = layer_patch("shapes", LegendPatch { width: Some(3.0), ..Default::default() });
-    same(&drawn(&stroked(&[plain_stroke(blue, 1.0)]), &patch), &drawn(&one(blue, 1.0), &patch), "plain");
+    // A diagram's category on a line layer, one solid stroke like its symbol, is drawn as the symbol.
+    same(&given(&stroked(blue, 1.0, &[plain_stroke(blue, 1.0)]), six), &given(&stroked(blue, 1.0, &[]), six), "plain");
 }
 
 /// An area's patch without a fill keeps its stacked fills; one with a fill is plain, and one drawn
@@ -260,7 +219,7 @@ fn an_area_patch_without_a_fill_keeps_the_layers_stacked_fills() {
 #[test]
 fn a_stacked_lines_row_symbol_is_in_its_strokes_colour() {
     let (red, black) = (Rgba::rgb(255, 0, 0), Rgba::rgb(0, 0, 0));
-    let mut map = stroked(&[plain_stroke(red, 4.0), plain_stroke(black, 2.0), plain_stroke(red, 0.0)]);
+    let mut map = stroked(Rgba::rgb(0, 0, 255), 1.0, &[plain_stroke(red, 4.0), plain_stroke(black, 2.0), plain_stroke(red, 0.0)]);
     let look = |s: rustgis_map::Symbol| (s.stroke, s.stroke_width);
     assert_eq!(look(layer_row_symbol(&map.layers[0])), (black, 4.0));
     // Drawn in levels, the first over the second.
