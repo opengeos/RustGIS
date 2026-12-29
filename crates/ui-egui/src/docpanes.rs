@@ -477,6 +477,8 @@ pub fn notebook(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     if save_cell(app, (i, k)) {
                         run(app, "notebook.run", json!({"notebook": i, "cell": k}));
                         app.map.invalidate();
+                        // Its result is drawn in the next frame.
+                        ui.ctx().request_repaint();
                     }
                 }
                 if as_markdown && ui.small_button(tl!("Edit")).clicked() {
@@ -493,8 +495,11 @@ pub fn notebook(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 }
                 if ui.small_button(tl!("Delete")).clicked() {
                     // Other cells' typing is saved before the cells after this one move up.
-                    app.docs.edits.remove(&(i, k));
-                    if save_typing(app) {
+                    let own = app.docs.edits.remove(&(i, k));
+                    if !save_typing(app) {
+                        // Nothing is deleted, so its own typing stays too.
+                        app.docs.edits.extend(own.map(|own| ((i, k), own)));
+                    } else {
                         run(app, "notebook.removeCell", json!({"notebook": i, "cell": k}));
                         moved = true;
                     }
@@ -947,6 +952,14 @@ mod tests {
         assert!(app.docs.message.as_ref().is_some_and(|(_, error)| *error));
         h.run_steps(3);
         assert!(h.state().docs.edits.contains_key(&(0, 3)) && h.state().docs.writing == Some((0, 3)));
+        // Nor is the typing of a cell whose Delete that stops.
+        let was = source(&h, 1);
+        h.state_mut().docs.edits.insert((0, 1), ("map.zoomIn {}".repeat(20_000), was));
+        let cells = h.state().session.project.notebooks[0].cells.len();
+        h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Delete").nth(1).unwrap().click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.project.notebooks[0].cells.len(), cells);
+        assert!(h.state().docs.edits.contains_key(&(0, 1)) && h.state().docs.edits.contains_key(&(0, 3)));
 
         // The length is counted in characters.
         assert!(super::shows_markdown(&"地".repeat(super::MAX_MARKDOWN)));
