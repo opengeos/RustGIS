@@ -2829,10 +2829,10 @@ impl StagedWrite {
             return Ok(());
         }
         Err(std::io::Error::other(format!(
-            "{} led to {} when the file was started and leads to {} now. Nothing was replaced: write the file again",
+            "{} leads to {} now, not to {} as when the file was started. Nothing was replaced: write the file again",
             asked.display(),
-            self.path.display(),
-            now.display()
+            now.display(),
+            self.path.display()
         )))
     }
 
@@ -14752,7 +14752,9 @@ mod tests {
             std::fs::remove_file(&one)?;
             symlink("two.tif", &one)?;
             std::fs::write(&two, b"two")?;
-            assert!(staged.commit().is_err());
+            let refused = staged.commit().unwrap_err().to_string();
+            assert!(refused.contains("two.tif"), "{refused}");
+            assert_eq!(std::fs::read_dir(root.path())?.count(), 3, "a temp file was left behind");
             assert!(std::fs::symlink_metadata(&one)?.file_type().is_symlink());
             assert_eq!(std::fs::read(&two)?, b"two");
         }
