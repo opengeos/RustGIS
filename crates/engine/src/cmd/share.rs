@@ -389,10 +389,10 @@ pub fn map_png_fitted(s: &mut Session, dpi: f64) -> Result<Vec<u8>, String> {
         );
     }
     if let Some(lower) = fitted {
-        s.notify(
+        s.say(Note::loss(
+            LossCode::ApproximatedResolution,
             format!("The map is drawn at {lower} DPI, the most an image of this view holds ({} pixels a side)", rustgis_render::MAX_SIDE),
-            false,
-        );
+        ));
     }
     Ok(png)
 }

@@ -909,10 +909,11 @@ mod tests {
     /// Cancel stops a document at the next of its items it looks at, and it is no file then (#2008).
     #[test]
     fn a_cancelled_document_is_an_error() {
-        struct After(std::sync::atomic::AtomicU32);
+        /// Cancelled at look number `.1`, from 0.
+        struct After(std::sync::atomic::AtomicU32, u32);
         impl rustgis_data::progress::Probe for After {
             fn cancelled(&self) -> bool {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= self.1
             }
             fn begin(&self, _: u64) {}
             fn advance(&self, _: u64) {}
@@ -924,10 +925,20 @@ mod tests {
         let pages = [Page::drawing(d, 100.0, 100.0)];
         let limit = rustgis_data::capped::Limit::none();
         let whole = crate::pdf::write_within(&pages, "Lines", &limit).unwrap();
-        let _guard = rustgis_data::progress::install(Some(std::sync::Arc::new(After(0.into()))));
+        let _guard = rustgis_data::progress::install(Some(std::sync::Arc::new(After(0.into(), 2))));
         let e = crate::pdf::write_within(&pages, "Lines", &limit).unwrap_err().to_string();
         assert!(!whole.is_empty() && e.contains("cancelled"), "{e}");
         assert!(crate::pdf::write(&pages, "Lines").is_empty(), "nor part of one");
+
+        // A stream looks for itself, however few items were asked about since the last look.
+        let _guard = rustgis_data::progress::install(Some(std::sync::Arc::new(After(0.into(), 1))));
+        let mut out = Vec::new();
+        let mut doc = crate::pdf::Doc::new(&mut out);
+        let id = doc.reserve();
+        assert!(!doc.refused() && !doc.refused());
+        doc.stream(id, "", &[b' '; 1000], false);
+        drop(doc);
+        assert!(!String::from_utf8_lossy(&out).contains("stream"));
     }
 
     #[test]

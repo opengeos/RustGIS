@@ -11598,11 +11598,12 @@ fn export_map_to_geotiff_places_the_view_on_the_ground() {
     let n = s.notices.len();
     let png = rustgis_engine::cmd::share::map_png_fitted(&mut s, 192.0).unwrap();
     assert_eq!(rustgis_render::decode_png(&png).map(|p| p.width()), Some(8177));
-    assert!(s.notices[n..].iter().any(|x| x.text.contains("drawn at 157 DPI")));
+    let lowered = s.notices[n..].iter().find(|x| x.text.contains("drawn at 157 DPI")).unwrap();
+    assert_eq!(lowered.loss(), Some(rustgis_engine::data::loss::LossCode::ApproximatedResolution));
     let n = s.notices.len();
     s.view_size = (400.0, 300.0);
     rustgis_engine::cmd::share::map_png_fitted(&mut s, 192.0).unwrap();
-    assert!(!s.notices[n..].iter().any(|x| x.text.contains("DPI") || x.text.contains("cut")));
+    assert!(!s.notices[n..].iter().any(|x| x.loss().is_some() || x.text.contains("DPI") || x.text.contains("cut")));
     // A view past 8000 points is cut to its middle, and said.
     s.view_size = (9000.0, 300.0);
     let n = s.notices.len();

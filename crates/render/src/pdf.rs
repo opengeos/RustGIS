@@ -202,10 +202,15 @@ impl<'a> Doc<'a> {
 
     /// Whether a write was refused, or the export cancelled, so that nothing more is written.
     pub(crate) fn refused(&mut self) -> bool {
-        if self.failed.is_none() && self.asked.is_multiple_of(64) {
+        self.asked = self.asked.wrapping_add(1);
+        if self.asked % 64 == 1 { self.stopped() } else { self.failed.is_some() }
+    }
+
+    /// [`Doc::refused`], looking at Cancel each time.
+    fn stopped(&mut self) -> bool {
+        if self.failed.is_none() {
             self.failed = rustgis_data::progress::check().err().map(|e| std::io::Error::other(e.to_string()));
         }
-        self.asked = self.asked.wrapping_add(1);
         self.failed.is_some()
     }
 
@@ -234,8 +239,9 @@ impl<'a> Doc<'a> {
     /// Writes object `id` as a stream of `data`, its dictionary's other entries `dict`,
     /// compressed unless it already is (`deflated`).
     pub(crate) fn stream(&mut self, id: usize, dict: &str, data: &[u8], deflated: bool) {
-        // Nothing more is written, so nothing is compressed for it.
-        if self.refused() {
+        // Nothing more is written, so nothing is compressed for it. Cancel is looked at before
+        // each stream, as compressing one (a page's drawing, at most) runs to its end.
+        if self.stopped() {
             return;
         }
         let z;
