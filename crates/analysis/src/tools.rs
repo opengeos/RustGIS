@@ -3819,9 +3819,8 @@ fn overlay_scratch(
             // A cut polygon or line gets its own vertices back (#4158), and a polygon those of the
             // zones `written` writes too (Union's, Symmetrical Difference's and Update's), from a
             // copy of them all, as the layer has them.
-            let others = written.map_or(0, |w| {
-                hits.iter().filter_map(|&i| w.features.geometry(zones.get(i)?.row)).fold(0usize, |n, g| n.saturating_add(coord_bytes(&g)))
-            });
+            let others = written
+                .map_or(0, |w| hits.iter().filter_map(|&i| zones.get(i)).fold(0usize, |n, z| n.saturating_add(row_coord_bytes(w, z.row))));
             let own = coord_bytes(&g).saturating_add(others);
             let putting_back = match &*g {
                 Geometry::Polygon(_) => putting_back_bytes(own),
@@ -4992,11 +4991,11 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
                 let mut cover = 0usize;
                 for &row in *inputs {
                     crate::control::check()?;
-                    cover = cover.saturating_add(ds.features.geometry(row).map_or(0, |g| coord_bytes(&g)));
+                    cover = cover.saturating_add(row_coord_bytes(ds, row));
                 }
                 // The zone's own vertices, and the covering input polygons', are put back in its
                 // rest, from a copy of them all (#4158).
-                let own = ov.features.geometry(z.row).map_or(0, |g| coord_bytes(&g)).saturating_add(cover);
+                let own = row_coord_bytes(ov, z.row).saturating_add(cover);
                 scratch = scratch.max(
                     cover
                         .saturating_mul(3)

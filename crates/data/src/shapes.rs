@@ -1107,7 +1107,14 @@ impl Shapes {
         if i >= self.len() {
             return None;
         }
-        let old = self.shape(i);
+        let old = if self.kind(i) == SPILLED {
+            // Moved out, not copied. What stands in its place goes with the write, which never
+            // lays a shape over a row kept whole.
+            let at = self.spilled_before(i);
+            self.spilled.get_mut(at).map(|s| std::mem::replace(s, Shape::flat(Geometry::MultiPoint(Vec::new()))))
+        } else {
+            self.shape(i)
+        };
         self.write(i, shape);
         Some(old)
     }
@@ -1980,6 +1987,18 @@ mod tests {
         // One of them written: the other is moved.
         s.rebuild(vec![(0, line(3, 9.0)), (1, line(2, 1.0)), (2, None)]).unwrap();
         assert_eq!(at(&s), before[1..], "one written");
+
+        // Replaced one at a time, by a flat row, by one kept whole and by none: given back as it was.
+        for new in [line(2, 9.0), line(WHOLE_VERTICES, 9.0), None] {
+            let mut s = Shapes::of(rows());
+            let before = at(&s);
+            let old = s.replace(3, new.clone()).unwrap();
+            let Some(Geometry::Line(parts)) = old.as_ref().map(Shape::geometry) else { panic!("a line") };
+            assert_eq!(parts[0].as_ptr(), before[1], "replaced");
+            assert_eq!(at(&s)[0], before[0], "the other");
+            all_same(&[line(3, 0.0), line(WHOLE_VERTICES, 1.0), line(4, 2.0), new, line(5, 4.0), line(6, 5.0)], &s);
+            consistent(&s);
+        }
 
         let s = Shapes::of(rows());
         let before = at(&s);
