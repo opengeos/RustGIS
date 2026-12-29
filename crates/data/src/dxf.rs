@@ -700,19 +700,25 @@ fn used_point(g: &G, x: i32, loss: &mut PathLoss) -> Option<P3> {
     Some(point)
 }
 
-/// A supplied invalid height is empty. A group omitted in DXF takes the format's zero.
-fn vertex_height(g: &G, code: i32) -> f64 {
-    g.s(code).map_or(0.0, |v| v.trim().parse().unwrap_or(f64::NAN))
+/// Reads a vertex height or elevation without replacing an unreadable supplied value.
+fn vertex_height(g: &G, code: i32, default_z: f64) -> f64 {
+    g.s(code).map_or(default_z, |v| v.trim().parse().unwrap_or(f64::NAN))
 }
 
-fn height_vertex(g: &G, x: i32) -> Option<P3> {
-    Some([g.f(x)?, g.f(x + 10)?, vertex_height(g, x + 20)])
+fn height_vertex(g: &G, x: i32, default_z: f64) -> Option<P3> {
+    Some([g.f(x)?, g.f(x + 10)?, vertex_height(g, x + 20, default_z)])
 }
 
-fn used_height_vertex(g: &G, x: i32, loss: &mut PathLoss) -> Option<P3> {
-    let p = height_vertex(g, x)?;
-    loss.unreadable_z += u64::from(p[2].is_nan());
+fn used_height_vertex(g: &G, x: i32, default_z: f64, loss: &mut PathLoss) -> Option<P3> {
+    let p = height_vertex(g, x, default_z)?;
+    loss.unreadable_z += u64::from(p[2].is_nan() && g.s(x + 20).is_some());
     Some(p)
+}
+
+/// Entirely planar records use DXF's placement plane. Where a record specifies vertex
+/// heights, an omitted vertex ordinate does not specify a height on that plane.
+fn default_vertex_z(g: &G, mut groups: std::ops::RangeInclusive<i32>) -> f64 {
+    if groups.any(|code| g.s(code).is_some()) { f64::NAN } else { 0.0 }
 }
 
 /// A constant elevation consumes only its Z group, independently of unused header XY.
@@ -764,10 +770,13 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
         loss.assumed_extrusion += 1;
     }
     Some(match kind {
-        "POINT" => Shape::Point(used_height_vertex(g, 10, loss)?),
-        "LINE" => Shape::line(vec![used_height_vertex(g, 10, loss)?, used_height_vertex(g, 11, loss)?]),
+        "POINT" => Shape::Point(used_height_vertex(g, 10, 0.0, loss)?),
+        "LINE" => {
+            let default_z = default_vertex_z(g, 30..=31);
+            Shape::line(vec![used_height_vertex(g, 10, default_z, loss)?, used_height_vertex(g, 11, default_z, loss)?])
+        }
         "LWPOLYLINE" => {
-            let z = vertex_height(g, 38);
+            let z = vertex_height(g, 38, 0.0);
             loss.unreadable_z += u64::from(z.is_nan());
             let mut vs: Vec<(P3, f64)> = Vec::new();
             let mut tail = false;
@@ -810,10 +819,11 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
                 return None;
             }
             let three_d = flags & 8 != 0;
-            let z = if three_d { 0.0 } else { vertex_height(g, 30) };
+            let z = if three_d { 0.0 } else { vertex_height(g, 30, 0.0) };
             loss.unreadable_z += u64::from(z.is_nan());
             let curved = flags & 6 != 0;
             let mut vs = Vec::new();
+            let mut has_vertex_z = false;
             for (index, v) in vertices.iter().enumerate() {
                 if index % 1024 == 0 {
                     crate::progress::check().ok()?;
@@ -828,19 +838,27 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
                     loss.capped += 1;
                     continue;
                 }
-                let Some(mut p) = height_vertex(&vg, 10) else {
+                let Some(mut p) = height_vertex(&vg, 10, f64::NAN) else {
                     loss.unreadable_vertices += 1;
                     continue;
                 };
-                let invalid_z = three_d && p[2].is_nan();
-                if invalid_z {
-                    loss.invalid_z += 1;
-                    continue;
-                }
-                if !three_d {
+                if three_d {
+                    if vg.s(30).is_some() {
+                        if p[2].is_nan() {
+                            loss.invalid_z += 1;
+                            continue;
+                        }
+                        has_vertex_z = true;
+                    }
+                } else {
                     p[2] = z;
                 }
                 vs.push((p, vg.f(42).unwrap_or(0.0)));
+            }
+            if three_d && !has_vertex_z {
+                for (p, _) in &mut vs {
+                    p[2] = 0.0;
+                }
             }
             let pts = bulged(&vs, flags & 1 == 1, &mut loss.capped, &mut loss.sampled_heights)?;
             Shape::line(if three_d { pts } else { pts.into_iter().map(|p| ocs.apply_vertex(p)).collect() })
@@ -974,10 +992,15 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
             Shape::Polygon(ring.into_iter().map(|p| ocs.apply(p)).collect())
         }
         "3DFACE" => {
-            let (a, b, c) = (used_height_vertex(g, 10, loss)?, used_height_vertex(g, 11, loss)?, used_height_vertex(g, 12, loss)?);
+            let default_z = default_vertex_z(g, 30..=33);
+            let (a, b, c) = (
+                used_height_vertex(g, 10, default_z, loss)?,
+                used_height_vertex(g, 11, default_z, loss)?,
+                used_height_vertex(g, 12, default_z, loss)?,
+            );
             let mut ring = vec![a, b, c];
             if [13, 23, 33].into_iter().any(|code| g.s(code).is_some()) {
-                let d = used_height_vertex(g, 13, loss)?;
+                let d = used_height_vertex(g, 13, default_z, loss)?;
                 if d[..2] != c[..2] || d[2] != c[2] && !(d[2].is_nan() && c[2].is_nan()) {
                     ring.push(d);
                 }
@@ -1102,6 +1125,7 @@ fn polyface(vertices: &[Record], loss: &mut PathLoss) -> Option<Shape> {
     let mut pos: Vec<P3> = Vec::new();
     let mut faces: Vec<Vec<P3>> = Vec::new();
     let mut unreadable_z = Vec::new();
+    let mut has_vertex_z = false;
     for (index, v) in vertices.iter().take(MAX_VERTICES).enumerate() {
         if index % 1024 == 0 {
             crate::progress::check().ok()?;
@@ -1109,9 +1133,11 @@ fn polyface(vertices: &[Record], loss: &mut PathLoss) -> Option<Shape> {
         let g = G { p: &v.groups };
         let flags = g.i(70).unwrap_or(0);
         if flags & 64 != 0 {
-            let p = height_vertex(&g, 10)?;
+            let p = height_vertex(&g, 10, f64::NAN)?;
+            let supplied_z = g.s(30).is_some();
+            has_vertex_z |= supplied_z;
             pos.push(p);
-            unreadable_z.push(p[2].is_nan());
+            unreadable_z.push(supplied_z && p[2].is_nan());
         } else if flags & 128 != 0 {
             let mut ring = Vec::new();
             let mut missing = false;
@@ -1125,7 +1151,11 @@ fn polyface(vertices: &[Record], loss: &mut PathLoss) -> Option<Shape> {
                 let index = usize::try_from(i.unsigned_abs()).ok().and_then(|i| i.checked_sub(1));
                 match index.and_then(|i| pos.get(i).map(|p| (i, p))) {
                     Some((index, p)) => {
-                        ring.push(*p);
+                        let mut p = *p;
+                        if !has_vertex_z {
+                            p[2] = 0.0;
+                        }
+                        ring.push(p);
                         referenced.push(index);
                     }
                     None => missing = true,
@@ -3184,8 +3214,11 @@ mod tests {
                         text.insert_str(at, first);
                         let at = at + first.len();
                         let tail = &text[at..];
-                        let offset = tail.find("10\n0\n").unwrap();
-                        text.replace_range(at + offset..at + offset + 5, "10\n1\n");
+                        let endpoint = "10\n0\n20\n0\n";
+                        let offset = tail.find(endpoint).unwrap();
+                        // The varying-height case needs two supplied heights for interpolation.
+                        let end = if kind == "POLYLINE" && unreadable_tail { "10\n1\n20\n0\n30\n0\n" } else { "10\n1\n20\n0\n" };
+                        text.replace_range(at + offset..at + offset + endpoint.len(), end);
                     }
                     if kind == "POLYLINE" {
                         text.push_str("0\nSEQEND\n");

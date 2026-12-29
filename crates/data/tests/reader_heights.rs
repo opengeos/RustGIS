@@ -288,3 +288,50 @@ fn dxf_and_city_models_read_overflowing_heights_as_missing() {
         assert!(report.messages.iter().any(|note| note.loss == Some(LossCode::DroppedZm) && note.contains("1 feature had infinite")));
     }
 }
+
+#[test]
+fn dxf_missing_vertex_heights_stay_empty_beside_supplied_heights() {
+    let drawing = "0 SECTION 2 ENTITIES
+        0 LINE 10 1 20 2 30 -7 11 3 21 4
+        0 POLYLINE 70 8
+        0 VERTEX 10 1 20 2 30 0
+        0 VERTEX 10 3 20 4
+        0 VERTEX 10 5 20 6 30 -8
+        0 SEQEND
+        0 3DFACE 10 1 20 2 30 -9 11 3 21 4 12 5 22 7 32 0
+        0 POLYLINE 70 64
+        0 VERTEX 70 192 10 1 20 2 30 12
+        0 VERTEX 70 192 10 3 20 4
+        0 VERTEX 70 192 10 5 20 7 30 0
+        0 VERTEX 70 128 71 1 72 2 73 3
+        0 SEQEND
+        0 ENDSEC 0 EOF";
+    let bytes = drawing.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
+    let opts = dxf::Options { crs: Some(rustgis_data::raster::Crs::LonLat), ..dxf::Options::default() };
+    let layers = dxf::read("partial.dxf", bytes.as_bytes(), &opts).unwrap();
+    let lines = layers.iter().find(|(ds, _)| ds.geometry_type == rustgis_data::GeometryType::Polyline).unwrap();
+    let z = heights(&lines.0).unwrap();
+    assert_eq!(z[0], -7.0);
+    assert!(z[1].is_nan());
+    let polyline = lines.0.features.zm(1).unwrap();
+    let z = polyline.z().unwrap();
+    assert_eq!(z[0], 0.0);
+    assert!(z[1].is_nan());
+    assert_eq!(z[2], -8.0);
+    let faces = layers.iter().find(|(ds, _)| ds.geometry_type == rustgis_data::GeometryType::Polygon).unwrap();
+    let z = heights(&faces.0).unwrap();
+    assert_eq!(z.len(), 4);
+    assert_eq!(z[0], -9.0);
+    assert!(z[1].is_nan());
+    assert_eq!(z[2..], [0.0, -9.0]);
+    let polyface = faces.0.features.zm(1).unwrap();
+    let z = polyface.z().unwrap();
+    assert_eq!(z.len(), 4);
+    assert_eq!(z[0], 12.0);
+    assert!(z[1].is_nan());
+    assert_eq!(z[2..], [0.0, 12.0]);
+    for (layer, report) in &layers {
+        assert!(!layer.zm_dropped);
+        assert!(report.messages.iter().all(|note| note.loss.is_none()), "{:?}", report.messages.texts().collect::<Vec<_>>());
+    }
+}
