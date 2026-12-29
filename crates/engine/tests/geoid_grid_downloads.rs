@@ -115,7 +115,8 @@ fn heights_wait_for_the_grids_they_need() {
 
     // The best model isn't to be had: the next one's grids come, and that it was used is said once.
     *WITHOUT.lock().unwrap() = "us_noaa_g1999u07.tif";
-    let illinois = || layer(Crs::Epsg(4269), &[(-89.0, 39.0, 200.0)]);
+    // Two heights at one place, so that only one of them is asked about before converting.
+    let illinois = || layer(Crs::Epsg(4269), &[(-89.0, 39.0, 200.0), (-89.0, 39.0, 200.0)]);
     let mut ds = illinois();
     crs::register_grid(
         "us_noaa_geoid03_conus.tif",
@@ -133,8 +134,12 @@ fn heights_wait_for_the_grids_they_need() {
     }
     let notes = said(&mut s);
     assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(notes[0].contains("Converting heights above the ellipsoid to NAVD88 height: the most accurate geoid model"), "{notes:?}");
-    // Not again for the same conversion.
+    assert!(
+        notes[0]
+            .contains("Heights converted (2 of 2 in heights, heights above the ellipsoid to NAVD88 height): the most accurate geoid model"),
+        "{notes:?}"
+    );
+    // Not in full again for the same conversion.
     convert(&mut illinois(), 5703).unwrap();
     assert_eq!(said(&mut s).len(), 1);
 

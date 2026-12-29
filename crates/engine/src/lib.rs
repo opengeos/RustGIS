@@ -1408,9 +1408,9 @@ pub struct Session {
     /// ([`Session::say_grid_notes`]).
     crs_notes_said: Vec<String>,
     /// The direct operations between two systems and the conversions of heights whose grid note this
-    /// session has said, so their grids are asked for again when downloads are turned on ([`Session::want_grids_in_use`]),
+    /// session has said, by the key each is noted under, so their grids are asked for again when downloads are turned on ([`Session::want_grids_in_use`]),
     /// as the systems in use are.
-    grid_needs: Vec<rustgis_data::raster::crs::GridsOf>,
+    grid_needs: Vec<String>,
     /// The coordinate systems a background export or a layout page used on its worker thread, as
     /// (definition, label), for [`Session::say_grid_notes`].
     pub crs_used_elsewhere: Vec<(String, String)>,
@@ -5222,7 +5222,25 @@ impl Session {
         // Those a command's data went through that a missing grid placed then
         // ([`Self::note_grid_conversions`]): said without asking again.
         let approximated = std::mem::take(&mut self.grid_approximated);
-        let again = std::mem::take(&mut self.grid_again).len();
+        let (heights_again, again): (Vec<String>, Vec<String>) =
+            std::mem::take(&mut self.grid_again).into_iter().partition(|key| rustgis_data::raster::crs::is_of_heights(key));
+        let again = again.len();
+        // Heights said before, as heights and not places, in the one notice of the loss.
+        let with_heights = |notice: Option<notice_text::NoticeText>| {
+            use notice_text::NoticeText;
+            let key = match heights_again.len() {
+                0 => return notice,
+                1 => "{count} conversion of heights used a less accurate geoid model or transformation, for want of a grid, as said before",
+                _ => {
+                    "{count} conversions of heights used a less accurate geoid model or transformation, for want of a grid, as said before"
+                }
+            };
+            let heights = NoticeText::format(key, [("count", heights_again.len().to_string().into())]);
+            Some(match notice {
+                Some(notice) => NoticeText::format("{notice}. {heights}", [("notice", notice), ("heights", heights)]),
+                None => heights,
+            })
+        };
         // Each form a key of its own, to be translated whole.
         let (also, short) = if again == 1 {
             (
@@ -5289,9 +5307,9 @@ impl Session {
             // their own.
             let pairs: Vec<(&str, rustgis_data::raster::crs::GridsOf)> =
                 found.iter().filter_map(|(d, _)| Some((d.as_str(), rustgis_data::raster::crs::noted_under(d)?))).collect();
-            for (_, of) in &pairs {
-                if !self.grid_needs.contains(of) {
-                    self.grid_needs.push(of.clone());
+            for (key, _) in &pairs {
+                if !self.grid_needs.iter().any(|k| k == key) {
+                    self.grid_needs.push(key.to_string());
                 }
             }
             let mut coming: Vec<String> = Vec::new();
@@ -5335,25 +5353,39 @@ impl Session {
                 String::new()
             };
             // A few named, each cut, and the rest counted: the notice stays short however many.
-            let mut said = Vec::new();
-            if !labels.is_empty() {
-                said.push(grid_notes_text(labels.len(), &names_said(&labels)));
-            }
-            if !heights.is_empty() {
-                said.push(rustgis_data::raster::crs::height_grid_notes_text(&names_said(&heights)));
-            }
+            let places = (!labels.is_empty()).then(|| notice_text::NoticeText::from(grid_notes_text(labels.len(), &names_said(&labels))));
+            let heights = (!heights.is_empty()).then(|| {
+                notice_text::NoticeText::format(
+                    "Heights converted ({names}): the most accurate geoid model or transformation needs a grid RustGIS doesn't have yet, so the next one was used, and they are less accurate",
+                    [("names", names_said(&heights).into())],
+                )
+            });
+            let said = match (places, heights) {
+                (Some(places), Some(heights)) => {
+                    notice_text::NoticeText::format("{places}. {heights}", [("places", places), ("heights", heights)])
+                }
+                (places, heights) => places.or(heights).unwrap_or_else(|| String::new().into()),
+            };
             // Those said before that the command went through again are counted in it: one
             // notice of the loss per command.
-            let full: notice_text::NoticeText = format!("{}{tail}", said.join(". ")).into();
+            let full = if tail.is_empty() {
+                said
+            } else {
+                notice_text::NoticeText::format("{notice}{tail}", [("notice", said), ("tail", tail.into())])
+            };
             let text = match again {
                 0 => full,
                 _ => notice_text::NoticeText::format(also, [("notice", full), ("count", again.to_string().into())]),
             };
-            self.notify_loss(rustgis_data::loss::LossCode::ApproximatedTransformation, text);
+            if let Some(text) = with_heights(Some(text)) {
+                self.notify_loss(rustgis_data::loss::LossCode::ApproximatedTransformation, text);
+            }
             self.crs_notes_said.extend(found.into_iter().map(|(def, _)| def));
-        } else if again > 0 {
-            let text = notice_text::NoticeText::format(short, [("count", again.to_string().into())]);
-            self.notify_loss(rustgis_data::loss::LossCode::ApproximatedTransformation, text);
+        } else {
+            let places = (again > 0).then(|| notice_text::NoticeText::format(short, [("count", again.to_string().into())]));
+            if let Some(text) = with_heights(places) {
+                self.notify_loss(rustgis_data::loss::LossCode::ApproximatedTransformation, text);
+            }
         }
         let (failed, shown) = rustgis_data::raster::crs::rebuild_failures_since(&mut self.rebuild_failures_seen);
         if failed > 0 {
@@ -5443,7 +5475,8 @@ impl Session {
         let mut coming: Vec<String> = Vec::new();
         let systems = self.systems_in_use().into_iter().flat_map(|(_, crs)| crate::grids::want(crs));
         // And those of the conversions between two systems, and of heights, a note named.
-        let pairs = self.grid_needs.iter().flat_map(crate::grids::want_of);
+        let pairs =
+            self.grid_needs.iter().filter_map(|key| rustgis_data::raster::crs::noted_under(key)).flat_map(|of| crate::grids::want_of(&of));
         for name in systems.chain(pairs).collect::<Vec<_>>() {
             if !coming.contains(&name) {
                 coming.push(name);

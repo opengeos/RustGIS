@@ -4358,6 +4358,28 @@ fn a_missing_datum_grid_is_one_notice_per_command() {
     assert!(said[0].starts_with("EPSG:26717: ") && said[0].ends_with("; 1 coordinate system said before placed this data too"), "{said:?}");
 }
 
+/// Heights converted again by a less accurate model are said as heights, not as places.
+#[test]
+fn heights_approximated_again_are_said_as_heights() {
+    let mut s = Session::new(Project::default());
+    let heights = ("HEIGHTS 1 of 2 in wells".to_string(), "1 of 2 in wells".to_string());
+    let mark = s.notice_mark();
+    s.note_grid_conversions(std::slice::from_ref(&heights));
+    s.say_grid_notes();
+    s.note_grid_conversions(std::slice::from_ref(&heights));
+    s.say_grid_notes();
+    // With another layer's, not said yet: one notice of the loss.
+    let more = ("HEIGHTS 3 of 3 in springs".to_string(), "3 of 3 in springs".to_string());
+    s.note_grid_conversions(&[heights, more]);
+    s.say_grid_notes();
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(said[0].starts_with("Heights converted (1 of 2 in wells): "), "{said:?}");
+    let again = "1 conversion of heights used a less accurate geoid model or transformation, for want of a grid, as said before";
+    assert_eq!(said[1], again);
+    assert!(said[2].starts_with("Heights converted (3 of 3 in springs): ") && said[2].ends_with(again), "{said:?}");
+}
+
 #[test]
 fn custom_projections_switch_keep_scale_query_and_render() {
     let mut s = with_raster();

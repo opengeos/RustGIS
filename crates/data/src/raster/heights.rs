@@ -22,6 +22,7 @@ use crate::crs_block::CrsBlock;
 use crate::{Dataset, Geometry, Zm};
 use rustgis_geom::Coord;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 /// How far, in metres, a height may move a place from where the conversion of x and y alone puts
 /// it: a datum shift of 1 km moves it by about 1.5 m over 10,000 m of height. Farther, terrio-crs
@@ -285,7 +286,7 @@ pub struct HeightNeed {
 const CELLS: f64 = 32.0;
 
 /// How often a conversion of heights is made again with the grids that arrived for a height it
-/// refused: each time brings those of one more place [`HeightNeed::of`] didn't ask about.
+/// refused or converted by a less accurate model: each time brings those of places [`HeightNeed::of`] didn't ask about.
 const HEIGHT_ROUNDS: usize = 8;
 
 impl HeightNeed {
@@ -322,17 +323,11 @@ impl HeightNeed {
     /// The grids its best transformations and geoid models need at its places that RustGIS doesn't
     /// have, each once, those it can't download included.
     fn lacking(&self) -> Vec<terrio_crs::GridUse> {
-        let (Ok(a), Ok(b)) = (with_heights(self.crs, &self.from), with_heights(self.crs, &self.to)) else { return Vec::new() };
-        // With ballparks: without them, terrio-crs refuses a pair whose geoid models all miss their
-        // grids before it can be asked which.
-        let options =
-            terrio_crs::TransformOptions { promote_to_3d: self.from.is_ellipsoidal() || self.to.is_ellipsoidal(), ..Default::default() };
-        let Ok(op) = terrio_crs::Transformer::with_options(&a, &b, &options) else { return Vec::new() };
-        let op = op.with_warning_handler(|_| {});
+        let Some(op) = best_grids(self.crs, &self.from, &self.to) else { return Vec::new() };
         let mut lacking: Vec<terrio_crs::GridUse> = Vec::new();
         for (c, z) in &self.at {
             for grid in op.best_operation_grids_3d_at(c.x, c.y, *z).unwrap_or_default() {
-                if !grid.available && !grid.optional && !lacking.iter().any(|g| g.name == grid.name) {
+                if is_lacking(&grid) && !lacking.iter().any(|g| g.name == grid.name) {
                     lacking.push(grid);
                 }
             }
@@ -346,15 +341,10 @@ impl HeightNeed {
         can.filter_map(|g| Some(super::crs::MissingGrid { url: g.url?, name: g.name })).collect()
     }
 
-    /// What a notice calls it.
-    pub(super) fn label(&self) -> String {
-        format!("{} to {}", self.from.label(), self.to.label())
-    }
-
-    /// What it is noted under: the same for the same systems, wherever its places are.
+    /// What tells its systems from others': by themselves, as two systems can share a label.
     pub(super) fn key(&self) -> String {
         let of = |block: &CrsBlock| serde_json::to_string(block).unwrap_or_else(|_| block.label());
-        format!("{}{} {} {}", super::crs::HEIGHTS_KEY, self.crs.label(), of(&self.from), of(&self.to))
+        format!("{:?} {} {}", self.crs, of(&self.from), of(&self.to))
     }
 
     /// What a refusal says of the grids it lacks ([`lacking_text`]).
@@ -362,6 +352,67 @@ impl HeightNeed {
         lacking_text(&self.lacking())
     }
 }
+
+/// What tells the grids that the best conversion of heights in `crs` from `from` to `to` needs at a
+/// place ([`terrio_crs::Transformer::best_operation_grids_3d_at`]); `None` for a pair terrio-crs
+/// doesn't convert between.
+fn best_grids(crs: Crs, from: &CrsBlock, to: &CrsBlock) -> Option<terrio_crs::Transformer> {
+    let (a, b) = (with_heights(crs, from).ok()?, with_heights(crs, to).ok()?);
+    // With ballparks: without them, terrio-crs refuses a pair whose geoid models all miss their
+    // grids before it can be asked which.
+    let options = terrio_crs::TransformOptions { promote_to_3d: from.is_ellipsoidal() || to.is_ellipsoidal(), ..Default::default() };
+    Some(terrio_crs::Transformer::with_options(&a, &b, &options).ok()?.with_warning_handler(|_| {}))
+}
+
+/// Whether RustGIS doesn't have `grid`, which a conversion needs.
+fn is_lacking(grid: &terrio_crs::GridUse) -> bool {
+    !grid.available && !grid.optional
+}
+
+/// The heights of a layer converted ([`Dataset::heights_in`]).
+#[derive(Default)]
+struct HeightsDone {
+    /// Each row's new heights.
+    rows: Vec<(usize, Zm)>,
+    /// How many heights were converted, missing ones aside.
+    heights: usize,
+    /// How many of them by a less accurate model than their place's best, whose grid is missing.
+    approximated: usize,
+    /// The first place and height for each grid missing, by its name ([`MAX_LACKING`]).
+    lacks: Vec<(String, (Coord, f64))>,
+}
+
+impl HeightsDone {
+    /// Notes that the best model at `at` needs `grid`, which is missing.
+    fn lack(&mut self, grid: String, at: (Coord, f64)) {
+        if self.lacks.len() < MAX_LACKING && !self.lacks.iter().any(|(name, _)| *name == grid) {
+            self.lacks.push((grid, at));
+        }
+    }
+
+    /// Adds those of the rows after its own.
+    fn add(&mut self, next: Self) {
+        self.rows.extend(next.rows);
+        self.heights += next.heights;
+        self.approximated += next.approximated;
+        next.lacks.into_iter().for_each(|(grid, at)| self.lack(grid, at));
+    }
+
+    /// The places whose best model needs a missing grid, one for each grid.
+    fn lacking_at(&self) -> Vec<(Coord, f64)> {
+        self.lacks.iter().map(|(_, at)| *at).collect()
+    }
+}
+
+/// From how many rows a layer's heights are converted on several threads.
+const HEIGHTS_SPLIT: usize = 4096;
+
+/// The most threads a layer's heights are converted on: terrio-crs looks each grid up behind one
+/// lock, so more of them take longer (a million points to NAVD88: 6.1 s on 6 threads, 8.2 s on 16).
+const HEIGHT_THREADS: usize = 6;
+
+/// How many missing grids a conversion of heights keeps a place for: PROJ has a few hundred.
+const MAX_LACKING: usize = 1024;
 
 /// What a refusal says of the grids `lacking`: which, and which of them PROJ's grid server doesn't
 /// give. Empty without any.
@@ -397,53 +448,64 @@ impl Dataset {
     /// applies there; the grids it lacks are named. Nothing changes then, nor on a Cancel. Holds the
     /// new heights, 8 bytes a vertex, beside the layer until all are converted. On a thread that may
     /// ([`super::crs::waiting_for_grids`]), it waits for the grids it needs first; heights converted
-    /// by a less accurate model for want of one are noted ([`super::crs::take_approximated`]).
+    /// by a less accurate model for want of one are noted, with their count
+    /// ([`super::crs::take_approximated`]).
     pub fn convert_heights(&mut self, to: &CrsBlock) -> Result<(), String> {
         if self.windowed {
             return Err(format!("{}: the heights of a layer read in place are its source's", self.name));
         }
         let from = self.crs_block.clone().unwrap_or_else(CrsBlock::unknown);
+        let crs = self.held_in;
+        let need_at = |at| Arc::new(HeightNeed { crs, from: from.clone(), to: to.clone(), at });
         // Its grids first, where a thread may wait for them. None for a number that stays as it is.
-        let mut need = if from.is_unknown() || from.same_system(to) { None } else { HeightNeed::of(self, &from, to)? };
+        let need = if from.is_unknown() || from.same_system(to) { None } else { HeightNeed::of(self, &from, to)?.map(Arc::new) };
         if let Some(need) = &need {
-            wait_for_grids(GridsOf::Heights(Arc::new(HeightNeed {
-                crs: need.crs,
-                from: from.clone(),
-                to: to.clone(),
-                at: need.at.clone(),
-            })));
+            wait_for_grids(GridsOf::Heights(need.clone()));
         }
         let mut round = 0;
-        let converted = loop {
+        let done = loop {
             let generation = grid_generation();
-            let (refusal, at) = match self.heights_in(&from, to)? {
-                Ok(converted) => break converted,
-                Err(refused) => refused,
-            };
-            // One of a place not asked about: its grids, then all again, so that no height is by
+            let done = self.heights_in(&from, to, None)?;
+            // The grids of places not asked about before, then all again, so that no height is by
             // another model than its place's best.
-            let here = at.map(|at| HeightNeed { crs: self.held_in, from: from.clone(), to: to.clone(), at: vec![at] });
-            if let (Some(here), Some(need)) = (here, &mut need) {
-                need.at.extend(here.at.iter().copied());
-                let here = Arc::new(here);
-                wait_for_grids(GridsOf::Heights(here.clone()));
-                round += 1;
-                if grid_generation() == generation || round > HEIGHT_ROUNDS {
-                    return Err(format!("{refusal}{}", here.lacking_text()));
+            let lacks = match &done {
+                Ok(done) => done.lacking_at(),
+                Err((_, at)) => at.iter().copied().collect(),
+            };
+            if !lacks.is_empty() {
+                wait_for_grids(GridsOf::Heights(need_at(lacks)));
+            }
+            round += 1;
+            if grid_generation() != generation && round <= HEIGHT_ROUNDS {
+                continue;
+            }
+            match done {
+                // Grids still arriving: one that came after the conversion was set up is there when
+                // asked for, though a height before went by another model, so none lacking says nothing.
+                Ok(done) if done.lacks.is_empty() && grid_generation() != generation => {
+                    return Err(format!(
+                        "{}: datum grids kept arriving while its heights were converted; try again once they are there",
+                        self.name
+                    ));
                 }
-            } else {
-                return Err(format!("{refusal}{}", need.map(|need| need.lacking_text()).unwrap_or_default()));
+                Ok(done) => break done,
+                Err((refusal, Some(at))) => return Err(format!("{refusal}{}", need_at(vec![at]).lacking_text())),
+                Err((refusal, None)) => {
+                    return Err(format!("{refusal}{}", need.map(|need| need.lacking_text()).unwrap_or_default()));
+                }
             }
         };
-        if converted.is_empty() {
+        if done.rows.is_empty() {
             return Err(format!("{}: it has no heights to convert", self.name));
         }
         // Converted by the next model where the best one's grid is missing: said, not kept quiet.
-        if let Some(need) = need.filter(|need| !need.lacking().is_empty()) {
-            super::crs::note_heights(&Arc::new(need));
+        if done.approximated > 0 {
+            let name: String = self.name.chars().take(30).collect();
+            let label = format!("{} of {} in {name}, {} to {}", done.approximated, done.heights, from.label(), to.label());
+            super::crs::note_heights(&need_at(done.lacking_at()), &self.name, &label);
         }
         self.features.with_geometry_rows(|rows| {
-            for (i, zm) in converted {
+            for (i, zm) in done.rows {
                 if let Some(f) = rows.get_mut(i) {
                     f.zm = Some(Box::new(zm));
                 }
@@ -454,15 +516,71 @@ impl Dataset {
     }
 
     /// Its rows' heights in `to`, by row: or why one can't be converted, naming the first feature,
-    /// with that place and height; without them when no height can. Fails on a Cancel.
-    fn heights_in(&self, from: &CrsBlock, to: &CrsBlock) -> Result<Result<Vec<(usize, Zm)>, Refused>, String> {
+    /// with that place and height; without them when no height can. Every height is asked for the grids
+    /// of its best model, so those converted by another are counted. Fails on a Cancel. On `threads`, or as many as
+    /// its rows are worth; the result is the same.
+    fn heights_in(&self, from: &CrsBlock, to: &CrsBlock, threads: Option<usize>) -> Result<Result<HeightsDone, Refused>, String> {
         let convert = match HeightConversion::new(self.held_in, from, self.held_in, to) {
             Ok(convert) => convert,
             Err(e) => return Ok(Err((format!("{}: {e}", self.name), None))),
         };
-        let mut converted = Vec::new();
-        for (i, f) in self.features.rows().enumerate() {
+        let best = best_grids(self.held_in, from, to).filter(|_| convert.moves_heights());
+        let rows = self.features.len();
+        // In pieces taken in order, so the first refusal is the one a single thread meets.
+        let threads =
+            threads.unwrap_or_else(|| if rows < HEIGHTS_SPLIT { 1 } else { crate::threads::for_items(rows).min(HEIGHT_THREADS) }).max(1);
+        let size = rows.div_ceil(threads * 4).max(1);
+        let pieces: Vec<std::ops::Range<usize>> = (0..rows).step_by(size).map(|at| at..(at + size).min(rows)).collect();
+        let (next, ended) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let made = std::sync::Mutex::new(Vec::with_capacity(pieces.len()));
+        let work = || {
+            while !ended.load(Relaxed) {
+                let i = next.fetch_add(1, Relaxed);
+                let Some(piece) = pieces.get(i) else { return };
+                let piece = self.heights_in_rows(piece.clone(), &convert, best.as_ref(), (from, to));
+                if !matches!(piece, Ok(Ok(_))) {
+                    ended.store(true, Relaxed);
+                }
+                made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, piece));
+            }
+        };
+        let probe = crate::progress::current();
+        std::thread::scope(|scope| {
+            // A thread the system refuses costs speed: this one works through the same pieces.
+            for _ in 1..threads {
+                let (probe, work) = (probe.clone(), &work);
+                let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _installed = crate::progress::install(probe);
+                    work();
+                });
+            }
+            work();
+        });
+        let mut made = made.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        made.sort_unstable_by_key(|(i, _)| *i);
+        let mut done = HeightsDone::default();
+        for (_, piece) in made {
+            match piece? {
+                Ok(piece) => done.add(piece),
+                Err(refused) => return Ok(Err(refused)),
+            }
+        }
+        Ok(Ok(done))
+    }
+
+    /// [`Dataset::heights_in`] for the rows of `piece`, by `convert`, `best` telling the grids each
+    /// height's best model needs.
+    fn heights_in_rows(
+        &self,
+        piece: std::ops::Range<usize>,
+        convert: &HeightConversion,
+        best: Option<&terrio_crs::Transformer>,
+        (from, to): (&CrsBlock, &CrsBlock),
+    ) -> Result<Result<HeightsDone, Refused>, String> {
+        let mut done = HeightsDone::default();
+        for i in piece {
             crate::stop_when_asked(i)?;
+            let Some(f) = self.features.row(i) else { continue };
             let (Some(g), Some(zm)) = (f.geometry(), f.zm()) else { continue };
             let Some(z) = zm.z() else { continue };
             let refused = |at| {
@@ -475,16 +593,25 @@ impl Dataset {
                 );
                 Ok(Err((text, at)))
             };
+            let mut before = z.iter();
             let z = match convert.heights_or_where(&g, z) {
                 Ok(z) => z,
                 Err((_, at)) => return refused(Some(at)),
             };
+            g.for_each_coord(|c| {
+                let Some(&z) = before.next().filter(|z| z.is_finite() && c.is_finite()) else { return };
+                done.heights += 1;
+                let grids = best.and_then(|op| op.best_operation_grids_3d_at(c.x, c.y, z).ok()).unwrap_or_default();
+                let mut lacking = grids.into_iter().filter(is_lacking).peekable();
+                done.approximated += usize::from(lacking.peek().is_some());
+                lacking.for_each(|grid| done.lack(grid.name, (c, z)));
+            });
             match zm.with_heights(z) {
-                Some(zm) => converted.push((i, zm)),
+                Some(zm) => done.rows.push((i, zm)),
                 None => return Ok(Err((format!("{}: feature {}'s heights don't match its vertices", self.name, f.id()), None))),
             }
         }
-        Ok(Ok(converted))
+        Ok(Ok(done))
     }
 
     /// The conversion of its rows into `crs` ([`Crs::to`]), their places at their heights when it
@@ -866,6 +993,51 @@ mod tests {
         );
         let many: Vec<_> = (0..8).map(|i| grid(&format!("{i}.tif"), true)).collect();
         assert!(lacking_text(&many).contains("5.tif and 2 more, which"));
+    }
+
+    /// Converted on several threads as on one: the same heights and counts, and the same refusal, of
+    /// the first feature that can't be.
+    #[test]
+    fn heights_convert_alike_on_any_number_of_threads() {
+        let mut ds = Dataset::new("heights", crate::GeometryType::Point, vec![]);
+        ds.held_in = Crs::Epsg(4269);
+        for i in 0..500 {
+            // Every seventh without a height; from the 300th on, one in ten too large in feet.
+            let c = Coord::new(-120.0, 38.0);
+            let z = if i >= 300 && i % 10 == 0 { 1.0e308 } else { i as f64 };
+            ds.push(Some(Geometry::Point(c)), vec![]);
+            if i % 7 != 0 {
+                let zm = Zm::new(Some(vec![z]), None).unwrap();
+                let shape = crate::Shape::with_zm(Geometry::Point(c), zm).unwrap();
+                ds.features.set_shape(i, Some(shape), &mut crate::ZmDrops::default());
+            }
+        }
+        let told = |ds: &Dataset, threads| {
+            let done = ds.heights_in(&vertical(5703), &vertical(6360), Some(threads)).unwrap();
+            done.map(|d| (d.heights, d.approximated, d.rows.iter().map(|(i, zm)| (*i, zm.z().unwrap()[0])).collect::<Vec<_>>()))
+                .map_err(|e| e.0)
+        };
+        let refused = told(&ds, 1).unwrap_err();
+        assert!(refused.contains("feature 301 "), "{refused}");
+        assert_eq!(told(&ds, 7).unwrap_err(), refused);
+        let mut ds = ds.clone();
+        ds.features.truncate_rows(300);
+        let one = told(&ds, 1).unwrap();
+        assert_eq!(one.0, 257);
+        assert_eq!(told(&ds, 7).unwrap(), one);
+    }
+
+    /// Two systems typed in, which share a label, don't share the key their missing grids are noted
+    /// under.
+    #[test]
+    fn systems_that_share_a_label_have_keys_of_their_own() {
+        let key = |lon_0: &str| {
+            let crs = Crs::parse(&format!("+proj=tmerc +lat_0=0 +lon_0={lon_0} +ellps=GRS80 +units=m")).unwrap();
+            (crs.label(), HeightNeed { crs, from: CrsBlock::ellipsoidal(), to: vertical(5703), at: vec![] }.key())
+        };
+        let (a, b) = (key("-89.25"), key("-90.25"));
+        assert_eq!(a.0, b.0);
+        assert_ne!(a.1, b.1);
     }
 
     /// An unknown vertical system is refused, and a missing height stays missing, its place

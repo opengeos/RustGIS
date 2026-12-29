@@ -1760,10 +1760,15 @@ fn heights_noted() -> &'static std::sync::Mutex<std::collections::HashMap<String
     NOTED.get_or_init(Default::default)
 }
 
-/// Notes that heights were converted by a less accurate geoid model or transformation than `need`'s
-/// best, whose grid is missing, for the session to say as it does a system's ([`take_approximated`]).
-pub(super) fn note_heights(need: &std::sync::Arc<super::heights::HeightNeed>) {
-    let key = need.key();
+/// Notes that heights were converted by a less accurate geoid model or transformation than their
+/// best, for want of the grids of `need`, for the session to say as it does a system's
+/// ([`take_approximated`]). `label`, which counts them and names their layer, is what the notice
+/// calls it; with the whole name of the `layer` it is part of the key, so each layer is said, and
+/// said again when its count changes.
+/// Past [`MAX_BUILT`] it is still said, but turning downloads on later doesn't bring its grids:
+/// converting its heights again does.
+pub(super) fn note_heights(need: &std::sync::Arc<super::heights::HeightNeed>, layer: &str, label: &str) {
+    let key = format!("{HEIGHTS_KEY}{label} {} {layer}", need.key());
     {
         let mut noted = heights_noted().lock().unwrap_or_else(|e| e.into_inner());
         if noted.len() < MAX_BUILT || noted.contains_key(&key) {
@@ -1776,8 +1781,8 @@ pub(super) fn note_heights(need: &std::sync::Arc<super::heights::HeightNeed>) {
             needs.push(key.clone());
         }
     }
-    note_used(&key, || need.label());
-    if let Some(mark) = ConvertMark::of(&key, || need.label()) {
+    note_used(&key, || label.to_string());
+    if let Some(mark) = ConvertMark::of(&key, || label.to_string()) {
         mark.hit();
     }
 }
@@ -2628,13 +2633,6 @@ pub fn grid_notes_text(count: usize, names: &str) -> String {
         1 => format!("{names}: {TAIL}"),
         _ => format!("{count} coordinate systems ({names}): {TAIL}"),
     }
-}
-
-/// [`grid_notes_text`] for conversions of heights ([`is_of_heights`]), named by `names`.
-pub fn height_grid_notes_text(names: &str) -> String {
-    format!(
-        "Converting {names}: the most accurate geoid model or height transformation needs a grid RustGIS doesn't have yet, so the next one was used; the heights are less accurate"
-    )
 }
 
 /// The middle of an EPSG system's area of use, as the registry gives it (west past east runs
