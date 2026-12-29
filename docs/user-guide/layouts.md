@@ -1018,12 +1018,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     draws the row as a polygon's patch or a line, as **Line patch** says (a line drawn as a box is
     clear inside unless given a fill). A point marker keeps its shape and size.
     Each key left out keeps what the row draws on the legend without a patch:
-    - A line drawn with stacked strokes (`layer.lineStrokes`) keeps them, their colours, dashes,
-      markers and offsets, unless the patch gives an `"outline"` or a `"box"`. `"width"` is then the
-      widest stroke's, and the others change in proportion; markers and arrows along the line keep
-      their own outline's width, unless there is no stroke beside them.
-    - With an `"outline"` it is one solid line in that colour, and as a `"box"` it has one solid
-      outline. What the patch doesn't give of their colour and width is the widest stroke's.
+    - A line drawn with stacked strokes (`layer.lineStrokes`) keeps them unless the patch gives an
+      `"outline"`. As a `"box"` they go round it. `"width"` draws them larger or smaller as a whole:
+      it is the widest stroke's, and the other widths, the dashes and the offsets change in
+      proportion, so a dashed line keeps its gaps. The offsets grow only as far as the strokes stay
+      in their row. Markers and arrows along the line keep their size, and their outline's width
+      unless there is no stroke beside them.
+    - With an `"outline"` a line, or the box it is drawn as, is one solid line in that colour, as
+      wide as the widest stroke unless `"width"` is given.
     - A polygon's stacked fills, hatches say, stay unless the patch gives a `"fill"`, which is
       solid, or draws the row as a `"line"`.
     - A point's stacked markers aren't drawn: the patch goes to its symbol's own marker.
