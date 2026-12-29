@@ -7257,9 +7257,10 @@ fn add_source_prepared(
     if held.allowance.is_none() {
         held = HeldRows::sharing(tables.len());
     }
-    // Those left out for want of room beside the others, and whether they are all feature tables.
+    // Those left out for want of room beside the others, and whether they can all be read in place
+    // instead: attribute tables and local engineering drawings are always copied.
     let mut past: Vec<String> = Vec::new();
-    let mut past_features_only = true;
+    let mut past_in_place = true;
     let (start_map, maps_before) = (s.project.active_map, s.project.maps.len());
     let empty_before = super::map_is_empty(s);
     let mut ids = Vec::new();
@@ -7363,7 +7364,7 @@ fn add_source_prepared(
                 }
                 Err(e) if past_allowance(&e) => {
                     past.push(info.name);
-                    past_features_only = false;
+                    past_in_place = false;
                 }
                 Err(e) if skips_unopened && !matches!(e, rustgis_data::DataError::Cancelled) => {
                     unread_tables.push(format!("'{}' ({e})", info.name));
@@ -7469,6 +7470,7 @@ fn add_source_prepared(
                 Ok(read) => read,
                 Err(e) if past_allowance(&e) => {
                     past.push(info.name);
+                    past_in_place &= !engineering;
                     continue;
                 }
                 Err(e) if skips_unopened && !matches!(e, rustgis_data::DataError::Cancelled) => {
@@ -7547,7 +7549,7 @@ fn add_source_prepared(
             Err(e @ rustgis_data::DataError::Cancelled) => return Err(err(e)),
             Err(e) if past_allowance(&e) => {
                 past.push(name);
-                past_features_only = false;
+                past_in_place = false;
             }
             Err(e) => unread_tables.push(format!("'{name}' ({e})")),
         }
@@ -7697,7 +7699,7 @@ fn add_source_prepared(
         );
         out["tables"] = json!(total);
     }
-    if let Some(note) = held.past_note(&label, &past, past_features_only) {
+    if let Some(note) = held.past_note(&label, &past, past_in_place) {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedTableLimit, note);
     }
     let left = past.len() + skipped.len();

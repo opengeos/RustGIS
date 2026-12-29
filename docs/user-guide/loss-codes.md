@@ -853,7 +853,7 @@ Tables of a database or a GeoPackage added together were left out because they d
 
 **Where you see it:** adding several tables of a PostGIS, MySQL, MariaDB or SQL Server database, a DuckDB file or a GeoPackage, whose rows are loaded into memory.
 
-**What to do:** Add a table left out by its name (`"layer"` in `layer.addDatabase` or `layer.addData`), read the tables in place with `"stream": true`, or raise the whole-read cap if one is set.
+**What to do:** Add a table left out by its name (`"layer"` in `layer.addDatabase` or `layer.addData`), read the tables in place with `"stream": true` (a GeoPackage's attribute tables and local engineering drawings are always copied), or raise the whole-read cap if one is set.
 
 ### `dropped.rock-hachures` { #dropped.rock-hachures }
 
