@@ -475,7 +475,7 @@ impl HeightCounts {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Heights {
     values: Vec<f64>,
     vertices: usize,
@@ -1211,7 +1211,7 @@ impl Reader {
     }
 
     /// The layers: one per kind of geometry, in points, lines, polygons order.
-    fn layers(self, name: &str) -> Result<Vec<Layer>> {
+    fn layers(mut self, name: &str) -> Result<Vec<Layer>> {
         let present: Vec<_> = KINDS.iter().filter(|(k, _)| self.rows.iter().any(|r| r.geometry.kind() == *k)).collect();
         let has_ids = self.rows.iter().any(|r| r.id.is_some());
         let Columns { fields, fixed_fields, keys, renamed } = self.columns(has_ids, |i, k| self.rows.iter().all(|r| repeats(r, i, k)));
@@ -1222,7 +1222,7 @@ impl Reader {
             let mut ds = Dataset::new(title, *kind, fields.clone());
             let mut used: Vec<String> = Vec::new();
             let mut heights = HeightCounts::default();
-            for r in self.rows.iter().filter(|r| r.geometry.kind() == *kind) {
+            for r in self.rows.iter_mut().filter(|r| r.geometry.kind() == *kind) {
                 let mut attrs = vec![
                     r.name.clone().map(Value::Text).unwrap_or_default(),
                     r.description.clone().map(Value::Text).unwrap_or_default(),
@@ -1241,9 +1241,9 @@ impl Reader {
                 {
                     used.push(s.clone());
                 }
-                let shape = if let Some(z) = &r.heights {
+                let shape = if let Some(z) = r.heights.take() {
                     heights.add(z.counts);
-                    (**z).clone().shape(r.geometry.clone())?
+                    z.shape(r.geometry.clone())?
                 } else {
                     crate::Shape::flat(r.geometry.clone())
                 };

@@ -126,7 +126,11 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
     ("GeoPackage", "text that isn't UTF-8", Loses(ChangedEncoding), Gdal(&["GeoPackage: text that isn't UTF-8"])),
     ("GeoPackage", "rows without geometry", Keeps, Cases(&["GeoPackage: a row without geometry"])),
     ("GML", "heights and measures", Keeps, Cases(&["GML: a height", "GML: a measure"])),
-    ("GML", "infinite heights or measures", Loses(DroppedZm), Cases(&["GML: an infinite height"])),
+    ("GML", "heights or measures that cannot be kept", Loses(DroppedZm), Cases(&[
+        "GML: an infinite height",
+        "GML: an unreadable coord height",
+        "GML: an envelope with heights",
+    ])),
     ("GML", "curve segments", Loses(ApproximatedCurve), Cases(&["GML: an arc"])),
     ("GML", "curves given by a centre point", Loses(ApproximatedCurve), Cases(&["GML: a curve given by a centre point"])),
     ("GML", "geometry that can't be read", Loses(DroppedGeometry), Cases(&["GML: an unreadable geometry"])),

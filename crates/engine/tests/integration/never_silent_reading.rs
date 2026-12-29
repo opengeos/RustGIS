@@ -584,6 +584,20 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             Expect::Classified(LossCode::DroppedZm, "Z or M"),
         ),
         case(
+            "GML: an unreadable coord height",
+            "a.gml",
+            gml("<gml:Point><gml:coord><gml:X>10</gml:X><gml:Y>48</gml:Y><gml:Z>0</gml:Z></gml:coord></gml:Point>"),
+            gml("<gml:Point><gml:coord><gml:X>10</gml:X><gml:Y>48</gml:Y><gml:Z>bad</gml:Z></gml:coord></gml:Point>"),
+            Expect::Classified(LossCode::DroppedZm, "1 Z or M value was left out"),
+        ),
+        case(
+            "GML: an envelope with heights",
+            "a.gml",
+            gml("<gml:Envelope><gml:lowerCorner>10 48</gml:lowerCorner><gml:upperCorner>11 49</gml:upperCorner></gml:Envelope>"),
+            gml("<gml:Envelope><gml:lowerCorner>10 48 0</gml:lowerCorner><gml:upperCorner>11 49 9</gml:upperCorner></gml:Envelope>"),
+            Expect::Classified(LossCode::DroppedZm, "2 Z or M values were left out"),
+        ),
+        case(
             "GML: an arc",
             "a.gml",
             gml(gml_line),

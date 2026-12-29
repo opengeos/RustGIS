@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashSet};
 use roxmltree::{Node, ParsingOptions};
 use rustgis_geom::Coord;
 
+use crate::crs_block::CrsBlock;
 use crate::raster::Crs;
 use crate::{DataError, Dataset, Field, Geometry, GeometryType, ReadReport, Result, Value};
 
@@ -162,17 +163,65 @@ fn is_shape(name: &str) -> bool {
     GEOMETRIES.contains(&name) || SHAPES_NOT_READ.contains(&name)
 }
 
+/// Compare the actual vertical codes, or the source code of an ellipsoid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeightSystem {
+    Vertical(u32),
+    Ellipsoidal(u32),
+}
+
+/// No heights yet, heights with no common system, or heights with an agreed system.
+type HeightAgreement = Option<Option<HeightSystem>>;
+
+fn agree(past: &mut HeightAgreement, next: HeightAgreement) {
+    if let Some(next) = next {
+        *past = Some(match *past {
+            None => next,
+            Some(previous) if previous == next => next,
+            Some(_) => None,
+        });
+    }
+}
+
+/// Reuse the last lookup without allocating for each name in a hostile file.
+#[derive(Default)]
+struct HeightSystems<'a> {
+    last: Option<(Option<&'a str>, Option<HeightSystem>)>,
+}
+
+impl<'a> HeightSystems<'a> {
+    fn of(&mut self, name: Option<&'a str>) -> Option<HeightSystem> {
+        if let Some((previous, system)) = self.last
+            && previous == name
+        {
+            return system;
+        }
+        let parse = |n: &str| n.rsplit([':', '/', '#']).next()?.trim().parse::<u32>().ok();
+        let system = name.and_then(|name| {
+            if let Some(part) = vertical(name) {
+                return parse(part).map(HeightSystem::Vertical);
+            }
+            let code = parse(name)?;
+            let block = CrsBlock::of_code(code)?;
+            if block.is_ellipsoidal() { Some(HeightSystem::Ellipsoidal(code)) } else { block.epsg().map(HeightSystem::Vertical) }
+        });
+        self.last = Some((name, system));
+        system
+    }
+}
+
 #[derive(Default)]
 struct Heights {
     z: Vec<f64>,
     m: Vec<f64>,
     vertices: usize,
-    dropped: bool,
+    dropped: usize,
+    vertical: HeightAgreement,
 }
 
 impl Heights {
-    fn push(&mut self, z: Option<f64>, m: Option<f64>, extra: bool) {
-        self.dropped |= extra || z.is_some_and(f64::is_infinite) || m.is_some_and(f64::is_infinite);
+    fn push(&mut self, z: Option<f64>, m: Option<f64>, extra: usize) {
+        self.dropped += extra + usize::from(z.is_some_and(f64::is_infinite)) + usize::from(m.is_some_and(f64::is_infinite));
         for (values, value) in [(&mut self.z, z), (&mut self.m, m)] {
             if values.is_empty() && value.is_some() {
                 values.resize(self.vertices, f64::NAN);
@@ -198,11 +247,12 @@ impl Heights {
             }
         }
         self.vertices += other.vertices;
-        self.dropped |= other.dropped;
+        self.dropped += other.dropped;
+        agree(&mut self.vertical, other.vertical);
     }
 
     fn only_first(&mut self) {
-        self.dropped |= [&self.z, &self.m].into_iter().any(|v| v.iter().skip(1).any(|v| v.is_finite()));
+        self.dropped += [&self.z, &self.m].into_iter().map(|v| v.iter().skip(1).filter(|v| v.is_finite()).count()).sum::<usize>();
         self.z.truncate(1);
         self.m.truncate(1);
         self.vertices = 1;
@@ -211,13 +261,15 @@ impl Heights {
 
 /// The coordinates under a node: `gml:pos`/`gml:posList` (with `srsDimension`),
 /// `gml:coordinates` (`cs`, `ts`) or `gml:coord` (`X`, `Y`, `Z`), with their heights and measures.
-fn coords_with_heights(n: &Node) -> Option<(Vec<Coord>, Heights)> {
+fn coords_with_heights<'a>(n: &Node<'a, '_>, mut systems: Option<&mut HeightSystems<'a>>) -> Option<(Vec<Coord>, Heights)> {
     let mut out = Vec::new();
     let mut heights = Heights::default();
+    let point = local(n) == "Point";
     for (i, c) in n.descendants().filter(|d| d.is_element() && is_gml(d)).enumerate() {
         if i.is_multiple_of(4096) && crate::progress::check().is_err() {
             return None;
         }
+        let from = heights.vertices;
         match local(&c) {
             "pos" | "posList" | "lowerCorner" | "upperCorner" => {
                 let mut v = Vec::<f64>::new();
@@ -240,7 +292,7 @@ fn coords_with_heights(n: &Node) -> Option<(Vec<Coord>, Heights)> {
                 }
                 for p in v.chunks(dim) {
                     out.push(Coord::new(*p.first()?, *p.get(1)?));
-                    heights.push(p.get(2).copied(), p.get(3).copied(), false);
+                    heights.push(p.get(2).copied(), p.get(3).copied(), 0);
                 }
             }
             "coordinates" => {
@@ -251,30 +303,41 @@ fn coords_with_heights(n: &Node) -> Option<(Vec<Coord>, Heights)> {
                     text.split(|ch: char| if ts == " " { ch.is_whitespace() } else { ts.contains(ch) }).filter(|t| !t.trim().is_empty())
                 {
                     let v: Vec<f64> = tuple.split(cs).map(|t| t.trim().parse().ok()).collect::<Option<_>>()?;
-                    heights.push(v.get(2).copied(), v.get(3).copied(), v.len() > 4);
+                    heights.push(v.get(2).copied(), v.get(3).copied(), v.len().saturating_sub(4));
                     out.push(Coord::new(*v.first()?, *v.get(1)?));
                 }
             }
             "coord" => {
-                let get =
-                    |k: &str| c.children().find(|x| x.is_element() && local(x) == k).and_then(|x| text_of(&x).trim().parse::<f64>().ok());
-                heights.push(get("Z"), None, false);
-                out.push(Coord::new(get("X")?, get("Y")?));
+                let get = |k: &str| c.children().find(|x| x.is_element() && local(x) == k).map(|x| text_of(&x).trim().parse::<f64>());
+                let z = get("Z");
+                let unreadable = usize::from(z.as_ref().is_some_and(std::result::Result::is_err));
+                heights.push(z.and_then(std::result::Result::ok), None, unreadable);
+                out.push(Coord::new(get("X")?.ok()?, get("Y")?.ok()?));
             }
             _ => {}
+        }
+        // Only heights on retained vertices describe the system. A Point uses its first vertex.
+        if let Some(systems) = systems.as_deref_mut()
+            && from < heights.vertices
+            && heights.z.get(from..).is_some_and(|z| {
+                if point { from == 0 && z.first().is_some_and(|z| z.is_finite()) } else { z.iter().any(|z| z.is_finite()) }
+            })
+        {
+            let name = c.ancestors().find_map(|n| n.attribute("srsName"));
+            agree(&mut heights.vertical, Some(systems.of(name)));
         }
     }
     out.iter().all(|c| c.is_finite()).then_some((out, heights))
 }
 
 fn coords(n: &Node) -> Option<Vec<Coord>> {
-    coords_with_heights(n).map(|(coords, _)| coords)
+    coords_with_heights(n, None).map(|(coords, _)| coords)
 }
 
 fn ring((mut r, mut z): (Vec<Coord>, Heights)) -> Option<(Vec<Coord>, Heights)> {
     if r.first() != r.last() {
         r.push(*r.first()?);
-        z.push(z.z.first().copied(), z.m.first().copied(), false);
+        z.push(z.z.first().copied(), z.m.first().copied(), 0);
     }
     (r.len() >= 4).then_some((r, z))
 }
@@ -282,11 +345,15 @@ fn ring((mut r, mut z): (Vec<Coord>, Heights)) -> Option<(Vec<Coord>, Heights)> 
 /// The rings kept of a polygon or surface patch: the first exterior (outerBoundaryIs) ring, `None`
 /// without one, then the interiors. Each comes with its boundary element and whether it had Z or M.
 /// `lost` counts the rings left out: too few points or unreadable, and exterior rings past the first.
-fn kept_rings(p: &Node, lost: &Cell<usize>) -> Option<Vec<(roxmltree::NodeId, Vec<Coord>, Heights)>> {
+fn kept_rings<'a>(
+    p: &Node<'a, '_>,
+    lost: &Cell<usize>,
+    mut systems: Option<&mut HeightSystems<'a>>,
+) -> Option<Vec<(roxmltree::NodeId, Vec<Coord>, Heights)>> {
     // Each ring `ring` keeps: at least four positions once closed, closed if it wasn't.
-    let boundary = |names: &[&str]| -> Vec<(roxmltree::NodeId, Vec<Coord>, Heights)> {
-        let kept = |b: Node| {
-            let r = coords_with_heights(&b).and_then(ring).map(|(r, z)| (b.id(), r, z));
+    let mut boundary = |names: &[&str]| -> Vec<(roxmltree::NodeId, Vec<Coord>, Heights)> {
+        let kept = |b: Node<'a, '_>| {
+            let r = coords_with_heights(&b, systems.as_deref_mut()).and_then(ring).map(|(r, z)| (b.id(), r, z));
             lost.set(lost.get() + usize::from(r.is_none()));
             r
         };
@@ -302,8 +369,13 @@ fn kept_rings(p: &Node, lost: &Cell<usize>) -> Option<Vec<(roxmltree::NodeId, Ve
 
 /// The rings of a polygon or surface patch, exterior first. Only the rings kept mark Z or M; `lost`
 /// counts the others ([`kept_rings`]).
-fn polygon(p: &Node, heights: &mut Heights, lost: &Cell<usize>) -> Option<Vec<Vec<Coord>>> {
-    let rings = kept_rings(p, lost)?;
+fn polygon<'a>(
+    p: &Node<'a, '_>,
+    heights: &mut Heights,
+    lost: &Cell<usize>,
+    systems: Option<&mut HeightSystems<'a>>,
+) -> Option<Vec<Vec<Coord>>> {
+    let rings = kept_rings(p, lost, systems)?;
     Some(
         rings
             .into_iter()
@@ -318,12 +390,12 @@ fn polygon(p: &Node, heights: &mut Heights, lost: &Cell<usize>) -> Option<Vec<Ve
 /// A GML geometry element as a geometry with its vertex ordinates. `lost`
 /// counts the rings and surface patches left out (too few points, or unreadable). Members of a
 /// multi-geometry left out are counted by `parts_lost`.
-fn geometry(g: &Node, heights: &mut Heights, lost: &Cell<usize>) -> Option<Geometry> {
+fn geometry<'a>(g: &Node<'a, '_>, heights: &mut Heights, lost: &Cell<usize>, systems: &mut HeightSystems<'a>) -> Option<Geometry> {
     let kids =
         |names: &[&str]| -> Vec<Node> { g.descendants().filter(|d| d.is_element() && is_gml(d) && names.contains(&local(d))).collect() };
     match local(g) {
         "Point" => {
-            let (xy, mut z) = coords_with_heights(g)?;
+            let (xy, mut z) = coords_with_heights(g, Some(systems))?;
             let point = *xy.first()?;
             z.only_first();
             heights.append(z);
@@ -333,7 +405,7 @@ fn geometry(g: &Node, heights: &mut Heights, lost: &Cell<usize>) -> Option<Geome
             let pts: Vec<Coord> = kids(&["Point"])
                 .iter()
                 .filter_map(|p| {
-                    let (xy, mut z) = coords_with_heights(p)?;
+                    let (xy, mut z) = coords_with_heights(p, Some(systems))?;
                     let point = *xy.first()?;
                     z.only_first();
                     heights.append(z);
@@ -343,7 +415,7 @@ fn geometry(g: &Node, heights: &mut Heights, lost: &Cell<usize>) -> Option<Geome
             (!pts.is_empty()).then_some(Geometry::MultiPoint(pts))
         }
         "LineString" | "Curve" | "LinearRing" => {
-            let (c, z) = coords_with_heights(g)?;
+            let (c, z) = coords_with_heights(g, Some(systems))?;
             (c.len() >= 2).then(|| {
                 heights.append(z);
                 Geometry::Line(vec![c])
@@ -351,15 +423,15 @@ fn geometry(g: &Node, heights: &mut Heights, lost: &Cell<usize>) -> Option<Geome
         }
         "MultiLineString" | "MultiCurve" => {
             // Only a part kept (two points or more) marks Z or M.
-            let kept = |l: &Node| {
-                let (c, z) = coords_with_heights(l).filter(|(c, _)| c.len() >= 2)?;
+            let kept = |l: &Node<'a, '_>| {
+                let (c, z) = coords_with_heights(l, Some(systems)).filter(|(c, _)| c.len() >= 2)?;
                 heights.append(z);
                 Some(c)
             };
             let parts: Vec<Vec<Coord>> = kids(&["LineString", "Curve"]).iter().filter_map(kept).collect();
             (!parts.is_empty()).then_some(Geometry::Line(parts))
         }
-        "Polygon" => Some(Geometry::Polygon(vec![polygon(g, heights, lost)?])),
+        "Polygon" => Some(Geometry::Polygon(vec![polygon(g, heights, lost, Some(systems))?])),
         "Surface" | "MultiPolygon" | "MultiSurface" => {
             let polys: Vec<Vec<Vec<Coord>>> = kids(&["Polygon", "PolygonPatch"])
                 .iter()
@@ -367,7 +439,7 @@ fn geometry(g: &Node, heights: &mut Heights, lost: &Cell<usize>) -> Option<Geome
                     // A polygon left out whole counts once, not by its rings; a multi-geometry's
                     // member left out is counted by `parts_lost`, so only a surface's patch here.
                     let rings = Cell::new(0);
-                    let poly = polygon(p, heights, &rings);
+                    let poly = polygon(p, heights, &rings, Some(systems));
                     let whole = usize::from(!local(g).starts_with("Multi"));
                     lost.set(lost.get() + if poly.is_some() { rings.get() } else { whole });
                     poly
@@ -382,8 +454,8 @@ fn geometry(g: &Node, heights: &mut Heights, lost: &Cell<usize>) -> Option<Geome
             (!polys.is_empty()).then_some(Geometry::Polygon(polys))
         }
         "Envelope" | "Box" => {
-            let (c, z) = coords_with_heights(g)?;
-            heights.dropped |= z.dropped || z.z.iter().chain(&z.m).any(|z| z.is_finite());
+            let (c, z) = coords_with_heights(g, None)?;
+            heights.dropped += z.dropped + z.z.iter().chain(&z.m).filter(|z| z.is_finite()).count();
             let (a, b) = (c.first()?, c.get(1)?);
             let (w, e, s, n) = (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y));
             (w < e && s < n).then(|| {
@@ -420,7 +492,7 @@ fn parts_lost(g: &Node) -> usize {
     let gives = |x: &Node| match kind {
         "MultiPoint" => coords(x).is_some_and(|c| !c.is_empty()),
         "MultiLineString" | "MultiCurve" => coords(x).is_some_and(|c| c.len() >= 2),
-        _ => polygon(x, &mut Heights::default(), &Cell::new(0)).is_some(),
+        _ => polygon(x, &mut Heights::default(), &Cell::new(0), None).is_some(),
     };
     // A member nested in a part (a composite's `surfaceMember`) that is only a reference.
     let reference = |x: &Node| x.is_element() && is_gml(x) && local(x).ends_with("Member") && !x.children().any(|c| c.is_element());
@@ -474,7 +546,7 @@ fn approximated(g: &Node) -> Vec<String> {
     let rings = OnceCell::new();
     let kept_boundaries = || -> HashSet<roxmltree::NodeId> {
         let polygons = g.descendants().filter(|p| is(p, "Polygon") || is(p, "PolygonPatch"));
-        polygons.filter_map(|p| kept_rings(&p, &Cell::new(0))).flatten().map(|(boundary, ..)| boundary).collect()
+        polygons.filter_map(|p| kept_rings(&p, &Cell::new(0), None)).flatten().map(|(boundary, ..)| boundary).collect()
     };
     // Whether the curve is kept: under the nearest ring boundary if that ring is, or else, in a
     // multi-curve, with at least two coordinates. (`ancestors` starts at the node itself.)
@@ -526,9 +598,9 @@ const MAX_COLUMNS: usize = 500;
 struct Kind {
     columns: Vec<String>,
     rows: Vec<(Option<crate::Shape>, BTreeMap<String, String>)>,
-    /// The named EPSG vertical system and whether the features with heights agree.
-    vertical: Option<Option<u32>>,
-    /// Features whose Z or M values were dropped.
+    /// The system shared by the retained heights in this layer.
+    vertical: HeightAgreement,
+    /// Z or M values left out of retained features.
     zm: usize,
     /// Properties not read (a nested record, a time, a shape past the one kept): how many, and the
     /// first few names.
@@ -694,6 +766,7 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
     let mut order: Vec<String> = Vec::new();
     let mut file_srs: Option<(Crs, bool)> = None;
     let mut unknown_srs: Option<String> = None;
+    let mut systems = HeightSystems::default();
     let mut over = 0usize;
     // Rings and parts left out of the geometries kept.
     for f in members {
@@ -711,8 +784,8 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
         let mut attrs = BTreeMap::new();
         let mut geom = None;
         let mut bad = false;
-        // Whether the geometry kept had Z or M values.
-        let mut zm = false;
+        // Z or M values left out of the kept geometry.
+        let mut zm = 0;
         // Rings and surface patches left out of the geometry kept.
         let mut rings_lost = 0;
         // Properties not read, and those holding GML of a kind not read (another kind of
@@ -744,7 +817,7 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
                     }
                 }
                 let (mut dims, lost) = (Heights::default(), Cell::new(0));
-                let read = geometry(&g, &mut dims, &lost);
+                let read = geometry(&g, &mut dims, &lost, &mut systems);
                 crate::progress::check()?;
                 match read {
                     Some(gm) => {
@@ -753,19 +826,7 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
                         }
                         zm = dims.dropped;
                         rings_lost += lost.get();
-                        if !dims.z.is_empty() {
-                            let system = s.and_then(|name| {
-                                let parse = |n: &str| n.rsplit([':', '/', '#']).next()?.trim().parse::<u32>().ok();
-                                vertical(name)
-                                    .and_then(parse)
-                                    .or_else(|| crate::crs_block::CrsBlock::of_epsg(parse(name)?).and_then(|c| c.epsg()))
-                            });
-                            kind.vertical = Some(match kind.vertical {
-                                None => system,
-                                Some(previous) if previous == system => system,
-                                Some(_) => None,
-                            });
-                        }
+                        agree(&mut kind.vertical, dims.vertical);
                         let shape = if !dims.z.is_empty() || !dims.m.is_empty() {
                             let z = (!dims.z.is_empty()).then_some(dims.z);
                             let m = (!dims.m.is_empty()).then_some(dims.m);
@@ -836,7 +897,7 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
         }
         // A geometry that couldn't be read, unless another property gave the feature its shape.
         kind.skipped += usize::from(bad && geom.is_none());
-        kind.zm += usize::from(zm && geom.is_some());
+        kind.zm += zm;
         kind.lost += rings_lost;
         kind.rows.push((geom, attrs));
     }
@@ -980,15 +1041,18 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
             )));
         }
         if let Some(system) = kind.vertical {
-            let vertical = system.and_then(crate::crs_block::CrsBlock::of_epsg).unwrap_or_else(crate::crs_block::CrsBlock::unknown);
-            ds.record_vertical(Some(vertical));
+            let vertical = match system {
+                Some(HeightSystem::Vertical(code)) => Some(CrsBlock::of_epsg(code).unwrap_or_else(CrsBlock::unknown)),
+                Some(HeightSystem::Ellipsoidal(code)) => Crs::from_epsg(code).and_then(crate::raster::heights::said_by_code),
+                None => Some(CrsBlock::unknown()),
+            };
+            ds.record_vertical(vertical);
         }
         if zm > 0 {
             ds.zm_dropped = true;
-            rep.messages.push(crate::loss::Note::loss(
-                crate::loss::LossCode::DroppedZm,
-                format!("{}: {}", ds.name, crate::zm_note(Some(zm as u64))),
-            ));
+            let what = if zm == 1 { "value was" } else { "values were" };
+            rep.messages
+                .push(crate::loss::Note::loss(crate::loss::LossCode::DroppedZm, format!("{}: {zm} Z or M {what} left out", ds.name)));
         }
         if let Some(n) = crate::source::null_text_note(&ds.fields, &null_text) {
             rep.messages.push(n.prefixed(&ds.name));

@@ -36,3 +36,47 @@ fn xml_vertices_keep_their_ordinates() {
     assert_eq!(ds.crs_block, CrsBlock::of_epsg(5773));
     assert!(!ds.zm_dropped);
 }
+
+#[test]
+fn gml_records_the_system_of_retained_heights_and_counts_losses() {
+    let read = |shapes: &[&str]| {
+        let members = shapes
+            .iter()
+            .map(|geometry| format!("<wfs:member><app:survey><app:geometry>{geometry}</app:geometry></app:survey></wfs:member>"))
+            .collect::<String>();
+        let xml = format!(
+            r#"<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs/2.0"
+            xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:app="http://example.com/app">
+            {members}</wfs:FeatureCollection>"#
+        );
+        gml::read("review.gml", xml.as_bytes()).unwrap().remove(0)
+    };
+    let missing = "<gml:Point><gml:pos>10 48 NaN</gml:pos></gml:Point>";
+    let ellipsoid = r#"<gml:Point srsName="EPSG:4979"><gml:pos>10 48 -5</gml:pos></gml:Point>"#;
+    let (layer, _) = read(&[missing, ellipsoid]);
+    assert_eq!(layer.crs_block, Some(CrsBlock::ellipsoidal()));
+    let (layer, _) = read(&[r#"<gml:Point srsName="EPSG:4480"><gml:pos>10 48 5</gml:pos></gml:Point>"#]);
+    assert_eq!(layer.crs_block, None);
+
+    let first = r#"<gml:curveMember><gml:LineString srsName="urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::5773">
+        <gml:pos>48 10 inf</gml:pos><gml:pos>49 10 0</gml:pos></gml:LineString></gml:curveMember>"#;
+    let second = r#"<gml:curveMember><gml:LineString srsName="urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::3855">
+        <gml:pos>48 10 5</gml:pos><gml:pos>49 10 6</gml:pos></gml:LineString></gml:curveMember>"#;
+    let bad_z = r#"<gml:Point><gml:coord><gml:X>10</gml:X><gml:Y>49</gml:Y><gml:Z>bad</gml:Z></gml:coord></gml:Point>"#;
+    let mixed = format!("<gml:MultiCurve>{first}{second}</gml:MultiCurve>");
+    let (layer, report) = read(&[&mixed, bad_z]);
+    assert_eq!(layer.crs_block, Some(CrsBlock::unknown()));
+    let ordinates = layer.features.zm(0).unwrap();
+    let z = ordinates.z().unwrap();
+    assert!(z[0].is_nan());
+    assert_eq!(&z[1..], &[0.0, 5.0, 6.0]);
+    assert_eq!(
+        report
+            .messages
+            .iter()
+            .filter(|note| note.loss == Some(rustgis_data::loss::LossCode::DroppedZm))
+            .map(|note| note.as_str())
+            .collect::<Vec<_>>(),
+        ["review: 2 Z or M values were left out"]
+    );
+}

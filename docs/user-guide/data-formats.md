@@ -1016,11 +1016,13 @@ one, as some programs may not take it. GDAL, and programs that read through it, 
 measures only when its first shape has one, unless opened with `ADJUST_GEOM_TYPE=ALL_SHAPES`.
 GeoJSON and GeoParquet 1.1, which exports write unless 2.0 is asked for, have no place for measures,
 and the other formats are written in x and y: the export says how many features had values it left
-out. KML keeps vertex altitudes. A clamped geometry whose altitudes are all zero has no heights.
-A layer whose altitudes are all absolute records EGM96 (EPSG:5773); a layer with clamped or
-relative altitudes uses an unknown vertical system and counts its relative altitudes. GML keeps
-vertex heights and fourth ordinates in its four-dimensional positions as measures. It records a
-vertical system given by a compound coordinate system when the features with heights agree.
+out. KML keeps vertex altitudes, including nonzero altitudes stored in clamped geometries. A
+clamped geometry whose altitudes are all zero has no heights. A layer whose altitudes are all
+absolute records EGM96 (EPSG:5773). A layer with clamped or relative altitudes uses an unknown
+vertical system and counts its relative altitudes. GML keeps vertex heights and fourth
+ordinates in its four-dimensional positions as measures. It records a vertical system or
+ellipsoid when the retained heights agree. GML boxes and envelopes lose their Z and M when
+expanded into flat rings, and the reader reports the loss.
 SQL Server, File Geodatabase, GeoJSON and CSV WKT columns are checked; sources read through GDAL or DuckDB aren't yet. GPX elevations and LiDAR heights are
 kept as fields, and a File Geodatabase multipatch's heights as `z_min` and `z_max`.
 
