@@ -20478,6 +20478,14 @@ fn pmtiles_archives_frame_the_map_on_their_bounds() {
         assert_eq!(s.style_view.is_some(), waits, "{again}");
         s.style_view = None;
     }
+    // Nor does an overlay stop waiting when a basemap of the same archive is added beside it.
+    let url = format!("http://{at}/both.pmtiles");
+    s.run("map.addTiles", &json!({"url": url, "overlay": true})).unwrap();
+    assert!(s.style_view.is_some());
+    s.run("map.addTiles", &json!({"url": url, "zoom": false})).unwrap();
+    assert!(s.style_view.is_some(), "the overlay's");
+    s.run("map.addTiles", &json!({"url": url, "overlay": true, "zoom": false})).unwrap();
+    assert!(s.style_view.is_none());
 
     // A world archive leaves the map where it is.
     s.run("map.addTiles", &json!({"url": world.display().to_string()})).unwrap();

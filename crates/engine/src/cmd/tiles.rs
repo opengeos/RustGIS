@@ -461,16 +461,18 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
     let name = t.name.clone();
     super::navigate::map_for_system(s, rustgis_data::raster::Crs::LonLat, &name);
     let before = names(s);
+    // The same address and role again replaces the old one; overlays survive basemap changes.
+    // Two looks of one archive (Fields of the World's fields and density) are told apart by
+    // their names: the same look, or the same name, replaces.
+    let replaced = |o: &TileLayer| {
+        o.url == t.url && o.kind == t.kind && o.overlay == t.overlay && (o.style_layers == t.style_layers || o.name == t.name)
+    };
+    let replaces_awaited = s.style_view.as_ref().is_some_and(|(o, _, on)| *on == s.map().instance_id() && replaced(o));
     let m = s.map_mut();
     if replace {
         m.tiles.retain(|o| o.overlay);
     }
-    // The same address and role again replaces the old one; overlays survive basemap changes.
-    // Two looks of one archive (Fields of the World's fields and density) are told apart by
-    // their names: the same look, or the same name, replaces.
-    m.tiles.retain(|o| {
-        !(o.url == t.url && o.kind == t.kind && o.overlay == t.overlay && (o.style_layers == t.style_layers || o.name == t.name))
-    });
+    m.tiles.retain(|o| !replaced(o));
     if m.tiles.len() >= MAX_TILE_LAYERS {
         return Err(format!("a map holds at most {MAX_TILE_LAYERS} tile layers"));
     }
@@ -517,7 +519,7 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
         }
     } else if archive {
         // Nor on this archive's bounds once its header comes, asked for by the add it replaces.
-        if awaited_view(s).is_some_and(|t| t.url == url) {
+        if replaces_awaited {
             s.style_view = None;
         }
         out["zoomed"] = json!(false);

@@ -1744,11 +1744,14 @@ impl RasterLayer {
     /// the first time it is asked for after the read failed or was cancelled, so it is said once (a
     /// project, an import or the browser read it after adding it). A read waited for says its own.
     pub fn error_unsaid(&mut self) -> Option<String> {
-        if !(self.reads_in_place() || self.background) || self.error_said == self.error {
+        // Without a failure now, one said before is kept, to compare with that of the read it waits
+        // for.
+        let error = self.error.as_ref().filter(|_| self.reads_in_place() || self.background)?;
+        if self.error_said.as_ref() == Some(error) {
             return None;
         }
-        self.error_said.clone_from(&self.error);
-        self.error.clone()
+        self.error_said = Some(error.clone());
+        self.error_said.clone()
     }
 
     /// Keeps the failure `live`, this layer as it was until Undo or a rollback brought this one
@@ -6100,6 +6103,26 @@ mod tests {
     /// Cancel as it waits. A read asked to stop gives its turn up, and its end leaves the turn
     /// taken since to the read that took it.
     #[cfg(not(target_arch = "wasm32"))]
+    /// A failure said before Undo is kept while the restored layer waits for its read, so the
+    /// read's failing the same way isn't said again; failing otherwise is.
+    #[test]
+    fn a_failure_said_before_undo_is_kept_while_the_read_is_pending() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let pixels = Raster::new("dem", 1, 1, vec![vec![1.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut live = RasterLayer::from_path(pixels, "dem.tif");
+        live.in_place = true;
+        let mut restored = live.clone();
+        live.error = Some("gone".into());
+        assert_eq!(live.error_unsaid().as_deref(), Some("gone"));
+        assert_eq!(live.error_unsaid(), None);
+        restored.keep_error_said(&live);
+        assert_eq!(restored.error_unsaid(), None, "nothing failed yet");
+        restored.error = Some("gone".into());
+        assert_eq!(restored.error_unsaid(), None, "said before Undo");
+        restored.error = Some("refused".into());
+        assert_eq!(restored.error_unsaid().as_deref(), Some("refused"));
+    }
+
     #[test]
     fn files_read_whole_off_the_window_take_turns() {
         let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
