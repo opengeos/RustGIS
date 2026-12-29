@@ -375,7 +375,8 @@ fn read_with(file_name: &str, bytes: &[u8], given: Option<Crs>, keep_named: bool
             attributes,
         });
     }
-    finish(file_name, stem, rows, built, counts, notes, crs, system.and_then(line_vertical))
+    let vertical = line_vertical_in(system.and_then(line_vertical), named, crs, &rows, &mut notes);
+    finish(file_name, stem, rows, built, counts, notes, crs, vertical)
 }
 
 /// An object's surfaces, lines, points and heights, from its geometries. An instance is its

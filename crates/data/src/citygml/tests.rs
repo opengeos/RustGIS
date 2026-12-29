@@ -1869,6 +1869,25 @@ fn reference(x: f64, y: f64, z: f64) -> String {
     format!("<core:referencePoint><gml:Point><gml:pos>{x} {y} {z}</gml:pos></gml:Point></core:referencePoint>")
 }
 
+#[test]
+fn a_placed_line_keeps_missing_prototype_heights() {
+    let prototype = r#"<core:relativeGMLGeometry><gml:LineString>
+        <gml:pos srsDimension="2">0 0</gml:pos><gml:pos srsDimension="3">1 1 -5</gml:pos>
+        </gml:LineString></core:relativeGMLGeometry>"#;
+    let member = furniture("mixed", &format!("{prototype}{}", reference(10.0, 20.0, 5.0)));
+    let out = read("model.gml", &model("EPSG:4979", &member), None).unwrap();
+    let lines = of_type(&out, GeometryType::Polyline);
+    let row = row_of(lines, "mixed");
+    let zm = lines.features.zm(row).unwrap();
+    assert!(zm.z().unwrap()[0].is_nan());
+    assert_eq!(zm.z().unwrap()[1], 0.0);
+    assert_eq!(lines.crs_block, Some(crate::crs_block::CrsBlock::ellipsoidal()));
+    assert_eq!(
+        lines.features[row].geometry,
+        Some(Geometry::Line(vec![vec![crate::Coord::new(10.0, 20.0), crate::Coord::new(11.0, 21.0)]]))
+    );
+}
+
 /// An implicit geometry is its prototype placed by its matrix at its reference point, with its
 /// heights: written in place (its own `srsName`, a local system, refuses nothing) or linked from
 /// another member. One whose matrix can't be read is its reference point, and said.

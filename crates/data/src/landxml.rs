@@ -245,8 +245,8 @@ fn read_with_limits(
         };
         let mut lost = Lost::default();
         let mut ring = path(&cg, &mut lost, shape_points)?;
-        if ring.xy.first() != ring.xy.last()
-            && let Some(f) = ring.xy.first().copied()
+        if let Some(f) = ring.xy.first().copied()
+            && !ring.same(0, ring.xy.len() - 1)
         {
             ring.push(f, ring.z.first().copied().filter(|z| z.is_finite()))?;
         }
@@ -314,7 +314,7 @@ fn read_with_limits(
             // counted as features, so the point is said on its own without a code.
             match (p.attribute("id"), nez(&text_of(&p))) {
                 (Some(id), Some((xy, z))) => {
-                    pnts.insert(id, (xy, surfaces_lost.keep_height(z)));
+                    pnts.insert(id, (xy, z));
                 }
                 _ => surface_points += 1,
             }
@@ -336,20 +336,37 @@ fn read_with_limits(
                 continue;
             }
             total_faces += 1;
-            let tri: Option<Vec<(Coord, Option<f64>)>> = text_of(&f).split_whitespace().map(|id| pnts.get(id).copied()).collect();
-            match tri.as_deref() {
-                Some([a, b, c]) => {
-                    let zs: Vec<f64> = [a.1, b.1, c.1].into_iter().flatten().collect();
-                    let z = (zs.len() == 3).then(|| zs.iter().sum::<f64>() / 3.0);
-                    let heights =
-                        if zs.is_empty() { Vec::new() } else { [a.1, b.1, c.1, a.1].into_iter().map(|z| z.unwrap_or(f64::NAN)).collect() };
-                    faces.push_next_shape(
-                        Some(with_heights(Geometry::Polygon(vec![vec![vec![a.0, b.0, c.0, a.0]]]), heights)?),
-                        vec![Value::Text(sname.clone()), z.map(Value::Float).unwrap_or_default()],
-                    );
+            let text = text_of(&f);
+            let mut ids = text.split_whitespace();
+            let (Some(a), Some(b), Some(c), None) = (ids.next(), ids.next(), ids.next(), ids.next()) else {
+                skipped += 1;
+                continue;
+            };
+            let ids = [a, b, c];
+            let [Some(a), Some(b), Some(c)] = ids.map(|id| pnts.get(id).copied()) else {
+                skipped += 1;
+                continue;
+            };
+            // A point can occur in several triangles. Count its unusable height once, and only
+            // for a face that made it through the cap, visibility and reference checks.
+            for (id, z) in ids.into_iter().zip([a.1, b.1, c.1]) {
+                if z.is_some_and(f64::is_infinite)
+                    && let Some((_, value)) = pnts.get_mut(id)
+                {
+                    *value = surfaces_lost.keep_height(*value);
                 }
-                _ => skipped += 1,
             }
+            let [za, zb, zc] = [a.1, b.1, c.1].map(|z| z.filter(|z| z.is_finite()));
+            let z = za.zip(zb).zip(zc).map(|((a, b), c)| (a + b + c) / 3.0);
+            let heights = if za.is_some() || zb.is_some() || zc.is_some() {
+                [za, zb, zc, za].into_iter().map(|z| z.unwrap_or(f64::NAN)).collect()
+            } else {
+                Vec::new()
+            };
+            faces.push_next_shape(
+                Some(with_heights(Geometry::Polygon(vec![vec![vec![a.0, b.0, c.0, a.0]]]), heights)?),
+                vec![Value::Text(sname.clone()), z.map(Value::Float).unwrap_or_default()],
+            );
         }
     }
 

@@ -358,7 +358,8 @@ fn read_with(file_name: &str, bytes: &[u8], given: Option<Crs>, keep_named: bool
         ));
     }
     notes.extend(said.notes(index.cut));
-    finish(file_name, stem, rows, built, counts, notes, crs, index.line_vertical)
+    let vertical = line_vertical_in(index.line_vertical, named, crs, &rows, &mut notes);
+    finish(file_name, stem, rows, built, counts, notes, crs, vertical)
 }
 
 /// Most vertical systems a file's `srsName`s name that are said one by one, so crafted names can't
@@ -2432,9 +2433,26 @@ impl Got {
         Some(Got {
             faces,
             surface: self.surface,
-            lines: rings(&self.lines)?,
+            lines: self
+                .lines
+                .iter()
+                .map(|line| {
+                    line.iter()
+                        .map(|p| {
+                            let [x, y, z] = *p;
+                            if z.is_nan() {
+                                // Place the XY as for a planar prototype. An absent Z stays absent.
+                                let [x, y, _] = place.place(&[x, y, 0.0])?;
+                                Some([x, y, f64::NAN])
+                            } else {
+                                place.place(p)
+                            }
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .collect::<Option<Vec<_>>>()?,
             points: self.points.iter().map(|(p, reference)| Some((place.place(p)?, *reference))).collect::<Option<_>>()?,
-            heights: self.heights.iter().map(|p| place.place(p)).collect::<Option<_>>()?,
+            heights: self.heights.iter().filter(|p| !p[2].is_nan()).map(|p| place.place(p)).collect::<Option<_>>()?,
             solid: self.solid,
         })
     }
@@ -2779,7 +2797,7 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
             positions
                 .into_iter()
                 .map(|(mut point, has_height)| {
-                    if !has_height && !self.local {
+                    if !has_height {
                         point[2] = f64::NAN;
                     }
                     point

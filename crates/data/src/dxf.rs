@@ -558,7 +558,9 @@ fn bulged(vs: &[(P3, f64)], closed: bool, omitted: &mut u64, sampled: &mut u64) 
             *omitted += bulge_steps(a.0, b.0, a.1) as u64;
         } else {
             let points = bulge(a.0, b.0, a.1);
-            *sampled += points.len().saturating_sub(1) as u64;
+            if a.0[2] != b.0[2] {
+                *sampled += points.len().saturating_sub(1) as u64;
+            }
             out.extend(points);
         }
     }
@@ -3097,6 +3099,8 @@ mod tests {
                     let mut text = format!("0\nSECTION\n2\nENTITIES\n0\n{kind}\n");
                     if kind == "POLYLINE" && unreadable_tail {
                         text.push_str("70\n10\n");
+                    } else if kind == "LWPOLYLINE" {
+                        text.push_str("38\n5\n");
                     }
                     for _ in 0..MAX_VERTICES {
                         if kind == "POLYLINE" {
@@ -3125,8 +3129,9 @@ mod tests {
                     if bulge {
                         let start = if kind == "POLYLINE" { "0\nVERTEX\n10\n0\n20\n0\n" } else { "10\n0\n20\n0\n" };
                         let at = text.find(start).unwrap() + start.len();
-                        text.insert_str(at, "42\n1\n");
-                        let at = at + "42\n1\n".len();
+                        let first = if kind == "POLYLINE" && unreadable_tail { "42\n1\n30\n5\n" } else { "42\n1\n" };
+                        text.insert_str(at, first);
+                        let at = at + first.len();
                         let tail = &text[at..];
                         let offset = tail.find("10\n0\n").unwrap();
                         text.replace_range(at + offset..at + offset + 5, "10\n1\n");

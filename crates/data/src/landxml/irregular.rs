@@ -197,7 +197,7 @@ impl Path {
         Ok(Self { xy, z: Vec::new(), capacity, height_room })
     }
 
-    fn same(&self, a: usize, b: usize) -> bool {
+    pub(super) fn same(&self, a: usize, b: usize) -> bool {
         let z = |i: usize| self.z.get(i).copied().filter(|z| z.is_finite());
         self.xy.get(a) == self.xy.get(b) && z(a) == z(b)
     }
@@ -213,7 +213,10 @@ impl Path {
     pub(super) fn push(&mut self, c: Coord, z: Option<f64>) -> Result<()> {
         if self.z.is_empty() && z.is_some() {
             if self.capacity > self.height_room {
-                return Err(no_memory());
+                return Err(DataError::Format(format!(
+                    "the LandXML path needs room for {} elevations but {} fit in the available memory: split or clip the LandXML file first",
+                    self.capacity, self.height_room,
+                )));
             }
             self.z.try_reserve_exact(self.capacity).map_err(|_| no_memory())?;
             self.z.resize(self.xy.len(), f64::NAN);
@@ -226,19 +229,28 @@ impl Path {
     }
 }
 
+type Vertex = (Coord, Option<f64>);
+
 /// Whether an `IrregularLine`'s point list runs from `End` back to `Start`.
 fn is_reversed(
     start: Endpoint,
     end: Endpoint,
-    first_entry: Option<Coord>,
-    last_entry: Option<Coord>,
-    first_read: Option<Coord>,
-    last_read: Option<Coord>,
+    first_entry: Option<Vertex>,
+    last_entry: Option<Vertex>,
+    first_read: Option<Vertex>,
+    last_read: Option<Vertex>,
     points: usize,
 ) -> bool {
     if points < 2 {
         return false;
     }
+    if let (Some(s), Some(e)) = (start.point(), end.point())
+        && s.0 == e.0
+        && s.1 != e.1
+    {
+        return first_entry.or(first_read) == Some(e) && last_entry.or(last_read) == Some(s);
+    }
+    let [first_entry, last_entry, first_read, last_read] = [first_entry, last_entry, first_read, last_read].map(|p| p.map(|p| p.0));
     match (start, end) {
         (Endpoint::Present(s, _), Endpoint::Present(e, _)) if s != e => {
             (first_entry == Some(e) && (last_entry == Some(s) || (last_entry.is_none() && last_read != Some(e))))
@@ -252,8 +264,9 @@ fn is_reversed(
 }
 
 /// Adds the points of an IrregularLine's list to a path its Start was just added to:
-/// `northing easting` pairs (`PntList2D`), or triples with an elevation (`PntList3D`); one that isn't a finite number (`NaN`, `INF`) counts as none, as `nez` reads a
-/// Start's or End's. The schema says the list should repeat the Start and End; one with only the
+/// `northing easting` pairs (`PntList2D`), or triples with an elevation (`PntList3D`). A nonfinite
+/// elevation is left empty, as for a Start or End. The schema says the list should repeat the
+/// Start and End; one with only the
 /// points between them reads the same, and a list written from End to Start is turned round even
 /// when one endpoint or its copy in the list can't be read. A list whose numbers don't make whole
 /// points is left out whole: one missing from it would put every point after it in the wrong place.
@@ -277,11 +290,11 @@ pub(super) fn push_listed(list: &Listed, start: Endpoint, end: Endpoint, path: &
         let z = if list.numbers_per_point == 3 { numbers.next().flatten() } else { Some(f64::NAN) };
         let parsed = match (n, e, z) {
             (Some(n), Some(e), Some(z)) if n.is_finite() && e.is_finite() => {
-                let c = Coord::new(e, n);
-                first_read.get_or_insert(c);
-                last_read = Some(c);
-                path.push_apart(c, lost.keep_height(Some(z)))?;
-                Some(c)
+                let point = (Coord::new(e, n), lost.keep_height(Some(z)));
+                first_read.get_or_insert(point);
+                last_read = Some(point);
+                path.push_apart(point.0, point.1)?;
+                Some(point)
             }
             _ => {
                 lost.listed += 1;

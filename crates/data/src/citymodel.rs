@@ -402,10 +402,36 @@ const OTHER_VERTICALS: [(u32, &str, bool); 10] = [
     (8053, "US survey feet", true),
 ];
 
-/// The named vertical system, independently of the horizontal axis order.
+/// The named vertical system or geographic 3D height axis, independent of horizontal axis order.
 pub(crate) fn line_vertical(system: &str) -> Option<crate::crs_block::CrsBlock> {
     let code = crate::ogc::warp::epsg_of(crate::gml::vertical(system).unwrap_or(system))?;
-    crate::crs_block::CrsBlock::of_epsg(code)
+    let vertical = crate::crs_block::CrsBlock::of_code(code)?;
+    if vertical.is_ellipsoidal() {
+        return Crs::from_epsg(code).and_then(crate::raster::heights::said_by_code);
+    }
+    Some(vertical)
+}
+
+/// A file's ellipsoidal heights belong to the named datum. A horizontal override in another
+/// datum cannot give the same meaning to the unchanged numbers.
+pub(crate) fn line_vertical_in(
+    mut vertical: Option<crate::crs_block::CrsBlock>,
+    named: Option<&str>,
+    crs: Crs,
+    rows: &[Row],
+    notes: &mut crate::loss::Notes,
+) -> Option<crate::crs_block::CrsBlock> {
+    if vertical.as_ref().is_some_and(crate::crs_block::CrsBlock::is_ellipsoidal)
+        && !named.and_then(known_system).and_then(Crs::geographic_code).is_some_and(|datum| Some(datum) == crs.geographic_code())
+    {
+        if rows.iter().any(|row| row.line_z.is_some()) {
+            notes.push(crate::raster::wkt::vertical_dropped(
+                "ellipsoidal heights belong to a different datum than the chosen horizontal system",
+            ));
+        }
+        vertical = Some(crate::crs_block::CrsBlock::unknown());
+    }
+    vertical
 }
 
 /// What a compound system's vertical part (`system`, as a file names it) means for the heights, when

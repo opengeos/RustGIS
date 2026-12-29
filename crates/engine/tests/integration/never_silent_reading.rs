@@ -726,6 +726,13 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             Expect::Kept,
         ),
         case(
+            "DXF: heights calculated along a bulged polyline",
+            "a.dxf",
+            dxf(&["0 POLYLINE 70 8 0 VERTEX 10 0 20 0 30 5 42 1 0 VERTEX 10 1 20 1 30 5 0 SEQEND"]),
+            dxf(&["0 POLYLINE 70 8 0 VERTEX 10 0 20 0 30 5 42 1 0 VERTEX 10 1 20 1 30 9 0 SEQEND"]),
+            Expect::Classified(LossCode::ApproximatedZm, "35 heights were calculated at vertices inserted along bulged segments"),
+        ),
+        case(
             "DXF: an unreadable polyline vertex",
             "a.dxf",
             dxf(&[&dxf_polyline("10 1 20 1")]),
