@@ -798,7 +798,9 @@ fn take_made_up(row: &mut crate::Feature, kind: &crate::Value, told: bool) -> Re
 fn lost_line(lost: &crate::loss::Notes) -> String {
     let tally = |n: &crate::loss::Note| {
         let t = n.tally.as_ref()?;
-        Some((KEPT_COUNTS.iter().position(|(by, counted)| (by, counted) == (&t.by, &t.counted))?, t.count))
+        // One that isn't in the list has no place in it, so the layer is converted again.
+        let at = KEPT_COUNTS.iter().position(|(by, counted)| (by, counted) == (&t.by, &t.counted));
+        Some((at.unwrap_or(usize::MAX), t.count))
     };
     let notes: Vec<_> = lost.iter().map(|n| (n.loss.map(|code| code.spec().id), n.text.as_str(), tally(n))).collect();
     format!("{LOST}{}", serde_json::json!(notes))

@@ -6,8 +6,8 @@ use crate::Result;
 use std::io::{Read, Write};
 use std::path::Path;
 
-/// The height given to a vertex without one: digits no file has, and too small to move a place when
-/// GDAL converts between systems, which gives it back as it was.
+/// The height given to a vertex without one: too small to move a place when GDAL converts between
+/// systems, which gives it back as it was. A file that has these digits itself is refused.
 pub(super) const MISSING: f64 = 7.301563248901277e-301;
 const MARK: &[u8] = b"7.301563248901277e-301";
 
@@ -37,7 +37,17 @@ pub(super) fn some_vertices_lack_heights(src: &Path) -> Result<bool> {
 pub(super) fn copy_with_missing_heights(src: &Path, to: &Path) -> Result<()> {
     let mut out = std::io::BufWriter::new(std::fs::File::create_new(to)?);
     let mut record = Record::default();
+    let mut matched = 0;
     each_byte(src, |byte, separator| {
+        // A number has one point, so a mark that starts within a failed one starts at this byte.
+        matched = if MARK.get(matched) == Some(&byte) { matched + 1 } else { usize::from(MARK.first() == Some(&byte)) };
+        if matched == MARK.len() {
+            let mark = String::from_utf8_lossy(MARK);
+            return Err(crate::DataError::Format(format!(
+                "{} holds the number {mark}, which RustGIS uses for a missing height; change it in the file",
+                src.display()
+            )));
+        }
         if separator {
             record = Record::default();
         } else if let Some((2, comma)) = record.position_ends(byte) {
@@ -249,6 +259,11 @@ mod tests {
         // A null isn't a height, nor a place GDAL reads.
         assert!(!copied(r#"{"type":"LineString","coordinates":[[1,2,null],[3,4,5]]}"#).0);
         assert_eq!(MARK, format!("{MISSING:e}").as_bytes());
+        // A file that already has the mark is refused, whatever digits come before it.
+        let own = dir.path().join("own.geojsonl");
+        std::fs::write(&own, format!(r#"{{"type":"LineString","coordinates":[[1,2],[77.3,4,7{MISSING:e}]]}}"#)).unwrap();
+        let refused = copy_with_missing_heights(&own, &dir.path().join("own.copy")).unwrap_err().to_string();
+        assert!(refused.contains("change it in the file"), "{refused}");
         // Forms GDAL reads besides: a comma at the end, a key with escapes or capitals, single quotes.
         let (mixed, copy) = copied(r#"{"co\u006frdinates":[[1,1, ],[3,4,5]]}"#);
         assert_eq!((mixed, copy), (true, format!(r#"{{"co\u006frdinates":[[1,1, {MISSING:e}],[3,4,5]]}}"#)));
