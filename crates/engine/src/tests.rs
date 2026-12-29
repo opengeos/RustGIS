@@ -14483,6 +14483,45 @@ fn a_warp_made_ahead_lands_what_the_command_makes_here() {
     assert_eq!(s.map().layer_by_name("scan").unwrap().extent(), s.map().layer_by_name("twin").unwrap().extent());
 }
 
+/// #6156: a warp made ahead counts its output in what RustGIS holds until it lands or is dropped, so a
+/// warp started meanwhile plans around it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_warp_waiting_to_land_is_counted_in_what_is_held() {
+    use rustgis_analysis::control::Control;
+    use rustgis_data::memory::held;
+    // Other tests hold memory meanwhile. Read exact totals in their own process.
+    const CHILD: &str = "RUSTGIS_TEST_WARP_HELD";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::a_warp_waiting_to_land_is_counted_in_what_is_held"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && out.contains("1 passed"), "{out}");
+        return;
+    }
+    let mut s = world();
+    scan_layer(&mut s, "scan");
+    let map = |c: f64, r: f64| (500_000.0 + 10.0 * c + 2.0 * r, 4_000_000.0 - 10.0 * r + c);
+    let asked = |name: &str| json!({"layer": "scan", "transform": "affine", "pointsCrs": 32613, "crs": 32613, "points": points_of(map), "name": name});
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &asked("landed")).unwrap();
+    let before = held();
+    let read = ahead.run(&Control::new()).unwrap();
+    let waiting = held().saturating_sub(before);
+    let landed = crate::cmd::reads::read_land(&mut s, read).unwrap();
+    let cells = |k: &str| landed[k].as_u64().unwrap();
+    assert_eq!(waiting, cells("width") * cells("height") * cells("bands") * 4);
+    // A result that never lands gives its part back.
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &asked("dropped")).unwrap();
+    let before = held();
+    let read = ahead.run(&Control::new()).unwrap();
+    assert!(held() > before);
+    drop(read);
+    assert_eq!(held(), before);
+}
+
 /// #4735: a warp that writes a file is made ahead too, with the file staged beside its place and put there as the layer
 /// lands: a Cancel, or a result that never lands, leaves the file there as it was and no stray one beside it.
 #[cfg(not(target_arch = "wasm32"))]
@@ -18223,6 +18262,20 @@ fn reports_group_summarise_relate_export_and_reopen() {
     assert_eq!(count(&s), 0, "an unsaved project reads no picture files");
     s.run("project.saveAs", &json!({"path": dir.join("p.rgis").to_str().unwrap()})).unwrap();
     assert_eq!(count(&s), 1, "only the relative path inside the project folder");
+    // So does the pane's preview, drawn on a copy of the project (#4605).
+    let (drawn, _) = crate::cmd::report::preview_work(&s, pi, 0, None)();
+    let pictures = drawn.unwrap().built.0.blocks.iter().filter(|b| matches!(b, Block::Picture { .. })).count();
+    assert_eq!(pictures, 1, "the preview finds the project's folder");
+    // Its copy holds the live layers' rows, not rows of its own.
+    let (_retained, copy) = crate::cmd::layout::copy_of(&s)();
+    let held = |s: &Session| crate::undo_memory::allocations(&s.project).iter().map(|piece| piece.id()).collect::<Vec<_>>();
+    assert!(!held(&s).is_empty() && held(&s) == held(&copy));
+    // Told to stop, the build ends at a record.
+    {
+        let _stop = rustgis_data::progress::also_stop_when(std::sync::Arc::new(true.into()));
+        let stopped = crate::cmd::report::build(&s, pi).err();
+        assert_eq!(stopped, Some(rustgis_data::DataError::Cancelled.to_string()));
+    }
     // Renaming a report keeps links to it; exports are .pdf or .png only.
     s.run("report.update", &json!({"report": "Cities", "name": "World cities"})).unwrap();
     let countries = s.project.reports.iter().find(|r| r.name == "Countries").unwrap();
@@ -24391,6 +24444,81 @@ fn add_download_reads_copied_sources_ahead() {
     }
 }
 
+/// A GeoPackage upload's tables are read on the read thread, and land as the command reads them
+/// where it runs; one it refuses lands the same refusal.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_uploaded_geopackage_is_read_ahead() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = scaled_dir("upload-gpkg-ahead");
+    let path = dir.0.join("sites.gpkg");
+    write_mixed_collection_gpkg(&path);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        add_tiles_pyramid_table(&conn, "photo");
+    }
+    let good = STANDARD.encode(std::fs::read(&path).unwrap());
+    let outcome = |s: &Session, mark| {
+        let layers: Vec<_> = s
+            .map()
+            .layers
+            .iter()
+            .map(|l| {
+                let raster = l.raster.as_ref().map(|r| (r.subdataset.clone(), r.preview_ok("test").unwrap().width));
+                (l.name.clone(), l.dataset.geometry_type, l.dataset.features.clone(), raster)
+            })
+            .collect();
+        let notices: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+        (layers, notices)
+    };
+    for (data, extra, layers) in [
+        (&good, json!({}), Some(3)),
+        (&good, json!({"stream": true}), None),
+        (&good, json!({"layer": "photo"}), Some(1)),
+        (&good, json!({"layer": "C", "name": "Named", "encoding": "1252"}), Some(2)),
+        // A drawing's system: always copied, whatever `stream` says, and refused or added alike.
+        (&good, json!({"layer": "C", "stream": true, "crs": "ENGINEERING"}), None),
+        (&good, json!({"layer": "missing"}), Some(0)),
+        (&"!!!!".to_string(), json!({}), Some(0)),
+        (&STANDARD.encode(b"not a database"), json!({}), Some(0)),
+    ] {
+        let mut p = extra.clone();
+        p["fileName"] = json!("sites.gpkg");
+        p["data"] = json!(data);
+        assert!(crate::cmd::raster::reads_bytes_ahead(&p), "{extra}: enters the read queue");
+        let mut inline = Session::new(Project::default());
+        let mark = inline.notice_mark();
+        let expected = inline.run("layer.addDataBytes", &p);
+        if let Some(n) = layers {
+            assert_eq!(inline.map().layers.len(), n, "{extra}: {expected:?}");
+        }
+
+        let mut s = Session::new(Project::default());
+        let from = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addDataBytes", &p).unwrap();
+        assert!(ahead.reads(), "{extra}: read ahead");
+        let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+        assert_eq!(crate::cmd::reads::read_land(&mut s, read), expected, "{extra}");
+        assert!(s.read_ahead.is_none(), "{extra}: the read was taken");
+        assert_eq!(outcome(&s, from), outcome(&inline, mark), "{extra}");
+
+        // The command itself takes the read, rather than reading again: looked at before the
+        // landing lets go of what is left.
+        let ready = crate::cmd::raster::add_bytes_ahead(&p).unwrap().run_here().unwrap();
+        let mut s = Session::new(Project::default());
+        let _ = crate::cmd::reads::placing(&mut s, Some(ready), |s| {
+            assert!(s.read_ahead.is_some());
+            let result = crate::cmd::raster::add_bytes::<{ 1 << 29 }>(s, &p);
+            assert!(s.read_ahead.is_none(), "{extra}: the command left the read");
+            result
+        });
+    }
+    // What the command refuses at once isn't read.
+    let mut s = Session::new(Project::default());
+    let p = json!({"fileName": "sites.gpkg", "data": good, "fields": ["n"]});
+    assert!(!crate::cmd::reads::read_ahead(&mut s, "layer.addDataBytes", &p).unwrap().reads());
+}
+
 /// A saved project's GeoPackage raster layer (an upload kept in the project, its table as the
 /// subdataset) reopens through the GeoPackage reader.
 #[cfg(not(target_arch = "wasm32"))]
@@ -29871,7 +29999,14 @@ fn a_project_raster_downloaded_in_the_background_says_its_losses_once_it_lands()
     use rustgis_data::raster::cog::{Example, example_with};
     let clean = example_with(&Example { size: 64, tile: 16, classes: true, ..Example::default() });
     let lossy = example_with(&Example { size: 64, tile: 16, classes: true, no_table: true, ..Example::default() });
-    for (bucket, file, want) in [("s3-landing-lossy", lossy, 1), ("s3-landing-clean", clean, 0)] {
+    // Said by a time animation that waits for it to land too, and then not said again of the map.
+    // One whose file can't be written says it as well.
+    for (bucket, file, want, export) in [
+        ("s3-landing-lossy", lossy.clone(), 1, None),
+        ("s3-landing-clean", clean, 0, None),
+        ("s3-landing-exported", lossy.clone(), 1, Some(true)),
+        ("s3-landing-unwritten", lossy, 1, Some(false)),
+    ] {
         let pixels = rustgis_data::raster::read_bytes("classes.tif", &file).unwrap();
         let base = serve_s3_together(vec![("classes.tif", file)]);
         let mut s = Session::new(Project::default());
@@ -29895,6 +30030,17 @@ fn a_project_raster_downloaded_in_the_background_says_its_losses_once_it_lands()
             t.notices_since(mark).iter().filter(|n| n.text.ends_with("it is a palette image with no colour table: drawn grey")).count()
         };
         assert_eq!(said(&t), 0, "said before it landed");
+        if let Some(written) = export {
+            t.run("time.set", &json!({"dates": ["2001-01-01", "2001-02-01"], "date": "2001-01-01"})).unwrap();
+            let dir = std::env::temp_dir().join(format!("rustgis-landing-steps-{}", std::process::id()));
+            if written {
+                std::fs::create_dir_all(&dir).unwrap();
+            }
+            let ran = t.run("time.export", &json!({"path": dir.join("steps.zip"), "width": 64, "height": 64}));
+            assert_eq!(ran.is_ok(), written, "{ran:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(said(&t), 1, "{:?}", t.notices_since(mark));
+        }
         draw_until(&mut t, |t| rl(t).data.is_some());
         assert!(rl(&t).data.is_some(), "{:?}", rl(&t).error);
         assert_eq!(said(&t), want, "{:?}", t.notices_since(mark));
@@ -31499,6 +31645,26 @@ fn a_zarr_variable_summarised_over_time() {
     let r = s.run("zarr.reduce", &json!({"layer": late, "stat": "max", "name": "warmest"})).unwrap();
     assert_eq!(first(&s, &r), 208.0);
     assert!(s.map().layer_by_name("warmest").is_some());
+    // Run ahead on a thread of its own, as the app does, it adds the same layer; cancelled, none
+    // (#2008).
+    {
+        use crate::cmd::reads::{read_ahead, read_land};
+        use rustgis_analysis::control::Control;
+        let p = json!({"layer": late, "stat": "max", "name": "warmest, ahead"});
+        let layers = s.map().layers.len();
+        let stopped = Control::new();
+        stopped.cancel();
+        assert!(read_ahead(&mut s, "zarr.reduce", &p).unwrap().run(&stopped).is_err());
+        let control = Control::new();
+        let read = read_ahead(&mut s, "zarr.reduce", &p).unwrap().run(&control).unwrap();
+        assert_eq!(s.map().layers.len(), layers, "nothing is added before it lands");
+        let r = read_land(&mut s, read).unwrap();
+        assert_eq!((first(&s, &r), &r["steps"]), (208.0, &json!(2)));
+        // What it refuses is said as the command says it.
+        let bad = json!({"layer": late, "stat": "mode"});
+        let read = read_ahead(&mut s, "zarr.reduce", &bad).unwrap().run(&Control::new()).unwrap();
+        assert!(read_land(&mut s, read).unwrap_err().contains("cube.reduce"));
+    }
     // Kept in the project as a GeoTIFF, read again.
     let text = serde_json::to_string(&s.project).unwrap();
     let mut t = Session::new(Project::default());
@@ -47289,6 +47455,70 @@ fn raster_tools_run_on_another_thread() {
     assert!(runs_in_background("raster.editPixels").is_none());
 }
 
+/// A presentation says nothing of a layer whose source had failed when none of its pages shows that
+/// layer's map, and isn't written without it when one does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_presentation_reports_failed_layers_of_the_maps_it_shows() {
+    let mut s = world();
+    let dir = std::env::temp_dir().join(format!("rustgis-deck-failed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shp = dir.join("sites.shp");
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": shp})).unwrap();
+    s.run("layer.addData", &json!({"path": shp, "name": "gone", "stream": true})).unwrap();
+    for part in ["shp", "shx", "dbf", "prj"] {
+        std::fs::remove_file(shp.with_extension(part)).unwrap();
+    }
+    s.map_mut().layers.iter_mut().find(|l| l.name == "gone").unwrap().source.as_mut().unwrap().error = Some("gone".into());
+    s.notice_landed_rasters();
+    s.run("presentation.new", &json!({"name": "Deck"})).unwrap();
+    let deck = json!({"path": dir.join("deck.pdf"), "dpi": 48});
+    let mark = s.notice_mark();
+    s.run("presentation.export", &deck).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("gone")), "a title page shows no map: {:?}", s.notices_since(mark));
+    s.run("presentation.mapPage", &json!({})).unwrap();
+    let e = s.run("presentation.export", &deck).unwrap_err();
+    assert!(e.contains("gone: could not read"), "{e}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What a saving command would save is told apart from another map, layer or group that has taken
+/// its name since.
+#[test]
+fn what_an_item_save_names_is_told_apart_from_its_namesake() {
+    use crate::cmd::items::{saved_by, saves};
+    let mut s = world();
+    s.run("group.add", &json!({"name": "Places", "layers": ["Cities"]})).unwrap();
+    s.run("map.new", &json!({"name": "Second"})).unwrap();
+    s.run("map.activate", &json!({"name": s.project.maps[0].name.clone()})).unwrap();
+    let group = json!({"kind": "layer", "group": "Places"});
+    let (command, params, name) = saved_by(&s, "layer", &group).unwrap().unwrap();
+    assert!((command, params.get("format")) == ("layer.save", None) && name.starts_with("Places"), "{params} {name}");
+    let (places, second) = (saves(&s, command, &params), saves(&s, "map.save", &json!({"map": "Second"})));
+    assert!(!places.is_empty() && !second.is_empty());
+    assert_eq!(saves(&s, command, &params), places);
+    s.run("group.set", &json!({"group": "Places", "name": "Was"})).unwrap();
+    assert!(saves(&s, command, &params).is_empty());
+    // An empty group removed, and another given its id and its name: past the last id, a new one
+    // takes the lowest that is free.
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Lakes").unwrap().id = u32::MAX;
+    let empty = json!({"group": "Empty"});
+    let mut add = || {
+        s.run("group.add", &json!({"name": "Empty"})).unwrap();
+        let saved = (s.map().groups.iter().find(|g| g.name == "Empty").unwrap().id, saves(&s, command, &empty));
+        s.run("group.remove", &empty).unwrap();
+        saved
+    };
+    let (was, again) = (add(), add());
+    assert!(was.0 == again.0 && was.1 != again.1, "{was:?} {again:?}");
+    s.run("group.add", &json!({"name": "Places", "layers": ["Rivers"]})).unwrap();
+    assert_ne!(saves(&s, command, &params), places);
+    s.project.maps[1].name = "Was".into();
+    s.project.maps[0].name = "Second".into();
+    assert_ne!(saves(&s, "map.save", &json!({"map": "Second"})), second);
+    assert!(saved_by(&s, "obj", &json!({"layer": "Cities"})).unwrap().unwrap().1["format"] == "obj");
+}
+
 /// Export Features and Export Raster written on another thread, as the app writes them (#1291
 /// step 3): the file, the answer and what the export says are those of one written here, nothing
 /// is said until it lands, and one cancelled before it starts writes nothing (a cancel in the
@@ -47313,6 +47543,10 @@ fn exports_run_on_another_thread() {
     s.run("layout.new", &json!({"page": "a4", "orientation": "landscape", "template": "map"})).unwrap();
     s.run("animation.add", &Value::Null).unwrap();
     s.run("animation.add", &json!({"seconds": 1})).unwrap();
+    s.run("presentation.new", &json!({"name": "Slides"})).unwrap();
+    s.run("presentation.mapPage", &json!({})).unwrap();
+    s.run("time.set", &json!({"dates": ["2001-01-01", "2001-02-01"], "date": "2001-01-01"})).unwrap();
+    s.run("gp.run", &json!({"tool": "buffer", "params": {"input": "Cities", "distance": 1000}})).unwrap();
     for (command, file, p) in [
         ("animation.export", "animation.zip", json!({"fps": 2, "width": 64, "height": 64})),
         ("data.convert", "converted.geojson", json!({"layer": "Cities", "format": "geojson"})),
@@ -47327,6 +47561,16 @@ fn exports_run_on_another_thread() {
         ("share.exportLayer", "countries.gpkg", json!({"layer": "Countries", "crs": "EPSG:3857"})),
         ("share.exportRaster", "dem.tif", json!({"layer": dem})),
         ("share.exportRaster", "dem_cog.tif", json!({"layer": dem, "cog": true})),
+        ("share.export3d", "countries.stl", json!({"layer": "Countries"})),
+        ("presentation.export", "slides.png", json!({"dpi": 48})),
+        ("time.export", "steps.zip", json!({"width": 64, "height": 64})),
+        ("imagery.hostedImagery", "tiles.zip", json!({"layer": dem, "maxZoom": 8})),
+        ("imagery.mesh", "dem.obj", json!({"layer": dem})),
+        ("map.save", "map.rgismap", json!({})),
+        ("layer.save", "cities.rgislyr", json!({"layer": "Cities"})),
+        ("project.package", "all.rgispkg", json!({})),
+        ("map.package", "map.rgismpk", json!({"mobile": true})),
+        ("gp.package", "results.rgisgpk", json!({})),
     ] {
         assert!(runs_in_background(command).is_some(), "{command}");
         let (here, there, cancelled) = (at(&format!("here_{file}")), at(&format!("there_{file}")), at(&format!("cancelled_{file}")));
@@ -51090,7 +51334,11 @@ fn size_by_and_sync_state_reads_ahead_count_their_rows() {
     s.run("layer.addData", &json!({"path": path, "name": "streams"})).unwrap();
     s.run("edit.addField", &json!({"layer": "streams", "name": "n", "type": "double"})).unwrap();
     s.clear_history();
-    for (command, p) in [("layer.sizeBy", json!({"layer": "streams", "field": "n"})), ("source.syncState", json!({"layer": "streams"}))] {
+    for (command, p) in [
+        ("layer.sizeBy", json!({"layer": "streams", "field": "n"})),
+        ("source.syncState", json!({"layer": "streams"})),
+        ("cache.fill", Value::Null),
+    ] {
         let read = read_ahead(&mut s, command, &p).unwrap().run(&rustgis_analysis::control::Control::new()).unwrap();
         // A value of its own each time, so each edit replaces the rows the read holds.
         s.run("edit.setValue", &json!({"layer": "streams", "row": 0, "field": "name", "value": command.repeat(512)})).unwrap();
@@ -51101,6 +51349,61 @@ fn size_by_and_sync_state_reads_ahead_count_their_rows() {
         assert!(with_read > without, "{command}: the read's rows were counted: {with_read} with it, {without} without");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fill Cache run ahead projects every layer on the worker, and the layers take those copies as it
+/// lands rather than making them again (#2008). A cancelled fill lands nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_fill_run_ahead_is_taken_by_the_layers() {
+    use crate::cmd::reads::{prepared, read_ahead, read_land};
+    use crate::cmd::workspace::Filled;
+    use rustgis_analysis::control::Control;
+    use rustgis_map::Shapes;
+    let mut s = world();
+    // A second map, in another projection: a fill goes over every map.
+    let mut other = s.map().clone();
+    other.name = "Other".into();
+    other.projection = rustgis_map::Projection::from_code("mollweide").unwrap();
+    s.project.maps.push(other);
+    let stopped = Control::new();
+    stopped.cancel();
+    assert!(read_ahead(&mut s, "cache.auto", &json!({"on": true})).unwrap().run(&stopped).is_err());
+    assert!(!s.auto_cache && s.map().layers.iter().all(|l| l.projected_cache().is_empty()));
+
+    let read = read_ahead(&mut s, "cache.fill", &Value::Null).unwrap().run(&Control::new()).unwrap();
+    let copies = |layers: &mut dyn Iterator<Item = &rustgis_map::Layer>| -> Vec<(u32, usize)> {
+        layers
+            .filter_map(|l| match l.projected_cache() {
+                Shapes::Copies(c) if !c.is_empty() => Some((l.id, c.as_ptr() as usize)),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(copies(&mut s.project.maps.iter().flat_map(|m| &m.layers)).is_empty(), "nothing lands before the command runs");
+    let made = copies(&mut prepared::<Result<Filled, String>>(&read).unwrap().as_ref().unwrap().layers.iter());
+    assert!(made.len() >= 8, "both maps: {made:?}");
+    read_land(&mut s, read).unwrap();
+    assert_eq!(copies(&mut s.project.maps.iter().flat_map(|m| &m.layers)), made, "the worker's copies");
+    // Every layer ready: nothing is left to run ahead.
+    assert!(!read_ahead(&mut s, "cache.fill", &Value::Null).unwrap().reads());
+    // A projection changed while the fill ran: its layers are ready in the new one all the same.
+    s.run("cache.empty", &Value::Null).unwrap();
+    let read = read_ahead(&mut s, "cache.fill", &Value::Null).unwrap().run(&Control::new()).unwrap();
+    s.run("map.projection", &json!({"type": "robinson"})).unwrap();
+    read_land(&mut s, read).unwrap();
+    assert!(s.map().layers.iter().filter(|l| !l.is_raster()).all(|l| l.is_cached("robinson")));
+    // A layer drawn from its own rows takes the worker's extents, and is counted like one filled.
+    let mut held = rustgis_data::Dataset::new("Held", rustgis_data::GeometryType::Point, vec![]);
+    held.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(9.0, 48.0))), vec![]);
+    held.hold_in(rustgis_data::raster::Crs::from_epsg(32632).unwrap()).unwrap();
+    let mut s = Session::new(Project::default());
+    crate::cmd::layer::add_dataset(&mut s, held);
+    s.map_mut().projection = rustgis_map::Projection::Custom("EPSG:32632".into());
+    s.run("cache.empty", &Value::Null).unwrap();
+    let read = read_ahead(&mut s, "cache.fill", &Value::Null).unwrap().run(&Control::new()).unwrap();
+    assert_eq!(read_land(&mut s, read).unwrap()["cached"], 1);
+    assert!(matches!(s.map().layers[0].projected_cache(), Shapes::Rows(_)));
 }
 
 /// A sheet's footer lines its right column up with a legend at the right of the frame, between

@@ -2088,6 +2088,10 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "layout.save" => Command("ui.saveLayout"),
         "layout.export" => Command("ui.exportLayout"),
         "layout.rename" => Dialog("renameLayout"),
+        // Made and then shown in its pane, as their buttons do.
+        "report.new" => Command("ui.newReport"),
+        "presentation.new" => Command("ui.newPresentation"),
+        "notebook.new" => Command("ui.newNotebook"),
         "report.open" => OpenItem("report"),
         "report.export" => Command("ui.exportReport"),
         "report.save" => SaveItem("report"),
@@ -2552,6 +2556,9 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
                 .fold(0.0, f32::max);
             // Enter runs the picked row: the first that is available now until an arrow moves it.
             let mut position = 0;
+            if shown.is_empty() {
+                ui.label(egui::RichText::new(tl!("No command matches")).weak());
+            }
             for ((id, label, loc), why) in shown {
                 let on = why.is_none();
                 let picked = on && position == row;
@@ -2751,43 +2758,49 @@ pub fn about(app: &mut RustGisApp, ctx: &egui::Context) {
             .pivot(Align2::CENTER_CENTER)
             .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
-                let mac = ctx.os().is_mac();
-                egui::Grid::new("keys").striped(true).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
-                    // The keys that run now, from the keymap.
-                    let rows: Vec<(String, String)> = app
-                        .ui
-                        .keymap
-                        .grouped()
-                        .into_iter()
-                        .filter(|(command, ..)| !crate::extensionsui::hidden(app, command))
-                        .map(|(command, params, keys)| {
-                            let keys: Vec<String> = keys.into_iter().map(|c| c.shown(ctx)).collect();
-                            (keys.join(" / "), crate::keymap::label(app, command, params))
-                        })
-                        .collect();
-                    for (k, d) in &rows {
-                        ui.label(egui::RichText::new(k).monospace());
-                        ui.label(d);
-                        ui.end_row();
-                    }
-                    // Clipboard keys are events, outside the keymap.
-                    let clipboard: Vec<String> = crate::keymap::CLIPBOARD
-                        .iter()
-                        .filter_map(|(keys, _)| crate::keymap::Chord::parse(keys))
-                        .map(|c| c.text(mac))
-                        .collect();
-                    let clipboard = clipboard.join(" / ");
-                    for (k, d) in [
-                        (clipboard.as_str(), "Copy / Cut / Paste features"),
-                        ("Mouse wheel", "Zoom about the pointer"),
-                        ("Drag / middle-drag", "Pan (Explore) · any tool"),
-                        ("Shift+drag", "Zoom to a box (Explore)"),
-                        ("Double-click", "Zoom in · finish a sketch"),
-                    ] {
-                        ui.label(egui::RichText::new(tl!(k)).monospace());
-                        ui.label(tl!(d));
-                        ui.end_row();
-                    }
+                // The title bar and frame, kept on screen with × so that the list scrolls in what
+                // is left. A screen under twice this is too short for any window.
+                const AROUND: f32 = 80.0;
+                let most = (ctx.content_rect().height() - AROUND).max(AROUND);
+                egui::ScrollArea::vertical().max_height(most).min_scrolled_height(most).show(ui, |ui| {
+                    let mac = ctx.os().is_mac();
+                    egui::Grid::new("keys").striped(true).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
+                        // The keys that run now, from the keymap.
+                        let rows: Vec<(String, String)> = app
+                            .ui
+                            .keymap
+                            .grouped()
+                            .into_iter()
+                            .filter(|(command, ..)| !crate::extensionsui::hidden(app, command))
+                            .map(|(command, params, keys)| {
+                                let keys: Vec<String> = keys.into_iter().map(|c| c.shown(ctx)).collect();
+                                (keys.join(" / "), crate::keymap::label(app, command, params))
+                            })
+                            .collect();
+                        for (k, d) in &rows {
+                            ui.label(egui::RichText::new(k).monospace());
+                            ui.label(d);
+                            ui.end_row();
+                        }
+                        // Clipboard keys are events, outside the keymap.
+                        let clipboard: Vec<String> = crate::keymap::CLIPBOARD
+                            .iter()
+                            .filter_map(|(keys, _)| crate::keymap::Chord::parse(keys))
+                            .map(|c| c.text(mac))
+                            .collect();
+                        let clipboard = clipboard.join(" / ");
+                        for (k, d) in [
+                            (clipboard.as_str(), "Copy / Cut / Paste features"),
+                            ("Mouse wheel", "Zoom about the pointer"),
+                            ("Drag / middle-drag", "Pan (Explore) · any tool"),
+                            ("Shift+drag", "Zoom to a box (Explore)"),
+                            ("Double-click", "Zoom in · finish a sketch"),
+                        ] {
+                            ui.label(egui::RichText::new(tl!(k)).monospace());
+                            ui.label(tl!(d));
+                            ui.end_row();
+                        }
+                    });
                 });
             });
         app.ui.shortcuts = open;
@@ -3171,6 +3184,37 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    /// The Keyboard Shortcuts window stays inside a short screen, its title within reach, and its
+    /// list scrolls to the last row (#6157). A tall screen shows the whole list at once.
+    #[test]
+    fn the_shortcuts_window_fits_the_screen_and_scrolls() {
+        use egui_kittest::kittest::Queryable;
+        for height in [650.0, 1600.0] {
+            let mut app = crate::RustGisApp::with_sample();
+            app.ui.shortcuts = true;
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1366.0, height))
+                .build_ui_state(|ui, app: &mut crate::RustGisApp| super::about(app, &ui.ctx().clone()), app);
+            h.run_steps(4);
+            let window = h.ctx.memory(|m| m.area_rect(egui::Id::unique(Some("Keyboard Shortcuts")))).unwrap();
+            assert!(window.top() >= 0.0 && window.bottom() <= height, "{height}: {window:?}");
+            let last = "Zoom in · finish a sketch";
+            let shown = h.get_by_label(last).rect().bottom() <= window.bottom();
+            assert_eq!(shown, height > 650.0, "{height}: the last row");
+            h.hover_at(window.center());
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Wheel,
+                delta: egui::vec2(0.0, -5000.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run_steps(30);
+            let row = h.get_by_label(last).rect();
+            assert!(window.contains_rect(row), "{height}: {row:?} in {window:?}");
+        }
+    }
+
     /// Ctrl+A is a standalone table's while its table is the pane in use, a layout open or not;
     /// elsewhere a layout still leaves the key alone, and so does typing.
     #[test]
@@ -3252,6 +3296,21 @@ mod tests {
             h.state_mut().ui.command_search = Some(query.into());
             h.run_steps(3);
             h.get_by_label_contains("开关基准转换格网下载");
+        }
+    }
+
+    /// #6159: a query nothing matches says so instead of leaving the box blank.
+    #[test]
+    fn command_search_says_when_nothing_matches() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(vec2(800.0, 600.0))
+            .build_ui_state(|ui, app: &mut RustGisApp| command_search(app, ui.ctx()), RustGisApp::with_sample());
+        for (query, says) in [("chatbot", true), ("zoom in", false), ("", false)] {
+            h.state_mut().ui.command_search = Some(query.into());
+            h.run_steps(3);
+            assert_eq!(h.query_by_label("No command matches").is_some(), says, "{query:?}");
         }
     }
 
@@ -3355,6 +3414,29 @@ mod tests {
         h.run_steps(2);
         assert_eq!(h.state().ui.right, Some(RightPane::Script));
         assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("script_text"))));
+    }
+
+    /// New Report, New Presentation and New Notebook from Command Search open what they make in
+    /// its pane, as their buttons do (#6192).
+    #[test]
+    fn command_search_opens_the_pane_of_the_item_it_makes() {
+        use crate::RightPane;
+
+        for (typed, pane) in
+            [("report.new", RightPane::Report), ("presentation.new", RightPane::Presentation), ("notebook.new", RightPane::Notebook)]
+        {
+            let mut app = RustGisApp::with_sample();
+            app.ui.command_search = Some(typed.into());
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(vec2(800.0, 600.0))
+                .build_ui_state(|ui, app: &mut RustGisApp| command_search(app, ui.ctx()), app);
+            h.run();
+            h.key_press(Key::Enter);
+            h.run_steps(2);
+            let project = &h.state().session.project;
+            assert_eq!(project.reports.len() + project.presentations.len() + project.notebooks.len(), 1, "{typed}: made once");
+            assert_eq!(h.state().ui.right, Some(pane), "{typed}");
+        }
     }
 
     /// Command Search closed with a row picked and opened again on the next pass starts from the
