@@ -83,8 +83,11 @@ same files. New and changed code follows these rules; not every existing reader 
   (`rustgis_shortcuts` version 1) and saved keymap preferences list `requires` whenever any saved
   binding's `params` need a capability (using an object envelope `{"requires", "bindings"}` in
   preferences so older builds expecting a plain array refuse instead of misinterpreting them), and
-  refuse unknown capabilities on load (#2642). Presentation and notebook readers
-  don't check `requires` yet. A release reads
+  refuse unknown capabilities on load (#2642). A presentation (`.rgispres`) or notebook
+  (`.rgisnb`) saved on its own has the header only when it needs a capability. Reports, bookmarks,
+  colour ramps and locators hold nothing that needs one yet, so they are written without a header,
+  but their readers refuse one they don't know. A deep learning package has its version in
+  `package.json`. A release reads
   `.rgis` format 2 before any writes it (`READ_FORMAT` and `CAPABILITIES` in
   `crates/engine/src/project.rs`), so what is added to format 2 after that comes with a capability
   name, added to `CAPABILITIES` where it is read.
@@ -370,6 +373,10 @@ step without it, saying nothing.
 A saved `map.setTiles` step that sets or clears `layers` or `styleLayers` requires
 `tile-source-style`: an older reader would run it without changing the look. The tile layer
 itself and `map.addTiles` already keep both and need nothing new.
+
+A saved `map.addTiles` step choosing a Protomaps basemap `flavour` requires `pmtiles-flavour`.
+An older reader would replay it with the automatic style. The tile layer itself keeps ordinary
+`styleLayers` and needs no new capability.
 
 Projects and map files that keep what an Earth Engine layer shows (`earthEngine` on a tile layer or a
 raster read from a box, written by `ee.add`) require `earth-engine-source`, as do saved `ee.add` steps
@@ -818,6 +825,13 @@ and saving the legend again without the shape (#3835). Saved `layout.addElement`
 and `null` need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a
 legend requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
 
+Projects with a legend whose line rows are straight (`line_patch` on a legend element) require
+`layout-legend-line-patch`, so an older reader refuses them instead of drawing zigzags and saving
+the legend again without it (#3736). Saved `layout.addElement` and `layout.update` commands whose
+`linePatch` is `straight` require it too; `zigzag` and `null` need nothing. A saved
+`layout.import` or `report.existingTemplate` carrying such a legend requires it as well, and a
+layout file (`.rgislayout`) with one lists it in its header.
+
 Projects with a legend whose names and labels are broken at a width (`wrap_width` on a legend
 element) require `layout-legend-wrap`, so an older reader refuses them instead of drawing one line
 each and saving the legend again without the width (#3854). Saved `layout.addElement` and
@@ -882,6 +896,14 @@ graticule and saving the frame again without the setting (#3261). Saved `layout.
 `true` and `null` need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a
 frame requires it as well, as does a saved `project.openText` whose project has one, and a layout
 file (`.rgislayout`) with one lists it in its header.
+
+Projects with a map frame that follows a map theme (`theme` on a map frame element) require
+`layout-frame-theme`, so an older reader refuses them instead of drawing the layers the map shows and
+saving the frame again without the theme (#4887). Saved `layout.addFrame` and `layout.update`
+commands that give a `theme` require it too (`null` doesn't). A saved `layout.import` or
+`report.existingTemplate` carrying such a frame requires it as well, as does a saved
+`project.openText` whose project has one, and a layout file (`.rgislayout`) with one lists it in its
+header.
 
 Projects with a map frame whose extent indicator is filled (`extent_fill` on a map frame element, or
 `fill` on one of its `more_extents`) require `layout-extent-fill`, so an older reader refuses them

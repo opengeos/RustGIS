@@ -1639,6 +1639,34 @@ left out of any other address that carries it, saved or recorded, for as long as
 A run holds up to 256 different parameter names; a connection or login with yet another one is
 refused (restart RustGIS, or reuse a name) rather than sent without that protection.
 
+**Moving a token out of an address.** Paste a layer address into **Add Data From URL**,
+**Add Tile Layer** or the **Connect** form of **Add From Service** (not the catalogue
+search, which looks up records rather than adding a layer). If it has one reusable key (such as `api_key`,
+`access_token` or `token`) and a saved web connection at the same scheme, host and port has
+**Login** set to **None**, you can tick **Move token to a saved connection**. Choose the
+connection, even if there's only one. For plain HTTP, confirm sending the login unencrypted.
+**Remember on this computer** is a separate choice, off by default and unavailable in the browser.
+On Android a moved token lasts only for this session, even if you ask to remember it: the phone's
+store can't reserve an empty account for the move.
+
+**Move and Add** or **Move and Connect** sets the connection's query login, or its ArcGIS
+token login for `token` on an ArcGIS connection, before requesting the layer. The connection
+now supplies that login for other requests at its origin too. Existing layers there without a
+chosen connection can start using it, even in place of a token with the same name in their
+address. Layers set to anonymous or assigned to another connection keep that choice.
+A failed login leaves the address alone. A failed download doesn't undo a successful login.
+If a download fails, **Add Data From URL** reopens with the token removed and your connection
+selected, unless you've opened another dialog, changed connections or left that map.
+If the store is busy, can't reserve an empty account or already has a secret for that ID, the
+new login lasts only for this session and RustGIS says so. To stop using it, log out; to remove
+the method too, edit the connection and choose **None**.
+
+Leave the box off to add as before, or cancel without changing the connection. RustGIS doesn't
+create a connection from a token, replace a configured login, or offer to move a signature,
+an address marked with an expiry or several credentials together. In commands, give
+`connection.login` the saved connection's `id` and the address as `moveToken` instead of other
+credentials. Then add the layer with the token removed and that ID as `connection`.
+
 Creating a login requires secure random numbers: the operating system's generator on desktop,
 or the browser's `crypto.getRandomValues` in the web app. If that source is missing or fails,
 RustGIS refuses the login rather than using a predictable fallback. A failed replacement leaves
@@ -1873,6 +1901,15 @@ feature count takes, when that alone is too much, or about what the part it read
 the whole file. When it can't determine total memory, the cap is given up to 4 GiB. The web app allows
 caps up to 1,024 MiB to leave space for the rest of the app. The preference is kept with the
 app's settings.
+Several tables of a database added at once (PostGIS, MySQL, MariaDB, SQL Server or a DuckDB file)
+also share one allowance for the rows loaded into memory: three-quarters of the computer's memory
+less what RustGIS already holds, and no more than is free less a margin, but at least 256 MiB; 4 GiB
+when total memory is unknown; or the custom cap when that is less. A table that doesn't fit beside
+those loaded before it is left out whole. A notice
+([`dropped.table-limit`](loss-codes.md#dropped.table-limit)) counts these tables and names the first
+few, and the command's result lists them in `skipped`: add one by name with `"layer"`, when it may use the
+whole budget, or read them in place with `"stream": true`.
+
 For a command-line invocation, use `--read-budget-mib N`. In Python use
 `rustgis.Session(read_budget_mib=N)`, or `s.run("gp.readBudget", mib=N)` for an existing session.
 The Python setting applies to the whole process. Use `mib=None` to restore Automatic, or
@@ -2693,9 +2730,10 @@ be read before it moves on, so every step shows. Scripts, models, notebooks, AI 
 line and **Export** wait for each step. The stretch is fixed at the first slice's range, so a
 colour means the same value at every step, and **Export** writes an animation of it. An axis longer
 than the slider's 20,000 steps (hourly ERA5) takes a period with `"start"` and `"end"`; given
-neither (as the dialog adds it), the layer takes 20,000 steps from the one picked. The project
-keeps such a layer by its store (a folder or a web address) and selection, not as a slice, and
-reads the slider's step again when it opens.
+neither (as the dialog adds it), the layer takes 20,000 steps from the one picked. In the desktop
+app, Add Zarr reads the first step (or a folder's slice) on a thread of its own, with **Cancel**.
+The project keeps such a layer by its store (a folder or a web address) and selection, not as a
+slice, and reads the slider's step again when it opens.
 
 ```sh
 rustgis-cli run --cmd 'layer.addZarr={"path":"air.zarr","variable":"t","time":true}' --cmd 'time.export={"path":"t.gif"}'
@@ -2804,7 +2842,8 @@ closing RustGIS, sign in again or add the protected sources with their credentia
 and user text remain data, so review them before sharing.
 
 A layer added from a saved web-service connection records the connection's id (`"connection"`
-in the `.rgis` file; never its login), so the project needs no token in its addresses. See
+in the `.rgis` file; never its login), including when you move a pasted token to that
+connection as you add the layer. See
 [Web-service logins](#web-service-logins) for what happens when it opens where that connection or
 its login is missing.
 
