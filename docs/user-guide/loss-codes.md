@@ -1205,9 +1205,9 @@ A height or other value was interpolated across cells with no value: a place on 
 
 ### `approximated.resolution` { #approximated.resolution }
 
-A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser).
+A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser), and a map's at most 8,192 a side.
 
-**Where you see it:** exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser). A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
+**Where you see it:** exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser); or a PDF of the map (`share.exportMap` to a `.pdf`, Print Map) of a view wider or taller than about 2,620 points at 300 dpi. A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
 
 **What to do:** Export a smaller page to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back.
 
@@ -1319,7 +1319,7 @@ A map or feature service layer's own symbology was drawn otherwise than the serv
 
 Part of a page, or all of it, was drawn as pictures and not vectors, because its vectors would pass the size a page's content may come to (256 MB, or 64 MB in the browser).
 
-**Where you see it:** a PDF of the map (`share.exportMap` to a `.pdf`, Print Map), which is then one picture, at a lower dpi when the picture would pass 8,192 pixels a side; a PDF or SVG of a layout, and a PDF of a report or a presentation, for the map frames or pages that are too large. The notice gives the dpi of the map's picture, or names the elements and pages.
+**Where you see it:** a PDF of the map (`share.exportMap` to a `.pdf`, Print Map), which is then one picture; a PDF or SVG of a layout, and a PDF of a report or a presentation, for the map frames or pages that are too large. The notice gives the dpi of the map's picture, or names the elements and pages.
 
 **What to do:** Zoom in or hide layers with very many features to keep the vectors, or raise the dpi for sharper pictures.
 

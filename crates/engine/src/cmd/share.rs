@@ -67,7 +67,7 @@ pub fn commands() -> Vec<C> {
         }).inputs(map_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Export Map", map_work)
         .view()
-            .params(r#"{"path": "*.png|*.tif|*.tiff|*.pdf (one page of the view's size, as vectors, with rasters and tiles at the dpi)", "width"?: "points (pixels at 96 dpi), the view fitted in it", "height"?: "points (pixels at 96 dpi)", "dpi"?: "48..600 (default 96)", "fit"?: "true to lower the dpi until a side fits 8192 pixels, saying so (does nothing for a PDF)", "cog"?: "true for a cloud-optimised GeoTIFF"}"#),
+            .params(r#"{"path": "*.png|*.tif|*.tiff|*.pdf (one page of the view's size, as vectors, with rasters and tiles at the dpi)", "width"?: "points (pixels at 96 dpi), the view fitted in it", "height"?: "points (pixels at 96 dpi)", "dpi"?: "48..600 (default 96)", "fit"?: "true to lower the dpi until a side fits 8192 pixels, saying so (a PDF always does)", "cog"?: "true for a cloud-optimised GeoTIFF"}"#),
         C::new("share.exportLayer", "Export Features", "Publish › Output", |s, p| super::exports::write_here(s, p, "share.exportLayer")).inputs(layer_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Export Features", layer_work)
             .view()
@@ -687,14 +687,9 @@ fn pdf_of(map: &mut rustgis_map::Map, view: &View, path: &str, limit: &Limit) ->
     let (w, h) = (mm(view.width), mm(view.height));
     let mut said = None;
     let page = if drawing.overflowed() {
-        // Too large for vectors: the map as one picture, as it is drawn on screen, at the most
-        // pixels a canvas holds.
+        // Too large for vectors: the map as one picture, as it is drawn on screen.
         drop(drawing);
-        let mut view = *view;
-        if let Some(lower) = fitted_dpi(&view, view.pixels_per_point * 96.0, false) {
-            view.pixels_per_point = lower / 96.0;
-        }
-        let pm = rustgis_render::render_pixmap(map, &view)?;
+        let pm = rustgis_render::render_pixmap(map, view)?;
         // Said once the picture is drawn. The budget counts the drawing's pictures (rasters,
         // tiles) as well as its shapes.
         let (mb, items) = (rustgis_render::vector::MAX_COST >> 20, rustgis_render::vector::MAX_ITEMS / 1_000_000);
@@ -788,11 +783,22 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
     sized.extend(dpi_note(&path, dpi));
     // `fit`: a view too large for the DPI asked is drawn at the most that fits, and says so.
     let asked = dpi.filter(|d| d.is_finite()).unwrap_or(96.0).clamp(DPI_RANGE.0, DPI_RANGE.1);
-    // A PDF's page is no canvas: only its pictures have pixels.
-    let dpi = match (fit && !pdf)
+    // A PDF is always fitted: its page is recorded at that size too, and past it would be cut off.
+    let mut lowered = None;
+    let dpi = match (fit || pdf)
         .then(|| fitted_dpi(&export_view(s.map().camera, s.view_size, width, height, Some(asked)), asked, tif))
         .flatten()
     {
+        Some(lower) if pdf => {
+            lowered = Some(Note::loss(
+                LossCode::ApproximatedResolution,
+                format!(
+                    "{path}: its rasters, tiles and the detail of its vectors are drawn at {lower} dpi, not {asked}, the most a view of this size holds ({} pixels a side)",
+                    rustgis_render::MAX_SIDE
+                ),
+            ));
+            Some(lower)
+        }
         Some(lower) => {
             sized.push((
                 rustgis_data::diagnostics::Severity::Info,
@@ -842,6 +848,7 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
             });
             let drawn = drawn?;
             shadows = shadow_warnings(&path, said);
+            shadows.extend(lowered);
             shadows.extend(as_picture);
             shadows.extend(middle);
             rustgis_data::progress::check().map_err(|e| e.to_string())?;

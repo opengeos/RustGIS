@@ -45856,29 +45856,40 @@ fn a_pdf_says_which_faces_it_sets_in_outlines() {
     assert!(eleven[0].contains("Face 10 (") && !eleven[0].contains("Face 11") && eleven[0].ends_with(", and 1 more"), "{eleven:?}");
 }
 
-/// A map too large to keep as vectors is one picture in its PDF, at the most dpi a canvas holds,
-/// said with that dpi and the loss's code; one that fits says nothing (#2008).
+/// A map's PDF holds the whole view: one too large for its dpi is drawn at the most that fits,
+/// said with its code, as is a map too large to keep as vectors, drawn as one picture. One within
+/// both limits says nothing (#2008).
 #[test]
-fn a_map_pdf_past_the_drawing_limit_is_one_picture_and_says_so() {
-    use rustgis_data::loss::LossCode;
+fn a_map_pdf_past_its_limits_holds_the_whole_view_and_says_so() {
+    use rustgis_data::loss::LossCode::{ApproximatedPictured, ApproximatedResolution};
     let mut s = world();
-    let path = std::env::temp_dir().join(format!("rustgis-map-pictured-{}.pdf", std::process::id()));
-    // 3000 points at 300 dpi would be 9375 pixels.
-    let p = json!({"path": path, "width": 3000, "height": 100, "dpi": 300});
-    let mark = s.notice_mark();
-    s.run("share.exportMap", &p).unwrap();
-    assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::ApproximatedPictured)));
+    let path = std::env::temp_dir().join(format!("rustgis-map-limits-{}.pdf", std::process::id()));
+    let mut export = |width: u32, bytes: Option<usize>| {
+        let p = json!({"path": path, "width": width, "height": 100, "dpi": 300});
+        let mark = s.notice_mark();
+        match bytes {
+            Some(bytes) => rustgis_render::testing::with_drawing_limit(bytes, || s.run("share.exportMap", &p)),
+            None => s.run("share.exportMap", &p),
+        }
+        .unwrap();
+        let said = s.notices_since(mark).iter().filter(|n| matches!(n.loss(), Some(ApproximatedPictured | ApproximatedResolution)));
+        let said: Vec<_> = said.map(|n| (n.loss().unwrap(), n.text.clone())).collect();
+        (said, String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned())
+    };
+    assert_eq!(export(1000, None).0, []);
 
-    let mark = s.notice_mark();
-    rustgis_render::testing::with_drawing_limit(200, || s.run("share.exportMap", &p)).unwrap();
-    let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::ApproximatedPictured)).collect();
-    assert_eq!(said.len(), 1);
-    assert!(said[0].text.contains("one picture at 262 dpi"), "{}", said[0].text);
-    let pdf = std::fs::read(&path).unwrap();
-    let width =
-        String::from_utf8_lossy(&pdf).split("/Width ").nth(1).and_then(|t| t.split_whitespace().next()?.parse::<u32>().ok()).unwrap();
-    assert!((8000..=rustgis_render::MAX_SIDE).contains(&width), "{width}");
-    let _ = std::fs::remove_file(path);
+    // 3000 points at 300 dpi would be 9375 pixels, past what a side holds: 262 dpi is within it.
+    let (said, _) = export(3000, None);
+    assert!(matches!(&said[..], [(ApproximatedResolution, text)] if text.contains("at 262 dpi, not 300")), "{said:?}");
+    // As a picture it has as many pixels, both sides at one scale.
+    let (said, pdf) = export(3000, Some(200));
+    assert!(
+        matches!(&said[..], [(ApproximatedResolution, _), (ApproximatedPictured, text)] if text.contains("one picture at 262 dpi")),
+        "{said:?}"
+    );
+    let side = |key: &str| pdf.split(key).nth(1).and_then(|t| t.split_whitespace().next()?.parse::<u32>().ok()).unwrap();
+    assert_eq!((side("/Width "), side("/Height ")), (8188, 273));
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

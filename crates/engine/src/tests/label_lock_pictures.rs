@@ -455,7 +455,8 @@ fn headless_first_export_lock_names_incomplete_streamed_layers() {
         let mut s = make_session(mock_source(Mode::Failed));
         let pdf = map_pdf(&mut s);
         assert!(!pdf.is_empty());
-        assert!(s.notices.iter().any(|n| n.text.contains("Sites")), "the failed read is said: {:?}", s.notices);
+        let failed = |n: &crate::Notice| n.text.contains("Sites") && n.text.contains("the server went away");
+        assert!(s.notices.iter().any(failed), "the failed read is said: {:?}", s.notices);
     }
 
     let _ = std::fs::remove_dir_all(&dir);
