@@ -1,6 +1,8 @@
 use rustgis_data::raster::{Crs, Raster};
 use rustgis_map::Projection;
-use rustgis_map::layout::{FRAME_BORDER_COLOR, FRAME_BORDER_WIDTH, INDICATOR_COLOR, INDICATOR_WIDTH, ProfileFills, ProfileSide};
+use rustgis_map::layout::{
+    FRAME_BORDER_COLOR, FRAME_BORDER_WIDTH, INDICATOR_COLOR, INDICATOR_WIDTH, ProfileFills, ProfileHighlight, ProfileSide,
+};
 
 use super::*;
 use crate::testing::{grid, mantiqueira};
@@ -346,6 +348,7 @@ fn a_thinned_or_gapped_profile_says_on_how_many_pages() {
         unprojected: 0,
         unscaled: None,
         unticked: 0,
+        highlight: None,
     };
     let notes: BTreeMap<ProfileNote, usize> = [(note(12_000, (0, 10_000)), 2), (note(0, (133, 1242)), 1)].into_iter().collect();
     assert_eq!(
@@ -694,6 +697,7 @@ fn fill_loss_notices_say_each_loss_and_none_when_clean() {
         unprojected: 0,
         unscaled: None,
         unticked: 0,
+        highlight: None,
     };
     let clean_notes: BTreeMap<ProfileNote, usize> = [(clean.clone(), 1)].into_iter().collect();
     assert!(profiles_notice(&clean_notes, 1).is_empty());
@@ -743,4 +747,52 @@ fn a_curves_ticks_are_the_frames_whatever_the_rasters_cells() {
     let (marks, past) = section_ticks(&maps[0], &cam, size, &section, &trace).unwrap();
     assert!(marks.len() > 3 && s.values.len() < 10, "{} marks, {} samples", marks.len(), s.values.len());
     assert_eq!((s.ticks, s.unticked), (marks.iter().map(|((x, _), _)| *x).collect::<Vec<_>>(), past));
+}
+
+/// A highlighted stretch is drawn in its colour over its part of the curve, its label over it, and
+/// one past the section's end is said (#5194).
+#[test]
+fn a_highlighted_stretch_is_drawn_between_its_kilometres() {
+    let mut maps = vec![utm_map(mantiqueira(|_, n| n - 7_500_000.0).unwrap())];
+    let line = SectionLine::Line([Coord::new(-44.8, -22.4), Coord::new(-44.6, -22.4)]);
+    let (mut l, id) = page(line, ProfileSide::Bottom, (0.0, 0.0));
+    if let Some(e) = l.element_mut(id) {
+        (e.x, e.y, e.w, e.h) = (30.0, 155.0, 186.0, 40.0);
+    }
+    let magenta = |l: &Layout, maps: &mut Vec<Map>| {
+        let (page, _) = render_pending(l, maps, 100.0, &PageInfo::default()).unwrap();
+        let dots = page.pixels().iter().enumerate().filter(|(_, p)| p.red() > 240 && p.green() < 20 && p.blue() > 240);
+        dots.map(|(i, _)| i % page.width() as usize)
+            .fold(None, |r: Option<(usize, usize)>, x| Some(r.map_or((x, x), |(a, b)| (a.min(x), b.max(x)))))
+    };
+    assert_eq!(magenta(&l, &mut maps), None);
+    let set = |l: &mut Layout, from: f64, to: f64, label: &str| {
+        if let Some(ElementKind::Profile(p)) = l.element_mut(id).map(|e| &mut e.kind) {
+            p.highlight = Some(ProfileHighlight { from, to, color: Rgba::rgb(255, 0, 255), label: label.into() });
+        }
+    };
+    set(&mut l, 5.0, 10.0, "");
+    let (s, _) = profile_samples(&l, &maps, profile_of(&l, id)).unwrap();
+    let total = s.metres.last().copied().unwrap() / 1000.0;
+    // Its pixels span the share of the box its kilometres are of the section's.
+    let (a, b) = magenta(&l, &mut maps).unwrap();
+    let px = |mm: f64| mm / 25.4 * 100.0;
+    for (got, km) in [(a, 5.0), (b, 10.0)] {
+        let want = px(30.0 + 186.0 * km / total);
+        assert!((got as f64 - want).abs() < 5.0, "{got} for {km} km, wanted {want}");
+    }
+    let said = |l: &Layout, maps: &[Map]| profiles_notice(&profiles_not_drawn(l, maps).into_iter().map(|n| (n, 1)).collect(), 1);
+    assert!(said(&l, &maps).is_empty(), "{:?}", said(&l, &maps));
+    set(&mut l, 5.0, 100.0, &"wide ".repeat(19));
+    let told = said(&l, &maps).join(" ");
+    assert!(told.contains("drawn to the section's end"), "{told}");
+    if let Some(e) = l.element_mut(id) {
+        e.w = 40.0;
+    }
+    let told = said(&l, &maps).join(" ");
+    assert!(told.contains("label doesn't fit"), "{told}");
+    set(&mut l, 100.0, 200.0, "");
+    let told = said(&l, &maps).join(" ");
+    assert!(told.contains("not drawn") && told.contains("past its section's"), "{told}");
+    assert_eq!(magenta(&l, &mut maps), None);
 }

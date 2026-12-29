@@ -931,6 +931,8 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-section-line", command_uses_section_line),
     ("layout-profile-fills", command_uses_profile_fills),
     ("layout-section-scale", command_uses_section_scale),
+    ("layout-section-points", command_uses_section_points),
+    ("layout-profile-highlight", command_uses_profile_highlight),
     ("layout-bivariate", command_uses_bivariate),
     ("layout-bivariate-shares", command_uses_bivariate_shares),
     ("layout-text-size", command_uses_text_size),
@@ -2410,7 +2412,7 @@ fn uses_section_line(e: &rustgis_map::layout::Element) -> bool {
 fn command_uses_section_line(id: &str, params: &Value) -> bool {
     let over_ground = |p: &Value| {
         p.get("direction").and_then(Value::as_str).is_some_and(|d| ["line", "path"].iter().any(|k| d.trim().eq_ignore_ascii_case(k)))
-            || ["from", "to", "where"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+            || ["from", "to", "where", "points"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
     };
     let exaggerated = params.get("exaggeration").is_some_and(|v| !v.is_null());
     match id {
@@ -2455,11 +2457,45 @@ fn command_uses_section_scale(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A profile with a highlighted stretch (#5194).
+fn uses_profile_highlight(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::Profile(p) if p.highlight.is_some())
+}
+
+/// A layout command that gives a profile a `highlight` (#5194), which an older reader ignores.
+fn command_uses_profile_highlight(id: &str, params: &Value) -> bool {
+    let marked = params.get("highlight").is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => {
+            marked && params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("profile"))
+        }
+        "layout.update" => marked,
+        // A layout file, read as each of these commands reads its own (`imported_layout_text`).
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"highlight\""], uses_profile_highlight),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_profile_highlight)),
+        _ => false,
+    }
+}
+
+/// A layout command that gives a path section its vertices as `points` (#5194), which an older
+/// reader refuses. (The section saved is a path as any other.)
+fn command_uses_section_points(id: &str, params: &Value) -> bool {
+    let given = |p: &Value| p.get("points").is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("section")) && given(params)
+        }
+        "layout.update" => params.get("section").is_some_and(given),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_section_points)),
+        _ => false,
+    }
+}
+
 /// The keys of `layout.update` only a profile reads (#2863 part 2), besides a `section` given as a
 /// name, which a map frame takes as an object. A chart drawn as a range takes `min` too (#5314):
 /// an update doesn't say which it changes, and a reader that knows the range knows the profile.
 const PROFILE_ONLY_KEYS: &[&str] =
-    &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min", "exaggeration", "fills"];
+    &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min", "exaggeration", "fills", "highlight"];
 
 /// A layout command that adds, changes or brings in a profile beside a map frame (#2863 part 2): an
 /// older reader refuses the kind `profile` of `layout.addElement`, the keys of `layout.update` only
@@ -5067,6 +5103,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(uses_section_line), "layout-section-line"),
         (elements().any(uses_profile_fills), "layout-profile-fills"),
         (elements().any(uses_section_scale), "layout-section-scale"),
+        (elements().any(uses_profile_highlight), "layout-profile-highlight"),
         (elements().any(is_bivariate), "layout-bivariate"),
         (elements().any(has_bivariate_shares), "layout-bivariate-shares"),
         (elements().any(|e| e.kind.has_custom_text_size()), "layout-text-size"),
@@ -7121,6 +7158,16 @@ mod tests {
             (&["layout-profile", "layout-section-line"], "layout.addElement", json!({"kind": "profile", "exaggeration": 5})),
             (&["layout-profile", "layout-profile-fills"], "layout.addElement", json!({"kind": "profile", "fills": {"layer": "Geology"}})),
             (&["layout-section-scale"], "layout.update", json!({"element": 2, "scale": "frame"})),
+            (
+                &["layout-profile", "layout-profile-highlight"],
+                "layout.addElement",
+                json!({"kind": "profile", "highlight": {"from": 1, "to": 2}}),
+            ),
+            (
+                &["layout-section", "layout-section-line", "layout-section-points"],
+                "layout.addElement",
+                json!({"kind": "section", "direction": "path", "points": [[0, 0], [1, 1]]}),
+            ),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
             (&["layout-grid-step-y"], "layout.addElement", json!({"kind": "grid", "step": 10, "stepY": 5})),
             // Classify by bounds typed by hand (#4074): breaks alone mean manual, and manual alone

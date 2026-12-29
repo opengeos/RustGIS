@@ -586,6 +586,63 @@ fn dem(s: &Session, p: &Value) -> Result<std::sync::Arc<rustgis_data::raster::Ra
     })
 }
 
+/// A line's parts as one run of vertices, each part starting where the last ended (±180° being one
+/// meridian); `None` when one doesn't.
+pub(crate) fn joined_parts(parts: &[Vec<Coord>]) -> Option<Vec<Coord>> {
+    let same = |a: &Coord, b: &Coord| rustgis_geom::fold_lon(b.x - a.x).abs() <= 1e-9 && (b.y - a.y).abs() <= 1e-9;
+    let mut path: Vec<Coord> = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+    for part in parts.iter().filter(|part| !part.is_empty()) {
+        let skip = match (path.last(), part.first()) {
+            (Some(a), Some(b)) if !same(a, b) => return None,
+            (Some(_), Some(_)) => 1,
+            _ => 0,
+        };
+        path.extend(part.iter().skip(skip).copied());
+    }
+    Some(path)
+}
+
+/// The vertices, in longitude/latitude, of the line profile `command` reads with `p` (#5194), for a
+/// path section to take: the points given, the line made of them, or the feature `row` of the line
+/// layer `lines`. `Err` says why a path section can't hold it.
+pub fn profiled_path(s: &Session, command: &str, p: &Value) -> Result<Vec<Coord>, String> {
+    let most = rustgis_map::layout::MAX_SECTION_VERTICES;
+    let too_many =
+        |n: usize| format!("that line has {n} vertices, more than the {most} a path section holds: simplify it first (tool simplify)");
+    let path = match command {
+        "profile.create" => points(p)?,
+        "profile.autoComplete" => auto_complete_path(s, p)?.to_vec(),
+        "profile.crossSection" => cross_section_path(p)?.to_vec(),
+        "profile.alongLine" | "profile.alongSelected" => {
+            let name = profile_lines(p)?;
+            let l = s
+                .map()
+                .layer_by_name(name)
+                .filter(|l| l.geometry_type() == GeometryType::Polyline)
+                .ok_or_else(|| format!("no line layer '{name}'"))?;
+            let row = p.get("row").and_then(Value::as_u64).and_then(|r| usize::try_from(r).ok()).ok_or("no line was noted")?;
+            let feature = l.dataset.features.row(row);
+            let geometry = feature.as_ref().and_then(|f| f.geometry()).ok_or("the line profiled is gone")?;
+            let Geometry::Line(parts) = &*geometry else { return Err("the line profiled is gone".into()) };
+            // (Counted before the vertices are converted and copied.)
+            let n: usize = parts.iter().map(Vec::len).sum();
+            if n > most {
+                return Err(too_many(n));
+            }
+            let to = l.dataset.lonlat_conversion().map_err(|e| format!("{name}: {e}"))?;
+            let lonlat =
+                rustgis_data::Dataset::converted_to_lonlat(&to, &geometry).ok_or("that line can't be given in longitude/latitude")?;
+            let Geometry::Line(parts) = &*lonlat else { return Err("the line profiled is gone".into()) };
+            joined_parts(parts).ok_or("that line's parts don't join end to end, so a section can't follow it: split it first")?
+        }
+        _ => return Err(format!("{command} has no line to put on a layout")),
+    };
+    if path.len() > most {
+        return Err(too_many(path.len()));
+    }
+    Ok(path)
+}
+
 /// `profile.autoComplete`'s line: from its first point through its second on to the raster's edge.
 fn auto_complete_path(s: &Session, p: &Value) -> Result<[Coord; 2], String> {
     let pts = points(p)?;
