@@ -26732,7 +26732,7 @@ fn geocoding_skips_addresses_too_long_for_the_server() {
 
 /// Serves `body` with byte ranges (`Range: bytes=a-b` answered 206) until the test ends; returns
 /// the base address and the count of bytes sent.
-fn serve_ranges(body: Vec<u8>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+pub(crate) fn serve_ranges(body: Vec<u8>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     serve_file(body, true)
 }
 
@@ -27291,13 +27291,14 @@ fn a_stac_data_cube_on_the_time_slider() {
     // Files behind the Planetary Computer's signed addresses are refused by `cmd::stac`'s own tests: a local API is never it.
 }
 
-/// `stac.addCube`'s parameters for a cube of two tiles and two dates, its files at `files`.
+/// `stac.addCube`'s parameters for a cube of two tiles and two dates, its files at `files`, their names
+/// ending in `ext`.
 #[cfg(not(target_arch = "wasm32"))]
-fn small_stac_cube(files: &str) -> Value {
+pub(crate) fn small_stac_cube(files: &str, ext: &str) -> Value {
     let item = |tile: &str, date: &str| {
         json!({"type": "Feature", "id": format!("{tile}{date}"), "collection": "cube", "bbox": [10, 45, 11, 46], "geometry": null,
             "properties": {"datetime": format!("{date}T00:00:00Z"), "bdc:tiles": [tile]},
-            "assets": {"NDVI": {"href": format!("{files}/{tile}-{date}.tif")}}})
+            "assets": {"NDVI": {"href": format!("{files}/{tile}-{date}{ext}")}}})
     };
     let found =
         json!({"type": "FeatureCollection", "features": [item("T1", "2024-01-01"), item("T1", "2024-01-17"), item("T2", "2024-01-01")]});
@@ -27313,7 +27314,7 @@ fn small_stac_cube(files: &str) -> Value {
 fn a_stac_cube_read_off_the_window_is_the_one_read_here() {
     use rustgis_analysis::control::Control;
     let (files, _) = serve_ranges(rustgis_data::raster::cog::example(512, 256));
-    let p = small_stac_cube(&files);
+    let p = small_stac_cube(&files, ".tif");
     let mut here = Session::new(Project::default());
     let answer = here.run("stac.addCube", &p).unwrap();
     assert_eq!((answer["tiles"].as_u64(), answer["dates"].as_u64(), answer["rangeFrom"].as_str()), (Some(2), Some(2), Some("sample")));
@@ -27327,13 +27328,19 @@ fn a_stac_cube_read_off_the_window_is_the_one_read_here() {
     assert_eq!(s.run("time.info", &Value::Null).unwrap()["steps"], 3, "the slider keeps its own date");
     // A file that isn't cloud-optimised is refused from its header, not downloaded whole.
     let (plain, _) = serve_ranges(b"not a GeoTIFF at all".repeat(64));
-    let mut bad = small_stac_cube(&plain);
+    let mut bad = small_stac_cube(&plain, ".tif");
     bad["range"] = json!([0, 1]);
     let before = layers(&s);
     let read = crate::cmd::reads::read_ahead(&mut s, "stac.addCube", &bad).unwrap().run(&Control::new());
     let failed = read.and_then(|read| crate::cmd::reads::read_land(&mut s, read)).unwrap_err();
     assert!(failed.contains("T1-2024-01-01.tif"), "{failed}");
     assert_eq!(layers(&s), before);
+    // Addresses that don't name a GeoTIFF, found to be ones as they are read.
+    let unnamed = small_stac_cube(&files, "");
+    let mut s = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut s, "stac.addCube", &unnamed).unwrap().run(&Control::new()).unwrap();
+    assert_eq!(crate::cmd::reads::read_land(&mut s, read).unwrap()["tiles"], 2);
+    assert_eq!((s.map().tiles.len(), s.take_url_requests().len()), (2, 0));
     // Tile layers added while it was read leave room for one of its two: none lands.
     let mut full = Session::new(Project::default());
     let read = crate::cmd::reads::read_ahead(&mut full, "stac.addCube", &p).unwrap().run(&Control::new()).unwrap();

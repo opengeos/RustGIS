@@ -263,6 +263,8 @@ fn typed_period(app: &RustGisApp) -> Result<Option<(String, String)>, String> {
 /// Adds a cube (`cube.open`): a STAC cube where the map is, a Zarr variable whole.
 fn add(app: &mut RustGisApp, e: &Entry) {
     app.ui.cubes.info = None;
+    // Not as it lands: a later add may have failed meanwhile.
+    app.ui.cubes.error = None;
     let mut p = json!({"id": e.id});
     if matches!(e.source, Source::Stac { .. }) {
         p["bbox"] = json!("view");
@@ -286,7 +288,6 @@ fn add(app: &mut RustGisApp, e: &Entry) {
         match result {
             Ok(r) => {
                 let st = &mut app.ui.cubes;
-                st.error = None;
                 let (start, end) = (r["start"].as_str().unwrap_or(""), r["end"].as_str().unwrap_or(""));
                 st.info = Some(match r.get("tiles") {
                     Some(_) => crate::i18n::fmt(

@@ -820,7 +820,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     // A STAC collection's cube: its search, its sample and its files' first headers.
     {
         let (files, _) = super::serve_ranges(rustgis_data::raster::cog::example(512, 256));
-        read(&s, "stac.addCube", &super::small_stac_cube(&files));
+        read(&s, "stac.addCube", &super::small_stac_cube(&files, ".tif"));
     }
     let stack = json!([dem, "dem_later", dem, "dem_later"]);
     let dates = json!(["2020-01-01", "2021-01-01", "2022-01-01", "2023-01-01"]);
@@ -1150,7 +1150,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ),
         (
             "cube.open",
-            "it reads what stac.addCube or layer.addZarr reads, which are run here, for an entry of the catalogue, whose stores are on the internet; between a cube and its licence it looks at Cancel too",
+            "it reads what stac.addCube or layer.addZarr reads, which are run here, for an entry of the catalogue, whose stores are on the internet; with a local entry, a_catalogue_cube_and_its_licence_stop_at_each_look_at_cancel stops it at each look, between a cube and its licence too",
         ),
         (
             "ee.add",

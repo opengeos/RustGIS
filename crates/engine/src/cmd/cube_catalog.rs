@@ -117,8 +117,13 @@ enum CubeOrZarr {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
-    let entry = find(entry_id(p)?)?;
-    let asked = Asked::of(s, &entry, p)?;
+    Ok(Some(super::reads::ahead(OPENING, OPENING.into(), entry_read(s, &find(entry_id(p)?)?, p)?)).into())
+}
+
+/// What `cube.open` reads for `entry`, stopped at each look at Cancel.
+#[cfg(not(target_arch = "wasm32"))]
+fn entry_read(s: &mut Session, entry: &Entry, p: &Value) -> Result<impl FnOnce() -> Result<Opened, String> + Send + use<>, String> {
+    let asked = Asked::of(s, entry, p)?;
     let mut credited = None;
     let work: Box<dyn FnOnce() -> Result<CubeOrZarr, String> + Send> = if asked.zarr {
         let zarr = super::zarr::AddAsked::of(s, &asked.params);
@@ -128,18 +133,19 @@ fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Resul
         credited = (!entry.credit.is_empty()).then(|| entry.url.clone());
         Box::new(move || cube.read().map(|read| CubeOrZarr::Cube(Box::new(read))))
     };
-    let work = move || {
+    Ok(move || {
         let read = work()?;
         let licence = match credited {
             Some(url) => {
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
-                Some(jaxa::licence_blocking(&url))
+                let licence = jaxa::licence_blocking(&url);
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                Some(licence)
             }
             None => None,
         };
-        Ok::<_, String>(Opened { asked, read, licence })
-    };
-    Ok(Some(super::reads::ahead(OPENING, OPENING.into(), work)).into())
+        Ok(Opened { asked, read, licence })
+    })
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -329,4 +335,42 @@ pub fn with_entry(p: &Value) -> Result<Cow<'_, Value>, String> {
 /// `layer.addZarr` (with the files and network permissions).
 pub fn opens_zarr(p: &Value) -> bool {
     ps(p, "id").and_then(|id| cubes::find(id).ok()).is_some_and(|e| matches!(e.source, Source::Zarr { .. }))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use rustgis_analysis::control::{Control, install_progress};
+
+    /// A catalogue's cube stops at each look at Cancel, between the cube and its licence too: what
+    /// was read is never landed, and a licence read as Cancel was pressed isn't taken for one that
+    /// couldn't be.
+    #[test]
+    fn a_catalogue_cube_and_its_licence_stop_at_each_look_at_cancel() {
+        let (files, _) = crate::tests::serve_ranges(rustgis_data::raster::cog::example(512, 256));
+        let cube = crate::tests::small_stac_cube(&files, ".tif");
+        let mut entry = cubes::find("bdc-mod13q1-ndvi").unwrap();
+        entry.url = cube["url"].as_str().unwrap().to_string();
+        entry.source = Source::Stac { collection: "cube".into(), asset: "NDVI".into() };
+        entry.credit = "A test dataset".into();
+        (entry.bbox, entry.start, entry.end) = ([0.0, 40.0, 20.0, 50.0], "2023-05-01".into(), Some("2024-12-31".into()));
+        (entry.range, entry.max_cloud) = (None, None);
+        let p = json!({"bbox": cube["bbox"], "start": cube["start"], "end": cube["end"]});
+        let mut s = Session::new(crate::Project::default());
+        let mut stopped = 0;
+        let opened = loop {
+            let _run = install_progress(Some(Control::cancelled_at_look(stopped + 1)));
+            match entry_read(&mut s, &entry, &p).unwrap()() {
+                Ok(opened) => break opened,
+                Err(why) => assert_eq!(why, rustgis_data::progress::check().unwrap_err().to_string(), "look {}", stopped + 1),
+            }
+            stopped += 1;
+            assert!(stopped < 1000, "it never finishes");
+        };
+        // The search, the range's sample, each tile's header and the licence each look.
+        assert!(stopped >= 6, "{stopped}");
+        assert!(matches!(opened.read, CubeOrZarr::Cube(_)));
+        // The search's server has no licence to give: read, and why it wasn't is kept.
+        assert!(opened.licence.is_some_and(|l| l.is_err()));
+    }
 }

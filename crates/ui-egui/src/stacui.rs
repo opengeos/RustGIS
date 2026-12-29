@@ -137,6 +137,9 @@ pub struct State {
     /// Add as Time Series (#559): the band to follow the time slider with, and its range as typed.
     pub cube_asset: String,
     pub cube_range: String,
+    /// The time series asked for here and not landed yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    adding_cubes: usize,
     pub api: String,
     /// The saved connection this dialog was opened on, by id (see `connectionui::picked`).
     pub connection: Option<String>,
@@ -257,6 +260,8 @@ impl Default for State {
         State {
             cube_asset: String::new(),
             cube_range: String::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            adding_cubes: 0,
             api: stac::EARTH_SEARCH.to_string(),
             connection: None,
             listed: String::new(),
@@ -1744,18 +1749,26 @@ fn cube_row(app: &mut RustGisApp, ui: &mut egui::Ui, busy: bool) {
             return;
         }
     };
+    // Not as it lands: something else may have failed meanwhile.
+    st.error = None;
+    st.adding_cubes += 1;
     crate::zarrui::tell_when_run(app, "stac.addCube", p, |app, landed| {
+        // None when the dialog has been set up anew for another service since: what was added isn't
+        // that one's, but why it couldn't be is still said there.
+        let own = app.ui.stac.adding_cubes > 0;
+        app.ui.stac.adding_cubes = app.ui.stac.adding_cubes.saturating_sub(1);
         let result = match landed {
             crate::Landed::Ran(result) => result,
             crate::Landed::NotRun(why) => Err(why),
         };
         match result {
             Ok(r) => {
-                app.ui.stac.error = None;
-                app.ui.stac.info = Some(i18n::fmt(
-                    "{layers} tiles, {dates} dates: the time slider steps through them",
-                    &[("layers", &r["layers"].to_string()), ("dates", &r["dates"].to_string())],
-                ));
+                if own {
+                    app.ui.stac.info = Some(i18n::fmt(
+                        "{layers} tiles, {dates} dates: the time slider steps through them",
+                        &[("layers", &r["layers"].to_string()), ("dates", &r["dates"].to_string())],
+                    ));
+                }
                 app.map.invalidate();
             }
             Err(e) => app.ui.stac.error = Some(e),

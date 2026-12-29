@@ -2789,6 +2789,8 @@ struct CubeTile {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct CubeRead {
     layers: Vec<CubeTile>,
+    /// The first file of each was found to be a cloud-optimised GeoTIFF.
+    probed: bool,
     /// The grid tiles found.
     tiles: usize,
     dates: Vec<f64>,
@@ -2962,6 +2964,8 @@ impl CubeAdd {
                     None
                 }
                 Err(e) => {
+                    // Cancelled, not a sample that failed.
+                    check()?;
                     said.push(format!(
                         "{collection}: the {asset} files couldn't be sampled for a range ({e}), so each file is stretched on its own"
                     ));
@@ -3020,20 +3024,33 @@ impl CubeAdd {
                 check()?;
                 let file = first.split('#').next().unwrap_or(&first);
                 let header = cog::probe_blocking(&crate::service_logins::fetch_url(tile_anonymous, &first));
+                check()?;
                 if !header.map_err(|e| crate::sources::message_with_address(file, &e))? {
                     return Err(format!("{file}: not a cloud-optimised GeoTIFF read in place; a data cube needs those"));
                 }
             }
             layers.push(CubeTile { name, first, urls, time_public, anonymous: tile_anonymous });
         }
-        Ok(CubeRead { tiles: tiles.len(), layers, dates, items, without, duplicates, sampled, attribution, connection, said })
+        Ok(CubeRead {
+            tiles: tiles.len(),
+            probed: probes,
+            layers,
+            dates,
+            items,
+            without,
+            duplicates,
+            sampled,
+            attribution,
+            connection,
+            said,
+        })
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl CubeRead {
     pub(crate) fn land(self, s: &mut Session) -> CmdResult {
-        let CubeRead { layers, tiles, mut dates, items, without, duplicates, sampled, attribution, connection, said } = self;
+        let CubeRead { layers, probed, tiles, mut dates, items, without, duplicates, sampled, attribution, connection, said } = self;
         for why in said {
             s.warn(why);
         }
@@ -3051,6 +3068,10 @@ impl CubeRead {
         };
         for CubeTile { name, first, urls, time_public, anonymous: tile_anonymous } in layers {
             let mut add = json!({"url": &first, "name": name, "cube": true});
+            // Its header read, it is a GeoTIFF whatever its address says.
+            if probed {
+                add["cog"] = json!(true);
+            }
             if tile_anonymous {
                 add["anonymous"] = json!(true);
             } else if let Some(connection) = connection.as_ref() {
@@ -3242,6 +3263,7 @@ fn sample_range(
     let picked: Vec<&(String, bool)> = (0..n.min(SAMPLE_FILES)).filter_map(|i| newest.get(i * n / n.min(SAMPLE_FILES))).copied().collect();
     let mut values = Vec::new();
     for (href, public_s3) in picked {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let fetch_href = crate::service_logins::fetch_url(anonymous || *public_s3, href);
         let info = values_header(&fetch_href, &uncancelled())?;
         let l = &info.layout;
