@@ -551,11 +551,11 @@ impl GpkgSource {
         if !has_table(&conn, &table)? {
             return Err(DataError::Format(format!("GeoPackage: table '{table}' is listed in gpkg_contents but isn't in the database")));
         }
-        let view = is_view(&conn, &table)?;
         // A view without a key has its rows numbered as they are read. It is copied into the
         // project whole, so an order that changes from one read to the next moves no row's number
         // there.
         let view_key = attribute_view_key(&mut conn, &table)?;
+        let view = !matches!(view_key, ViewKey::Table);
         let first = if let ViewKey::First(key) = &view_key { Some(key.as_str()) } else { None };
         let Columns { pk, fields, left_out, generated, .. } = read_columns(&conn, &table, None, first)?;
         let row_order = match view_key {
