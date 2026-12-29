@@ -836,20 +836,36 @@ mod native {
         NotRevoked,
     }
 
+    /// Structured failure details from a background sign-out revocation, so the UI can localize
+    /// its own warning text without losing queued failures.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct RevocationFailure {
+        pub failed: usize,
+        pub why: String,
+    }
+
     struct Flow {
         progress: Progress,
         cancel: Option<Arc<AtomicBool>>,
         revoked: Option<Revoked>,
+        /// Static tokens forgotten in the same sign-out (not revoked at the portal).
+        not_revoked: usize,
         /// Which sign-out [`revoked`] tells: an earlier revocation finishing late doesn't
         /// overwrite a later sign-in or sign-out.
         revocations: u64,
-        /// A completed sign-out revocation failure waiting for the desktop UI to show once.
-        revocation_notice: Option<String>,
+        /// Completed sign-out revocation failures waiting for the desktop UI to show.
+        revocation_notices: Vec<RevocationFailure>,
     }
 
     fn flow() -> std::sync::MutexGuard<'static, Flow> {
-        static F: Mutex<Flow> =
-            Mutex::new(Flow { progress: Progress::Idle, cancel: None, revoked: None, revocations: 0, revocation_notice: None });
+        static F: Mutex<Flow> = Mutex::new(Flow {
+            progress: Progress::Idle,
+            cancel: None,
+            revoked: None,
+            not_revoked: 0,
+            revocations: 0,
+            revocation_notices: Vec::new(),
+        });
         F.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -863,16 +879,24 @@ mod native {
         flow().revoked.clone()
     }
 
+    /// How the last sign-out's revocation went together with how many static tokens were also
+    /// forgotten locally without portal revocation.
+    pub fn revocation_status() -> Option<(Revoked, usize)> {
+        let f = flow();
+        f.revoked.clone().map(|state| (state, f.not_revoked))
+    }
+
     /// Records a static token's sign-out: forgotten here, not revoked at the portal.
-    pub fn not_revoked() {
+    pub fn not_revoked(count: usize) {
         let mut f = flow();
         f.revoked = Some(Revoked::NotRevoked);
+        f.not_revoked = count;
         f.revocations = f.revocations.wrapping_add(1);
     }
 
-    /// Takes a newly completed revocation failure notice so the UI can warn the user once.
-    pub fn take_revocation_notice() -> Option<String> {
-        flow().revocation_notice.take()
+    /// Drains all completed revocation failures so the UI can warn the user about each one.
+    pub fn take_revocation_notices() -> Vec<RevocationFailure> {
+        std::mem::take(&mut flow().revocation_notices)
     }
 
     /// Stops a sign-in under way.
@@ -997,6 +1021,7 @@ mod native {
             f.progress = Progress::Pending { portal: portal.clone() };
             f.cancel = Some(cancel.clone());
             f.revoked = None;
+            f.not_revoked = 0;
             f.revocations = f.revocations.wrapping_add(1);
         }
         let pending = Pending { portal, client_id: client_id.to_string(), redirect, verifier, state };
@@ -1257,8 +1282,11 @@ mod native {
     }
 
     /// Sends every revocation in `revocations` through `post` and summarizes whether all were
-    /// confirmed.
-    fn run_revocations(revocations: &[Revocation], mut post: impl FnMut(&str, &str) -> Result<(u16, Vec<u8>), String>) -> Revoked {
+    /// confirmed, returning structured failure details when any were not.
+    fn run_revocations(
+        revocations: &[Revocation],
+        mut post: impl FnMut(&str, &str) -> Result<(u16, Vec<u8>), String>,
+    ) -> (Revoked, Option<RevocationFailure>) {
         let mut failed = 0usize;
         let mut first_why = None;
         for r in revocations {
@@ -1270,8 +1298,11 @@ mod native {
             }
         }
         match first_why {
-            None => Revoked::Done,
-            Some(why) => Revoked::Failed(unrevoked_message(failed, &why)),
+            None => (Revoked::Done, None),
+            Some(why) => {
+                let msg = unrevoked_message(failed, &why);
+                (Revoked::Failed(msg), Some(RevocationFailure { failed, why }))
+            }
         }
     }
 
@@ -1309,13 +1340,15 @@ mod native {
     }
 
     /// Sends revocations off the caller's thread and records their outcome in [`revoked`] (and
-    /// [`take_revocation_notice`] on failure). When the system refuses a thread, they come back
-    /// unsent, for the caller to report immediately.
-    pub fn revoke_all(revocations: Vec<Revocation>) -> Result<(), Vec<Revocation>> {
+    /// [`take_revocation_notices`] on failure), alongside `not_revoked` static tokens forgotten
+    /// locally in the same sign-out. When the system refuses a thread, they come back unsent, for
+    /// the caller to report immediately.
+    pub fn revoke_all(revocations: Vec<Revocation>, not_revoked: usize) -> Result<(), Vec<Revocation>> {
         revoke_all_with(
             |send| std::thread::Builder::new().name("rustgis-portal-revoke".into()).spawn(send).map(drop),
             |url, body| post_form_status("the portal", url, body),
             revocations,
+            not_revoked,
         )
     }
 
@@ -1325,6 +1358,7 @@ mod native {
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
         post: impl FnMut(&str, &str) -> Result<(u16, Vec<u8>), String> + Send + 'static,
         revocations: Vec<Revocation>,
+        not_revoked: usize,
     ) -> Result<(), Vec<Revocation>> {
         if revocations.is_empty() {
             return Ok(());
@@ -1332,18 +1366,19 @@ mod native {
         let generation = {
             let mut f = flow();
             f.revoked = Some(Revoked::Sending);
+            f.not_revoked = not_revoked;
             f.revocations = f.revocations.wrapping_add(1);
             f.revocations
         };
         let unsent = revocations.clone();
         let started = spawn(Box::new(move || {
-            let outcome = run_revocations(&revocations, post);
+            let (outcome, failure) = run_revocations(&revocations, post);
             let mut f = flow();
             if f.revocations == generation {
-                f.revoked = Some(outcome.clone());
+                f.revoked = Some(outcome);
             }
-            if let Revoked::Failed(msg) = outcome {
-                f.revocation_notice = Some(msg);
+            if let Some(failure) = failure {
+                f.revocation_notices.push(failure);
             }
         }));
         if started.is_err() {
@@ -1358,7 +1393,7 @@ mod native {
     }
 
     /// Revocations a thread is refused for come back unsent, and portal replies decide whether
-    /// revocation succeeded or failed.
+    /// revocation succeeded or failed. Multiple failed sign-outs preserve every unread notice.
     #[cfg(test)]
     #[test]
     fn revocations_refused_a_thread_come_back_unsent() {
@@ -1366,13 +1401,14 @@ mod native {
         let refuse = |_| Err(std::io::Error::other("no threads left"));
         let ok_post = |_: &str, _: &str| Ok((200, br#"{"success": true}"#.to_vec()));
         let err_post = |_: &str, _: &str| Err("couldn't reach the portal: offline".into());
-        assert!(revoke_all_with(refuse, ok_post, vec![r(), r()]).is_err_and(|unsent| unsent == vec![r(), r()]));
-        assert!(revoke_all_with(|_| Ok(()), ok_post, vec![r()]).is_ok());
-        assert!(revoke_all_with(refuse, ok_post, Vec::new()).is_ok());
-        assert_eq!(run_revocations(&[r(), r()], ok_post), Revoked::Done);
+        assert!(revoke_all_with(refuse, ok_post, vec![r(), r()], 0).is_err_and(|unsent| unsent == vec![r(), r()]));
+        assert!(revoke_all_with(|_| Ok(()), ok_post, vec![r()], 0).is_ok());
+        assert!(revoke_all_with(refuse, ok_post, Vec::new(), 0).is_ok());
+        assert_eq!(run_revocations(&[r(), r()], ok_post), (Revoked::Done, None));
         assert!(matches!(
             run_revocations(&[r(), r()], err_post),
-            Revoked::Failed(msg) if msg.contains("2 portal token(s)") && msg.contains("offline")
+            (Revoked::Failed(msg), Some(RevocationFailure { failed: 2, .. }))
+                if msg.contains("2 portal token(s)") && msg.contains("offline")
         ));
         let mut calls = 0;
         let partial = run_revocations(&[r(), r()], |_, _| {
@@ -1383,7 +1419,24 @@ mod native {
                 Ok((200, br#"{"error": {"error_description": "Invalid token"}}"#.to_vec()))
             }
         });
-        assert!(matches!(partial, Revoked::Failed(msg) if msg.contains("Invalid token") && msg.contains("forgotten here")));
+        assert!(matches!(
+            partial,
+            (Revoked::Failed(msg), Some(RevocationFailure { failed: 1, ref why }))
+                if msg.contains("Invalid token") && msg.contains("forgotten here") && why.contains("Invalid token")
+        ));
+        // Consecutive failed revocations preserve every unread notice until drained.
+        let _ = take_revocation_notices();
+        let run_inline = |job: Box<dyn FnOnce() + Send>| {
+            job();
+            Ok(())
+        };
+        assert!(revoke_all_with(run_inline, |_, _| Err("first portal offline".into()), vec![r()], 0).is_ok());
+        assert!(revoke_all_with(run_inline, |_, _| Err("second portal offline".into()), vec![r()], 1).is_ok());
+        let notices = take_revocation_notices();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices[0].why.contains("first portal offline"));
+        assert!(notices[1].why.contains("second portal offline"));
+        assert!(take_revocation_notices().is_empty());
     }
 
     #[cfg(test)]

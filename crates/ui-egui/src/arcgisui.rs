@@ -18,6 +18,8 @@ pub struct State {
     /// The remembered portal and client id were read.
     loaded: bool,
     pub error: Option<String>,
+    /// Failure warning from an asynchronous sign-out revocation, kept separate from sign-in errors.
+    pub revocation_error: Option<String>,
     /// The browser's sign-in under way: who signed in, or why not.
     #[cfg_attr(not(target_arch = "wasm32"), expect(dead_code, reason = "only the browser signs in through a popup"))]
     pending: Option<crate::Slot<Result<String, String>>>,
@@ -66,7 +68,7 @@ pub fn section(app: &mut RustGisApp, ui: &mut egui::Ui) {
             });
         }
         if let Some(portal) = sign_out {
-            app.ui.arcgis.error = None;
+            app.ui.arcgis.revocation_error = None;
             if let Err(e) = app.run("arcgis.signOut", json!({"portal": portal})) {
                 app.ui.arcgis.error = Some(e);
             }
@@ -74,6 +76,9 @@ pub fn section(app: &mut RustGisApp, ui: &mut egui::Ui) {
         form(app, ui, &t);
         if let Some(e) = &app.ui.arcgis.error {
             crate::diagnosticlog::error_line(ui, e, |text| text.color(t.red));
+        }
+        if let Some(e) = &app.ui.arcgis.revocation_error {
+            ui.push_id("revocation_failed", |ui| crate::diagnosticlog::error_line(ui, e, |text| text.color(t.red)));
         }
     });
 }
@@ -207,17 +212,41 @@ fn start(app: &mut RustGisApp) {
     }
 }
 
-/// Surfaces any completed background sign-out revocation failure as a notice and in the dialog,
+#[cfg(not(target_arch = "wasm32"))]
+fn format_revocation_failure(failure: &arcgis_auth::RevocationFailure) -> String {
+    if failure.failed == 1 {
+        crate::i18n::fmt(
+            "The sign-in was forgotten here, but the portal didn't confirm revoking its token ({why}): it may stay valid on the portal until it expires.",
+            &[("why", failure.why.as_str())],
+        )
+    } else {
+        let count = failure.failed.to_string();
+        crate::i18n::fmt(
+            "The sign-ins were forgotten here, but {count} portal token(s) weren't confirmed revoked ({why}): they may stay valid on the portal until they expire.",
+            &[("count", count.as_str()), ("why", failure.why.as_str())],
+        )
+    }
+}
+
+/// Surfaces any completed background sign-out revocation failures as notices and in the dialog,
 /// and wakes the UI while a revocation request is still in flight.
 pub fn poll_revocation(app: &mut RustGisApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if let Some(msg) = arcgis_auth::take_revocation_notice() {
-            app.session.notify(msg.clone(), true);
-            app.ui.arcgis.error = Some(msg);
-        }
+        // Check Sending before draining notices so a completion racing with this poll is either
+        // caught right below or triggers the scheduled repaint.
         if matches!(arcgis_auth::revoked(), Some(arcgis_auth::Revoked::Sending)) {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        let failures = arcgis_auth::take_revocation_notices();
+        if !failures.is_empty() {
+            let mut combined = Vec::with_capacity(failures.len());
+            for failure in &failures {
+                let msg = format_revocation_failure(failure);
+                app.session.notify(msg.clone(), true);
+                combined.push(msg);
+            }
+            app.ui.arcgis.revocation_error = Some(combined.join(" "));
         }
     }
     #[cfg(target_arch = "wasm32")]
