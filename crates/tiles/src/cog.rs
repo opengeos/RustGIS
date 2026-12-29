@@ -3766,8 +3766,6 @@ fn strip_request_answered(strip_read: &Arc<StripRead>, k: usize, r: Result<Vec<u
 
 #[cfg(test)]
 mod tests {
-    /// A header read under way at a sign-out was asked for with the login that ended: what it
-    /// answers, a refusal too, isn't kept (#5701).
     /// A wait hears the Cancel of the run it is in, not only its own flag.
     #[test]
     fn a_wait_ends_when_its_run_is_cancelled() {
@@ -3782,6 +3780,8 @@ mod tests {
         assert!(asked.elapsed() < Duration::from_secs(60));
     }
 
+    /// A header read under way at a sign-out was asked for with the login that ended: what it
+    /// answers, a refusal too, isn't kept (#5701).
     #[test]
     fn a_header_read_across_a_sign_out_is_not_kept() {
         let _turn = crate::cache::turn();
