@@ -372,3 +372,54 @@ fn a_plain_file_too_large_for_memory_is_refused_with_a_way_out() {
         crate::cmd::raster::PLAIN_ROOM.with(|room| room.set(None));
     });
 }
+
+/// A grey byte scan turned by the fit has cells outside its picture: the warp hides them with an alpha band. The plain file
+/// holds that band as the cloud-optimised one does, so the layer reopens as it is drawn, with its corners see-through.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_grey_scan_keeps_its_transparency_in_a_plain_file_as_in_a_cloud_optimised_one() {
+    use base64::Engine as _;
+    use image::ImageEncoder as _;
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+        .write_image(
+            image::GrayImage::from_fn(40, 20, |x, y| image::Luma([(x * 6 + y * 3) as u8])).as_raw(),
+            40,
+            20,
+            image::ExtendedColorType::L8,
+        )
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("rustgis-georef-save-grey-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    clean_after(&dir, || {
+        let mut s = Session::new(Project::default());
+        s.run(
+            "layer.addDataBytes",
+            &json!({"fileName": "grey.jpg", "data": base64::engine::general_purpose::STANDARD.encode(&jpeg), "as": "scan"}),
+        )
+        .unwrap();
+        // The picture turned 30 degrees: its corners leave the box the warp covers.
+        let (sin, cos) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
+        let at = |c: f64, r: f64| json!([c, r, 10.0 + 0.1 * (c * cos - r * sin), 22.0 - 0.1 * (c * sin + r * cos)]);
+        let points = json!([at(0.0, 0.0), at(40.0, 0.0), at(0.0, 20.0), at(40.0, 20.0)]);
+        s.run("raster.georeference", &json!({"layer": "grey", "transform": "affine", "points": points, "keepSource": true})).unwrap();
+        let ask = |name: &str, cog: bool| json!({"layer": "grey", "transform": "affine", "points": points, "name": name, "path": dir.join(format!("{name}.tif")).display().to_string(), "cog": cog});
+        let mut read = Vec::new();
+        for (name, cog, inline) in
+            [("cog_ahead", true, false), ("plain_ahead", false, false), ("cog_inline", true, true), ("plain_inline", false, true)]
+        {
+            let p = ask(name, cog);
+            let answer = if inline { s.run("raster.georeference", &p).unwrap() } else { ahead(&mut s, &p).unwrap() };
+            let file = rustgis_data::raster::read_path(&dir.join(format!("{name}.tif"))).unwrap();
+            assert_eq!(file.bands.len(), 2, "{name}: grey and its alpha: {answer}");
+            assert_eq!(file.color, rustgis_data::raster::ColorHint::GrayAlpha, "{name}");
+            assert_eq!(file.bands[1].data[0], 0.0, "{name}: the corner is see-through");
+            read.push((name, file));
+        }
+        let bits = |r: &rustgis_data::raster::Raster| r.bands.iter().flat_map(|b| b.data.iter().map(|v| v.to_bits())).collect::<Vec<_>>();
+        for (name, file) in &read {
+            assert_eq!(bits(file), bits(&read[0].1), "{name}: the same pixels as the cloud-optimised file");
+        }
+    });
+}

@@ -1282,8 +1282,9 @@ pub(crate) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
                     let written = if cog {
                         super::raster::write_cog_staged(out, 0, path, super::raster::RESULT_BAND)
                     } else {
-                        super::raster::plain_bytes(out, 0, path, super::raster::plain_room())
-                            .and_then(|bytes| super::raster::write_plain_staged(out, 0, path, super::raster::RESULT_BAND, Some(&bytes)))
+                        super::raster::plain_file(out, path).and_then(|(bytes, every)| {
+                            super::raster::write_plain_staged(out, 0, every, path, super::raster::RESULT_BAND, Some(&bytes))
+                        })
                     };
                     match written {
                         Ok((wrote, file)) => {
@@ -4395,7 +4396,7 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
             // Written beside it, the file is put in its place as the layer is added: a run cancelled
             // before then leaves the file there as it was.
             let stage = |r: &Raster, bytes: Option<&[u8]>| {
-                path.as_deref().map(|p| super::raster::write_plain_staged(r, 0, p, super::raster::RESULT_BAND, bytes)).transpose()
+                path.as_deref().map(|p| super::raster::write_plain_staged(r, 0, false, p, super::raster::RESULT_BAND, bytes)).transpose()
             };
             // The file is the one the layer keeps when it holds every band: encoded once then.
             let (layer, wrote) = if path.is_some() && raster::geotiff::written_bands(&out, 0).len() == out.band_count() {

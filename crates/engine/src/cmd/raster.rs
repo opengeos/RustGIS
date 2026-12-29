@@ -4922,6 +4922,15 @@ pub(crate) fn plain_room() -> usize {
     rustgis_data::memory::planned(256 << 20, usize::MAX, 1)
 }
 
+/// The plain file a warp's result is written as, encoded in memory under [`plain_room`], and whether it holds every band: a grey
+/// picture's alpha band is what hides the cells outside it, so it is written with it (a cloud-optimised file keeps both), and
+/// the other layouts are written as [`plain_bytes`] writes them.
+pub(crate) fn plain_file(r: &Raster, path: &str) -> Result<(Vec<u8>, bool), String> {
+    let every = matches!(r.color, rustgis_data::raster::ColorHint::GrayAlpha);
+    let bytes = if every { every_band_bytes(r, path, plain_room())? } else { plain_bytes(r, 0, path, plain_room())? };
+    Ok((bytes, every))
+}
+
 #[cfg(test)]
 thread_local! {
     /// What a test says the memory plans for a plain file, on its own thread.
@@ -5018,13 +5027,14 @@ pub(super) fn write_cog_staged(
     Ok((wrote_geotiff(r, bi, false, path, Some(cog), band_hint, None)?, staged))
 }
 
-/// [`write_geotiff_with_guidance`]'s plain GeoTIFF, written beside `path` and put in its place when
+/// [`write_geotiff_with_guidance`]'s plain GeoTIFF (every band of `r` when `every`), written beside `path` and put in its place when
 /// the returned file is committed, as [`write_cog_staged`]'s is. It is encoded in memory first, as
 /// `share.exportRaster`'s plain one is, unless `encoded` is that file already; Cancel is looked at as
 /// it is encoded and every megabyte written.
 pub(super) fn write_plain_staged(
     r: &Raster,
     bi: usize,
+    every: bool,
     path: &str,
     band_hint: &str,
     encoded: Option<&[u8]>,
@@ -5043,7 +5053,7 @@ pub(super) fn write_plain_staged(
         look()
     })
     .map_err(|e: std::io::Error| super::exports::io_error(&e, path))?;
-    Ok((wrote_geotiff(r, bi, false, path, None, band_hint, None)?, staged))
+    Ok((wrote_geotiff(r, bi, every, path, None, band_hint, None)?, staged))
 }
 
 /// Formats an unsigned integer with comma thousands separators (`159101` → `"159,101"`).
@@ -5240,9 +5250,9 @@ pub(super) fn write_and_report(s: &mut Session, r: &Raster, bi: usize, path: &st
     let wrote = if cog {
         write_geotiff_with_guidance(r, bi, true, path, RESULT_BAND)?
     } else {
-        let bytes = plain_bytes(r, bi, path, plain_room())?;
+        let (bytes, every) = plain_file(r, path)?;
         rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
-        wrote_geotiff(r, bi, false, path, None, RESULT_BAND, None)?
+        wrote_geotiff(r, bi, every, path, None, RESULT_BAND, None)?
     };
     for note in wrote.notes {
         s.say_written(note);
