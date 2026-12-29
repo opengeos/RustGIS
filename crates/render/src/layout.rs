@@ -1178,6 +1178,7 @@ fn draw_page(
                 patch_width,
                 patch_height,
                 patch_shape,
+                line_patch,
                 wrap_width,
                 font,
                 font_name,
@@ -1230,6 +1231,7 @@ fn draw_page(
                         sizes: *sizes,
                         patch: Patch {
                             shape: patch_shape.kept(),
+                            line: line_patch.kept(),
                             paper: paper_under(layout, e),
                             ..Patch::new(*patch_width, *patch_height)
                         },
@@ -2135,6 +2137,7 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            line_patch: Default::default(),
             wrap_width: None,
             font: Default::default(),
             font_name: None,

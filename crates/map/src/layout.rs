@@ -1257,6 +1257,7 @@ impl Layout {
                     patch_width,
                     patch_height,
                     patch_shape,
+                    line_patch,
                     wrap_width,
                     styles,
                     ..
@@ -1273,6 +1274,7 @@ impl Layout {
                     *show_counts = show_counts.kept();
                     *sizes = sizes.kept();
                     *patch_shape = patch_shape.kept();
+                    *line_patch = line_patch.kept();
                     *wrap_width = wrap_width
                         .filter(|w| w.is_finite() && *w > 0.0)
                         .map(|w| w.clamp(*LEGEND_WRAP_RANGE.start(), *LEGEND_WRAP_RANGE.end()));
