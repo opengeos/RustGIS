@@ -13,6 +13,7 @@ use rustgis_data::raster::{Crs, crs};
 use rustgis_data::{Coord, Dataset, Geometry, GeometryType, Shape, Zm, ZmDrops};
 use rustgis_engine::{Project, Session, grids};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 /// The grids asked for of the server.
 static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -78,7 +79,26 @@ fn turn_on_again() {
 /// What the session says of grids after a command.
 fn said(s: &mut Session) -> Vec<String> {
     s.run("info.project", &serde_json::Value::Null).unwrap();
-    s.notices.iter().filter(|n| n.text.contains("geoid model")).map(|n| n.text.clone()).collect()
+    let lost = |n: &&rustgis_engine::Notice| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedTransformation);
+    s.notices.iter().filter(lost).filter(|n| n.text.contains("geoid model")).map(|n| n.text.clone()).collect()
+}
+
+/// Whether the wait after a conversion ends by a Cancel, and whether each look at Cancel finds that
+/// another grid has arrived.
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+static ARRIVING: AtomicBool = AtomicBool::new(false);
+
+struct Control;
+
+impl rustgis_data::progress::Probe for Control {
+    fn cancelled(&self) -> bool {
+        if ARRIVING.load(SeqCst) {
+            crs::grids_changed();
+        }
+        CANCELLED.load(SeqCst)
+    }
+    fn begin(&self, _total: u64) {}
+    fn advance(&self, _n: u64) {}
 }
 
 #[test]
@@ -142,6 +162,27 @@ fn heights_wait_for_the_grids_they_need() {
     // Not in full again for the same conversion.
     convert(&mut illinois(), 5703).unwrap();
     assert_eq!(said(&mut s).len(), 1);
+
+    // Cancelled in the wait for the grid that heights already converted lacked: nothing changes.
+    static WAITS: AtomicUsize = AtomicUsize::new(0);
+    // Not in the wait for its systems' own grids, before its heights are converted.
+    crs::set_grid_waiter(Some(|of, _| {
+        if matches!(of, crs::GridsOf::Heights(_)) {
+            CANCELLED.store(WAITS.fetch_add(1, SeqCst) == 1, SeqCst);
+        }
+    }));
+    let mut ds = layer(Crs::Epsg(4269), &[(-89.0, 39.0, 200.0), (-89.01, 39.01, 200.0)]);
+    let installed = rustgis_data::progress::install(Some(std::sync::Arc::new(Control)));
+    let cancelled = convert(&mut ds, 5703);
+    assert_eq!((WAITS.load(SeqCst), cancelled.is_err(), height(&ds, 0)), (2, true, 200.0), "{cancelled:?}");
+    CANCELLED.store(false, SeqCst);
+    // Grids arriving in every round: which heights went by the next model can't be counted.
+    ARRIVING.store(true, SeqCst);
+    let e = convert(&mut ds, 5703).unwrap_err();
+    ARRIVING.store(false, SeqCst);
+    assert!(e.contains("datum grids kept arriving"), "{e}");
+    assert_eq!(height(&ds, 0), 200.0);
+    drop(installed);
 
     // Turned on again, with the grid there now: the session asks for it, whose note it said, and the
     // next conversion takes the best model.

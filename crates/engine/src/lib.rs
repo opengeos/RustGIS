@@ -646,6 +646,29 @@ pub(crate) fn listed_text(v: Vec<notice_text::NoticeText>) -> notice_text::Notic
     if more > 0 { NoticeText::format("{list}; and {more} more", [("list", shown), ("more", more.to_string().into())]) } else { shown }
 }
 
+/// One layer's heights converted by a less accurate model, for a notice.
+fn heights_said(label: &str) -> notice_text::NoticeText {
+    use notice_text::NoticeText;
+    let Some(said) = rustgis_data::raster::crs::HeightsSaid::read(label) else { return clip(label, 80).into() };
+    let system = |name: &str| {
+        if name == rustgis_data::crs_block::CrsBlock::ellipsoidal().label() {
+            NoticeText::term("heights above the ellipsoid")
+        } else {
+            clip(name, 80).into()
+        }
+    };
+    NoticeText::format(
+        "{count} of {total} in {layer}, {from} to {to}",
+        [
+            ("count", said.approximated.to_string().into()),
+            ("total", said.heights.to_string().into()),
+            ("layer", clip(&said.layer, 80).into()),
+            ("from", system(&said.from)),
+            ("to", system(&said.to)),
+        ],
+    )
+}
+
 /// Layer names for a notice: the first [`NAMES_SAID`], each clipped, and how many more.
 pub(crate) fn names_said(names: &[String]) -> String {
     let shown: Vec<String> = names.iter().take(NAMES_SAID).map(|n| clip(n, 80)).collect();
@@ -5357,7 +5380,7 @@ impl Session {
             let heights = (!heights.is_empty()).then(|| {
                 notice_text::NoticeText::format(
                     "Heights converted ({names}): the most accurate geoid model or transformation needs a grid RustGIS doesn't have yet, so the next one was used, and they are less accurate",
-                    [("names", names_said(&heights).into())],
+                    [("names", notice_text::NoticeText::list_capped(heights.iter().map(|label| heights_said(label)).collect()))],
                 )
             });
             let said = match (places, heights) {

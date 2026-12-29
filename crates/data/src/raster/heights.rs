@@ -474,15 +474,19 @@ impl Dataset {
             };
             if !lacks.is_empty() {
                 wait_for_grids(GridsOf::Heights(need_at(lacks)));
+                // A Cancel ends the wait too: nothing changes then.
+                crate::progress::check().map_err(|e| e.to_string())?;
             }
             round += 1;
-            if grid_generation() != generation && round <= HEIGHT_ROUNDS {
+            let arrived = grid_generation() != generation;
+            if arrived && round <= HEIGHT_ROUNDS {
                 continue;
             }
             match done {
                 // Grids still arriving: one that came after the conversion was set up is there when
-                // asked for, though a height before went by another model, so none lacking says nothing.
-                Ok(done) if done.lacks.is_empty() && grid_generation() != generation => {
+                // asked for, though a height before went by another model, so those counted may not
+                // be all.
+                Ok(_) if arrived => {
                     return Err(format!(
                         "{}: datum grids kept arriving while its heights were converted; try again once they are there",
                         self.name
@@ -500,9 +504,14 @@ impl Dataset {
         }
         // Converted by the next model where the best one's grid is missing: said, not kept quiet.
         if done.approximated > 0 {
-            let name: String = self.name.chars().take(30).collect();
-            let label = format!("{} of {} in {name}, {} to {}", done.approximated, done.heights, from.label(), to.label());
-            super::crs::note_heights(&need_at(done.lacking_at()), &self.name, &label);
+            let said = super::crs::HeightsSaid {
+                approximated: done.approximated,
+                heights: done.heights,
+                layer: self.name.clone(),
+                from: from.label(),
+                to: to.label(),
+            };
+            super::crs::note_heights(&need_at(done.lacking_at()), &said);
         }
         self.features.with_geometry_rows(|rows| {
             for (i, zm) in done.rows {
@@ -524,7 +533,13 @@ impl Dataset {
             Ok(convert) => convert,
             Err(e) => return Ok(Err((format!("{}: {e}", self.name), None))),
         };
-        let best = best_grids(self.held_in, from, to).filter(|_| convert.moves_heights());
+        // Without telling which grids the best model needs, a less accurate one couldn't be said.
+        let best = best_grids(self.held_in, from, to);
+        if best.is_none() && convert.moves_heights() {
+            let text = format!("{}: which grids converting {} to {} needs can't be told", self.name, from.label(), to.label());
+            return Ok(Err((text, None)));
+        }
+        let best = best.filter(|_| convert.moves_heights());
         let rows = self.features.len();
         // In pieces taken in order, so the first refusal is the one a single thread meets.
         let threads =

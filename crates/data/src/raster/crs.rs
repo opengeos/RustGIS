@@ -1762,13 +1762,12 @@ fn heights_noted() -> &'static std::sync::Mutex<std::collections::HashMap<String
 
 /// Notes that heights were converted by a less accurate geoid model or transformation than their
 /// best, for want of the grids of `need`, for the session to say as it does a system's
-/// ([`take_approximated`]). `label`, which counts them and names their layer, is what the notice
-/// calls it; with the whole name of the `layer` it is part of the key, so each layer is said, and
-/// said again when its count changes.
-/// Past [`MAX_BUILT`] it is still said, but turning downloads on later doesn't bring its grids:
-/// converting its heights again does.
-pub(super) fn note_heights(need: &std::sync::Arc<super::heights::HeightNeed>, layer: &str, label: &str) {
-    let key = format!("{HEIGHTS_KEY}{label} {} {layer}", need.key());
+/// ([`take_approximated`]). `said` is part of the key: each layer is said, and said again when its
+/// count changes. Past [`MAX_BUILT`] it is still said, but turning downloads on later doesn't bring
+/// its grids: converting its heights again does.
+pub(super) fn note_heights(need: &std::sync::Arc<super::heights::HeightNeed>, said: &HeightsSaid) {
+    let label = said.label();
+    let key = format!("{HEIGHTS_KEY}{label} {}", need.key());
     {
         let mut noted = heights_noted().lock().unwrap_or_else(|e| e.into_inner());
         if noted.len() < MAX_BUILT || noted.contains_key(&key) {
@@ -1784,6 +1783,31 @@ pub(super) fn note_heights(need: &std::sync::Arc<super::heights::HeightNeed>, la
     note_used(&key, || label.to_string());
     if let Some(mark) = ConvertMark::of(&key, || label.to_string()) {
         mark.hit();
+    }
+}
+
+/// What a notice says of heights converted by a less accurate model ([`note_heights`]): in parts,
+/// for the session to put in words.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeightsSaid {
+    /// How many of the layer's `heights` it was.
+    pub approximated: usize,
+    pub heights: usize,
+    pub layer: String,
+    /// The vertical systems they were in and are in now.
+    pub from: String,
+    pub to: String,
+}
+
+impl HeightsSaid {
+    /// It as the label a note carries ([`HeightsSaid::read`]).
+    pub fn label(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// What the label of a note of heights ([`is_of_heights`]) says.
+    pub fn read(label: &str) -> Option<Self> {
+        serde_json::from_str(label).ok()
     }
 }
 
@@ -2746,7 +2770,8 @@ impl Converted {
         }
         // Decided as it converts, once a look: a grid arriving before the thread looks doesn't
         // take back what the conversion went through.
-        let approximated = needs_a_missing_grid(key);
+        // Heights are noted only when a grid was missing, which one that arrived since may have cleared.
+        let approximated = is_of_heights(key) || needs_a_missing_grid(key);
         // Without a limit: one key per system converted through between two looks.
         self.keys.lock().unwrap_or_else(|e| e.into_inner()).entry(key.to_string()).or_insert_with(|| (label.to_string(), approximated));
     }
@@ -4541,5 +4566,15 @@ mod tests {
             assert_eq!(crs.needs_wkt(), expected, "{crs:?}");
             assert_eq!(crs.needs_wkt(), saves_wkt(&crs), "{crs:?}");
         }
+    }
+
+    /// A note of heights is kept whether or not a grid is known to be missing as it is recorded: one
+    /// that arrives just before clears that.
+    #[test]
+    fn a_note_of_heights_is_kept_without_a_grid_known_missing() {
+        let converted = Converted::default();
+        converted.note("HEIGHTS a test's", "label");
+        let noted = converted.keys.lock().unwrap().get("HEIGHTS a test's").cloned();
+        assert_eq!(noted, Some(("label".to_string(), true)));
     }
 }

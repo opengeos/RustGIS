@@ -92,9 +92,8 @@ weezl = "0.2"
 # The tests' Zstandard-compressed GeoTIFFs (the version the tiff crate decodes with).
 zstd = { version = "0.14", default-features = false }
 # Coordinate systems and transformations: EPSG, ESRI and IAU tables, datum shifts and grids, in pure
-# Rust (opengeos/RustGIS#2032). From opengeos/terrio until a release after terrio-crs 0.5.0 carries
-# the tables of EPSG v13.108 (PROJ 9.9.1, opengeos/terrio#2264) and datum shifts at a point's
-# height between compound systems (opengeos/terrio#2277).
+# Rust (opengeos/RustGIS#2032). From opengeos/terrio until a release after terrio-crs 0.6.0 carries
+# the listing of the geoid models and grids a height needs (opengeos/terrio#2451).
 terrio-crs = { git = "https://github.com/opengeos/terrio", rev = "7521e71bfc65a8cb367f84a5d36a1c40d23756ad", default-features = false }
 base64 = "0.23"
 # Deflate for PDF image streams.

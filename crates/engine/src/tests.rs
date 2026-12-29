@@ -4362,22 +4362,35 @@ fn a_missing_datum_grid_is_one_notice_per_command() {
 #[test]
 fn heights_approximated_again_are_said_as_heights() {
     let mut s = Session::new(Project::default());
-    let heights = ("HEIGHTS 1 of 2 in wells".to_string(), "1 of 2 in wells".to_string());
+    let of = |approximated, heights, layer: &str| {
+        let (from, to) = ("heights above the ellipsoid".into(), "NAVD88 height".into());
+        let label = rustgis_data::raster::crs::HeightsSaid { approximated, heights, layer: layer.into(), from, to }.label();
+        (format!("HEIGHTS {label}"), label)
+    };
+    let heights = of(1, 2, "wells");
     let mark = s.notice_mark();
     s.note_grid_conversions(std::slice::from_ref(&heights));
     s.say_grid_notes();
     s.note_grid_conversions(std::slice::from_ref(&heights));
     s.say_grid_notes();
     // With another layer's, not said yet: one notice of the loss.
-    let more = ("HEIGHTS 3 of 3 in springs".to_string(), "3 of 3 in springs".to_string());
-    s.note_grid_conversions(&[heights, more]);
+    s.note_grid_conversions(&[heights, of(3, 3, "springs")]);
     s.say_grid_notes();
-    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    let said: Vec<String> = s
+        .notices_since(mark)
+        .iter()
+        .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedTransformation))
+        .map(|n| n.text.clone())
+        .collect();
     assert_eq!(said.len(), 3, "{said:?}");
-    assert!(said[0].starts_with("Heights converted (1 of 2 in wells): "), "{said:?}");
+    assert!(said[0].starts_with("Heights converted (1 of 2 in wells, heights above the ellipsoid to NAVD88 height): "), "{said:?}");
     let again = "1 conversion of heights used a less accurate geoid model or transformation, for want of a grid, as said before";
     assert_eq!(said[1], again);
-    assert!(said[2].starts_with("Heights converted (3 of 3 in springs): ") && said[2].ends_with(again), "{said:?}");
+    assert!(
+        said[2].starts_with("Heights converted (3 of 3 in springs, heights above the ellipsoid to NAVD88 height): ")
+            && said[2].ends_with(again),
+        "{said:?}"
+    );
 }
 
 #[test]
