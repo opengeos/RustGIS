@@ -2493,7 +2493,7 @@ pub(crate) fn bytes_is_jpeg2000(p: &Value) -> bool {
 }
 
 /// Imports base64 file contents, applying the platform's upload cap before decoding.
-fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
+pub(crate) fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
     use base64::Engine;
     let encoding = super::layer::dbf_encoding(p)?;
     let raw_name = match p.get("fileName") {
@@ -2534,6 +2534,22 @@ fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
             ByteRead { drawn: Some(DownloadRead::Page(raster)), encoding: encoding.as_deref(), ..Default::default() },
         );
     }
+    // A GeoPackage upload the desktop app read ahead: its bytes and tables, added as a download's.
+    #[cfg(not(target_arch = "wasm32"))]
+    if raster::is_gpkg_name(&name)
+        && let Some(read) = super::reads::take::<GpkgBytes>(s, &gpkg_bytes_key(&name, p))
+    {
+        let (bytes, tables) = read?;
+        let drawn = Some(DownloadRead::Gpkg(Box::new(tables)));
+        return add_named_bytes_read(
+            s,
+            p,
+            name,
+            bytes,
+            b(p, "zoom"),
+            ByteRead { drawn, encoding: encoding.as_deref(), ..Default::default() },
+        );
+    }
     // A Parquet, FlatGeobuf, or point cloud upload the desktop app read ahead: its bytes, opening
     // and rows.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2563,6 +2579,17 @@ type SourceBytes = Result<(Arc<Vec<u8>>, Result<super::layer::OpenedRead, String
 #[cfg(not(target_arch = "wasm32"))]
 type AsciiBytes = Result<(Vec<u8>, Raster), String>;
 
+/// What `layer.addDataBytes` reads of a GeoPackage ahead: its bytes, and the tables the command adds.
+#[cfg(not(target_arch = "wasm32"))]
+type GpkgBytes = Result<(Arc<Vec<u8>>, super::layer::GpkgBytesRead), String>;
+
+/// The key of [`GpkgBytes`]: the table `"layer"` names, `"stream"` and `"crs"` (a drawing is always
+/// copied) are part of the read.
+#[cfg(not(target_arch = "wasm32"))]
+fn gpkg_bytes_key(name: &str, p: &Value) -> String {
+    format!("gpkg-bytes:{}", json!([name, p.get("layer"), p.get("stream"), p.get("crs")]))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn ascii_bytes_key(name: &str, crs: Option<&str>) -> String {
     format!("ascii-bytes:{}", json!([name, crs.map(str::trim).filter(|c| !c.is_empty())]))
@@ -2582,9 +2609,9 @@ fn bytes_key(name: &str, p: &Value) -> String {
     format!("bytes:{name}")
 }
 
-/// `layer.addDataBytes`'s read of an ASCII grid, Parquet file or point cloud, made ahead on a thread of its own in the desktop
-/// app (#3539): its contents decoded and opened, and read whole when they are a standalone table
-/// or a GeoParquet the command loads rather than reads in place. Other files, files past the
+/// `layer.addDataBytes`'s read of an ASCII grid, GeoPackage, Parquet file or point cloud, made ahead on a thread of its own in the desktop
+/// app (#3539): its contents decoded and opened, and read whole when they are a standalone table,
+/// a GeoPackage's raster tables, or features the command loads rather than reads in place. Other files, files past the
 /// upload limit and a "fields" that isn't a list are left to the command, which reads or refuses
 /// them as it runs (the command line, Python and the browser read where the command runs too).
 #[cfg(not(target_arch = "wasm32"))]
@@ -2612,6 +2639,18 @@ pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
     }
     if (super::layer::fields_given(p).is_some() || super::layer::columns_asked(p)) && !super::layer::is_parquet_name(&name) {
         return None;
+    }
+    if raster::is_gpkg_name(&name) {
+        let (data, key) = (data.to_string(), gpkg_bytes_key(&name, p));
+        // What `read_gpkg_bytes` reads of the command's parameters, not its data.
+        let asked = json!({"layer": p.get("layer"), "stream": p.get("stream"), "crs": p.get("crs")});
+        return Some(super::reads::ahead("Add Data", key, move || -> GpkgBytes {
+            use base64::Engine;
+            let bytes = Arc::new(base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| format!("data: {e}"))?);
+            drop(data);
+            let tables = super::layer::read_gpkg_bytes(&name, &bytes, &asked, true)?;
+            Ok((bytes, tables))
+        }));
     }
     let fields = super::layer::chosen_fields(p).ok()?;
     let lidar = rustgis_data::lidar::is_lidar_name(&name);
@@ -2652,12 +2691,16 @@ fn open_cloud(
 }
 
 /// Whether the desktop app sends `layer.addDataBytes` with `p` to its read queue: a Parquet,
-/// FlatGeobuf, ASCII grid or point cloud, unless the command refuses them at once (a scan). The
-/// queue reads them ahead ([`add_bytes_ahead`]) unless they pass the upload limit or "fields" isn't
-/// a list, which the command then refuses as it runs.
+/// FlatGeobuf, GeoPackage, ASCII grid or point cloud, unless the command refuses them at once (a scan). The
+/// queue reads them ahead ([`add_bytes_ahead`]) unless they pass the upload limit, "fields" isn't
+/// a list, or "fields" or "columns" are given for a file that isn't Parquet: those the command
+/// then refuses as it runs, reading nothing (an ASCII grid it reads there).
 pub fn reads_bytes_ahead(p: &Value) -> bool {
     ps(p, "fileName").and_then(bytes_file_name).is_some_and(|name| {
-        (super::layer::is_opened_ahead(name) || rustgis_data::lidar::is_lidar_name(name) || raster::is_ascii_name(name))
+        (super::layer::is_opened_ahead(name)
+            || raster::is_gpkg_name(name)
+            || rustgis_data::lidar::is_lidar_name(name)
+            || raster::is_ascii_name(name))
             && wants_scan(p, name).is_ok()
     })
 }
@@ -2951,7 +2994,7 @@ pub(crate) fn add_named_bytes_read(
     // An MBTiles archive: held in memory and drawn as a tile layer.
     if rustgis_data::mbtiles::is_mbtiles_name(&name) {
         let url = crate::render::rustgis_tiles::mbtiles::register(&name, &bytes)?;
-        let mut q = json!({"url": url, "kind": "mbtiles", "top": true});
+        let mut q = json!({"url": url, "kind": "mbtiles", "top": true, "zoom": zoom});
         if let Some(n) = ps(p, "name") {
             q["name"] = json!(n);
         }
@@ -4897,6 +4940,47 @@ pub(crate) fn every_band_bytes(r: &Raster, path: &str, most: usize) -> Result<Ve
     })
 }
 
+/// The plain file of band `bi` of `r` (every band when `every`), encoded in memory for `path` and held to `most` bytes (what the
+/// memory plans for: [`plain_room`]): a raster too large for it is refused with the way out, not left to run the computer out
+/// of memory.
+pub(crate) fn plain_bytes(r: &Raster, bi: usize, every: bool, path: &str, most: usize) -> Result<Vec<u8>, String> {
+    let limit = Limit::new(most);
+    let encoded = if every { raster::geotiff::write_all_within(r, &limit) } else { raster::geotiff::write_within(r, bi, &limit) };
+    encoded.map_err(|why| {
+        if limit.passed() {
+            format!(
+                "{path}: a plain GeoTIFF would take more than the {} MiB there is memory for; leave cog out for a cloud-optimised file, which is written in pieces, or write a smaller raster",
+                super::exports::mib(most)
+            )
+        } else {
+            why.code().map_or_else(|| why.to_string(), |code| code.message(&why))
+        }
+    })
+}
+
+/// What the memory plans for a plain file encoded in memory: about the raster's own size again.
+pub(crate) fn plain_room() -> usize {
+    #[cfg(test)]
+    if let Some(room) = PLAIN_ROOM.with(std::cell::Cell::get) {
+        return room;
+    }
+    rustgis_data::memory::planned(256 << 20, usize::MAX, 1)
+}
+
+/// The plain file a warp's result is written as, encoded in memory under [`plain_room`], and whether it holds every band: a grey
+/// picture's alpha band is what hides the cells outside it, so it is written with it (a cloud-optimised file keeps both), and
+/// the other layouts are written as [`plain_bytes`] writes them.
+pub(crate) fn plain_file(r: &Raster, path: &str) -> Result<(Vec<u8>, bool), String> {
+    let every = matches!(r.color, rustgis_data::raster::ColorHint::GrayAlpha);
+    Ok((plain_bytes(r, 0, every, path, plain_room())?, every))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test says the memory plans for a plain file, on its own thread.
+    pub(crate) static PLAIN_ROOM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// [`every_band_bytes`] with explicit pixel-type / NoData options.
 fn every_band_bytes_as(
     r: &Raster,
@@ -4987,13 +5071,14 @@ pub(super) fn write_cog_staged(
     Ok((wrote_geotiff(r, bi, false, path, Some(cog), band_hint, None)?, staged))
 }
 
-/// [`write_geotiff_with_guidance`]'s plain GeoTIFF, written beside `path` and put in its place when
+/// [`write_geotiff_with_guidance`]'s plain GeoTIFF (every band of `r` when `every`), written beside `path` and put in its place when
 /// the returned file is committed, as [`write_cog_staged`]'s is. It is encoded in memory first, as
 /// `share.exportRaster`'s plain one is, unless `encoded` is that file already; Cancel is looked at as
 /// it is encoded and every megabyte written.
-pub(super) fn write_plain_staged(
+pub(crate) fn write_plain_staged(
     r: &Raster,
     bi: usize,
+    every: bool,
     path: &str,
     band_hint: &str,
     encoded: Option<&[u8]>,
@@ -5001,6 +5086,7 @@ pub(super) fn write_plain_staged(
     use std::io::Write;
     let bytes: std::borrow::Cow<'_, [u8]> = match encoded {
         Some(bytes) => bytes.into(),
+        None if every => raster::geotiff::write_all(r).map_err(|e| super::exports::data_error(&e, path))?.into(),
         None => raster::geotiff::write(r, bi).map_err(|e| super::exports::data_error(&e, path))?.into(),
     };
     let look = || rustgis_data::progress::check().map_err(std::io::Error::other);
@@ -5012,7 +5098,7 @@ pub(super) fn write_plain_staged(
         look()
     })
     .map_err(|e: std::io::Error| super::exports::io_error(&e, path))?;
-    Ok((wrote_geotiff(r, bi, false, path, None, band_hint, None)?, staged))
+    Ok((wrote_geotiff(r, bi, every, path, None, band_hint, None)?, staged))
 }
 
 /// Formats an unsigned integer with comma thousands separators (`159101` → `"159,101"`).
@@ -5203,10 +5289,16 @@ fn wrote_with_note(
     }
 }
 
-/// Writes a tool's raster file, a Cloud Optimized GeoTIFF, and reports the same export notes as
-/// `share.exportRaster`.
-pub(super) fn write_and_report(s: &mut Session, r: &Raster, bi: usize, path: &str) -> Result<Value, String> {
-    let wrote = write_geotiff_with_guidance(r, bi, true, path, RESULT_BAND)?;
+/// Writes a tool's raster file, a Cloud Optimized GeoTIFF (a plain one when `cog` is false), and reports the same export
+/// notes as `share.exportRaster`.
+pub(super) fn write_and_report(s: &mut Session, r: &Raster, bi: usize, path: &str, cog: bool) -> Result<Value, String> {
+    let wrote = if cog {
+        write_geotiff_with_guidance(r, bi, true, path, RESULT_BAND)?
+    } else {
+        let (bytes, every) = plain_file(r, path)?;
+        rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
+        wrote_geotiff(r, bi, every, path, None, RESULT_BAND, None)?
+    };
     for note in wrote.notes {
         s.say_written(note);
     }

@@ -202,7 +202,7 @@ pub struct LayoutView {
     pictures_checked: Option<(usize, u64)>,
     /// The last notices of the profiles the page doesn't draw, or draws from fewer samples than
     /// cells or with gaps (#2863).
-    profile_warning: Vec<String>,
+    profile_warning: Vec<rustgis_engine::data::loss::Note>,
     /// The texts of the layout drawn (by its index) cut off on its page, with their lines left
     /// out of their box, as the Format pane tells them (#2346).
     text_losses: Option<(usize, Vec<rustgis_engine::render::layout::TextLoss>)>,
@@ -395,7 +395,7 @@ fn pan_pixmap(
     let kind = &layout.element(id)?.kind;
     let ElementKind::MapFrame { map, center, scale, bearing, pitch, .. } = kind else { return None };
     let env = rustgis_engine::render::layout::series_env(layout, maps).ok()?;
-    let m = maps.iter_mut().find(|m| m.name.eq_ignore_ascii_case(map))?;
+    let m = maps.iter_mut().find(|m| m.is_called(map))?;
     let cam = frame_camera(m, *center, *scale, *bearing, *pitch);
     without_graticule(m, kind.hides_graticule(), |m| frame_map_preview_with(m, cam, w, h, ppp, &env))
 }
@@ -588,8 +588,8 @@ fn show_page(
     if drawn.profiles != app.layout.profile_warning {
         // (An export of this page may have just said the same; it isn't said twice.)
         for note in drawn.profiles.iter().filter(|n| !app.layout.profile_warning.contains(n)) {
-            if app.session.notices.last().is_none_or(|last| last.text != *note) {
-                app.session.warn(note.clone());
+            if app.session.notices.last().is_none_or(|last| last.text != note.text) {
+                app.session.say_warning(note.clone());
             }
         }
         app.layout.profile_warning = drawn.profiles;
@@ -706,7 +706,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         if !worker::start(app, ui.ctx(), &layout, key, dpi, &info, pictures) {
             worker::say_checks_here(app, &layout);
             let started = web_time::Instant::now();
-            match rustgis_engine::cmd::layout::draw_view_page(&layout, &mut app.session.project.maps, dpi, &info, pictures) {
+            let drawn =
+                app.session.on_page(&layout, |page, maps| rustgis_engine::cmd::layout::draw_view_page(page, maps, dpi, &info, pictures));
+            match drawn {
                 Ok(drawn) => show_page(app, ui.ctx(), li, key, landed, started, drawn),
                 Err(failed) => page_failed(app, ui.ctx(), (layout.instance_id(), &layout.name), key, landed, started.elapsed(), failed),
             }
@@ -729,7 +731,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                 if worker::start_pan(app, &ctx, &layout, id, size) {
                     return None;
                 }
-                pan_pixmap(&layout, &mut app.session.project.maps, id, size).map(|pm| pan_texture(&ctx, &pm))
+                app.session.on_page(&layout, |page, maps| pan_pixmap(page, maps, id, size)).map(|pm| pan_texture(&ctx, &pm))
             });
             app.layout.pan_preview = Some((id, map));
         }

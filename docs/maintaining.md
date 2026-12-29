@@ -244,6 +244,8 @@ The same containers require `dggs-system` when Generate Tessellation or Aggregat
 (`a5Grid`, `a5Aggregate`) is given a `system` other than A5: those were A5's tools, and an older
 reader would make A5 cells, warning only that it ignored the key. A blank `system`, `A5` or none
 needs nothing.
+The same containers require `raster-pmtiles-format` for Raster to PMTiles with a non-default
+`format`, so older readers refuse the file rather than writing PNG tiles instead of WebP.
 
 The `model-layer-lists` capability protects array inputs on multi-layer step ports, wired
 names containing a semicolon and tool results feeding multi-layer ports. A result can inherit
@@ -364,6 +366,14 @@ Projects and map files with a tile layer drawn nearest (`map.setTiles` with `"re
 blended and saving it again without the setting. So do projects with a saved `map.addTiles` or
 `map.setTiles` step (in a task, a model or a script) that sets it: an older reader would run the
 step without it, saying nothing.
+
+A saved `map.setTiles` step that sets or clears `layers` or `styleLayers` requires
+`tile-source-style`: an older reader would run it without changing the look. The tile layer
+itself and `map.addTiles` already keep both and need nothing new.
+
+A saved `map.addTiles` step choosing a Protomaps basemap `flavour` requires `pmtiles-flavour`.
+An older reader would replay it with the automatic style. The tile layer itself keeps ordinary
+`styleLayers` and needs no new capability.
 
 Projects and map files that keep what an Earth Engine layer shows (`earthEngine` on a tile layer or a
 raster read from a box, written by `ee.add`) require `earth-engine-source`, as do saved `ee.add` steps
@@ -883,6 +893,14 @@ graticule and saving the frame again without the setting (#3261). Saved `layout.
 `true` and `null` need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a
 frame requires it as well, as does a saved `project.openText` whose project has one, and a layout
 file (`.rgislayout`) with one lists it in its header.
+
+Projects with a map frame that follows a map theme (`theme` on a map frame element) require
+`layout-frame-theme`, so an older reader refuses them instead of drawing the layers the map shows and
+saving the frame again without the theme (#4887). Saved `layout.addFrame` and `layout.update`
+commands that give a `theme` require it too (`null` doesn't). A saved `layout.import` or
+`report.existingTemplate` carrying such a frame requires it as well, as does a saved
+`project.openText` whose project has one, and a layout file (`.rgislayout`) with one lists it in its
+header.
 
 Projects with a map frame whose extent indicator is filled (`extent_fill` on a map frame element, or
 `fill` on one of its `more_extents`) require `layout-extent-fill`, so an older reader refuses them
