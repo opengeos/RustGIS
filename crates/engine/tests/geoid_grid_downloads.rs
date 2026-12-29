@@ -10,6 +10,8 @@
 
 use rustgis_data::crs_block::CrsBlock;
 use rustgis_data::raster::{Crs, crs};
+use rustgis_data::source::edits::{Edits, HeldIn};
+use rustgis_data::source::gpkg;
 use rustgis_data::{Coord, Dataset, Geometry, GeometryType, Shape, Zm, ZmDrops};
 use rustgis_engine::{Project, Session, grids};
 use std::sync::Mutex;
@@ -162,6 +164,32 @@ fn heights_wait_for_the_grids_they_need() {
     // Not in full again for the same conversion.
     convert(&mut illinois(), 5703).unwrap();
     assert_eq!(said(&mut s).len(), 1);
+
+    // Heights edited in a layer and saved to a table in another vertical system: said too, once
+    // they are saved, and only those written.
+    let path = root.join("wells.gpkg");
+    let mut table = layer(Crs::Epsg(4269), &[(-89.0, 39.0, 231.779_570_695_548)]);
+    (table.name, table.crs_block) = ("wells".into(), CrsBlock::of_epsg(5703));
+    std::fs::create_dir_all(&root).unwrap();
+    gpkg::write_in(&table, &path, Crs::Epsg(4269)).unwrap();
+    let table = gpkg::edit::EditTable::open(&path, "wells").unwrap();
+    let new = illinois();
+    let save = |edits: Edits| {
+        let read = table.read_editable(10).unwrap();
+        table.save(&edits, &table.info().fields, [1].into_iter(), &read.revision, HeldIn::of(&new)).unwrap().unwrap()
+    };
+    save(Edits { inserts: new.features.iter().take(1).cloned().collect(), ..Default::default() });
+    let notes = said(&mut s);
+    assert!(
+        notes.len() == 2
+            && notes[1].contains("Heights converted (1 of 1 in wells, heights above the ellipsoid to NAVD88 height): the most accurate"),
+        "{notes:?}"
+    );
+    let stored = table.read_editable(10).unwrap().features;
+    let stored = stored.last().unwrap().zm().unwrap().z().unwrap()[0];
+    assert!((stored - 231.779_570_695_548).abs() < 1e-6, "{stored}");
+    save(Edits { deletes: vec![(1, table.read_editable(10).unwrap().versions[0].1)], ..Default::default() });
+    assert_eq!(said(&mut s).len(), 2, "no height was written");
 
     // Cancelled in the wait for the grid that heights already converted lacked: nothing changes.
     static WAITS: AtomicUsize = AtomicUsize::new(0);

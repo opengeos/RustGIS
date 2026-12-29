@@ -2999,8 +2999,16 @@ impl PostgisSource {
             let mut written: std::collections::HashMap<i64, Written<'_>> = std::collections::HashMap::new();
             // As checked above, so it converts; were it not to, nothing is saved (rolled back),
             // the row given as a conflict, rather than writing it unconverted.
+            // Counted from none: a save tried again on a new connection comes here again.
+            if let Some(heights) = &heights {
+                heights.restart();
+            }
             let encode = |g: &crate::Geometry, zm: Option<&Zm>| {
-                let (placed, placed_zm) = place_for_table(heights.as_ref(), to_table.as_ref(), g, zm)?;
+                if let Some(written) = heights.as_ref().and_then(|heights| heights.wrote(g, zm)) {
+                    let (g, zm) = written.ok()?;
+                    return Some(wkb::encode_with(&g, Some(&zm)));
+                }
+                let (placed, placed_zm) = place_for_table(None, to_table.as_ref(), g, zm)?;
                 Some(wkb::encode_with(&placed, placed_zm.as_deref()))
             };
             let ids: Vec<i64> = edits.updates.iter().map(|(f, _)| f.id.cast_signed()).collect();
@@ -3521,6 +3529,9 @@ impl PostgisSource {
             saved.zm_left_out = zm_left_out;
             Ok(Ok(Ok(saved)))
         })?;
+        if let (Some(heights), Ok(Ok(_))) = (&heights, &outcome) {
+            heights.note(&self.table.name);
+        }
         // Refused: rolled back, nothing saved.
         outcome.map_err(DataError::Format)
     }

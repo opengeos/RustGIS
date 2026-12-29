@@ -676,6 +676,9 @@ impl EditTable {
         .map_err(err)?;
         let revision = self.revision(&tx)?;
         tx.commit().map_err(err)?;
+        if let Some(heights) = &how.heights {
+            heights.note(self.table());
+        }
         let rows_added = feature_writes.added.load(Ordering::Relaxed);
         // A conflict-REPLACE delete fires no delete trigger: those are the evicted.
         let rows_removed = feature_writes.deleted.load(Ordering::Relaxed).saturating_add(evicted.len() as u64);
@@ -866,7 +869,7 @@ impl EditTable {
         }
         // By what the table keeps: a place without a height is read back, and converted, without one, so
         // one the table has no place for isn't used, or each save would move the place by its shift.
-        let at_heights = how.heights.as_ref().and_then(|heights| heights.to_table(g, zm)).transpose().map_err(|fault| match fault {
+        let at_heights = how.heights.as_ref().and_then(|heights| heights.wrote(g, zm)).transpose().map_err(|fault| match fault {
             HeightFault::Place => unconverted(),
             HeightFault::Height => DataError::Format(format!(
                 "{}: it has a height that can't be converted to those of {}: no transformation or geoid model RustGIS has applies there",

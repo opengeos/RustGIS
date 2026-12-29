@@ -649,12 +649,14 @@ pub(crate) fn listed_text(v: Vec<notice_text::NoticeText>) -> notice_text::Notic
 /// One layer's heights converted by a less accurate model, for a notice.
 fn heights_said(label: &str) -> notice_text::NoticeText {
     use notice_text::NoticeText;
-    let Some(said) = rustgis_data::raster::crs::HeightsSaid::read(label) else { return clip(label, 80).into() };
+    // Redacted before it is cut, which could leave part of a login that isn't recognised.
+    let clipped = |text: &str| NoticeText::from(clip(Session::redacted(text).as_str(), 80));
+    let Some(said) = rustgis_data::raster::crs::HeightsSaid::read(label) else { return clipped(label) };
     let system = |name: &str| {
         if name == rustgis_data::crs_block::CrsBlock::ellipsoidal().label() {
             NoticeText::term("heights above the ellipsoid")
         } else {
-            clip(name, 80).into()
+            clipped(name)
         }
     };
     NoticeText::format(
@@ -662,7 +664,7 @@ fn heights_said(label: &str) -> notice_text::NoticeText {
         [
             ("count", said.approximated.to_string().into()),
             ("total", said.heights.to_string().into()),
-            ("layer", clip(&said.layer, 80).into()),
+            ("layer", clipped(&said.layer)),
             ("from", system(&said.from)),
             ("to", system(&said.to)),
         ],
@@ -1431,8 +1433,8 @@ pub struct Session {
     /// ([`Session::say_grid_notes`]).
     crs_notes_said: Vec<String>,
     /// The direct operations between two systems and the conversions of heights whose grid note this
-    /// session has said, by the key each is noted under, so their grids are asked for again when downloads are turned on ([`Session::want_grids_in_use`]),
-    /// as the systems in use are.
+    /// session has said, by the key each is noted under, so their grids are asked for again when
+    /// downloads are turned on ([`Session::want_grids_in_use`]), as the systems in use are.
     grid_needs: Vec<String>,
     /// The coordinate systems a background export or a layout page used on its worker thread, as
     /// (definition, label), for [`Session::say_grid_notes`].

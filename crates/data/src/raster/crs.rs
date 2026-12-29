@@ -1737,7 +1737,7 @@ pub enum GridsOf {
     System(Crs),
     /// The direct operation's from one system to another ([`missing_grids_between`]).
     Pair(Crs, Crs),
-    /// A conversion's of heights, at the places of a layer.
+    /// Those of a conversion of heights, at the places of a layer.
     Heights(std::sync::Arc<super::heights::HeightNeed>),
 }
 

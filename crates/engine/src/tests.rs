@@ -4393,6 +4393,30 @@ fn heights_approximated_again_are_said_as_heights() {
     );
 }
 
+/// A login in a layer's name is redacted before the name is cut, which would leave part of it.
+#[test]
+fn a_login_cut_in_a_notice_of_heights_is_redacted() {
+    use crate::render::rustgis_tiles::logins;
+    let secret = "synthetic-heights-login-7f3a91";
+    let method = logins::Method::Header("X-Key".into());
+    let binding = logins::activate("https://heights-notice.invalid", "synthetic-heights", method, secret, false).unwrap();
+    let label = rustgis_data::raster::crs::HeightsSaid {
+        approximated: 1,
+        heights: 2,
+        layer: format!("{} {secret}", "w".repeat(60)),
+        from: "EGM96 height".into(),
+        to: "NAVD88 height".into(),
+    }
+    .label();
+    let mut s = Session::new(Project::default());
+    s.note_grid_conversions(&[(format!("HEIGHTS {label}"), label)]);
+    s.say_grid_notes();
+    logins::deactivate(&binding);
+    let said = s.notices.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    assert!(said.len() == 1 && said[0].contains("1 of 2 in www"), "{said:?}");
+    assert!(!said[0].contains(&secret[..10]), "{said:?}");
+}
+
 #[test]
 fn custom_projections_switch_keep_scale_query_and_render() {
     let mut s = with_raster();
