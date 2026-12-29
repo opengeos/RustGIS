@@ -3261,6 +3261,19 @@ mod tests {
                 now = read(&paths[0]);
             }
         }
+        // Even past the most fields tried: the key made is the first column, so it is tried before
+        // the other `fid_N` fields.
+        let mut now = table("fid", FieldType::Integer, &[Value::Int(1), Value::Int(1)]);
+        now.fields.extend(["fid_1", "fid_2", "fid_3"].map(|name| Field::new(name, FieldType::Integer)));
+        now.features.edit_rows(|rows| rows.iter_mut().for_each(|row| row.attrs.extend([const { Value::Int(1) }; 3])));
+        let made = is(&[("fid_4", true), ("name", false), ("fid", false), ("fid_1", false), ("fid_2", false), ("fid_3", false)]);
+        for _ in 0..3 {
+            let paths = export(&now);
+            for path in &paths {
+                assert_eq!(columns(path), made, "{path:?}");
+            }
+            now = read(&paths[0]);
+        }
         // Whole numbers held as floats are keys; a fraction isn't.
         let floats = |last: f64| table("fid", FieldType::Integer, &[Value::Float(1.0), Value::Float(last)]);
         for path in export(&floats(2.0)) {
