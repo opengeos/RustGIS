@@ -27334,6 +27334,16 @@ fn a_stac_cube_read_off_the_window_is_the_one_read_here() {
     let failed = read.and_then(|read| crate::cmd::reads::read_land(&mut s, read)).unwrap_err();
     assert!(failed.contains("T1-2024-01-01.tif"), "{failed}");
     assert_eq!(layers(&s), before);
+    // Tile layers added while it was read leave room for one of its two: none lands.
+    let mut full = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut full, "stac.addCube", &p).unwrap().run(&Control::new()).unwrap();
+    for i in 1..rustgis_map::tiles::MAX_TILE_LAYERS {
+        full.run("map.addTiles", &json!({"url": format!("https://o{i}.example.com/{{z}}/{{x}}/{{y}}.png"), "overlay": true})).unwrap();
+    }
+    let before = layers(&full);
+    let refused = crate::cmd::reads::read_land(&mut full, read).unwrap_err();
+    assert!(refused.contains("at most 32 tile layers"), "{refused}");
+    assert_eq!(layers(&full), before);
 }
 
 /// A plugin's command in the app (`leave_downloads`) adds a STAC data cube as the command line

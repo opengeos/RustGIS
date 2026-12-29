@@ -81,12 +81,12 @@ fn open(s: &mut Session, p: &Value) -> CmdResult {
     let entry = find(entry_id(p)?)?;
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(ahead) = super::reads::take::<Result<Opened, String>>(s, OPENING) {
-        let Opened { asked, read } = ahead?;
+        let Opened { asked, read, licence } = ahead?;
         let r = match read {
             CubeOrZarr::Cube(read) => read.land(s)?,
             CubeOrZarr::Zarr(read) => read.land(s, &asked.params)?,
         };
-        return Ok(asked.answer(s, &entry, r));
+        return Ok(asked.answer(s, &entry, r, licence));
     }
     open_entry(s, &entry, p)
 }
@@ -98,11 +98,15 @@ fn entry_id(p: &Value) -> Result<&str, String> {
 /// What `cube.open` is called while it reads on a thread of its own.
 const OPENING: &str = "Open a Data Cube";
 
+/// A collection's licence, or why it wasn't read; `None` when it wasn't asked for yet.
+type Licence = Option<Result<jaxa::Licence, String>>;
+
 /// An entry read, to be added: a STAC cube or a Zarr variable.
 #[cfg(not(target_arch = "wasm32"))]
 struct Opened {
     asked: Asked,
     read: CubeOrZarr,
+    licence: Licence,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -115,23 +119,27 @@ enum CubeOrZarr {
 fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     let entry = find(entry_id(p)?)?;
     let asked = Asked::of(s, &entry, p)?;
+    let mut credited = None;
     let work: Box<dyn FnOnce() -> Result<CubeOrZarr, String> + Send> = if asked.zarr {
         let zarr = super::zarr::AddAsked::of(s, &asked.params);
         Box::new(move || zarr.read().map(CubeOrZarr::Zarr))
     } else {
         let cube = super::stac::CubeAdd::of(s, &asked.params)?;
-        // Read now, the licence is kept for the answer; why it wasn't is said there.
-        let credited = (!entry.credit.is_empty()).then(|| entry.url.clone());
-        Box::new(move || {
-            let read = cube.read()?;
-            if let Some(url) = credited {
-                rustgis_data::progress::check().map_err(|e| e.to_string())?;
-                let _ = jaxa::licence_blocking(&url);
-            }
-            Ok(CubeOrZarr::Cube(Box::new(read)))
-        })
+        credited = (!entry.credit.is_empty()).then(|| entry.url.clone());
+        Box::new(move || cube.read().map(|read| CubeOrZarr::Cube(Box::new(read))))
     };
-    Ok(Some(super::reads::ahead(OPENING, OPENING.into(), move || work().map(|read| Opened { asked, read }))).into())
+    let work = move || {
+        let read = work()?;
+        let licence = match credited {
+            Some(url) => {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                Some(jaxa::licence_blocking(&url))
+            }
+            None => None,
+        };
+        Ok::<_, String>(Opened { asked, read, licence })
+    };
+    Ok(Some(super::reads::ahead(OPENING, OPENING.into(), work)).into())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -155,7 +163,7 @@ fn find(id: &str) -> Result<Entry, String> {
 pub(crate) fn open_entry(s: &mut Session, e: &Entry, p: &Value) -> CmdResult {
     let asked = Asked::of(s, e, p)?;
     let r = s.run(if asked.zarr { "layer.addZarr" } else { "stac.addCube" }, &asked.params)?;
-    Ok(asked.answer(s, e, r))
+    Ok(asked.answer(s, e, r, None))
 }
 
 /// The command an entry is added by, its parameters worked out from `cube.open`'s.
@@ -211,9 +219,10 @@ impl Asked {
     }
 
     /// The command's answer with the entry, its period and its credit.
-    fn answer(self, s: &mut Session, e: &Entry, mut r: Value) -> Value {
+    /// `licence`: its collection's, or why it wasn't read, when that was read with the entry.
+    fn answer(self, s: &mut Session, e: &Entry, mut r: Value, licence: Licence) -> Value {
         if !self.zarr && !e.credit.is_empty() {
-            credit(s, e, &mut r);
+            credit(s, e, &mut r, licence);
         }
         if let Some(o) = r.as_object_mut() {
             o.insert("cube".into(), json!(e.id));
@@ -230,13 +239,13 @@ impl Asked {
 /// Gives the credit a STAC cube's tile layers took (`stac.addCube`'s `attribution`), as its terms
 /// ask, and its collection's licence (a JAXA Earth dataset's: JAXA's terms for most, NASA's or
 /// Copernicus's for some), or says why it wasn't read.
-fn credit(s: &mut Session, e: &Entry, r: &mut Value) {
+fn credit(s: &mut Session, e: &Entry, r: &mut Value, licence: Licence) {
     r["credit"] = json!(e.credit);
     // The browser reads the licence in the pane instead.
     #[cfg(target_arch = "wasm32")]
-    let _ = s;
+    let _ = (s, licence);
     #[cfg(not(target_arch = "wasm32"))]
-    match jaxa::licence_blocking(&e.url) {
+    match licence.unwrap_or_else(|| jaxa::licence_blocking(&e.url)) {
         Ok(l) => r["license"] = json!({"url": l.url, "title": l.title}),
         Err(why) => s.warn(format!("{}: its collection's licence wasn't read ({why}); JAXA's terms are at {}", e.name, jaxa::TERMS)),
     }
