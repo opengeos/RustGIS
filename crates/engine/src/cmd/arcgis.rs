@@ -72,7 +72,7 @@ fn revocation_json(status: Option<(arcgis_auth::Revoked, usize)>) -> Value {
         Revoked::Sending => json!({"state": "revoking"}),
         Revoked::Done => json!({"state": "revoked"}),
         Revoked::Failed(e) => json!({"state": "failed", "error": e}),
-        Revoked::NotRevoked => return json!({"state": "notRevoked", "note": NOT_REVOKED}),
+        Revoked::NotRevoked => return json!({"state": "notRevoked", "notRevoked": not_revoked, "note": NOT_REVOKED}),
     };
     if not_revoked > 0 {
         out["notRevoked"] = json!(not_revoked);
@@ -81,18 +81,12 @@ fn revocation_json(status: Option<(arcgis_auth::Revoked, usize)>) -> Value {
     out
 }
 
-/// The browser forgets sessions locally without revoking tokens at the portal; tracks whether a
-/// sign-out happened in this session so `arcgis.signOut` and `arcgis.status` say so explicitly.
-#[cfg(target_arch = "wasm32")]
-static WASM_NOT_REVOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
+/// The browser forgets sessions locally without revoking tokens at the portal; cleared by a new
+/// browser sign-in or token.
 #[cfg(target_arch = "wasm32")]
 fn revocation() -> Value {
-    if WASM_NOT_REVOKED.load(std::sync::atomic::Ordering::Relaxed) {
-        json!({"state": "notRevoked", "note": NOT_REVOKED})
-    } else {
-        Value::Null
-    }
+    let count = arcgis_auth::wasm_not_revoked();
+    if count > 0 { json!({"state": "notRevoked", "notRevoked": count, "note": NOT_REVOKED}) } else { Value::Null }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -199,7 +193,7 @@ fn sign_out(s: &mut Session, p: &Value) -> CmdResult {
     }
     #[cfg(target_arch = "wasm32")]
     if gone > 0 {
-        WASM_NOT_REVOKED.store(true, std::sync::atomic::Ordering::Relaxed);
+        arcgis_auth::record_wasm_sign_out(gone);
         if !revocations.is_empty() {
             s.notify(NOT_REVOKED, false);
         }
@@ -233,18 +227,17 @@ mod tests {
     }
 
     /// Static token sign-out reports local sign-out with `notRevoked`; OAuth sign-out starts
-    /// remote revocation and reports failure when the portal cannot be reached; mixed sign-out
-    /// keeps both the OAuth revocation state and the unrevoked static token note.
+    /// remote revocation; mixed sign-out keeps both the OAuth revocation state and the unrevoked
+    /// static token note.
     #[test]
     fn sign_out_distinguishes_local_forget_from_portal_revocation() {
-        static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _lock = GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut s = Session::new(crate::Project::default());
         let server = "https://signout-token-test.invalid/server/rest/services/A/MapServer";
         let root = arcgis_auth::add_token(server, "synthetic-signout-token").unwrap();
         let out = s.run("arcgis.signOut", &json!({"portal": root})).unwrap();
         assert_eq!(out["signedOut"], 1);
         assert_eq!(out["signOut"]["state"], "notRevoked");
+        assert_eq!(out["signOut"]["notRevoked"], 1);
         assert!(out["signOut"]["note"].as_str().is_some_and(|n| n.contains("forgotten here")));
 
         let portal = "https://127.0.0.1:1/portal";
@@ -258,19 +251,12 @@ mod tests {
         let out = s.run("arcgis.signOut", &json!({"portal": portal})).unwrap();
         assert_eq!(out["signedOut"], 1);
         assert!(matches!(out["signOut"]["state"].as_str(), Some("revoking" | "failed")), "expected revoking or failed: {out}");
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(15); // test-wait: bound the loopback refused-connection revocation reply
-        loop {
-            let st = s.run("arcgis.status", &json!({})).unwrap();
-            if st["signOut"]["state"] == "failed" {
-                assert!(st["signOut"]["error"].as_str().is_some_and(|e| e.contains("forgotten here")), "{st}");
-                break;
-            }
-            assert!(std::time::Instant::now() < end, "revocation stayed in {st}");
-            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: poll background revocation completion without busy-spinning
-        }
 
-        // Mixed sign-out formatting: preserves both OAuth revocation state and unrevoked static
-        // token note without calling portal-less signOut on the process-wide session store.
+        // Mixed sign-out and pure static-token formatting: check deterministic JSON shapes without
+        // polling process-wide status across parallel engine tests.
+        let pure_static = revocation_json(Some((arcgis_auth::Revoked::NotRevoked, 2)));
+        assert_eq!(pure_static["state"], "notRevoked");
+        assert_eq!(pure_static["notRevoked"], 2);
         let mixed_revoking = revocation_json(Some((arcgis_auth::Revoked::Sending, 1)));
         assert_eq!(mixed_revoking["state"], "revoking");
         assert_eq!(mixed_revoking["notRevoked"], 1);

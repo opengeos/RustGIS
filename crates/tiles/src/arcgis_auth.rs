@@ -448,7 +448,25 @@ fn keep(session: Session) {
 }
 
 /// Keeps a sign-in to `portal` for the session, its token covering `scopes`.
+#[cfg(target_arch = "wasm32")]
+static WASM_NOT_REVOKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Records how many sessions were forgotten locally on wasm without portal revocation.
+#[cfg(target_arch = "wasm32")]
+pub fn record_wasm_sign_out(count: usize) {
+    WASM_NOT_REVOKED.store(count, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many sessions were forgotten locally in the last browser sign-out (0 if none, or cleared
+/// by a later sign-in or token).
+#[cfg(target_arch = "wasm32")]
+pub fn wasm_not_revoked() -> usize {
+    WASM_NOT_REVOKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn sign_in(portal: &str, client_id: &str, grant: Grant, scopes: Vec<Scope>) {
+    #[cfg(target_arch = "wasm32")]
+    WASM_NOT_REVOKED.store(0, std::sync::atomic::Ordering::Relaxed);
     keep(Session {
         portal: portal.to_string(),
         client_id: client_id.to_string(),
@@ -485,6 +503,8 @@ pub fn add_token(url: &str, token: &str) -> Result<String, String> {
         )
     })?;
     let scopes = Scope::prefix(&root).into_iter().collect();
+    #[cfg(target_arch = "wasm32")]
+    WASM_NOT_REVOKED.store(0, std::sync::atomic::Ordering::Relaxed);
     keep(Session {
         portal: root.trim_end_matches('/').to_string(),
         client_id: String::new(),
@@ -693,6 +713,8 @@ pub fn web_sign_in(portal: &str, client_id: &str, redirect: &str, verifier: &str
         .filter(|c| valid_client_id(c))
         .ok_or("give the OAuth client id of an app registered on the portal (Content › New item › Developer credentials)")?;
     let url = authorize_url(&portal, &client_id, redirect, &pkce_challenge(verifier), state);
+    #[cfg(target_arch = "wasm32")]
+    WASM_NOT_REVOKED.store(0, std::sync::atomic::Ordering::Relaxed);
     Ok(WebSignIn { url, portal, client_id, redirect: redirect.to_string(), verifier: verifier.to_string(), state: state.to_string() })
 }
 
@@ -884,7 +906,8 @@ mod native {
 
     impl InFlightRevocation {
         fn enter() -> Self {
-            flow().in_flight_revocations = flow().in_flight_revocations.saturating_add(1);
+            let mut f = flow();
+            f.in_flight_revocations = f.in_flight_revocations.saturating_add(1);
             Self
         }
     }
@@ -1446,6 +1469,11 @@ mod native {
         let ok_post = |_: &str, _: &str| Ok((200, br#"{"success": true}"#.to_vec()));
         let err_post = |_: &str, _: &str| Err("couldn't reach the portal: offline".into());
         assert!(revoke_all_with(refuse, ok_post, vec![r(), r()], 0).is_err_and(|unsent| unsent == vec![r(), r()]));
+        assert!(!revoking());
+        {
+            let _guard = InFlightRevocation::enter();
+            assert!(revoking());
+        }
         assert!(!revoking());
         assert!(
             revoke_all_with(
