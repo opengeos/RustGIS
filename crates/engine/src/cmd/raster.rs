@@ -5032,7 +5032,7 @@ pub(super) fn write_cog_staged(
 /// the returned file is committed, as [`write_cog_staged`]'s is. It is encoded in memory first, as
 /// `share.exportRaster`'s plain one is, unless `encoded` is that file already; Cancel is looked at as
 /// it is encoded and every megabyte written.
-pub(super) fn write_plain_staged(
+pub(crate) fn write_plain_staged(
     r: &Raster,
     bi: usize,
     every: bool,
@@ -5043,6 +5043,7 @@ pub(super) fn write_plain_staged(
     use std::io::Write;
     let bytes: std::borrow::Cow<'_, [u8]> = match encoded {
         Some(bytes) => bytes.into(),
+        None if every => raster::geotiff::write_all(r).map_err(|e| super::exports::data_error(&e, path))?.into(),
         None => raster::geotiff::write(r, bi).map_err(|e| super::exports::data_error(&e, path))?.into(),
     };
     let look = || rustgis_data::progress::check().map_err(std::io::Error::other);

@@ -420,6 +420,13 @@ fn a_grey_scan_keeps_its_transparency_in_a_plain_file_as_in_a_cloud_optimised_on
         for (name, file) in &read {
             assert_eq!(bits(file), bits(&read[0].1), "{name}: the same pixels as the cloud-optimised file");
         }
+        // The staged writer holds to `every` whether or not it is given the bytes already encoded.
+        let (_, staged) =
+            crate::cmd::raster::write_plain_staged(&read[1].1, 0, true, &dir.join("staged.tif").display().to_string(), "", None).unwrap();
+        staged.commit().unwrap();
+        let staged = rustgis_data::raster::read_path(&dir.join("staged.tif")).unwrap();
+        assert_eq!((staged.bands.len(), staged.color), (2, rustgis_data::raster::ColorHint::GrayAlpha), "both bands, not band 0 alone");
+        std::fs::remove_file(dir.join("staged.tif")).unwrap();
         // Past the memory the plain file is planned, a grey scan's too is refused with the way out of this command (there is no
         // band to give here), here and ahead, and nothing is written.
         let before = listing(&dir);
