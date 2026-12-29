@@ -354,11 +354,22 @@ impl Laid {
     }
 }
 
-/// What [`Shapes::rebuilt`] lays down in turn: a run of rows copied as they are, a row kept whole
-/// copied on its own, or the `k`th row written.
-enum Step<'a> {
+/// Which of a chunk's rows [`Shapes::steps`] goes through, and what takes a row's place.
+#[derive(Clone, Copy)]
+enum Plan<'a> {
+    /// Every row, those given (in row order, each once) written instead.
+    Write(&'a [usize]),
+    /// The rows this says yes to, and any past its end.
+    Keep(&'a [bool]),
+    /// So many rows from the first.
+    First(usize),
+}
+
+/// What a [`Plan`] lays down in turn: a run of rows copied as they are, the `k`th row the chunk
+/// keeps whole, or the `k`th row written.
+enum Step {
     Run(Range<usize>),
-    Whole(&'a Shape),
+    Whole(usize),
     Write(usize),
 }
 
@@ -1112,75 +1123,141 @@ impl Shapes {
     /// These rows with each of `writes` (a row of these and its shape, each row once, in row
     /// order) in its row's place, as [`Shapes::write`] on each would leave them to read: built in
     /// one pass, every buffer reserved first at just its size ([`Laid`]), so the rows after each
-    /// written one are moved once, not once for each. `writes` comes back when that room is
-    /// refused, or the room to copy a row kept whole that isn't written.
+    /// written one are moved once, not once for each. For a chunk another owner holds: a row kept
+    /// whole that isn't written is copied. `writes` comes back when the room for any of it is
+    /// refused.
     pub(crate) fn rebuilt(&self, writes: Vec<(usize, Option<Shape>)>) -> Result<Shapes, Vec<(usize, Option<Shape>)>> {
         let rows: Vec<usize> = writes.iter().map(|(i, _)| *i).collect();
-        let mut laid = Laid::default();
-        self.steps(&rows, &mut |step| match step {
+        let plan = Plan::Write(&rows);
+        let mut out = Shapes::default();
+        if out.try_reserve_laid(&self.laid_by(plan, Laid::default(), &writes)).is_err() {
+            return Err(writes);
+        }
+        let Ok(wholes) = self.copied_wholes(plan) else { return Err(writes) };
+        out.lay(self, plan, wholes, writes);
+        Ok(out)
+    }
+
+    /// [`Shapes::rebuilt`] in place of a chunk nothing else holds: its rows kept whole are moved,
+    /// not copied. When the room is refused, `writes` comes back and the rows are as they were.
+    pub(crate) fn rebuild(&mut self, writes: Vec<(usize, Option<Shape>)>) -> Result<(), Vec<(usize, Option<Shape>)>> {
+        let rows: Vec<usize> = writes.iter().map(|(i, _)| *i).collect();
+        let plan = Plan::Write(&rows);
+        let mut out = Shapes::default();
+        if out.try_reserve_laid(&self.laid_by(plan, Laid::default(), &writes)).is_err() {
+            return Err(writes);
+        }
+        let wholes = std::mem::take(&mut self.spilled).into_iter().map(Some).collect();
+        out.lay(self, plan, wholes, writes);
+        *self = out;
+        Ok(())
+    }
+
+    /// Moves the first `take` rows of `from` to the end, those kept whole without a copy. When the
+    /// room is refused, both are as they were.
+    pub(crate) fn try_move_from(&mut self, from: &mut Shapes, take: usize) -> Result<(), TryReserveError> {
+        let plan = Plan::First(take);
+        /// Room for `len` in all, growing as a push grows it, so repeated joins don't each move it.
+        fn grown<T>(v: &mut Vec<T>, len: usize) -> Result<(), TryReserveError> {
+            let more = len.saturating_sub(v.len());
+            room::<T, Tries>(v, more)
+        }
+        let to = from.laid_by(plan, self.laid(), &[]);
+        grown(&mut self.kinds, to.rows)?;
+        grown(&mut self.rows, to.rows)?;
+        grown(&mut self.polys, to.polys)?;
+        grown(&mut self.rings, to.rings)?;
+        grown(&mut self.coords, to.coords)?;
+        grown(&mut self.z, to.z)?;
+        grown(&mut self.m, to.m)?;
+        grown(&mut self.spilled, to.whole)?;
+        let mut wholes = std::mem::take(&mut from.spilled);
+        let moved = from.kinds.get(..take).unwrap_or(&from.kinds).iter().filter(|&&k| k & KIND == SPILLED).count();
+        let rest = wholes.split_off(moved.min(wholes.len()));
+        self.lay(from, plan, wholes.into_iter().map(Some).collect(), Vec::new());
+        // Its rows kept whole are out already, so this takes out the rest of each row.
+        from.remove_rows(0..take);
+        from.spilled = rest;
+        Ok(())
+    }
+
+    /// `laid` once the rows `plan` gives are added, `writes` in the places it gives them.
+    fn laid_by(&self, plan: Plan<'_>, mut laid: Laid, writes: &[(usize, Option<Shape>)]) -> Laid {
+        self.steps(plan, &mut |step| match step {
             Step::Run(run) => laid.add_copied(self, run),
-            Step::Whole(shape) => {
-                laid.add(Some(shape.geometry()), shape.zm());
+            Step::Whole(k) => {
+                let shape = self.spilled.get(k);
+                laid.add(shape.map(Shape::geometry), shape.and_then(Shape::zm));
             }
             Step::Write(k) => {
                 let shape = writes.get(k).and_then(|(_, s)| s.as_ref());
                 laid.add(shape.map(Shape::geometry), shape.and_then(Shape::zm));
             }
         });
-        // Copied before the writes are taken apart, so a refusal gives them back.
+        laid
+    }
+
+    /// Copies of the rows kept whole that `plan` lays down, each at its place among them all.
+    fn copied_wholes(&self, plan: Plan<'_>) -> Result<Vec<Option<Shape>>, TryReserveError> {
         let mut wholes = Vec::new();
-        let mut refused = false;
-        self.steps(&rows, &mut |step| {
-            if let Step::Whole(shape) = step
-                && !refused
+        room::<Option<Shape>, Tries>(&mut wholes, self.spilled.len())?;
+        wholes.resize_with(self.spilled.len(), || None);
+        let mut refused = None;
+        self.steps(plan, &mut |step| {
+            if let Step::Whole(k) = step
+                && refused.is_none()
+                && let (Some(shape), Some(slot)) = (self.spilled.get(k), wholes.get_mut(k))
             {
-                match room::<Shape, Tries>(&mut wholes, 1).and_then(|()| Tries::copy(shape)) {
-                    Ok(copy) => wholes.push(copy),
-                    Err(_) => refused = true,
+                match Tries::copy(shape) {
+                    Ok(copy) => *slot = Some(copy),
+                    Err(e) => refused = Some(e),
                 }
             }
         });
-        let mut out = Shapes::default();
-        if refused || out.try_reserve_laid(&laid).is_err() {
-            return Err(writes);
-        }
-        #[cfg(test)]
-        REBUILDS.with(|n| n.set(n.get() + 1));
-        let mut shapes: Vec<Option<Shape>> = writes.into_iter().map(|(_, s)| s).collect();
-        let mut wholes = wholes.into_iter();
-        // Within the room reserved: nothing grows from here on.
-        self.steps(&rows, &mut |step| match step {
-            Step::Run(run) => out.extend_from(self, run),
-            Step::Whole(_) => out.push(wholes.next()),
-            Step::Write(k) => out.push(shapes.get_mut(k).and_then(Option::take)),
-        });
-        Ok(out)
+        refused.map_or(Ok(wholes), Err)
     }
 
-    /// The rows in order as [`Shapes::rebuilt`] lays them down with rows `written` (in row order,
-    /// each once) replaced: runs of rows kept as they are, broken at each row written and at each
-    /// row kept whole.
-    fn steps(&self, written: &[usize], f: &mut dyn FnMut(Step<'_>)) {
+    /// Adds the rows `plan` gives of `from`, in the room reserved for them ([`Shapes::laid_by`]):
+    /// nothing grows. `wholes` are `from`'s rows kept whole, taken out of it or copied, and
+    /// `writes` the rows written.
+    fn lay(&mut self, from: &Shapes, plan: Plan<'_>, mut wholes: Vec<Option<Shape>>, mut writes: Vec<(usize, Option<Shape>)>) {
+        #[cfg(test)]
+        if let Plan::Write(_) = plan {
+            REBUILDS.with(|n| n.set(n.get() + 1));
+        }
+        from.steps(plan, &mut |step| match step {
+            Step::Run(run) => self.extend_from(from, run),
+            Step::Whole(k) => self.push(wholes.get_mut(k).and_then(Option::take)),
+            Step::Write(k) => self.push(writes.get_mut(k).and_then(|(_, s)| s.take())),
+        });
+    }
+
+    /// The rows `plan` gives in order: runs of rows as they are, broken at each row written or
+    /// left out and at each row kept whole.
+    fn steps(&self, plan: Plan<'_>, f: &mut dyn FnMut(Step)) {
+        let len = if let Plan::First(n) = plan { n.min(self.len()) } else { self.len() };
+        let written = if let Plan::Write(rows) = plan { rows } else { &[] };
         let mut next = written.iter().enumerate().peekable();
         let (mut run, mut whole) = (0, 0);
-        for i in 0..self.len() {
+        for i in 0..len {
             let write = next.next_if(|&(_, &r)| r == i).map(|(k, _)| k);
+            let gone = matches!(plan, Plan::Keep(keep) if keep.get(i).is_some_and(|kept| !kept));
             let spilled = self.kind(i) == SPILLED;
-            if write.is_some() || spilled {
+            if write.is_some() || gone || spilled {
                 if run < i {
                     f(Step::Run(run..i));
                 }
                 run = i.saturating_add(1);
             }
-            match (write, self.spilled.get(whole)) {
-                (Some(k), _) => f(Step::Write(k)),
-                (None, Some(shape)) if spilled => f(Step::Whole(shape)),
-                _ => {}
+            if let Some(k) = write {
+                f(Step::Write(k));
+            } else if spilled && !gone {
+                f(Step::Whole(whole));
             }
             whole += usize::from(spilled);
         }
-        if run < self.len() {
-            f(Step::Run(run..self.len()));
+        if run < len {
+            f(Step::Run(run..len));
         }
     }
 
@@ -1364,17 +1441,34 @@ impl Shapes {
     /// The rows `keep` selects (a row past its end is kept), `count` of them, in a chunk of their
     /// own built to its size.
     pub(crate) fn kept(&self, keep: &[bool], count: usize) -> Shapes {
-        let Ok(mut out) = self.kept_in::<Grows>(keep, count);
+        let mut out = Shapes::default();
+        out.kinds.reserve_exact(count);
+        out.rows.reserve_exact(count);
+        let is_kept = |i: usize| keep.get(i).copied().unwrap_or(true);
+        let mut i = 0;
+        while i < self.len() {
+            let from = i;
+            while i < self.len() && is_kept(i) {
+                i += 1;
+            }
+            if i > from {
+                out.extend_from(self, from..i);
+            }
+            i += 1;
+        }
         out.fit();
         out
     }
 
-    /// [`Shapes::kept`] of a chunk nothing else holds: where the room for a chunk of its own is
-    /// refused, the other rows are taken out of its buffers instead, which allocates nothing.
-    pub(crate) fn into_kept(mut self, keep: &[bool], count: usize) -> Shapes {
-        if let Ok(mut out) = self.kept_in::<Tries>(keep, count) {
-            // A smaller buffer refused, it keeps its spare room.
-            let _ = out.try_fit();
+    /// [`Shapes::kept`] of a chunk nothing else holds: the rows kept whole are moved, and where
+    /// the room for a chunk of its own is refused, the other rows are taken out of its buffers
+    /// instead, which allocates nothing.
+    pub(crate) fn into_kept(mut self, keep: &[bool]) -> Shapes {
+        let plan = Plan::Keep(keep);
+        let mut out = Shapes::default();
+        if out.try_reserve_laid(&self.laid_by(plan, Laid::default(), &[])).is_ok() {
+            let wholes = std::mem::take(&mut self.spilled).into_iter().map(Some).collect();
+            out.lay(&self, plan, wholes, Vec::new());
             return out;
         }
         let gone = |i: usize| keep.get(i).is_some_and(|kept| !kept);
@@ -1389,25 +1483,6 @@ impl Shapes {
             end = from.saturating_sub(1);
         }
         self
-    }
-
-    fn kept_in<R: Room>(&self, keep: &[bool], count: usize) -> Result<Shapes, R::Err> {
-        let mut out = Shapes::default();
-        room::<u8, R>(&mut out.kinds, count)?;
-        room::<u32, R>(&mut out.rows, count)?;
-        let is_kept = |i: usize| keep.get(i).copied().unwrap_or(true);
-        let mut i = 0;
-        while i < self.len() {
-            let from = i;
-            while i < self.len() && is_kept(i) {
-                i += 1;
-            }
-            if i > from {
-                out.extend_in::<R>(self, from..i)?;
-            }
-            i += 1;
-        }
-        Ok(out)
     }
 
     /// What [`Shapes::kept`] of the same rows holds ([`Shapes::heap_bytes`]), worked out without
@@ -1849,7 +1924,21 @@ mod tests {
                 assert!(left < 200, "never built");
                 TRIES_LEFT.with(|n| n.set(left));
                 let built = s.rebuilt(writes());
+                let mut owned = s.clone();
+                TRIES_LEFT.with(|n| n.set(left));
+                let rebuilt = owned.rebuild(writes());
                 TRIES_LEFT.with(|n| n.set(usize::MAX));
+                consistent(&owned);
+                match rebuilt {
+                    Ok(()) => {
+                        all_same(&want, &owned);
+                        assert_eq!(owned.fit_peak_bytes(&|n| n + 1), 0, "limit {limit}: no buffer grew past its room");
+                    }
+                    Err(back) => {
+                        assert_eq!(format!("{back:?}"), format!("{:?}", writes()));
+                        all_same(&all, &owned);
+                    }
+                }
                 match built {
                     Ok(built) => {
                         consistent(&built);
@@ -1868,6 +1957,47 @@ mod tests {
         LIMIT.with(|l| l.set(u32::MAX as usize));
     }
 
+    /// Rewriting, removing and joining rows of chunks nothing else holds moves the rows kept whole
+    /// that stay: their vertices are where they were, not in a copy.
+    #[test]
+    fn rows_kept_whole_are_moved_when_the_chunk_is_owned() {
+        let line = |n: usize, at: f64| Some(Shape::flat(Geometry::Line(vec![(0..n).map(|i| c(i as f64, at)).collect()])));
+        let at = |s: &Shapes| -> Vec<*const Coord> {
+            let first = |shape: &Shape| match shape.geometry() {
+                Geometry::Line(parts) => parts[0].as_ptr(),
+                _ => std::ptr::null(),
+            };
+            s.spilled.iter().map(first).collect()
+        };
+        let rows =
+            || vec![line(3, 0.0), line(WHOLE_VERTICES, 1.0), line(4, 2.0), line(WHOLE_VERTICES + 1, 3.0), line(5, 4.0), line(6, 5.0)];
+
+        let mut s = Shapes::of(rows());
+        let before = at(&s);
+        s.rebuild(vec![(0, line(2, 9.0)), (2, line(9, 9.0)), (4, None)]).unwrap();
+        assert_eq!(at(&s), before, "written");
+        all_same(&[line(2, 9.0), line(WHOLE_VERTICES, 1.0), line(9, 9.0), line(WHOLE_VERTICES + 1, 3.0), None, line(6, 5.0)], &s);
+        // One of them written: the other is moved.
+        s.rebuild(vec![(0, line(3, 9.0)), (1, line(2, 1.0)), (2, None)]).unwrap();
+        assert_eq!(at(&s), before[1..], "one written");
+
+        let s = Shapes::of(rows());
+        let before = at(&s);
+        let kept = s.into_kept(&[true, false, true, true, false, true]);
+        assert_eq!(at(&kept), before[1..], "removed");
+        all_same(&[line(3, 0.0), line(4, 2.0), line(WHOLE_VERTICES + 1, 3.0), line(6, 5.0)], &kept);
+
+        let (mut left, mut right) = (Shapes::of(rows()), Shapes::of(rows()));
+        let (l, r) = (at(&left), at(&right));
+        left.try_move_from(&mut right, 3).unwrap();
+        assert_eq!(at(&left), [l[0], l[1], r[0]], "joined");
+        assert_eq!(at(&right), r[1..], "left behind");
+        all_same(&rows().into_iter().chain(rows().into_iter().take(3)).collect::<Vec<_>>(), &left);
+        all_same(&rows()[3..], &right);
+        consistent(&left);
+        consistent(&right);
+    }
+
     /// The rows kept out of a chunk nothing else holds are those [`Shapes::kept`] copies, for
     /// every choice of rows, whichever allocation is refused.
     #[test]
@@ -1882,10 +2012,13 @@ mod tests {
                 for left in [0, 1 + mask as usize % 9] {
                     let owned = s.clone();
                     TRIES_LEFT.with(|n| n.set(left));
-                    let kept = owned.into_kept(&keep, want.len());
+                    let kept = owned.into_kept(&keep);
                     TRIES_LEFT.with(|n| n.set(usize::MAX));
                     consistent(&kept);
                     all_same(&want, &kept);
+                    if left > 8 {
+                        assert_eq!(kept.fit_peak_bytes(&|n| n + 1), 0, "in the room reserved");
+                    }
                 }
             }
         }

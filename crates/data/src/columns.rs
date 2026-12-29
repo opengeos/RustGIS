@@ -1310,12 +1310,11 @@ impl Part {
                 return false;
             }
         }
-        // The geometry is copied first, its allocations refused rather than made (a refusal adds
-        // nothing, and leaves the compaction undone), then taken out of the right in its buffers.
-        if Arc::make_mut(&mut self.geoms).try_extend_from(&right.geoms, 0..take).is_err() {
+        // The geometry first, its allocations refused rather than made: a refusal moves nothing,
+        // and leaves the compaction undone.
+        if Arc::make_mut(&mut self.geoms).try_move_from(Arc::make_mut(&mut right.geoms), take).is_err() {
             return false;
         }
-        Arc::make_mut(&mut right.geoms).remove_rows(0..take);
         move_prefix(&mut self.ids, &mut right.ids, take);
         for (left, right) in self.cols.iter_mut().zip(&mut right.cols) {
             Arc::make_mut(left).make_dense().extend(Arc::make_mut(right).make_dense().drain(..take));
@@ -1343,7 +1342,7 @@ impl Part {
     /// another owner shares them.
     fn kept(self, keep: &[bool], count: usize, copy: &mut dyn FnMut(usize)) -> (Vec<u64>, Shapes, Vec<Vec<Value>>) {
         let geoms = match Arc::try_unwrap(self.geoms) {
-            Ok(owned) => owned.into_kept(keep, count),
+            Ok(owned) => owned.into_kept(keep),
             Err(shared) => {
                 copy(shared.kept_bytes(keep, &allocation_block));
                 shared.kept(keep, count)
@@ -2606,8 +2605,9 @@ impl Table {
     /// Writes `writes` (rows of part `p` and their shapes, each row once) into it. A row laid out
     /// as the one it replaces is written over it in place; when no more than [`SPLICED_ROWS`] are
     /// left, each is laid in its row's place, the rows after it moved along, as one write is;
-    /// otherwise the part's geometry is built again once with them ([`Shapes::rebuilt`]), beside
-    /// the part it replaces, and from it where another owner shares it, without copying it first.
+    /// otherwise the part's geometry is built again once with them, beside the part it replaces:
+    /// its rows kept whole are moved ([`Shapes::rebuild`]), or copied where another owner shares
+    /// the part, without copying it all first ([`Shapes::rebuilt`]).
     /// Where the room for that is refused, the rows are written one at a time, as
     /// [`Table::set_shape`] writes them (memory running out then ends the program, as it does there).
     fn write_part(&mut self, p: usize, mut writes: Vec<(usize, Option<Shape>)>, copy: &mut dyn FnMut(usize)) {
@@ -2635,9 +2635,8 @@ impl Table {
             one_at_a_time(geoms, writes);
             return;
         }
-        match geoms.rebuilt(writes) {
-            Ok(rebuilt) => *geoms = rebuilt,
-            Err(writes) => one_at_a_time(geoms, writes),
+        if let Err(writes) = geoms.rebuild(writes) {
+            one_at_a_time(geoms, writes);
         }
     }
 
@@ -3271,11 +3270,11 @@ fn make_mut<'a, T: Clone + CellBytes>(v: &'a mut Arc<Vec<T>>, copy: &mut dyn FnM
     Arc::make_mut(v)
 }
 
-/// [`make_mut`] for a part's geometry.
 /// The most rows of a part [`Table::write_part`] lays in their places one at a time, each moving
 /// the rows after it along, before it builds the part again instead.
 const SPLICED_ROWS: usize = 2;
 
+/// [`make_mut`] for a part's geometry.
 fn make_shapes_mut<'a>(v: &'a mut Arc<Shapes>, copy: &mut dyn FnMut(usize)) -> &'a mut Shapes {
     if Arc::strong_count(v) > 1 {
         copy(v.heap_bytes(&allocation_block));
