@@ -6907,8 +6907,7 @@ pub(super) fn read_gpkg_bytes(label: &str, bytes: &[u8], p: &Value) -> Result<Gp
     });
     for name in to_read {
         rustgis_data::progress::check().map_err(err)?;
-        read.held.next_table();
-        let Some(result) = read.held.read(|| Some(upload.read_table(&name))) else { continue };
+        let result = read.held.read_here(|| upload.read_table(&name));
         // Here too, for the codes said as the table lands.
         super::missing_codes::look_through(result.as_ref().ok());
         read.tables.push((name, result));

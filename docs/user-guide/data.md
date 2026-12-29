@@ -1914,8 +1914,8 @@ when total memory is unknown; or the custom cap when that is less. A table that 
 those loaded before it is left out whole. A notice
 ([`dropped.table-limit`](loss-codes.md#dropped.table-limit)) counts these tables and names the first
 few, and the command's result lists them in `skipped`: add one by name with `"layer"`, when it may use the
-whole budget, or read them in place with `"stream": true` (not a GeoPackage's attribute tables, which
-are always copied). A GeoPackage's feature tables are read before its attribute tables.
+whole budget, or read them in place with `"stream": true` (not a GeoPackage's attribute tables or
+local engineering drawings, which are always copied). A GeoPackage's feature tables are read before its attribute tables.
 
 For a command-line invocation, use `--read-budget-mib N`. In Python use
 `rustgis.Session(read_budget_mib=N)`, or `s.run("gp.readBudget", mib=N)` for an existing session.
