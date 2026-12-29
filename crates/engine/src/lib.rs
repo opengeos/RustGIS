@@ -158,6 +158,8 @@ pub(crate) enum ScopedRead {
     AmbiguousAreas,
     /// Both callers select package listing on native targets.
     Package,
+    /// Both callers have an export's file written off the window on native targets.
+    Export,
 }
 
 /// Whether a script can run a command on a copy and replay the line on the live session.
@@ -303,9 +305,12 @@ impl CommandSpec {
         };
         self
     }
-    /// An export's progress label and the preparation function that captures its inputs.
+    /// An export's progress label and the preparation function that captures its inputs. One an
+    /// agent asks for is written off the window too, unless `scoped_read` after this says not.
     pub(crate) const fn export(mut self, name: &'static str, start: cmd::exports::Start) -> Self {
         self.off_the_window = OffTheWindow::Export { name, start, opens: None };
+        debug_assert!(matches!(self.scoped_read, ScopedRead::None), "scoped_read follows export, which sets its own");
+        self.scoped_read = ScopedRead::Export;
         self
     }
     /// What an export opens in the session before its preparation function reads it (a saved login
@@ -1837,6 +1842,14 @@ pub struct Session {
     /// ([`cmd::gp::Ahead::Taking`]), or which that copy records ([`cmd::gp::Ahead::Recording`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) tools_ahead: Option<cmd::gp::Ahead>,
+    /// On a copy of a session a script runs ahead on, the layers' rows it started with, by
+    /// identity: the ones its lines changed aren't among them ([`cmd::labels`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) copied_rows: Vec<std::sync::Weak<rustgis_data::Table>>,
+    /// Hashes of rows a script changed, by the rows' identity, so that each is made once however
+    /// many of its lines ask ([`cmd::labels`]). Those of rows since gone are dropped.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) row_hashes: Vec<(std::sync::Weak<rustgis_data::Table>, u64)>,
     /// The files a batch read on that copy, which the batch's run here takes
     /// ([`cmd::gp::FilesAhead`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -2649,6 +2662,10 @@ impl Session {
             statistics_window_thread: None,
             #[cfg(not(target_arch = "wasm32"))]
             tools_ahead: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            copied_rows: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            row_hashes: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             files_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -6701,11 +6718,25 @@ impl Session {
         }
     }
 
-    /// Saved model revisions reachable through project Undo or Redo. The
-    /// Designer uses these to retire old confirmations when history is pruned.
+    /// Project snapshots held by Undo, Redo and retained checkpoints.
+    fn history_projects(&self) -> impl Iterator<Item = &Project> {
+        let kept = self.undo_memory.checkpoints.iter().map(|c| &c.project);
+        self.undo.iter().chain(&self.redo).map(|step| &step.0).chain(kept)
+    }
+
+    /// Saved model revisions reachable through project Undo or Redo.
     pub fn model_history_revisions<'a>(&'a self, name: &'a str) -> impl Iterator<Item = u64> + 'a {
-        let kept = self.undo_memory.checkpoints.iter().map(move |c| c.project.model_revision(name));
-        self.undo.iter().chain(&self.redo).map(move |step| step.0.model_revision(name)).chain(kept)
+        self.history_projects().map(move |p| p.model_revision(name))
+    }
+
+    /// A rename can change the input names without changing the model revision.
+    /// Borrow the reachable graphs so the Designer can recognize intermediate
+    /// spellings even when several renames occurred between canvas refreshes.
+    pub fn model_history<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (u64, Option<&'a project::ModelGraph>)> + 'a {
+        self.history_projects().filter_map(move |p| {
+            let model = p.models.iter().find(|m| m.name.eq_ignore_ascii_case(name))?;
+            Some((p.model_revision(name), model.graph.as_ref()))
+        })
     }
 
     /// How many changes can be undone.

@@ -318,14 +318,7 @@ impl RemoteRevision {
     }
     fn observe(&self, got: crate::cache::Validators) -> Result<(), String> {
         let first = self.first.get_or_init(|| got.clone());
-        let same = if first.etag.is_some() {
-            first.etag == got.etag
-        } else if first.last_modified.is_some() {
-            first.last_modified == got.last_modified
-        } else {
-            true
-        };
-        if !same {
+        if !first.same_file(&got) {
             self.retire(REMOTE_CHANGED);
         }
         self.check()?;
@@ -1327,19 +1320,6 @@ struct Placed {
 /// What a read past a member's last octet says: the octets after it are another member's.
 const PAST_MEMBER: &str = "past the end of the GeoTIFF in the archive";
 
-/// Whether an answer is of the file the first one was: matches [`RemoteRevision::observe`]'s
-/// validator rule (when the first answer had an ETag, a later answer must match it; otherwise
-/// Last-Modified when present).
-fn same_file(first: &crate::cache::Validators, now: &crate::cache::Validators) -> bool {
-    if first.etag.is_some() {
-        first.etag == now.etag
-    } else if first.last_modified.is_some() {
-        first.last_modified == now.last_modified
-    } else {
-        true
-    }
-}
-
 /// Finds where the GeoTIFF a [`member_address`] names lies in its zip, by range: the archive's
 /// last octets, its directory when they don't hold it, then the member's local header; its header
 /// keeps the place ([`RemoteRevision`]). Only one
@@ -1379,7 +1359,7 @@ fn place_member(url: String, ceiling: crate::address::Reach, done: Box<dyn FnOnc
                     ceiling,
                     Box::new(move |r| {
                         let start = r
-                            .and_then(|f| if same_file(&first, &f.validators) { Ok(f.bytes) } else { Err(MEMBER_CHANGED.to_string()) })
+                            .and_then(|f| if first.same_file(&f.validators) { Ok(f.bytes) } else { Err(MEMBER_CHANGED.to_string()) })
                             .and_then(|header| stored.data_start(&header).map_err(String::from));
                         done(start.map(|at| Placed { archive, at, size: stored.size, validators: first }));
                     }),
@@ -1399,7 +1379,7 @@ fn place_member(url: String, ceiling: crate::address::Reach, done: Box<dyn FnOnc
                         ceiling,
                         Box::new(move |r| {
                             let directory = r
-                                .and_then(|f| if same_file(&same, &f.validators) { Ok(f.bytes) } else { Err(MEMBER_CHANGED.to_string()) })
+                                .and_then(|f| if same.same_file(&f.validators) { Ok(f.bytes) } else { Err(MEMBER_CHANGED.to_string()) })
                                 .and_then(|bytes| Directory::parse(bytes, at, entries).map_err(String::from));
                             match directory {
                                 Ok(directory) => found(directory, done),
@@ -2989,18 +2969,19 @@ pub fn forget_dropped(url: &str) {
 }
 
 /// Whether the file at `url` is a cloud-optimised GeoTIFF, waiting for the answer (the command
-/// line): `Ok(false)` for any other file, read whole instead.
+/// line, or a run off the frame, whose Cancel gives it up): `Ok(false)` for any other file, read
+/// whole instead.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn probe_blocking(url: &str) -> Result<bool, String> {
     let (url, look) = split(url);
     ask_again_if_dropped(url);
     let (tx, rx) = std::sync::mpsc::channel();
     with_drawn_info(url, look.cube, Box::new(move |r| tx.send(r.map(|_| ())).unwrap_or_default()));
-    match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+    match wait_until(&rx, Duration::from_secs(60), &std::sync::atomic::AtomicBool::new(false)) {
         Ok(Ok(())) => Ok(true),
         Ok(Err(e)) if read_whole(&e) => Ok(false),
         Ok(Err(e)) => Err(e),
-        Err(_) => Err(message_with_address(url, "no answer in a minute")),
+        Err(stopped) => Err(stopped_or(stopped, url, "no answer in a minute")),
     }
 }
 
@@ -6513,7 +6494,7 @@ mod tests {
 
         let with_etag = crate::cache::Validators { etag: Some("\"v1\"".into()), last_modified: None };
         let empty = crate::cache::Validators::default();
-        assert!(!same_file(&with_etag, &empty));
-        assert!(same_file(&with_etag, &with_etag));
+        assert!(!with_etag.same_file(&empty));
+        assert!(with_etag.same_file(&with_etag));
     }
 }

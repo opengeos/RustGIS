@@ -185,6 +185,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     }
 
     let stac = super::serve_stac_items(&["a", "b"]).0;
+    let atlas = super::extract_session(session(&s), &super::serve_ranges(super::extract_fixture()).0);
     let exports = [
         ("data.convert", json!({"layer": "Cities", "format": "geojson", "path": out("converted.geojson")})),
         ("share.exportLayer", json!({"layer": "Cities", "path": out("cities.geojson")})),
@@ -203,6 +204,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("share.exportMap", json!({"path": out("map.pdf"), "width": 64, "height": 48})),
         ("map.exportOrbit", json!({"path": out("orbit.zip"), "frames": 3, "width": 64, "height": 64, "dpi": 48})),
         ("map.exportBlock", json!({"path": out("block.glb"), "texture": 256})),
+        ("map.extractTiles", json!({"name":"Atlas","bounds":[0,0,12,45],"minZoom":1,"maxZoom":1,"path":out("east.pmtiles")})),
         ("animation.export", json!({"path": out("animation.zip"), "fps": 2, "width": 64, "height": 64})),
         ("layout.export", json!({"path": out("layout.pdf"), "dpi": 36})),
         ("report.export", json!({"path": out("report.pdf"), "dpi": 36})),
@@ -321,7 +323,9 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         if block {
             s.run("map.terrain", &json!({"layer": dem, "block": {}})).unwrap();
         }
-        let input = if *command == "offline.package" {
+        let input = if *command == "map.extractTiles" {
+            &atlas
+        } else if *command == "offline.package" {
             &field
         } else if p["band"] == "all" {
             &bands
@@ -812,7 +816,15 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         read(&s, "zarr.reduce", &json!({"path": path, "variable": "t", "stat": "mean"}));
         // And any data cube's summary and trend: a store's, and layers', a date each.
         read(&s, "cube.reduce", &json!({"path": path, "variable": "t", "stat": "mean"}));
+        // A variable added: a slice of it, or one that follows the time slider.
+        read(&s, "layer.addZarr", &json!({"path": path, "variable": "t"}));
+        read(&s, "layer.addZarr", &json!({"path": path, "variable": "t", "time": true}));
         let _ = std::fs::remove_dir_all(dir);
+    }
+    // A STAC collection's cube: its search, its sample and its files' first headers.
+    {
+        let (files, _) = super::serve_ranges(rustgis_data::raster::cog::example(512, 256));
+        read(&s, "stac.addCube", &super::small_stac_cube(&files, ".tif"));
     }
     let stack = json!([dem, "dem_later", dem, "dem_later"]);
     let dates = json!(["2020-01-01", "2021-01-01", "2022-01-01", "2023-01-01"]);
@@ -1139,6 +1151,10 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         (
             "layer.addDatabase",
             "it reads a PostGIS, MySQL or SQL Server database, which CI doesn't run, or converts a DuckDB file, which this sweep's fixtures don't hold (making one needs the duckdb program); both look at Cancel between tables (postgis_live tests in rustgis-engine, convert_file_tables)",
+        ),
+        (
+            "cube.open",
+            "it reads what stac.addCube or layer.addZarr reads, which are run here, for an entry of the catalogue, whose stores are on the internet; with a local entry, a_catalogue_cube_and_its_licence_stop_at_each_look_at_cancel stops it at each look, between a cube and its licence too",
         ),
         (
             "ee.add",

@@ -58,6 +58,7 @@ pub struct Dialogs {
     /// How many times a dialog has been opened through [`Dialogs::open`], so a window serving one dialog can tell it from the
     /// next one that opens under the same name (the drawings of a drop, one after the other).
     pub(crate) opened: u64,
+    pub(crate) extract: Option<crate::extracttiles::Form>,
     pub(crate) point_read: Option<PointRead>,
     pub(crate) point_focus: bool,
     /// Project Properties: the system text last read, and what was said of it (and whether that is
@@ -729,6 +730,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     // From the app's first frame, so a dialog's first frame has the focus it began with.
     record_focus_at_pass_start(ctx);
     crate::crsexplorer::show_for(app, ctx, explorer_center(app.session.map()));
+    crate::move_token::forget_closed(app, ctx);
     let Some(which) = app.dialogs.open else {
         app.dialogs.cancel = None;
         app.dialogs.raise_in = 0;
@@ -775,6 +777,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         "addShapefile" => "Import Shapefile with Projection",
         "camera" => "Camera",
         "addTiles" => "Add Tile Layer",
+        "extractTiles" => "Extract PMTiles",
         "basemap" => "Basemap",
         "body" => "Celestial Body",
         "addSample" => "Add Sample Data",
@@ -833,7 +836,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
 
     let preferred_width = match which {
         "zarr" => 660.0,
-        "addTiles" | "addUrl" | "addService" | "s3" => 560.0,
+        "addTiles" | "extractTiles" | "addUrl" | "addService" | "s3" => 560.0,
         "newConnection" | "editConnection" | "chooseConnection" | "s3Connections" => 520.0,
         _ => 440.0,
     };
@@ -1142,6 +1145,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
             }
             "addTiles" => close = add_tiles(app, ui),
+            "extractTiles" => close = crate::extracttiles::show(app, ui),
             "addCsv" => close = add_csv(app, ui),
             "addDxf" => close = add_dxf(app, ui),
             "findPlace" => close = crate::geocodeui::find_place(app, ui),
@@ -1517,7 +1521,7 @@ fn name_box(app: &mut RustGisApp, ui: &mut egui::Ui, label: &str) {
 
 /// [`focus_dialog_box`] for a one-line box that opens filled in: its `length` characters are
 /// selected as the dialog opens, so typing replaces them.
-fn focus_dialog_text(app: &mut RustGisApp, ui: &egui::Ui, id: egui::Id, length: usize) {
+pub(super) fn focus_dialog_text(app: &mut RustGisApp, ui: &egui::Ui, id: egui::Id, length: usize) {
     // A refused text keeps its cursor, to be corrected.
     if focus_dialog_box(app, ui, id) && app.dialogs.error.is_none() {
         let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
@@ -4464,6 +4468,14 @@ fn tables_listed(app: &mut RustGisApp, path: &str, listed: Result<Value, String>
     match listed {
         Ok(v) => {
             app.dialogs.list = v["layers"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect();
+            // A GeoPackage's attribute and raster tables are listed too, but only its feature
+            // tables are edited (`gpkg.addLayer`).
+            #[cfg(not(target_arch = "wasm32"))]
+            if rustgis_engine::data::raster::is_gpkg_name(path)
+                && let Ok(features) = rustgis_engine::data::source::layers(std::path::Path::new(path))
+            {
+                app.dialogs.list.retain(|t| features.contains(t));
+            }
             app.dialogs.listed = Some(path.to_string());
             app.dialogs.error = None;
             app.dialogs.info = Some(crate::i18n::fmt("{n} tables with geometry", &[("n", &app.dialogs.list.len().to_string())]));
@@ -4500,6 +4512,31 @@ fn tables_landed(app: &mut RustGisApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Edit GeoPackage Table's List Tables offers the tables it can load: feature tables, not the
+    /// attribute tables Add Data adds (#6072).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn list_tables_for_editing_offers_feature_tables_only() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value, io, raster::Crs, source::gpkg};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.gpkg");
+        for (name, geometry) in [("places", Some(Geometry::Point(Coord::new(1.0, 2.0)))), ("owners", None)] {
+            let kind = if geometry.is_some() { GeometryType::Point } else { GeometryType::None };
+            let mut ds = Dataset::new(name, kind, vec![Field::new("n", FieldType::Integer)]);
+            ds.push(geometry, vec![Value::Int(1)]);
+            let target = io::GpkgTable { mode: io::GpkgMode::AddTable, name: Some(name.into()) };
+            gpkg::write_table_in(&ds, &path, Crs::LonLat, &target).unwrap();
+        }
+        let path = path.display().to_string();
+        let mut app = RustGisApp::with_sample();
+        let listed = app.run("info.fileLayers", json!({"path": path}));
+        assert_eq!(listed.as_ref().unwrap()["layers"], json!(["owners", "places"]));
+        app.dialogs.a = path.clone();
+        tables_listed(&mut app, &path, listed);
+        assert_eq!(app.dialogs.list, ["places"]);
+        assert_eq!(app.dialogs.info.as_deref(), Some("1 tables with geometry"));
+    }
 
     /// List Tables' package listing lands off the frame (#4650): it fills the list for the package
     /// it was asked for, says why when it failed, and an older listing's answer is dropped when a
@@ -5532,13 +5569,16 @@ mod tests {
         }
     }
 
-    /// New Bookmark, By Coordinates, Camera, From URL and Add Tile Layer open with the cursor in their
+    /// Bookmark, coordinates, camera, address, tile and extract dialogs open with the cursor in their
     /// first box, what it holds selected: typing and Delete act on it, and the feature selected on the
     /// map stays (#5838).
     #[test]
     fn the_dialogs_with_a_text_box_take_what_is_typed_and_delete_from_the_map() {
-        for which in ["bookmark", "goToXY", "camera", "addUrl", "addTiles"] {
+        for which in ["bookmark", "goToXY", "camera", "addUrl", "addTiles", "extractTiles"] {
             let mut app = RustGisApp::with_sample();
+            if which == "extractTiles" {
+                app.run("map.addTiles", json!({"id":"atlas","url":"https://tiles.invalid/world.pmtiles","visible":false})).unwrap();
+            }
             let cities = app.session.layer_id(&json!({"layer": "Cities"})).unwrap();
             app.run("select.rows", json!({"layer": cities, "rows": [0]})).unwrap();
             // The whole window, whose map takes the Delete no box has.
@@ -5557,11 +5597,19 @@ mod tests {
             let left = |h: &egui_kittest::Harness<RustGisApp>| h.state().session.map().layer(cities).unwrap().dataset.features.len();
             let typed = |h: &egui_kittest::Harness<RustGisApp>| {
                 let d = &h.state().dialogs;
-                if matches!(which, "goToXY" | "camera") { d.a.clone() } else { d.text.clone() }
+                match which {
+                    "goToXY" | "camera" => d.a.clone(),
+                    "extractTiles" => d.extract.as_ref().unwrap().bounds.clone(),
+                    _ => d.text.clone(),
+                }
             };
             h.run_steps(2);
             let all = left(&h);
-            h.state_mut().run("ui.dialog", json!({"name": which})).unwrap();
+            let mut params = json!({"name":which});
+            if which == "extractTiles" {
+                params["index"] = json!(0);
+            }
+            h.state_mut().run("ui.dialog", params).unwrap();
             h.run_steps(3);
             h.key_press(egui::Key::Delete);
             h.run_steps(2);
@@ -7758,6 +7806,21 @@ mod tests {
         assert!(parse_number_field("inf", "Maximum zoom").is_err());
     }
 
+    #[test]
+    fn extracting_tiles_does_not_follow_the_index_into_a_replacement_layer() {
+        let mut app = RustGisApp::with_sample();
+        app.run("project.new", json!({})).unwrap();
+        let tile = json!({"id":"atlas","name":"Atlas","url":"https://tiles.invalid/world.pmtiles","visible":false});
+        app.run("map.addTiles", tile.clone()).unwrap();
+        app.run("ui.dialog", json!({"name":"extractTiles","index":0})).unwrap();
+        app.run("map.removeTiles", json!({"name":"Atlas"})).unwrap();
+        app.run("map.addTiles", tile).unwrap();
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        assert!(h.state().dialogs.open.is_none());
+        assert!(h.state().session.notices.iter().any(|n| n.error && n.text.contains("PMTiles layer changed")));
+    }
+
     /// `add_for_editing` rejects decimal row limits like `"1.5"`, and Add Tile Layer rejects
     /// non-numeric / non-finite Maximum zoom inputs instead of silently ignoring them.
     #[test]
@@ -7883,6 +7946,60 @@ mod tests {
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
         h.run_steps(2);
         assert_eq!(h.state().dialogs.text, expected);
+    }
+
+    /// An address typed and dropped isn't brought back by Undo when its form is opened again
+    /// (#6240): cancelled, or opened anew before a frame showed it closed. While the form stays
+    /// open, after an add that was refused too, Undo works.
+    #[test]
+    fn an_address_dropped_with_its_form_is_not_undone_into_the_next() {
+        use egui_kittest::kittest::Queryable;
+        let url = "https://move-ui757.example/a?token=RGSYNTH_dropped6240";
+        for which in ["addUrl", "addTiles", "addService"] {
+            for cancelled in [true, false] {
+                let mut h = type_move_address(which, url);
+                if cancelled {
+                    // Add From Service has no Cancel button: closed as Escape asks.
+                    if which == "addService" {
+                        h.state_mut().dialogs.cancel = Some(which);
+                    } else {
+                        h.get_by_label("Cancel").click();
+                    }
+                    h.run_steps(3);
+                    assert!(h.state().dialogs.open.is_none(), "{which}");
+                }
+                h.state_mut().run("ui.dialog", json!({"name": which})).unwrap();
+                h.run_steps(3);
+                undo_address(&mut h, "");
+            }
+            // Closed and opened again between two frames, as a download that failed does.
+            let mut h = type_move_address(which, url);
+            let d = &mut h.state_mut().dialogs;
+            d.opened = d.opened.wrapping_add(1);
+            d.text.clear();
+            h.run_steps(3);
+            undo_address(&mut h, "");
+            // Another dialog in its place: forgotten then, not only as the form is next opened.
+            let mut h = type_move_address(which, url);
+            let id = crate::move_token::address_id(h.state());
+            let can_undo = |h: &egui_kittest::Harness<'static, RustGisApp>| {
+                let state = egui::text_edit::TextEditState::load(&h.ctx, id).unwrap();
+                state.undoer().has_undo(&(state.cursor.char_range().unwrap_or_default(), String::new()))
+            };
+            assert!(can_undo(&h), "{which}");
+            h.state_mut().run("ui.dialog", json!({"name": "bookmark"})).unwrap();
+            h.run_steps(3);
+            assert!(!can_undo(&h), "{which}");
+            let mut h = type_move_address(which, url);
+            h.state_mut().dialogs.error = Some("refused".into());
+            h.run_steps(3);
+            undo_address(&mut h, "");
+            let id = crate::move_token::address_id(h.state());
+            assert!(h.ctx.memory(|m| m.has_focus(id)));
+            h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+            h.run_steps(2);
+            assert_eq!(h.state().dialogs.text, url, "{which}: its history is kept");
+        }
     }
 
     fn choose_move(h: &mut egui_kittest::Harness<'static, RustGisApp>) {

@@ -120,6 +120,7 @@ fn unique(classes: Vec<String>, symbol: Symbol, expression: Option<String>) -> R
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     }
 }
 
@@ -151,6 +152,7 @@ fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAske
         show_counts,
         sizes: Default::default(),
         patch: (16.0, 9.0),
+        scaling: Default::default(),
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
@@ -481,6 +483,7 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
             line_patch: Default::default(),
+            scaling: Default::default(),
             wrap_width: None,
             font: Default::default(),
             font_name: None,

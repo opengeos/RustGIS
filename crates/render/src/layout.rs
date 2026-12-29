@@ -1234,6 +1234,7 @@ fn draw_page(
                 patch_height,
                 patch_shape,
                 line_patch,
+                scaling,
                 wrap_width,
                 font,
                 font_name,
@@ -1287,6 +1288,7 @@ fn draw_page(
                         patch: Patch {
                             shape: patch_shape.kept(),
                             line: line_patch.kept(),
+                            scaling: scaling.kept(),
                             paper: paper_under(layout, e),
                             ..Patch::new(*patch_width, *patch_height)
                         },
@@ -2087,6 +2089,7 @@ fn legend_pin_map() -> Map {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
     let kind = || vec![Field::new("kind", FieldType::Text)];
     let mut map = Map::new("Pins");
@@ -2193,6 +2196,7 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
             line_patch: Default::default(),
+            scaling: Default::default(),
             wrap_width: None,
             font: Default::default(),
             font_name: None,
