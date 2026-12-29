@@ -2881,14 +2881,29 @@ impl Table {
     /// into the previous output part while both are owned and the rows fit, and wholly kept shared
     /// parts stay shared.
     pub(crate) fn retain(&mut self, keep: &[bool], copy: &mut dyn FnMut(usize)) {
+        self.keep(keep, true, copy);
+    }
+
+    /// Removes the rows `keep` doesn't select, for an edit: only the parts that lose rows are
+    /// rebuilt, and each is joined with a neighbor where the two fit in one part, as
+    /// [`Table::remove_row`] joins them. The other parts stay as they are, their columns encoded.
+    pub(crate) fn remove_unkept(&mut self, keep: &[bool], copy: &mut dyn FnMut(usize)) {
+        self.keep(keep, false, copy);
+    }
+
+    /// Keeps the rows `keep` selects, filling every output part from the next (`fill`), or only
+    /// joining a part that lost rows with a neighbor when both fit in one.
+    fn keep(&mut self, keep: &[bool], fill: bool, copy: &mut dyn FnMut(usize)) {
         let parts = std::mem::take(&mut self.parts);
         let mut out: Vec<Part> = Vec::with_capacity(parts.len());
         let mut row = 0usize;
+        let mut last_lost = false;
         for p in parts {
             let n = p.len();
             let k = keep.get(row..row.saturating_add(n)).unwrap_or(&[]);
             row = row.saturating_add(n);
             let count = k.iter().filter(|&&kept| kept).count();
+            let lost = !k.is_empty() && count < n;
             let mut p = if k.is_empty() || count == n {
                 p
             } else if count > 0 {
@@ -2897,11 +2912,16 @@ impl Table {
             } else {
                 continue;
             };
-            if let Some(left) = out.last_mut() {
+            if let Some(left) = out.last_mut()
+                && (fill || ((lost || last_lost) && left.len().saturating_add(p.len()) <= PART))
+            {
                 left.fill_from(&mut p);
             }
             if p.len() > 0 {
                 out.push(p);
+                last_lost = lost;
+            } else {
+                last_lost |= lost;
             }
         }
         // A short output part can still hold almost a full part's capacity after
@@ -3889,6 +3909,43 @@ mod tests {
         assert!(t.uniform);
         let expected = rows(4 * PART).into_iter().zip(keep).filter_map(|(row, keep)| keep.then_some(row));
         assert!(Rows::new(&t).filter_map(|(p, i)| p.feature(i)).eq(expected));
+    }
+
+    /// Removing rows for an edit rebuilds only the parts that lose rows: the others keep their
+    /// storage, their numbers still typed, and a part left short joins a neighbor it fits with.
+    #[test]
+    fn an_edit_leaves_the_parts_that_lose_no_rows() {
+        let layer = || {
+            let mut t = Table::default();
+            let rows = (0..5 * PART)
+                .map(|i| Feature::new(i as u64 + 1, Some(Geometry::Point(Coord::new(i as f64, 0.0))), vec![Value::Int(i as i64)]));
+            t.try_extend_read(rows.collect(), 1, None).unwrap();
+            assert!(t.parts().iter().all(|p| p.cols.iter().all(|c| c.is_encoded())));
+            t
+        };
+        let ids = |t: &Table| Rows::new(t).filter_map(|(p, i)| p.feature(i)).map(|f| f.id).collect::<Vec<_>>();
+        // One row, and a few near it: the parts after keep their storage.
+        for gone in [vec![PART + 7], vec![PART + 7, PART + 8, PART + 900]] {
+            let mut t = layer();
+            let stored = |t: &Table| t.parts().iter().map(|p| (Arc::as_ptr(&p.geoms), Arc::as_ptr(&p.cols[0]))).collect::<Vec<_>>();
+            let before = stored(&t);
+            let keep: Vec<bool> = (0..t.len()).map(|r| !gone.contains(&r)).collect();
+            t.remove_unkept(&keep, &mut |_| panic!("unshared storage must move"));
+            let after = stored(&t);
+            assert_eq!(after.len(), 5);
+            for p in [0, 2, 3, 4] {
+                assert_eq!(after[p], before[p], "part {p}");
+                assert!(t.parts()[p].cols[0].is_encoded(), "part {p}");
+            }
+            assert_eq!(t.parts()[1].len(), PART - gone.len());
+            assert_eq!(ids(&t), (0..5 * PART).filter(|r| !gone.contains(r)).map(|r| r as u64 + 1).collect::<Vec<_>>());
+        }
+        // Most of two neighbors gone: what is left of them is one part.
+        let mut t = layer();
+        let keep: Vec<bool> = (0..t.len()).map(|r| !(PART + 10..3 * PART - 10).contains(&r)).collect();
+        t.remove_unkept(&keep, &mut |_| panic!("unshared storage must move"));
+        assert_eq!(t.parts().iter().map(Part::len).collect::<Vec<_>>(), [PART, 20, PART, PART]);
+        assert_eq!(ids(&t), (0..5 * PART).filter(|&r| keep[r]).map(|r| r as u64 + 1).collect::<Vec<_>>());
     }
 
     #[test]

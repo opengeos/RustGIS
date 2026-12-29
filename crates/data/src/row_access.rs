@@ -1209,9 +1209,13 @@ impl Features {
 
     /// Removes the rows at `rows` and returns them, in the order given; a row given twice or
     /// past the end is skipped, as [`Features::remove_row`] skips it. The rows go in one pass,
-    /// copying only the parts that lose rows ([`Features::retain_rows`]): a scattered selection
-    /// doesn't move the rows after each of its rows once for every one. Rows given in descending
+    /// rebuilding only the parts that lose rows: a scattered selection doesn't move the rows
+    /// after each of its rows once for every one. Rows given in descending
     /// order come back as removing them one at a time with `remove_row` gives them.
+    ///
+    /// The commands that remove rows (Delete, Cut, Merge) call this on the UI thread without a
+    /// Cancel check: they edit the session's layer, which only that thread changes, and the Undo
+    /// step takes every row removed, so stopping partway would leave an edit with no step.
     pub fn remove_rows(&mut self, rows: &[usize]) -> Vec<Feature> {
         let mut keep = vec![true; self.len()];
         let mut removed = Vec::new();
@@ -1226,7 +1230,7 @@ impl Features {
         }
         self.max_id = None;
         let (t, mut copy) = self.table_mut(true);
-        t.retain(&keep, &mut copy);
+        t.remove_unkept(&keep, &mut copy);
         removed
     }
 
