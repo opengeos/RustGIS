@@ -611,12 +611,11 @@ fn convert_command(
     if matches!(dims, Dims::Own { .. }) {
         // GDAL's own SQL keeps the fields' types.
         let of_family = family.map_or_else(String::new, |f| format!(" WHERE {}", f.filter()));
-        let layer = layer.replace('\\', "\\\\").replace('"', "\\\"");
         c.args([
             "-dialect",
             "OGRSQL",
             "-sql",
-            &format!("SELECT *, OGR_GEOMETRY AS {} FROM \"{layer}\"{of_family}", own_column(out, "kind")),
+            &format!("SELECT *, OGR_GEOMETRY AS {} FROM {}{of_family}", own_column(out, "kind"), ogrsql_name(layer)),
         ]);
         c.arg(out).arg(src);
         return c;
@@ -648,8 +647,13 @@ fn hides_types(layer: &serde_json::Value) -> bool {
 /// The types GDAL converts to plain lines and polygons, and the collections that may hold them.
 const MADE_PLAIN: &str = "OGR_GEOMETRY IN ('GEOMETRYCOLLECTION', 'CIRCULARSTRING', 'COMPOUNDCURVE', 'MULTICURVE', 'CURVEPOLYGON', 'MULTISURFACE', 'TRIANGLE', 'TIN', 'POLYHEDRALSURFACE')";
 
-/// The collections holding curves.
-const CURVED_COLLECTIONS: &str = "OGR_GEOMETRY = 'GEOMETRYCOLLECTION' AND (OGR_GEOM_WKT LIKE '%CIRCULARSTRING%' OR OGR_GEOM_WKT LIKE '%CURVE%' OR OGR_GEOM_WKT LIKE '%MULTISURFACE%')";
+/// Those of the collections that hold curves.
+const WITH_CURVES: &str = "OGR_GEOM_WKT LIKE '%CIRCULARSTRING%' OR OGR_GEOM_WKT LIKE '%CURVE%' OR OGR_GEOM_WKT LIKE '%MULTISURFACE%'";
+
+/// A layer's name in GDAL's own SQL.
+fn ogrsql_name(layer: &str) -> String {
+    format!("\"{}\"", layer.replace('\\', "\\\\").replace('"', "\\\""))
+}
 
 /// Writes the features of the GeoPackage GDAL wrote at `from` ([`Dims::Own`]) as an indexed
 /// FlatGeobuf at `to`, a chunk at a time, in the system it says: NaN where a vertex has no height or
@@ -685,6 +689,7 @@ fn from_geopackage(from: &Path, to: &Path, family: Option<Family>, curves: bool,
             // The writer may ask for the features again.
             made_up = 0;
             let read = source.visit_chunks(None, CHUNK, &mut |mut rows| {
+                rows.retain(|row| row.geometry.as_ref().is_none_or(|g| of.is_none_or(|of| g.kind() == of)));
                 for row in &mut rows {
                     if let Some(kind) = kind {
                         let kind = if kind < row.attrs.len() { row.attrs.remove(kind) } else { crate::Value::Null };
@@ -694,10 +699,12 @@ fn from_geopackage(from: &Path, to: &Path, family: Option<Family>, curves: bool,
                         take_marks(row)?;
                     }
                 }
-                rows.retain(|row| row.geometry.as_ref().is_none_or(|g| of.is_none_or(|of| g.kind() == of)));
                 add(&rows)
             })?;
-            lost = read.notes;
+            // The columns the GeoPackage's reader left out aren't in the FlatGeobuf to be said there.
+            let columns = info.notes.iter().filter(|n| n.loss == Some(LossCode::DroppedColumn)).cloned();
+            lost = columns.collect();
+            lost.extend(read.notes);
             Ok(())
         });
         // A Cancel the writer was stopped by, rather than the error it made of it.
@@ -705,7 +712,8 @@ fn from_geopackage(from: &Path, to: &Path, family: Option<Family>, curves: bool,
         written?;
         std::io::Write::flush(&mut out)?;
         if made_up > 0 {
-            lost.push(Note::tallied(Some(LossCode::DroppedZm), Tally::new(Finder::Gdal, Counted::CurveZm, Some(made_up))));
+            let counted = if told { Counted::CurveZm } else { Counted::HiddenCurveZm };
+            lost.push(Note::tallied(Some(LossCode::DroppedZm), Tally::new(Finder::Gdal, counted, Some(made_up))));
         }
         Ok(lost)
     })
@@ -752,9 +760,12 @@ fn take_marks(row: &mut crate::Feature) -> Result<()> {
 /// Takes off `row`, a shape of GDAL's type `kind`, the heights or measures GDAL made up straightening its
 /// curves, whether there were any. It leaves the measures along an arc unset, so they are 0 or any
 /// other number (GDAL 3.10) and nothing tells them from the others of the shape: all of its measures
-/// go. The heights along an arc are right, but a MULTISURFACE can get 0 for all of its own. Any feature
-/// may be one where the types aren't `told`.
+/// go. The heights along an arc are right, but a MULTISURFACE can get 0 for all of its own. Any line
+/// or polygon may be one where the types aren't `told`.
 fn take_made_up(row: &mut crate::Feature, kind: &crate::Value, told: bool) -> Result<bool> {
+    if row.geometry.as_ref().is_none_or(|g| g.kind() == crate::GeometryType::Point) {
+        return Ok(false);
+    }
     let kind = if let crate::Value::Text(kind) = kind { kind.as_ref() } else { "" };
     let surfaces = match kind {
         _ if !told => true,
@@ -818,10 +829,11 @@ fn read_lost(line: &str) -> Option<crate::loss::Notes> {
 }
 
 /// What [`lost_line`] counts, by its place here: add to the end.
-const KEPT_COUNTS: [(crate::loss::Finder, crate::loss::Counted); 3] = [
+const KEPT_COUNTS: [(crate::loss::Finder, crate::loss::Counted); 4] = [
     (crate::loss::Finder::Gdal, crate::loss::Counted::CurveZm),
     (crate::loss::Finder::Gdal, crate::loss::Counted::CollectionZm),
     (crate::loss::Finder::Rustgis, crate::loss::Counted::InfiniteZm),
+    (crate::loss::Finder::Gdal, crate::loss::Counted::HiddenCurveZm),
 ];
 
 const LOST: &str = "\nlost ";
@@ -1137,6 +1149,21 @@ fn count_other_families(src: &Path, layer: &str, selected: Family) -> Result<u64
 fn count_geometry_filter(src: &Path, layer: &str, filter: &str) -> Result<u64> {
     let mut c = command(program("ogrinfo").ok_or_else(missing)?, drivers(src)?);
     c.args(["-json", "-ro", "-so", "-nomd", "-where", filter]).arg(src).arg(layer);
+    counted(src, layer, c)
+}
+
+/// The count of the collections holding curves (of one `family`). GDAL would write every feature out as
+/// text to test a filter on that, so the collections are picked first.
+fn count_curved_collections(src: &Path, layer: &str, family: Option<Family>) -> Result<u64> {
+    let of_family = family.map_or_else(String::new, |f| format!("({}) AND ", f.filter()));
+    let sql = format!("SELECT * FROM {} WHERE {of_family}OGR_GEOMETRY = 'GEOMETRYCOLLECTION'", ogrsql_name(layer));
+    let mut c = command(program("ogrinfo").ok_or_else(missing)?, drivers(src)?);
+    c.args(["-json", "-ro", "-so", "-nomd", "-dialect", "OGRSQL", "-sql", &sql, "-where", WITH_CURVES]).arg(src);
+    counted(src, layer, c)
+}
+
+/// The feature count `ogrinfo` gives for the one layer it is asked for.
+fn counted(src: &Path, layer: &str, c: Command) -> Result<u64> {
     let out = output(c, CONVERT_TIMEOUT, &format!("GDAL geometry count for {}, layer '{layer}'", src.display()))?;
     if !out.status.success() {
         return Err(DataError::Format(format!("GDAL: {}", String::from_utf8_lossy(&out.stderr).trim())));
@@ -1158,9 +1185,9 @@ fn is_sequence(drivers: &[&str]) -> bool {
     drivers == ["GeoJSONSeq"]
 }
 
-/// The heights and measures of the features of `layer` (of one `family` of it), counted in up to
-/// three `ogrinfo` scans of the source, each as long as the conversion's, with a Cancel check after
-/// each. A layer of one type that declares neither has neither. SQLite's spatial functions aren't in every
+/// The heights and measures of the features of `layer` (of one `family` of it), counted in two
+/// `ogrinfo` scans of the source (three where a shape is a collection or has curves), each as long as
+/// the conversion's, with a Cancel check after each. A layer of one type that declares neither has neither. SQLite's spatial functions aren't in every
 /// GDAL build, so a count GDAL refuses is [`Dims::Own`], which needs none.
 ///
 /// GDAL leaves the curves in a collection unless it is given a type, and RustGIS reads none: features
@@ -1180,26 +1207,26 @@ fn dims(src: &Path, layer: &LayerInfo, family: Option<Family>) -> Result<(Dims, 
     }
     // A driver that can't tell has the features its conversion leaves out counted after it.
     let of_family = |filter: &str| family.map_or_else(|| filter.to_string(), |f| format!("({}) AND {filter}", f.filter()));
-    let curved = count_geometry_filter(src, &layer.name, &of_family(CURVED_COLLECTIONS)).unwrap_or(0);
-    crate::progress::check()?;
-    if curved > 0 {
-        // Every feature read with the collection loses its own.
-        let either = count_zm(src, layer, family).ok().flatten().map(|count| count.either);
-        crate::progress::check()?;
-        let lost = either != Some(0);
-        let tally = crate::loss::Tally::new(crate::loss::Finder::Gdal, crate::loss::Counted::CollectionZm, either);
-        let note = crate::loss::Note::tallied(Some(crate::loss::LossCode::DroppedZm), tally);
-        return Ok((Dims::FLAT, if lost { [note].into_iter().collect() } else { none }));
-    }
     let own = Dims::Own { marked: false };
-    // Only a named type can be given Z and M.
-    if family.or(layer.family).is_none() {
-        return Ok((own, none));
-    }
     // SQLite sees those types as plain already, or as no geometry.
     let plain = count_geometry_filter(src, &layer.name, &of_family(MADE_PLAIN));
     crate::progress::check()?;
     if !matches!(plain, Ok(0)) {
+        // The collections are among them. One that can't be ruled out is taken to be there.
+        let curved = count_curved_collections(src, &layer.name, family);
+        crate::progress::check()?;
+        if matches!(curved, Ok(0)) {
+            return Ok((own, none));
+        }
+        // Every feature read with the collection loses its own.
+        let either = count_zm(src, layer, family).ok().flatten().map(|count| count.either);
+        crate::progress::check()?;
+        let tally = crate::loss::Tally::new(crate::loss::Finder::Gdal, crate::loss::Counted::CollectionZm, either);
+        let note = crate::loss::Note::tallied(Some(crate::loss::LossCode::DroppedZm), tally);
+        return Ok((Dims::FLAT, if either == Some(0) { none } else { [note].into_iter().collect() }));
+    }
+    // Only a named type can be given Z and M.
+    if family.or(layer.family).is_none() {
         return Ok((own, none));
     }
     let count = count_zm(src, layer, family);
@@ -1962,8 +1989,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("survey.csv");
         let curve = "CIRCULARSTRING ZM (0 0 1 5,1 1 2 6,2 0 3 7)";
+        let point = "POINT ZM (4 4 0 8)";
         for field in ["LINESTRING", "MULTICURVE"] {
-            std::fs::write(&path, format!("WKT,name,ogr_geometry\n\"{curve}\",a,{field}\n\"{curve}\",b,{field}\n")).unwrap();
+            std::fs::write(&path, format!("WKT,name,ogr_geometry\n\"{curve}\",a,{field}\n\"{curve}\",b,{field}\n\"{point}\",c,{field}\n"))
+                .unwrap();
             let info = &list(&path).unwrap()[0];
             assert_eq!(dims(&path, info, Some(Family::Lines)).unwrap().0, Dims::Own { marked: false });
             let tmp = dir.path().join(format!("{field}.gpkg"));
@@ -1985,8 +2014,31 @@ mod tests {
             let lost = from_geopackage(&tmp, &to, Some(Family::Lines), true, false).unwrap();
             let rows = zm_by_name(&to);
             assert!(rows.len() == 2 && rows.values().all(|(z, m)| z.is_some() && m.is_none()), "{rows:?}");
-            assert_eq!(lost.iter().map(|n| n.tally.as_ref().unwrap().count).collect::<Vec<_>>(), [Some(2)]);
+            let said: Vec<_> = lost.iter().map(|n| n.tally.as_deref().cloned().unwrap()).collect();
+            let hidden = crate::loss::Counted::HiddenCurveZm;
+            assert_eq!(said, [crate::loss::Tally::new(crate::loss::Finder::Gdal, hidden, Some(2))]);
+            // The points of the same file have no curves: they keep theirs, and don't count the lines'.
+            let lost = from_geopackage(&tmp, &to, Some(Family::Points), true, false).unwrap();
+            assert_eq!((zm_by_name(&to)["c"].clone(), lost.iter().count()), ((Some(vec![0.0]), Some(vec![8.0])), 0));
         }
+    }
+
+    /// A column of a type RustGIS has none for is said, though the conversion no longer has it.
+    #[test]
+    fn a_binary_column_left_out_on_the_way_is_said() {
+        if !test_runs().unwrap() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (csv, tmp, to) = (dir.path().join("survey.csv"), dir.path().join("a.gpkg"), dir.path().join("a.fgb"));
+        std::fs::write(&csv, "WKT,name\n\"POINT Z (1 2 3)\",a\n\"POINT (1 2)\",b\n").unwrap();
+        let mut c = command(program("ogr2ogr").unwrap(), drivers(&csv).unwrap());
+        c.args(["-f", "GPKG", "-dialect", "SQLite", "-sql", "SELECT *, CAST(name AS BLOB) AS raw FROM survey"]).arg(&tmp).arg(&csv);
+        assert!(output(c, CONVERT_TIMEOUT, "test").unwrap().status.success());
+        let lost = from_geopackage(&tmp, &to, Some(Family::Points), true, false).unwrap();
+        let said: Vec<_> = lost.iter().map(|n| (n.loss, n.contains("raw"))).collect();
+        assert_eq!(said, [(Some(crate::loss::LossCode::DroppedColumn), true)], "{lost:?}");
+        assert_eq!(read_lost(lost_line(&lost).strip_prefix(LOST).unwrap()), Some(lost));
     }
 
     /// Nor does it hide which shapes are of a family, or take a height of 0 off a format without curves.
