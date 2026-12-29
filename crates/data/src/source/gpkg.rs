@@ -2254,11 +2254,25 @@ fn build(conn: &Connection, ds: &crate::Dataset, name: &str, crs: &FileCrs, pinn
     let kind = table_kind(ds);
     let mixed = ds.features.rows().any(|f| other_kind(f, kind));
     let first: Vec<crate::RowRef<'_>> = ds.features.rows().take(PAGE_SAMPLE).collect();
-    let own = |k: usize| {
+    let own = |k: usize| -> Result<bool> {
         let mut seen = std::collections::HashSet::new();
-        ds.features.rows().all(|f| key_value(f, k).is_some_and(|v| seen.insert(v)))
+        for (n, f) in ds.features.rows().enumerate() {
+            if n % KEY_CHECK_EVERY == 0 {
+                crate::progress::check()?;
+            }
+            if !key_value(f, k).is_some_and(|v| seen.insert(v)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     };
-    let key = key_fields(kind, &ds.fields).into_iter().find(|&k| own(k));
+    let mut key = None;
+    for k in key_fields(kind, &ds.fields) {
+        if own(k)? {
+            key = Some(k);
+            break;
+        }
+    }
     let layout = create(conn, name, kind, &ds.fields, key, crs, multi_points, mixed, &first)?;
     // Feature ids are kept when they are unique and fit; otherwise SQLite numbers the rows.
     let mut seen = std::collections::HashSet::new();
@@ -2518,12 +2532,15 @@ fn plan(
     }
 }
 
+/// How many rows are checked for a key of their own between looks at Cancel.
+const KEY_CHECK_EVERY: usize = 8192;
+
 /// The most fields tried as a table's key ([`key_fields`]), as each may start an export again.
 const MAX_KEY_FIELDS: usize = 3;
 
-/// The fields a standalone table's key can be written from, the first to try first: a whole-number
-/// field named `fid`, the name GDAL gives a key, as GDAL writes it, then one named `fid_1` and so
-/// on, the key an earlier export wrote beside a `fid` that couldn't be it, so that exporting such a
+/// The fields a standalone table's key can be written from, in the order they are tried: a whole-number
+/// field named `fid`, the name GDAL gives a key, as GDAL writes it, then those named `fid_1`,
+/// `fid_2` and so on, the key (the first such name free) an earlier export wrote beside a `fid` that couldn't be it, so that exporting such a
 /// table again adds no other. Each row must hold a value of its own in it ([`Redo::OwnKey`]);
 /// otherwise it is a column like any other, beside a new key. A feature table's key isn't read back
 /// as a field, so a layer's `fid` field stays a column.
