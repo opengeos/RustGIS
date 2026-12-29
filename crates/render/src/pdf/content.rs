@@ -906,6 +906,29 @@ mod tests {
         d
     }
 
+    /// Cancel stops a document at the next of its items it looks at, and it is no file then (#2008).
+    #[test]
+    fn a_cancelled_document_is_an_error() {
+        struct After(std::sync::atomic::AtomicU32);
+        impl rustgis_data::progress::Probe for After {
+            fn cancelled(&self) -> bool {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let mut d = Drawing::new(100.0, 100.0);
+        for i in 0..1000 {
+            d.fill(rect(i as f32 / 10.0, 0.0, 1.0, 9.0), Brush::Solid(Color::BLACK), FillRule::Winding, Transform::identity());
+        }
+        let pages = [Page::drawing(d, 100.0, 100.0)];
+        let limit = rustgis_data::capped::Limit::none();
+        let whole = crate::pdf::write_within(&pages, "Lines", &limit).unwrap();
+        let _guard = rustgis_data::progress::install(Some(std::sync::Arc::new(After(0.into()))));
+        let e = crate::pdf::write_within(&pages, "Lines", &limit).unwrap_err().to_string();
+        assert!(!whole.is_empty() && e.contains("cancelled"), "{e}");
+    }
+
     #[test]
     fn a_drawing_becomes_page_content() {
         let pdf = write(&[Page::drawing(sampler(), 100.0, 75.0)], "Sampler");
