@@ -448,6 +448,20 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.update`, and on `layout.publication` for every frame of the sheet). Its north arrows turn
   with it. **Grid** draws a labelled graticule over a frame; **Section Lines** draws the traces of
   cross-sections; **Extent Indicator** outlines another frame's extent (an overview map).
+- **A frame that follows a map theme**: a frame shows the layers its map shows. To put two versions
+  of one map side by side, relief and land use, give each frame one of the map's
+  [themes](maps.md#map-themes): **Map theme** in the frame's properties (listed once the map has a
+  theme), or `"theme": "Land use"` on `layout.addFrame` or `layout.update` (`null` for none). The
+  frame, its legend and the other elements that read its layers then show the layers, groups and
+  web tile layers the theme records as shown, on the page and in every export, whatever the map
+  view shows, and drawing it changes nothing in the map. What the theme doesn't record follows the
+  map, and that is said when the theme is given. Renaming the theme renames it in the frame, and
+  updating it changes the frame. A frame whose map doesn't have its theme (the theme removed,
+  another map picked for the frame, a layout file read into a project without it) shows the layers
+  its map shows instead, and a notice names the layout, the frame and the theme. Undo takes the
+  whole change back: the theme or the frame's map returns and the frame follows the theme again; a
+  layout read from a file leaves the project. Another map with a theme of the same name keeps it. A
+  project or layout file with such a frame can't be opened by an older RustGIS.
 - **Frame borders**: the **Border** section of a frame's properties sets the line drawn round it,
   along its shape for a round or polygon frame: its **Color** and **Line width** (dark grey and
   0.8 pt to begin with, up to 20 pt). The line is centred on the frame's edge, as a rectangle's
@@ -1797,7 +1811,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   one for each element, named after it, and inside a map frame's, one for each map layer and one
   for each layer's labels (`Labels: <layer>`), one for the frame's grid and one for its section lines. A map series' pages
   share them. `"pdf": {"layers": false}` on `layout.export` leaves them out. The map view's PDF
-  (Publish › Print Map) has its map layers and labels as layers too.
+  (Publish › Print Map, or Export Map to a `.pdf`) has its map layers and labels as layers too.
   A PDF is also a GeoPDF: each map frame is georeferenced (an ISO 32000 geospatial viewport, the
   form GDAL, QGIS, Acrobat and Avenza read), with its map's coordinate system as WKT and its EPSG
   code when it has one, so a reader shows coordinates and measures in it, and GDAL or QGIS open the
@@ -1829,7 +1843,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   A page that would pass 12,000 pixels a side, or 100 million pixels in all (25 million in the
   browser), is drawn at a lower dpi, and the export says which, with the loss code
   [`approximated.resolution`](loss-codes.md#approximated.resolution): a PNG at that dpi, a PDF's or
-  SVG's pictures and the detail of its vectors.
+  SVG's pictures and the detail of its vectors. A map frame that would pass 8,192 pixels a side is
+  drawn whole at a lower dpi than the rest of the page, and the export says that too.
   **Print** opens the PDF in the system viewer on desktop; **Save Layout File** and
   **Import Layout** move layouts between projects (`.rgislayout`).
 - **Capture To Clipboard** copies an image of the current page at 192 dpi, with any text still being
@@ -1987,9 +2002,17 @@ previews, edits and plays it.
 
 **Analyze › New Notebook** starts a notebook of text and command cells; **Add and Open** opens a
 RustGIS (`.rgisnb`) or Jupyter (`.ipynb`) notebook. A command cell runs one command per line
-(`id {json}` or `id={json}`, as in scripts) and shows each command's result beneath it. Notebooks save in
-either format. On the desktop, a run's tools, routes, simulations and queries are worked out in the
-background first, as a script's are: the status bar shows **Run Cells** and **Cancel**, and a
+(`id {json}` or `id={json}`, as in scripts) and shows each command's result beneath it, as
+`name: value`. The number beside a cell that ran (**Commands [3]**) counts the notebook's runs, as in
+Jupyter; an `.ipynb` file keeps it, and a project or `.rgisnb` file keeps only the numbers a cell
+came with from Jupyter.
+**Shift+Enter** runs the cell and goes on to the next, adding one after the last. A text cell shows
+its Markdown (one longer than 20,000 characters shows its source): **Edit** or a double-click opens
+it for writing, and Shift+Enter or a click elsewhere closes it. **Move Up** and **Move Down** rearrange the
+cells, and **Clear Outputs** forgets every result (`notebook.moveCell` and `notebook.clearOutputs` in
+scripts).
+Notebooks save in either format. On the desktop, a run's tools, routes, simulations and queries are
+worked out in the background first, as a script's are: the status bar shows **Run Cells** and **Cancel**, and a
 cancelled run adds nothing. From the first command of any other kind, the rest holds the window until
 it finishes. The Notebook pane opens beside the map, on half of the room right of the left
 pane (at least 320 points where the window allows); drag its edge to give the notebook or the
@@ -2002,3 +2025,6 @@ in Jupyter. RustGIS marks the `.ipynb` files it saves with the `rustgis` languag
 cells run when opened again. A notebook holds up to 1,000 cells of up to 200,000 characters each;
 a larger one is refused rather than opened in part. Notebooks opened from a file or an existing
 project cannot run commands that read or write files or run other scripts.
+
+For Python notebooks, **Analyze › Notebook › Open in JupyterLab** (desktop) starts JupyterLab with a
+notebook that works on the open project: see [Open in JupyterLab](../python.md#open-in-jupyterlab).
