@@ -1919,7 +1919,7 @@ pub static TOOLS: &[ToolSpec] = &[
         id: "rasterToPmtiles",
         name: "Raster to PMTiles",
         toolbox: "Analyze › Tools",
-        summary: "Exports a styled raster layer as Web Mercator PNG tiles in a PMTiles archive.",
+        summary: "Exports a styled raster layer as Web Mercator PNG or lossless WebP tiles in a PMTiles archive.",
         params: &[
             P {
                 name: "input",
@@ -1944,6 +1944,14 @@ pub static TOOLS: &[ToolSpec] = &[
                 required: true,
                 default: "",
                 help: "Maximum tile zoom, an integer from minZoom to 16.",
+            },
+            P {
+                name: "format",
+                label: "Tile Format",
+                kind: K::Choice(&["PNG", "WebP"]),
+                required: false,
+                default: "\"PNG\"",
+                help: "PNG or lossless WebP. Both keep transparency.",
             },
             P {
                 name: "output",
@@ -2261,7 +2269,7 @@ fn raster_to_pmtiles(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let output = s(p, "output").trim();
     let default_name = name.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or("output");
     let file_name = if output.is_empty() { format!("{default_name}.pmtiles") } else { output.to_string() };
-    let bytes = inp.raster_to_pmtiles(name, min_zoom, max_zoom, &file_name)?;
+    let bytes = inp.raster_to_pmtiles(name, min_zoom, max_zoom, s(p, "format") == "WebP", &file_name)?;
     Ok(ToolResult { findings: None, losses: Vec::new(), output: Output::File { file_name, bytes }, messages: vec![] })
 }
 
@@ -7145,6 +7153,22 @@ fn simplify_ring(ring: &geo::LineString<f64>, tol_m: f64, run: &SimplifyRun) -> 
 pub fn simplify_geometry(g: &Geometry, tol_m: f64) -> (Geometry, SimplifyNotes) {
     let (geometry, notes, _) = simplify_keeping(g, tol_m, false);
     (geometry, notes)
+}
+
+/// [`simplify_geometry`] of a geometry with the heights and measures `zm`: the vertices it keeps
+/// keep theirs, as Simplify's do (#726). `what` names the caller in an error.
+pub fn simplify_shape(
+    g: &Geometry,
+    zm: Option<&rustgis_data::Zm>,
+    tol_m: f64,
+    what: &str,
+) -> Result<(Option<rustgis_data::Shape>, SimplifyNotes), String> {
+    let (geometry, notes, kept) = simplify_keeping(g, tol_m, zm.is_some());
+    let zm = match (zm, kept) {
+        (Some(zm), Some(at)) => Some(crate::heights::picked(zm, &at, what)?),
+        (zm, _) => zm.cloned(),
+    };
+    Ok((crate::heights::shape(geometry, zm, what)?, notes))
 }
 
 /// [`simplify_geometry`], and with `track` which of `g`'s vertices those of the result are, in its

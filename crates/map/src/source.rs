@@ -265,6 +265,10 @@ pub struct SourceLayer {
     /// without saying them leaves them to the live layer.
     #[serde(skip)]
     opening_notes_said: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// That marker once this one said them, to give back if they reach no one
+    /// ([`SourceLayer::unsay_opening`]).
+    #[serde(skip)]
+    opening_said_here: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[serde(skip)]
     window: Option<Window>,
     /// How positions in the current window relate to positions in the layer.
@@ -1704,6 +1708,7 @@ impl SourceLayer {
             read_note_kinds: _,
             opening_notes: _,
             opening_notes_said: _,
+            opening_said_here: _,
             window: _,
             render_lod: _,
             render_view: _,
@@ -1888,9 +1893,10 @@ impl SourceLayer {
     /// What view reads said they lost or assumed ([`Batch::notes`]) and haven't said yet, each
     /// kind once for the opening ([`SourceLayer::saw_read_notes`]).
     pub fn take_read_notes(&mut self) -> rustgis_data::loss::Notes {
-        let opening = std::mem::take(&mut self.opening_notes);
-        let said = self.opening_notes_said.take();
-        if !opening.is_empty() && !said.is_some_and(|said| said.swap(true, Ordering::Relaxed)) {
+        // Kept while another copy has said them: it may give them back ([`SourceLayer::unsay_opening`]).
+        if !self.opening_notes.is_empty() && !self.opening_notes_said.as_ref().is_some_and(|said| said.swap(true, Ordering::Relaxed)) {
+            let opening = std::mem::take(&mut self.opening_notes);
+            self.opening_said_here = self.opening_notes_said.take();
             let later = std::mem::take(&mut self.read_notes);
             self.saw_read_notes(&opening);
             self.read_notes.extend(later);
@@ -1911,6 +1917,33 @@ impl SourceLayer {
         self.read_notes.retain(|waiting| !said.contains(&read_note_kind(waiting)));
     }
 
+    /// `copy`, made of this one, has said what its reads lost: no kind of it is said again here.
+    /// Nothing for a source opened afresh since.
+    pub fn read_notes_said_by(&mut self, copy: &SourceLayer) {
+        if !self.same_opening(copy) {
+            return;
+        }
+        for kind in &copy.read_note_kinds {
+            if !self.read_note_kinds.contains(kind) {
+                self.read_note_kinds.push(kind.clone());
+            }
+        }
+        self.read_notes.retain(|waiting| !copy.read_note_kinds.contains(&read_note_kind(waiting)));
+    }
+
+    /// What opening it said here reached no one (an output drawn on this copy was cancelled): the
+    /// layer it was made of says it.
+    pub fn unsay_opening(&mut self) {
+        if let Some(said) = self.opening_said_here.take() {
+            said.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a read of it gave notes, said or not.
+    pub fn has_read_notes(&self) -> bool {
+        !self.read_note_kinds.is_empty()
+    }
+
     /// Forgets which read notes were said, so the next view read says them again: the source was
     /// opened anew, its file written, or it is a copy an output is drawn on. A page copy made before
     /// the command gives none of its own back, but not because of this: the engine lands a copy's
@@ -1920,6 +1953,7 @@ impl SourceLayer {
         self.read_note_kinds.clear();
         self.opening_notes.clear();
         self.opening_notes_said = None;
+        self.opening_said_here = None;
     }
 
     /// For an undo snapshot: drops the notes not yet said, which the live layer says, and keeps
@@ -2551,7 +2585,7 @@ impl SourceLayer {
     /// project, returning a plain notice when features disappeared and updating `saved_count`.
     /// Keeps the check pending when the open reports no count; skips embedded uploads and live
     /// databases.
-    fn take_saved_count_drop_note(&mut self, current: Option<u64>) -> Option<rustgis_data::loss::Note> {
+    fn check_saved_feature_count(&mut self, current: Option<u64>) -> Option<rustgis_data::loss::Note> {
         if self.embedded.is_some() || self.is_database() {
             self.saved_count_checked = true;
             return None;
@@ -2568,7 +2602,7 @@ impl SourceLayer {
     /// Records the one-time saved-count check for an already opened source after the owning
     /// layer has accepted its schema.
     pub(crate) fn record_saved_count_drop(&mut self) {
-        if let Some(note) = self.take_saved_count_drop_note(self.info().and_then(|i| i.count)) {
+        if let Some(note) = self.check_saved_feature_count(self.info().and_then(|i| i.count)) {
             self.saw_read_notes(&[note]);
         }
     }
@@ -2583,7 +2617,7 @@ impl SourceLayer {
                 self.handle = new.handle;
                 self.conversion_info = new.conversion_info;
                 self.conversion_notes_unsaid = self.conversion_info.as_ref().map(|info| info.notes.clone()).unwrap_or_default();
-                if let Some(note) = self.take_saved_count_drop_note(self.info().and_then(|i| i.count)) {
+                if let Some(note) = self.check_saved_feature_count(self.info().and_then(|i| i.count)) {
                     self.conversion_notes_unsaid.push(note);
                 }
                 self.conversion_notes_said = None;
@@ -3301,7 +3335,7 @@ impl SourceLayer {
                 let mut notes = s.info().notes.clone();
                 let count = s.info().count;
                 self.handle = Some(s);
-                if let Some(note) = self.take_saved_count_drop_note(count) {
+                if let Some(note) = self.check_saved_feature_count(count) {
                     notes.push(note);
                 }
                 self.forget_window();
@@ -3667,6 +3701,7 @@ impl SourceLayer {
             read_note_kinds: _,
             opening_notes: _,
             opening_notes_said: _,
+            opening_said_here: _,
             window: _,
             row_order: _,
             row_order_refused: _,
@@ -4424,6 +4459,7 @@ impl SourceLayer {
             read_note_kinds: _,
             opening_notes: _,
             opening_notes_said: _,
+            opening_said_here: _,
             gdal,
             duckdb,
             postgis,
@@ -5580,6 +5616,41 @@ mod tests {
         assert_eq!(std::mem::take(&mut source.rounded_dates).total(), Some(vec![1]));
     }
 
+    /// What a copy said of its reads is taken over by the layer it was made of, waiting or not yet
+    /// read, and not by one opened afresh since.
+    #[test]
+    fn a_layer_takes_over_the_read_notes_its_copy_said() {
+        let mut live = super::SourceLayer { path: Some("a.shp".into()), ..Default::default() };
+        let mut copy = live.clone();
+        copy.forget_read_notes();
+        copy.saw_read_notes(&["2 shape(s) left out".into(), "a date was rounded".into()]);
+        assert!(copy.take_read_notes().len() == 2 && copy.has_read_notes() && !live.has_read_notes());
+        live.saw_read_notes(&["3 shape(s) left out".into()]);
+        let mut other = super::SourceLayer { path: Some("b.shp".into()), ..live.clone() };
+        live.read_notes_said_by(&copy);
+        live.saw_read_notes(&["2 shape(s) left out".into(), "a date was rounded".into(), "a name was cut".into()]);
+        assert_eq!(live.take_read_notes().iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["a name was cut"]);
+        other.read_notes_said_by(&copy);
+        assert_eq!(other.take_read_notes().len(), 1);
+        // What a copy said of the shared open, and gave back, the layer says.
+        let said = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let opened = || super::SourceLayer {
+            opening_notes: std::iter::once(rustgis_data::loss::Note::plain("1 ring closed")).collect(),
+            opening_notes_said: Some(said.clone()),
+            ..Default::default()
+        };
+        let (mut live, mut copy) = (opened(), opened());
+        assert_eq!(copy.take_read_notes().len(), 1);
+        assert!(live.take_read_notes().is_empty(), "said twice");
+        copy.unsay_opening();
+        assert_eq!(live.take_read_notes().len(), 1);
+        // What the layer said itself, a copy made of it since doesn't give back.
+        let mut copy = live.clone();
+        copy.forget_read_notes();
+        copy.unsay_opening();
+        assert!(opened().take_read_notes().is_empty());
+    }
+
     /// A view read's notes are said once for each kind, whatever count a later read of another
     /// sample gives; a new kind is still said; too many kinds end in one note saying so; a source
     /// opened anew says them again.
@@ -6243,19 +6314,19 @@ mod tests {
     }
 
     #[test]
-    fn take_saved_count_drop_note_keeps_check_pending_when_count_is_unknown() {
+    fn check_saved_feature_count_keeps_check_pending_when_count_is_unknown() {
         let mut src = super::SourceLayer { path: Some("pts.fgb".into()), saved_count: Some(5), ..Default::default() };
-        assert!(src.take_saved_count_drop_note(None).is_none());
+        assert!(src.check_saved_feature_count(None).is_none());
         assert_eq!(src.saved_count, Some(5));
         assert!(!src.saved_count_checked);
 
-        let note = src.take_saved_count_drop_note(Some(4)).expect("expected drop note once count is known");
+        let note = src.check_saved_feature_count(Some(4)).expect("expected drop note once count is known");
         assert!(note.loss.is_none());
         assert_eq!(note.text, "4 features, 5 when the project was saved");
         assert_eq!(src.saved_count, Some(4));
         assert!(src.saved_count_checked);
 
-        assert!(src.take_saved_count_drop_note(Some(2)).is_none());
+        assert!(src.check_saved_feature_count(Some(2)).is_none());
         assert_eq!(src.saved_count, Some(2));
     }
 

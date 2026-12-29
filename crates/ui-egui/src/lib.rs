@@ -170,6 +170,7 @@ mod table;
 mod textform;
 pub mod theme;
 mod threadsui;
+mod tileformat;
 mod tilelayer;
 mod tilelegend;
 mod tilt_drape;
@@ -2303,6 +2304,7 @@ impl RustGisApp {
         self.map.release_memory();
         self.session.release_memory();
         self.layout.release_memory();
+        self.reports.release_memory();
         if !std::mem::replace(&mut self.said_low_memory, true) {
             self.session.warn(tl!(
                 "The device is low on memory: RustGIS dropped the map tiles and drawings it kept to draw faster. They are made or downloaded again when needed."
@@ -3254,6 +3256,39 @@ impl RustGisApp {
             Some(then) => then(self, None),
             None => Ok(Value::Null),
         }
+    }
+
+    /// Asks where to save the file of the background export `command`, then starts it with `params`
+    /// and that path; `then` takes what starting it answered. What it refuses without its work is
+    /// refused before the person is asked, and a file chosen once the map, or what `params` name to
+    /// save, is another isn't used.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn ask_export(
+        &mut self,
+        command: &'static str,
+        mut params: Value,
+        name: &str,
+        (ext, label): (&str, &str),
+        then: impl FnOnce(&mut RustGisApp, Result<Value, String>) -> Result<Value, String> + 'static,
+    ) -> Result<Value, String> {
+        params["path"] = json!(name);
+        let refused = exportjob::idle(self).err();
+        if let Some(e) = refused.or_else(|| rustgis_engine::cmd::exports::refusal(&self.session, command, &params)) {
+            self.session.notify(e.clone(), true);
+            return Err(e);
+        }
+        let owner = dialogs::MapOwner::of(&self.session);
+        let saves = rustgis_engine::cmd::items::saves(&self.session, command, &params);
+        self.ask_save(name, &[ext], label, move |app, picked| {
+            let Some(path) = picked else { return Ok(Value::Null) };
+            if !owner.holds(&app.session) || rustgis_engine::cmd::items::saves(&app.session, command, &params) != saves {
+                stale_pick(app, tl!("the project or map"));
+                return Ok(Value::Null);
+            }
+            params["path"] = json!(path);
+            let ran = app.run(command, params);
+            then(app, ran)
+        })
     }
 
     /// Asks for a save path with the desktop's async picker, or the sync stub in tests; `then`
@@ -5488,6 +5523,9 @@ impl RustGisApp {
         let before = self.session.check_elements_with_page(with_page);
         let out = panes::without_drag_previews(self, !matches!(id, "edit.undo" | "edit.redo"), |app| app.run_inner(id, params));
         self.session.check_elements_with_page(before);
+        if id == "map.selectTiles" && out.is_ok() {
+            graphicformat::picked_tile(self);
+        }
         if id == "labels.lock" && out.is_ok() {
             // Pressed by hand, Lock takes the view as it is: initialise a newly opened project's
             // waits first so only this map's is forgotten, and keep its camera as pressed (#5115).
@@ -5739,8 +5777,32 @@ impl RustGisApp {
             if let Some(command) = ["data.profile", "data.explore"].into_iter().find(|command| *command == id) {
                 return readjob::run(self, command, params);
             }
+            // A volume scans its cells, and a layer read in place has its file read (#5183).
+            if id == "raster.measure" && rustgis_engine::cmd::imagery::measure_reads_ahead(&self.session, &params) {
+                return readjob::run(self, "raster.measure", params);
+            }
             if id == "layer.sizeBy" {
                 return readjob::run(self, "layer.sizeBy", params);
+            }
+            // Preparing every layer's geometry goes over all of it, a plugin's Python and packages
+            // are downloaded, and a Zarr summary reads a slice a date: on that thread too, with
+            // Cancel (#2008).
+            // Turning Auto Cache off fills nothing, so it doesn't wait behind the reads there are.
+            let turns_off =
+                id == "cache.auto" && !params.get("on").and_then(rustgis_engine::cmd::bool_value).unwrap_or(!self.session.auto_cache);
+            // Nor does one turned on earlier turn it back on as it lands.
+            if turns_off {
+                self.reads.cancel_auto_cache();
+            }
+            if !turns_off
+                && let Some(command) =
+                    ["cache.fill", "cache.auto", "plugin.prepare", "zarr.reduce"].into_iter().find(|command| *command == id)
+            {
+                return readjob::run(self, command, params);
+            }
+            // The ribbon's Cancel stops the fill it was pressed for as well as the automatic ones.
+            if id == "cache.cancel" {
+                self.reads.cancel_fill();
             }
             // A line of sight over a raster read in place reads its file along the line (#4597).
             if id == "analysis.lineOfSight" && rustgis_engine::cmd::workflows::line_of_sight_reads_ahead(&self.session, &params) {
@@ -5814,7 +5876,10 @@ impl RustGisApp {
             // for a pending style view, which must move the map before the export captures it.
             let export_inline = match id {
                 "project.save" | "project.saveAs" => self.services.download.is_some(),
-                "data.convert" => params.get("path").and_then(Value::as_str).is_none(),
+                // Without a path these answer with the text, on this thread and without Cancel: a
+                // text answer has no background path to take it, and a mesh is capped at a million
+                // vertices.
+                "data.convert" | "imagery.mesh" => params.get("path").and_then(Value::as_str).is_none(),
                 "share.exportMap" if self.session.style_view.is_some() => {
                     if let Err(error) = exportjob::idle(self) {
                         let mark = self.session.notice_mark();
@@ -6378,7 +6443,7 @@ impl RustGisApp {
         // A data cube's trend or summary reads the active layer only when nothing else names its
         // data: a catalogue's entry (`cube`, which refuses a `layer` beside it when it runs again),
         // layers, a STAC collection or a Zarr store (#4510).
-        if matches!(id, "cube.trend" | "cube.reduce")
+        if matches!(id, "cube.trend" | "cube.reduce" | "zarr.reduce")
             && ["cube", "layers", "collection", "path", "url"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
         {
             return None;
@@ -8283,6 +8348,19 @@ impl RustGisApp {
                         app.run("offline.package", params)
                     });
                 }
+                // One that holds layers' features or is drawn is made once its file is chosen, by the
+                // command that saves it, on a thread of its own with progress and Cancel.
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.reads_off_frame
+                    && self.services.download.is_none()
+                    && let Some(saved) = rustgis_engine::cmd::items::saved_by(&self.session, kind, p)
+                {
+                    exportjob::idle(self)?;
+                    let (command, params, name) = saved.inspect_err(|e| self.session.notify(e.clone(), true))?;
+                    let (ext, label) =
+                        rustgis_engine::cmd::items::ITEMS.iter().find(|i| i.0 == kind).map_or(("json", "File"), |i| (i.1, i.2));
+                    return self.ask_export(command, params, &name, (ext, tl!(label)), |_, ran| ran);
+                }
                 // A field package makes an offline area first: one not saved after all goes again.
                 let areas = self.session.project.offline_areas.len();
                 let opened = self.session.opened;
@@ -8740,7 +8818,7 @@ impl RustGisApp {
                             .enumerate()
                             .find(|(i, _)| *i != active)
                             .map(|(_, m)| m.name.clone())
-                            .ok_or("add a second map first (Data › New Map)")?,
+                            .ok_or("add a second map first (Home › New Map)")?,
                     ),
                 };
                 // Asked for where it goes, the second map is to be shown: the active one isn't.
@@ -11703,6 +11781,7 @@ impl RustGisApp {
         // layout's window, which draws that pane beside the sheet while the layout is in it.
         layoutview::save_drafts(self);
         layoutview::release(self, &ctx);
+        reportpane::release(self, &ctx);
         workspacepanes::end_frame(self, &ctx);
         detach::end_frame(self, &ctx);
         mapview::confirm_delete(self, &ctx);

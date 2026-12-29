@@ -382,7 +382,7 @@ map.selectTiles name? index? id?
 map.setBearing bearing by
 map.setPitch pitch by
 map.setScale scale
-map.setTiles name? index? id? visible? opacity? blend? resampling? move? to? rename? bands? range? dequantize? scaled? legend? hiddenLayers? singleImage? tileSize? minZoom? maxZoom? mask?
+map.setTiles name? index? id? visible? opacity? blend? resampling? move? to? rename? bands? range? dequantize? scaled? legend? hiddenLayers? layers? styleLayers? singleImage? tileSize? minZoom? maxZoom? mask?
 map.terrain layer? tiles? encoding? exaggeration? block? water? off?
 map.theme.add name map?
 map.theme.apply name map?
@@ -586,7 +586,7 @@ service.layers url type? text? documents? connection? filter? anonymous?
 service.refresh group? layer? text? documents? responses? connection? anonymous?
 share.analyzeGeoLens layer? connection item? asNew? target? map? includeHidden?
 share.dataStore name? path? remove?
-share.export3d layer? path heightField? height? zScale?
+share.export3d layer? path format? heightField? height? zScale?
 share.exportLayer layer? path crs? mode? tableName? geoparquet? covering? spatialOrder?
 share.exportMap path width? height? dpi? fit? cog?
 share.exportRaster layer? path band? cog? dataType? noData? tiles? bbox? zoom?
