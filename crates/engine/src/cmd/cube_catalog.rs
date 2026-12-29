@@ -80,13 +80,7 @@ fn jaxa_status() -> Value {
 fn open(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(ahead) = super::reads::take::<Result<Opened, String>>(s, OPENING) {
-        // The entry as it was read, though the hosted list may have come in since.
-        let Opened { entry, asked, read, licence } = ahead?;
-        let r = match read {
-            CubeOrZarr::Cube(read) => read.land(s)?,
-            CubeOrZarr::Zarr(read) => read.land(s, &asked.params)?,
-        };
-        return Ok(asked.answer(s, &entry, r, licence));
+        return ahead?.land(s);
     }
     open_entry(s, &find(entry_id(p)?)?, p)
 }
@@ -108,6 +102,23 @@ struct Opened {
     asked: Asked,
     read: CubeOrZarr,
     licence: Licence,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Opened {
+    /// Adds what was read, for the entry as it was then: the hosted list may have come in since.
+    fn land(self, s: &mut Session) -> CmdResult {
+        let Opened { entry, asked, read, licence } = self;
+        let r = match read {
+            CubeOrZarr::Cube(read) => read.land(s)?,
+            CubeOrZarr::Zarr(read) => read.land(s, &asked.params)?,
+        };
+        // The Recent list names it as the command it stands for does ([`open_entry`]).
+        if let Some(source) = crate::sources::added_with_result(asked.command(), &asked.params, &r) {
+            s.note_source(source);
+        }
+        Ok(asked.answer(s, &entry, r, licence))
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -170,7 +181,7 @@ fn find(id: &str) -> Result<Entry, String> {
 /// Adds `e` to the map, with the area, period and options of `p` (as `cube.open` takes them).
 pub(crate) fn open_entry(s: &mut Session, e: &Entry, p: &Value) -> CmdResult {
     let asked = Asked::of(s, e, p)?;
-    let r = s.run(if asked.zarr { "layer.addZarr" } else { "stac.addCube" }, &asked.params)?;
+    let r = s.run(asked.command(), &asked.params)?;
     Ok(asked.answer(s, e, r, None))
 }
 
@@ -185,6 +196,10 @@ struct Asked {
 }
 
 impl Asked {
+    fn command(&self) -> &'static str {
+        if self.zarr { "layer.addZarr" } else { "stac.addCube" }
+    }
+
     fn of(s: &Session, e: &Entry, p: &Value) -> Result<Asked, String> {
         let given = |k: &str| p.get(k).filter(|v| !v.is_null());
         let zarr = matches!(e.source, Source::Zarr { .. });
@@ -373,7 +388,14 @@ mod tests {
         assert!(stopped >= 6, "{stopped}");
         assert!(matches!(opened.read, CubeOrZarr::Cube(_)));
         // The search's server has no licence to give: read, and why it wasn't is kept.
-        assert!(opened.licence.is_some_and(|l| l.is_err_and(|why| !why.contains("cancelled"))));
-        assert_eq!(opened.entry.url, entry.url, "it lands as the entry it was read for");
+        assert!(opened.licence.as_ref().is_some_and(|l| l.as_ref().is_err_and(|why| !why.contains("cancelled"))));
+        // Landed, it answers as the entry it was read for, and is recent as when it is added at once.
+        s.read_ahead = Some(crate::cmd::reads::Ready { key: OPENING.into(), value: Box::new(Ok::<_, String>(opened)) });
+        let answer = s.run("cube.open", &json!({"id": entry.id})).unwrap();
+        assert_eq!((answer["cube"].as_str(), s.map().tiles.len()), (Some(entry.id.as_str()), 2));
+        let mut here = Session::new(crate::Project::default());
+        open_entry(&mut here, &entry, &p).unwrap();
+        let recent = |s: &Session| s.sources.recent.iter().map(|r| (r.address.clone(), r.extra.clone())).collect::<Vec<_>>();
+        assert_eq!((recent(&s).len(), recent(&s)), (1, recent(&here)));
     }
 }
