@@ -111,8 +111,9 @@ features build on.
 - Heights and measures in the formats and tools that still leave them out, the rest of Phase 1 of
   [#726](https://github.com/opengeos/RustGIS/issues/726) (projects, GeoPackage, FlatGeobuf,
   GeoParquet, Shapefile, File Geodatabase, PostGIS, SQL Server, ArcGIS layers and several tools keep
-  both today, GeoJSON and TopoJSON heights only; a layer's heights follow it into another vertical
-  system).
+  both today, GeoJSON and TopoJSON heights only, and [Data formats](docs/user-guide/data-formats.md)
+  names the exceptions, such as multipatch measures and SQL Server curves; a layer's heights follow
+  it into another vertical system).
 - Persistent attribute joins and virtual fields. _Decide first_ (they change `Feature`; needs an
   issue).
 

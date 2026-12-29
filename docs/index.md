@@ -83,9 +83,10 @@ Map operations are commands you can script from the command line, Python or the 
 -   **Scriptable and extensible**
 
     `rustgis-cli` and the `rustgis` Python package run commands and render maps, Python works on
-    the map open in the desktop app, and a session saves as a script that replays it; MCP connects AI agents to headless sessions or the open app
-    (`uvx rustgis-mcp`, or an MCP bundle for a private sample session). Plugins add tools, commands and assistant skills,
-    sandboxed in WebAssembly or as unsandboxed desktop processes.
+    the map open in the desktop app, and a session saves as a script that replays it; MCP
+    connects AI agents to headless sessions or the open app (`uvx rustgis-mcp`, or an MCP bundle
+    for a private sample session). Plugins add tools, commands and assistant skills, sandboxed
+    in WebAssembly or as unsandboxed desktop processes.
     [Command Line](cli.md) · [Python](python.md) · [MCP](mcp.md) · [Plugins](plugins.md)
 
 -   **Themed**
