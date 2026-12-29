@@ -801,6 +801,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn annotation_reports_dropped_vertex_ordinates_both_ways() {
+        let read = |items: &[&str]| {
+            let mut xml = String::from("<maplayer><items>");
+            for wkt in items {
+                xml.push_str(&format!(r#"<item type="linestring" wkt="{wkt}"/>"#));
+            }
+            xml.push_str("</items></maplayer>");
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let mut report = Report::default();
+            let kept = read_capped(doc.root_element(), "", "Annotations", 5, &mut report);
+            assert_eq!(kept.len(), items.len());
+            report.notes.into_iter().map(|n| (n.text, n.loss)).collect::<Vec<_>>()
+        };
+        assert!(read(&["LINESTRING (1 2, 3 4)"]).is_empty());
+        assert!(read(&["LINESTRING Z (1 2 NaN, 3 4 NaN)"]).is_empty());
+        assert_eq!(
+            read(&["LINESTRING Z (1 2 3, 4 5 6)"]),
+            vec![("an annotation's vertex heights or measures".to_string(), Some(LossCode::DroppedZm))]
+        );
+        assert_eq!(
+            read(&["LINESTRING Z (1 2 1e999, 3 4 NaN)"]),
+            vec![("an annotation's vertex heights or measures".to_string(), Some(LossCode::DroppedZm))]
+        );
+        assert_eq!(
+            read(&["LINESTRING Z (1 2 3, 4 5 6)", "LINESTRING M (1 2 7, 4 5 8)"]),
+            vec![("2 annotations' vertex heights or measures".to_string(), Some(LossCode::DroppedZm))]
+        );
+    }
+
     /// Annotations past the cap are left out as a coded `dropped.over-limit` loss; an annotation
     /// layer within the cap says nothing of it (#4599).
     #[test]

@@ -57,3 +57,22 @@ fn wkt_round_trips_and_splits_mixed_workbook_vertices() {
     assert!(!ds.zm_dropped && !extra.zm_dropped);
     assert!(report.messages.iter().all(|note| note.loss.is_none()));
 }
+
+#[test]
+fn mixed_wkt_collection_marks_zm_dropped_only_on_the_affected_layer() {
+    let csv = "id,wkt\n1,\"GEOMETRYCOLLECTION(POINT Z(1 2 3),LINESTRING Z(0 0 10,1 1 1e999))\"\n";
+    let (ds, report) = rustgis_data::io::read_csv(csv, "mixed_inf").unwrap();
+    assert_eq!(report.split.len(), 1);
+    let extra = &report.split[0];
+    let (points, lines) = if ds.geometry_type == rustgis_data::GeometryType::Point { (&ds, extra) } else { (extra, &ds) };
+    assert!(!points.zm_dropped);
+    assert!(lines.zm_dropped);
+    assert_eq!(points.features.zm(0).as_deref().and_then(rustgis_data::Zm::z), Some([3.0].as_slice()));
+    let line_z = lines.features.zm(0).unwrap();
+    let line_z = line_z.z().unwrap();
+    assert_eq!(line_z[0], 10.0);
+    assert!(line_z[1].is_nan());
+    let losses: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedZm)).collect();
+    assert_eq!(losses.len(), 1);
+    assert_eq!(losses[0].tally.as_ref().and_then(|tally| tally.count), Some(1));
+}

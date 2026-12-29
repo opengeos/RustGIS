@@ -6904,6 +6904,7 @@ where
         }
     }
     let (mut bad_wkt, mut zm_rows, mut mixed_rows) = (0usize, 0usize, 0usize);
+    let mut zm_by_kind = [false; 3];
     let (mut extra_cells, mut extra_rows) = (0usize, 0usize);
     let mut grouped_text = String::new();
     for (row_number, row) in text_rows.into_iter().enumerate() {
@@ -6934,6 +6935,9 @@ where
                     Some(parsed) => {
                         srid = srid.or(parsed.srid);
                         zm_rows += usize::from(parsed.losses.ordinates);
+                        for (seen, lost) in zm_by_kind.iter_mut().zip(parsed.ordinates_by_kind) {
+                            *seen |= lost;
+                        }
                         mixed_rows += usize::from(!parsed.additional.is_empty());
                         others = parsed.additional;
                         parsed.shape
@@ -7151,6 +7155,10 @@ where
         let features = ds.features.held_bytes();
         let allowance = csv_remaining.as_ref().map_or_else(csv_memory_budget, |(_, left)| left.saturating_add(features));
         report.split = crate::source::split::split(&mut ds, allowance)?.ok_or_else(|| csv_budget_error(allowance))?;
+        for layer in std::iter::once(&mut ds).chain(&mut report.split) {
+            layer.zm_dropped = crate::source::split::KINDS.iter().zip(zm_by_kind).any(|(kind, lost)| *kind == layer.geometry_type && lost);
+        }
+        // Selection and rename use the original object name until the layers are added.
         ds.name = name.to_string();
         report.messages.push(crate::source::split::mixed_note(mixed_rows));
         if let Some((_, left)) = &mut csv_remaining {
