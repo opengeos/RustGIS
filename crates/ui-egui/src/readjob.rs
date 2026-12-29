@@ -1404,7 +1404,9 @@ pub fn stop(app: &mut RustGisApp, wait: std::time::Duration) {
             }
             // Still putting its file in place, or publishing, which nothing here will hear of.
             None if rustgis_engine::cmd::exports::runs_in_background(job.asked.command).is_some() => {
-                let what = job.asked.params.get("path").and_then(Value::as_str).unwrap_or(&job.asked.what);
+                // Its file or folder; a layer published names the layer, whose own source it writes.
+                let given = |key| job.asked.params.get(key).and_then(Value::as_str);
+                let what = given("path").or_else(|| given("folder")).unwrap_or(&job.asked.what);
                 let said = crate::i18n::fmt(
                     "{why}: {tool} may still finish: {what}",
                     &[("why", &why), ("tool", tl_raw!(job.name)), ("what", what)],

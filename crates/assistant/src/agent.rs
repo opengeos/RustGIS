@@ -2139,6 +2139,47 @@ mod tests {
         }
     }
 
+    /// The command line's `ask` drives the same steps on one thread: an export approved there is
+    /// written and answered before the reply goes on (#2008).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_blocking_run_writes_its_export_and_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("countries.geojson");
+        let args = json!({"command": "share.exportLayer", "params": {"layer": "Countries", "path": file.display().to_string()}});
+        let mut replies = [
+            json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+                {"id":"export","type":"function","function":{"name":"run_command","arguments":args.to_string()}}
+            ]}}]}),
+            json!({"choices":[{"message":{"role":"assistant","content":"Exported."}}]}),
+        ]
+        .into_iter();
+        let mut s = Session::new(rustgis_engine::sample::world_project());
+        let mut a = Agent::new(test_cfg(), &s);
+        let (mut asked, mut written_by_then) = (0, Vec::new());
+        run_blocking(
+            &mut a,
+            "export the countries",
+            &mut s,
+            |_| {
+                written_by_then.push(file.exists());
+                let body = replies.next().ok_or("no more")?.to_string().into_bytes();
+                Ok::<_, String>(HttpResponse { status: 200, body, headers: vec![] })
+            },
+            |_, _, _| {
+                asked += 1;
+                true
+            },
+        );
+        assert_eq!((asked, written_by_then), (1, vec![false, true]));
+        let said = a.transcript.iter().find_map(|e| match e {
+            Entry::Tool { result, error, .. } => Some((result.clone(), *error)),
+            _ => None,
+        });
+        assert!(said.is_some_and(|(said, error)| !error && said.contains("countries.geojson")));
+        assert!(a.transcript.iter().any(|e| matches!(e, Entry::Assistant(text) if text == "Exported.")));
+    }
+
     /// A host that replaces the project ends the run at once; the file its export had written is
     /// still said, in the conversation it was asked in, and nothing goes on from it (#2008).
     #[cfg(not(target_arch = "wasm32"))]
