@@ -138,26 +138,27 @@ pub(super) fn swatch_as(
 /// A legend row's symbol with its stacked strokes and fills, as [`patched`] gives them.
 pub(super) type Patched<'a> = (rustgis_map::Symbol, Cow<'a, [LineStroke]>, &'a [rustgis_map::fills::FillLayer]);
 
-/// Where a line or polygon row draws its swatch: its cell and patch in pixels, and the pixels a
+/// Where a line or polygon row draws its swatch: its cell and patch in pixels, and the pixels per
 /// point its widths are drawn at.
 pub(super) type Placed = ((f32, f32, f32, f32), PatchSize, f32);
 
-/// What a legend row draws with the legend's own `patch` (#3735), as a feature of the shape the
-/// patch gives a line or polygon row, else `gt`. Without a patch, all as given. What the patch
+/// What a legend row of layer `l` draws with the legend's own `patch` (#3735), as a feature of the
+/// shape the patch gives a line or polygon row, else the layer's. Without a patch, all as given. What the patch
 /// leaves out stays what the row draws (#3736):
 ///
-/// - A line keeps its stacked `strokes` unless the patch gives a colour; its width goes to them,
+/// - A line keeps its stacked `strokes` unless the patch gives an `outline`; its width goes to them,
 ///   as far as they fit the row drawn at `placed` ([`widened`]). As a box, which is clear inside
 ///   unless the patch gives a fill, it keeps those the map draws as lines, on the box's edge: its
 ///   symbol, [`line_symbol`], stands for them, or for the marks of a line of nothing else.
 /// - An area keeps its stacked `fills` unless the patch gives a fill or draws it as a line.
 /// - A point stays a point, drawn plain from its symbol `s`, without its stacked marks.
 pub(super) fn patched<'a>(
+    l: &rustgis_map::Layer,
     (s, strokes, fills): (rustgis_map::Symbol, &'a [LineStroke], &'a [rustgis_map::fills::FillLayer]),
     patch: Option<rustgis_map::layout::LegendPatch>,
-    gt: GeometryType,
     placed: Option<Placed>,
 ) -> (Patched<'a>, GeometryType) {
+    let gt = l.geometry_type();
     let Some(patch) = patch else { return ((s, Cow::Borrowed(strokes), fills), gt) };
     let shown = match (gt, patch.shape) {
         (GeometryType::Point, _) | (_, None) => gt,
@@ -174,7 +175,7 @@ pub(super) fn patched<'a>(
     let same = LineStroke { color: Some(s.stroke), width: Some(s.stroke_width), ..Default::default() };
     let strokes = if strokes == [same] && s.stroke_width > 0.0 { &[] } else { strokes };
     let none = if strokes.is_empty() { s } else { rustgis_map::Symbol { stroke: clear, ..s } };
-    let mut out = patch.apply(&line_symbol(&s, strokes).unwrap_or(none));
+    let mut out = patch.apply(&line_symbol(l, &s, strokes).unwrap_or(none));
     if boxed {
         out.fill = patch.fill.unwrap_or(clear);
     }
@@ -211,11 +212,12 @@ fn marks_line(st: &LineStroke, s: &rustgis_map::Symbol) -> bool {
     st.markers.is_some_and(|m| crate::line_markers::shows(&m, c, w)) || st.arrow.is_some_and(|a| crate::line_arrows::shows(&a, c, w))
 }
 
-/// A line's symbol `s` in the one colour and width that stand for its stacked `strokes` (#3736),
-/// given in the order they are drawn: the colour of the last the map draws and the width of its
-/// widest. Of marks and arrows alone, the last one's colour, or a hollow one's outline's, at the
-/// width of `s`. `None` when the map draws none.
-pub(super) fn line_symbol(s: &rustgis_map::Symbol, strokes: &[LineStroke]) -> Option<rustgis_map::Symbol> {
+/// A line's symbol `s` in the one colour and width that stand for its stacked `strokes` (#3736) in
+/// layer `l`: the colour of the last the map draws, by their levels with symbol levels on, and the
+/// width of its widest. Of marks and arrows alone, the last one's colour, or a hollow one's
+/// outline's, at the width of `s`. `None` when the map draws none.
+pub(super) fn line_symbol(l: &rustgis_map::Layer, s: &rustgis_map::Symbol, strokes: &[LineStroke]) -> Option<rustgis_map::Symbol> {
+    let strokes = &in_levels(l, strokes)[..];
     if let Some(top) = strokes.iter().rfind(|st| strokes_line(st, s)) {
         let widest = strokes.iter().filter(|st| strokes_line(st, s)).map(|st| stroke_width(st, s)).fold(0.0, f32::max);
         return Some(rustgis_map::Symbol { stroke: top.resolve(s).0, stroke_width: widest, ..*s });
@@ -241,10 +243,12 @@ fn widened(s: &rustgis_map::Symbol, strokes: &[LineStroke], width: f32, fits: im
     // A stroke of no width isn't drawn, where a line without strokes is a hairline.
     let width = width.max(1e-6);
     let own = |st: &LineStroke| if widest > 0.0 { stroke_width(st, s) / widest * width } else { width };
-    // (Bounded: a layer's widest can be next to nothing.)
-    let k = if lines { (width / widest).max((HAIRLINE / widest).min(1.0)).min(1000.0) } else { 1.0 };
+    // What the widest is drawn as, so that no step of a widest next to nothing is out of proportion.
+    let grown = width.max(HAIRLINE.min(widest));
+    let k = if lines { (grown / widest).min(1e6) } else { 1.0 };
     let dashes = |d: rustgis_map::symbology::Dash| {
-        let steps: Vec<f32> = d.steps().iter().map(|v| (v * k).min(rustgis_map::symbology::MAX_DASH_STEP)).collect();
+        let step = |v: &f32| if lines { (v / widest * grown).min(rustgis_map::symbology::MAX_DASH_STEP) } else { *v };
+        let steps: Vec<f32> = d.steps().iter().map(step).collect();
         rustgis_map::symbology::Dash::new(&steps).unwrap_or(d)
     };
     let shifted = |by: f32| -> Vec<LineStroke> {
@@ -260,7 +264,8 @@ fn widened(s: &rustgis_map::Symbol, strokes: &[LineStroke], width: f32, fits: im
     }
     let (mut least, mut most) = (1.0, k);
     for _ in 0..16 {
-        let by = (least + most) / 2.0;
+        // (Halfway between them as factors, as `k` can be large.)
+        let by = f32::sqrt(least * most);
         if fits(&shifted(by)) { least = by } else { most = by }
     }
     shifted(least)
