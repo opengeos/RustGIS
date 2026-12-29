@@ -6931,12 +6931,12 @@ where
                     csv_budget.as_ref(),
                     csv_fixed.saturating_add(builder.as_ref().map_or(0, ReadBuilder::held_bytes)),
                 )? {
-                    Some((g, s, zm, additional)) => {
-                        srid = srid.or(s);
-                        zm_rows += usize::from(zm);
-                        mixed_rows += usize::from(!additional.is_empty());
-                        others = additional;
-                        g
+                    Some(parsed) => {
+                        srid = srid.or(parsed.srid);
+                        zm_rows += usize::from(parsed.losses.ordinates);
+                        mixed_rows += usize::from(!parsed.additional.is_empty());
+                        others = parsed.additional;
+                        parsed.shape
                     }
                     None => {
                         bad_wkt += 1;
@@ -7056,7 +7056,8 @@ where
             format!("{extra_cells} {cells} past the header's {} {columns} {was} omitted in {extra_rows} {rows}", headers.len()),
         ));
     }
-    ds.drop_zm(&mut report, zm_rows);
+    ds.zm_dropped |= zm_rows > 0;
+    report.messages.count_infinite_zm(zm_rows as u64);
     if report.skipped > malformed {
         report.messages.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedGeometry,
@@ -7153,7 +7154,10 @@ where
         ds.name = name.to_string();
         report.messages.push(crate::source::split::mixed_note(mixed_rows));
         if let Some((_, left)) = &mut csv_remaining {
-            let kept = report.split.iter().chain(std::iter::once(&ds)).map(|layer| layer.features.held_bytes()).sum::<usize>();
+            // The first layer's fields are already charged for. The other layers each own a copy.
+            let kept = report.split.iter().fold(ds.features.held_bytes(), |bytes, layer| {
+                bytes.saturating_add(layer.features.held_bytes()).saturating_add(read_schema_bytes(layer))
+            });
             *left = left.checked_add(features).and_then(|total| total.checked_sub(kept)).ok_or_else(|| csv_budget_error(allowance))?;
         }
     }
@@ -16949,6 +16953,23 @@ mod tests {
         let (ds, _) = read_csv("id,n\na,\"1,234,567.0\"\nb,\"2,000,000\"\n", "t").unwrap();
         assert_eq!(ds.fields[1].ty, FieldType::Double);
         assert_eq!(ds.value(0, 1), &Value::Float(1234567.0));
+    }
+
+    #[test]
+    fn csv_memory_budget_covers_the_schema_of_each_wkt_collection_layer() {
+        let header = (0..64).map(|i| format!("{}{i}", "h".repeat(400))).collect::<Vec<_>>().join(",");
+        let attrs = ["site"; 64].join(",");
+        let shape = "GEOMETRYCOLLECTION (POINT (1 2),LINESTRING (1 2,3 4),POLYGON ((1 2,3 4,3 2,1 2)))";
+        let text = format!("wkt,{header}\n\"{shape}\",{attrs}\n");
+        let allowance = 64 << 20;
+        let mut left = allowance;
+        let (ds, report) = read_delimited_bytes_budget("t.csv", text.as_bytes(), &CsvOptions::default(), &mut left).unwrap();
+        assert_eq!(report.split.len(), 2);
+        let retained = std::iter::once(&ds)
+            .chain(&report.split)
+            .map(|layer| read_schema_bytes(layer).saturating_add(layer.features.held_bytes()))
+            .sum::<usize>();
+        assert!(allowance - left >= retained, "charged {} bytes for {retained} retained bytes", allowance - left);
     }
 
     /// The notes about grouped numbers keep each column's name, so they count against the memory allowance like the names do.

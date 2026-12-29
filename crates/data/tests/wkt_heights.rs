@@ -19,17 +19,24 @@ fn wkt_round_trips_and_splits_mixed_workbook_vertices() {
         ("POINT (1 2 0 8)", Some(0.0), Some(8.0)),
         ("SRID=4326;POINTZM (1 2 -2 3)", Some(-2.0), Some(3.0)),
     ] {
-        let (shape, _, dropped) = parse_wkt_zm(text).unwrap();
+        let (shape, _, losses) = parse_wkt_zm(text).unwrap();
         let shape = shape.unwrap();
         let zm = shape.zm().unwrap();
         assert_eq!(zm.z().and_then(|v| v.first()).copied(), z, "{text}");
         assert_eq!(zm.m().and_then(|v| v.first()).copied(), m, "{text}");
-        assert!(!dropped, "{text}");
+        assert!(!losses.ordinates && losses.collection_members == 0, "{text}");
     }
-    let (ds, report) = rustgis_data::io::read_csv("wkt\nPOINT Z (1 2 1e999)\n", "infinite").unwrap();
+    let csv = "wkt\n\"LINESTRING Z (1 2 10,3 4 1e999)\"\n\"LINESTRING Z (1 2 15,3 4 NaN)\"\n";
+    let (ds, report) = rustgis_data::io::read_csv(csv, "infinite").unwrap();
     assert!(ds.zm_dropped);
-    assert!(ds.features.zm(0).unwrap().z().unwrap()[0].is_nan());
-    assert_eq!(report.messages.iter().filter(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedZm)).count(), 1);
+    let zm = ds.features.zm(0).unwrap();
+    let z = zm.z().unwrap();
+    assert_eq!(z[0], 10.0);
+    assert!(z[1].is_nan());
+    let losses: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedZm)).collect();
+    assert_eq!(losses.len(), 1);
+    assert_eq!(losses[0].as_str(), "1 feature had infinite Z or M values (heights or measures), which are read as missing");
+    assert_eq!(losses[0].tally.as_ref().and_then(|tally| tally.count), Some(1));
 
     let rows: &[&[&str]] = &[
         &["id", "wkt"],

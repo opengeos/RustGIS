@@ -555,20 +555,34 @@ pub fn parse_wkt(text: &str) -> Result<(Option<Geometry>, Option<u32>), String> 
     parse_wkt_zm(text).map(|(g, srid, _)| (g.map(|shape| shape.into_parts().0), srid))
 }
 
-/// [`parse_wkt`] with heights and measures, and whether any of them were dropped.
-pub fn parse_wkt_zm(text: &str) -> Result<(Option<Shape>, Option<u32>, bool), String> {
-    parse_wkt_report(text).map(|(g, srid, zm, _)| (g, srid, zm))
+/// Losses from reading one WKT value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WktLosses {
+    /// Whether any height or measure was left out.
+    pub ordinates: bool,
+    /// Nonempty collection members left out by the first-member reader.
+    pub collection_members: usize,
 }
 
-/// Parses WKT for tabular imports. The fourth element holds the collection's additional
-/// geometry kinds. Each kind is merged in source order.
-pub(crate) type WktRead = (Option<Shape>, Option<u32>, bool, Vec<Shape>);
-
-pub(crate) fn parse_wkt_report(text: &str) -> Result<WktRead, String> {
-    parse_wkt_mode(text, false, |_| Ok(())).map_err(|error| match error {
+/// [`parse_wkt`] with heights, measures and its losses.
+pub fn parse_wkt_zm(text: &str) -> Result<(Option<Shape>, Option<u32>, WktLosses), String> {
+    parse_wkt_mode(text, WktMode::FirstMember, |_| Ok(())).map(|read| (read.shape, read.srid, read.losses)).map_err(|error| match error {
         WktError::Invalid(error) => error,
         WktError::Workspace(error) => error.to_string(),
     })
+}
+
+/// Parsed WKT for tabular imports. Each collection kind is merged in source order.
+pub(crate) struct WktRead {
+    pub(crate) shape: Option<Shape>,
+    pub(crate) srid: Option<u32>,
+    pub(crate) losses: WktLosses,
+    pub(crate) additional: Vec<Shape>,
+}
+
+enum WktMode {
+    FirstMember,
+    SplitByKind,
 }
 
 pub(crate) enum WktError {
@@ -590,10 +604,10 @@ impl From<String> for WktError {
 
 /// Builds the geometry from borrowed text, checking each geometry allocation.
 pub(crate) fn parse_wkt_checked(text: &str, check: impl Fn(usize) -> crate::Result<()>) -> Result<WktRead, WktError> {
-    parse_wkt_mode(text, true, check)
+    parse_wkt_mode(text, WktMode::SplitByKind, check)
 }
 
-fn parse_wkt_mode(text: &str, split: bool, check: impl Fn(usize) -> crate::Result<()>) -> Result<WktRead, WktError> {
+fn parse_wkt_mode(text: &str, mode: WktMode, check: impl Fn(usize) -> crate::Result<()>) -> Result<WktRead, WktError> {
     let text = text.trim();
     let (srid, body) = if text.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("SRID=")) {
         let (s, rest) = text.split_once(';').ok_or("an SRID= without the ';' before its geometry")?;
@@ -612,8 +626,8 @@ fn parse_wkt_mode(text: &str, split: bool, check: impl Fn(usize) -> crate::Resul
         z: Vec::new(),
         m: Vec::new(),
         dim: WktDimension::Inferred,
-        zm_dropped: false,
-        groups: split.then(Default::default),
+        losses: WktLosses::default(),
+        groups: matches!(mode, WktMode::SplitByKind).then(Default::default),
         workspace,
     };
     let error = match p.geometry(0) {
@@ -639,7 +653,7 @@ fn parse_wkt_mode(text: &str, split: bool, check: impl Fn(usize) -> crate::Resul
                     }
                 }
             }
-            return Ok((first, srid, p.zm_dropped, others));
+            return Ok(WktRead { shape: first, srid, losses: p.losses, additional: others });
         }
         Ok(_) => WktError::from("text after the geometry"),
         Err(error) => error,
@@ -797,8 +811,8 @@ struct WktParser<'a> {
     z: Vec<f64>,
     m: Vec<f64>,
     dim: WktDimension,
-    zm_dropped: bool,
-    /// This value lost at least one non-empty member, at any nesting depth.
+    losses: WktLosses,
+    /// Members grouped by kind for a tabular import.
     groups: Option<[Vec<Shape>; 3]>,
 }
 
@@ -845,7 +859,7 @@ impl<'a> WktParser<'a> {
             WktDimension::M | WktDimension::Z => return Err("too many ordinates for the geometry's dimension".into()),
             WktDimension::Zm | WktDimension::Inferred => (third, fourth),
         };
-        self.zm_dropped |= z.is_some_and(f64::is_infinite) || m.is_some_and(f64::is_infinite);
+        self.losses.ordinates |= z.is_some_and(f64::is_infinite) || m.is_some_and(f64::is_infinite);
         Self::save_ordinate(&mut self.workspace, &mut self.z, self.retained, z)?;
         Self::save_ordinate(&mut self.workspace, &mut self.m, self.retained, m)?;
         self.retained += 1;
@@ -1020,7 +1034,8 @@ impl<'a> WktParser<'a> {
                         first = member;
                     } else if member.is_some() {
                         use crate::columns::CellBytes;
-                        self.zm_dropped |= self.z.get(retained..).is_some_and(|v| v.iter().any(|n| n.is_finite()))
+                        self.losses.collection_members += 1;
+                        self.losses.ordinates |= self.z.get(retained..).is_some_and(|v| v.iter().any(|n| n.is_finite()))
                             || self.m.get(retained..).is_some_and(|v| v.iter().any(|n| n.is_finite()));
                         self.retained = retained;
                         self.z.truncate(z);
@@ -1125,9 +1140,11 @@ mod tests {
             if bytes > 4096 { Err(crate::DataError::Format("test budget".into())) } else { Ok(()) }
         };
         let parsed = parse_wkt_checked(&text, check);
-        assert!(matches!(parsed, Ok((Some(shape), None, false, others))
-            if others.is_empty() && matches!(shape.geometry(), Geometry::Line(parts)
-                if parts.len() == 1 && parts[0].len() == 128 && parts[0][127] == Coord::new(127.0, 0.0))));
+        assert!(
+            matches!(parsed, Ok(WktRead { shape: Some(shape), srid: None, losses: WktLosses { ordinates: false, collection_members: 0 }, additional })
+            if additional.is_empty() && matches!(shape.geometry(), Geometry::Line(parts)
+                if parts.len() == 1 && parts[0].len() == 128 && parts[0][127] == Coord::new(127.0, 0.0)))
+        );
     }
 
     #[test]
@@ -1145,7 +1162,13 @@ mod tests {
     #[test]
     fn wkt_cursor_keeps_whitespace_and_dimension_syntax() {
         let text = "sRiD=4326;pOiNtZm [\u{2002}+.5\x0b-2E-1 3 4]";
-        let Ok((Some(shape), Some(4326), false, others)) = parse_wkt_checked(text, |_| Ok(())) else {
+        let Ok(WktRead {
+            shape: Some(shape),
+            srid: Some(4326),
+            losses: WktLosses { ordinates: false, collection_members: 0 },
+            additional: others,
+        }) = parse_wkt_checked(text, |_| Ok(()))
+        else {
             panic!("expected the typed point and its SRID");
         };
         assert!(others.is_empty());
