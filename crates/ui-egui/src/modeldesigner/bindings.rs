@@ -479,12 +479,13 @@ pub(crate) fn selected_layer(session: &Session, name: &str) -> Option<(u64, u64)
     matches.next().is_none().then(|| (map.instance_id(), layer.instance_id()))
 }
 
-/// The name of the standalone table `name` gives when no layer of the active map has that name, so
-/// that picking it can only mean the table: Run looks for a layer on that map alone.
+/// The name of the standalone table `name` gives when no layer of the active map has either name,
+/// so that picking it can only mean the table: Run looks for a layer on that map alone.
 fn only_table<'a>(session: &'a Session, name: &str) -> Option<&'a str> {
     let tables = &session.project.tables;
     let table = tables.get(rustgis_engine::project::find_table(tables, name)?)?;
-    session.map().layer_by_name(name).is_none().then_some(table.name.as_str())
+    let layer = |name: &str| session.map().layer_by_name(name).is_some();
+    (!layer(name) && !layer(&table.name)).then_some(table.name.as_str())
 }
 
 /// The picker stores just a name, so clicking a namesake cannot distinguish
@@ -555,8 +556,8 @@ impl Bindings {
         {
             return Err(input_recovery(session, &name, confirm));
         }
-        // Picking the table settles an input whose layer is gone, whichever of them it named before.
-        if confirm && only_table(session, &name).is_some() {
+        // Picking the table settles an input whose layer or table is gone, whichever it named before.
+        if (confirm || missing.tables.contains(&node.id)) && only_table(session, &name).is_some() {
             return Ok(Some(Pick { name, confirmation }));
         }
         if confirm || node.layer.as_ref() == Some(&name) {
