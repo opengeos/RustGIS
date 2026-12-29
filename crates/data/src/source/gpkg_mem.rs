@@ -308,9 +308,8 @@ impl GpkgMemSource {
         // Nor are the values the file computes rather than stores.
         let mut generated = Vec::new();
         for (i, c) in table.columns.iter().enumerate() {
-            // An attribute table's key, which others join to, is a field unless it is named `fid`.
-            let id_alone =
-                if geom_col.is_some() { Some(i) == table.rowid_column } else { Some(i) == id_col && c.name.eq_ignore_ascii_case("fid") };
+            // An attribute table's key, which others join to, is a field.
+            let id_alone = geom_col.is_some() && Some(i) == table.rowid_column;
             if Some(i) == geom_col || id_alone {
                 continue;
             }
