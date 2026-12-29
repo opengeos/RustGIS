@@ -227,13 +227,13 @@ pub struct SourceLayer {
     /// Kept for each window read ([`Tally`]): a window read again replaces its counts.
     #[serde(skip)]
     unread_dates: Tally,
-    /// Date-times a view read rounded to the microsecond ([`Batch::rounded_dates`]), likewise.
+    /// Date-times and numbers a view read rounded ([`Batch::rounded_dates`]), likewise.
     #[serde(skip)]
     rounded_dates: Tally,
     #[serde(skip)]
-    unread_kinds_said: UnreadKindsSaid,
+    unread_kinds_said: KindsSaid,
     #[serde(skip)]
-    rounded_dates_said: bool,
+    rounded_kinds_said: KindsSaid,
     /// Text values `<Null>` a view read read as null ([`Batch::null_text`]), likewise.
     #[serde(skip)]
     null_text: Tally,
@@ -265,6 +265,10 @@ pub struct SourceLayer {
     /// without saying them leaves them to the live layer.
     #[serde(skip)]
     opening_notes_said: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// That marker once this one said them, to give back if they reach no one
+    /// ([`SourceLayer::unsay_opening`]).
+    #[serde(skip)]
+    opening_said_here: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[serde(skip)]
     window: Option<Window>,
     /// How positions in the current window relate to positions in the layer.
@@ -1416,11 +1420,12 @@ pub(crate) fn another_frame() {
 /// How many windows a [`Tally`] keeps apart.
 const WINDOWS_COUNTED: usize = 64;
 
-/// Which kinds counted in `Batch::unread_dates` this opening has already said.
+/// Which kinds counted in `Batch::unread_dates`, or in `Batch::rounded_dates`, this opening has
+/// already said.
 #[derive(Clone, Copy, Default)]
-struct UnreadKindsSaid(u8);
+struct KindsSaid(u8);
 
-impl UnreadKindsSaid {
+impl KindsSaid {
     fn bit(kind: rustgis_data::source::UnreadKind) -> u8 {
         match kind {
             rustgis_data::source::UnreadKind::Dates => 1,
@@ -1447,6 +1452,30 @@ impl UnreadKindsSaid {
         for kind in rustgis_data::source::unread_dates_kinds(fields, counts) {
             self.0 |= Self::bit(kind);
         }
+    }
+
+    /// [`KindsSaid::mark`] for rounded values, as their note says them: numbers when a counted field
+    /// is one, and date-times for any other counted field or when none is counted.
+    fn mark_rounded(&mut self, fields: &[rustgis_data::Field], counts: &[usize]) {
+        use rustgis_data::source::UnreadKind::{Dates, Numbers, YesNo};
+        // The note leaves counts past the fields out of what it names.
+        let kinds = rustgis_data::source::unread_dates_kinds(fields, counts.get(..fields.len()).unwrap_or(counts));
+        if kinds.contains(&Numbers) {
+            self.0 |= Self::bit(Numbers);
+        }
+        if kinds != [Numbers] {
+            self.0 |= Self::bit(Dates) | Self::bit(YesNo);
+        }
+    }
+
+    /// `counts` without the kinds already said. Without the fields those can't be told apart:
+    /// `None`, to count nothing more.
+    fn unsaid(self, info: Option<&rustgis_data::source::SourceInfo>, counts: &[usize]) -> Option<Vec<usize>> {
+        let mut counts = counts.to_vec();
+        if self.any() {
+            self.clear_said(&info?.fields, &mut counts);
+        }
+        Some(counts)
     }
 
     fn clear_said(self, fields: &[rustgis_data::Field], counts: &mut [usize]) {
@@ -1517,7 +1546,7 @@ impl Tally {
     }
 
     /// Removes counts whose field kind this opening has already said.
-    fn clear_said(&mut self, fields: &[rustgis_data::Field], said: UnreadKindsSaid) {
+    fn clear_said(&mut self, fields: &[rustgis_data::Field], said: KindsSaid) {
         for (_, counts) in &mut self.windows {
             said.clear_said(fields, counts);
         }
@@ -1694,7 +1723,7 @@ impl SourceLayer {
             unread_dates: _,
             rounded_dates: _,
             unread_kinds_said: _,
-            rounded_dates_said: _,
+            rounded_kinds_said: _,
             null_text: _,
             null_text_said: _,
             not_utf8: _,
@@ -1704,6 +1733,7 @@ impl SourceLayer {
             read_note_kinds: _,
             opening_notes: _,
             opening_notes_said: _,
+            opening_said_here: _,
             window: _,
             render_lod: _,
             render_view: _,
@@ -1759,33 +1789,25 @@ impl SourceLayer {
     /// [`SourceLayer::take_unread_dates`] says it. Once a field kind is said, later values of that
     /// kind aren't counted: they read the same features again, and the notice says Load All
     /// Features counts them all. A later read can still introduce another field kind.
-    /// Unread values and rounded date-times are counted until their own notices are said, so
-    /// saying one doesn't silence the other.
+    /// Unread values and rounded ones (date-times, numbers) are counted until their own notices
+    /// are said, so saying one doesn't silence the other.
     /// `window` is what the batch was read for ([`WindowKey`]: its extent, and its box in map
     /// units): reading it again replaces its counts, so the same rows aren't counted twice. Two different windows that overlap still count the rows
     /// they share twice; the notice says "so far" and Load All Features counts them all.
     pub fn saw_unread_dates(&mut self, window: impl Into<WindowKey>, unread: &[usize], rounded: &[usize]) {
         let window = window.into();
-        let mut unread = Some(unread.to_vec());
-        // Without the fields the kinds said can't be told apart: count nothing more, as before.
-        if self.unread_kinds_said.any() {
-            match (self.info(), unread.as_mut()) {
-                (Some(info), Some(unread)) => self.unread_kinds_said.clear_said(&info.fields, unread),
-                _ => unread = None,
-            }
-        }
-        if let Some(unread) = unread {
+        if let Some(unread) = self.unread_kinds_said.unsaid(self.info(), unread) {
             self.unread_dates.saw(window, &unread);
         }
-        if !self.rounded_dates_said {
-            self.rounded_dates.saw(window, rounded);
+        if let Some(rounded) = self.rounded_kinds_said.unsaid(self.info(), rounded) {
+            self.rounded_dates.saw(window, &rounded);
         }
     }
 
     /// What view reads found of values that couldn't be read as their date, yes/no or number
     /// field's type
-    /// ([`rustgis_data::source::unread_dates_note`]) and of date-times rounded to the microsecond
-    /// ([`rustgis_data::source::rounded_dates_note`]), once for the source.
+    /// ([`rustgis_data::source::unread_dates_note`]) and of date-times and numbers it rounded
+    /// ([`rustgis_data::source::rounded_dates_note`]), each kind once for the source.
     pub fn take_unread_dates(&mut self) -> (Option<(rustgis_data::loss::Note, &'static str)>, Option<rustgis_data::loss::Note>) {
         let Some(fields) = self.info().map(|i| i.fields.clone()) else { return (None, None) };
         let (unread, rounded) = (std::mem::take(&mut self.unread_dates).total(), std::mem::take(&mut self.rounded_dates).total());
@@ -1795,7 +1817,9 @@ impl SourceLayer {
         if let Some(counts) = &unread {
             self.unread_kinds_said.mark(&fields, counts);
         }
-        self.rounded_dates_said |= rounded.is_some();
+        if let Some(counts) = &rounded {
+            self.rounded_kinds_said.mark_rounded(&fields, counts);
+        }
         (
             unread.and_then(|c| {
                 let lead = rustgis_data::source::unread_dates_view_lead(&fields, &c)?;
@@ -1888,9 +1912,10 @@ impl SourceLayer {
     /// What view reads said they lost or assumed ([`Batch::notes`]) and haven't said yet, each
     /// kind once for the opening ([`SourceLayer::saw_read_notes`]).
     pub fn take_read_notes(&mut self) -> rustgis_data::loss::Notes {
-        let opening = std::mem::take(&mut self.opening_notes);
-        let said = self.opening_notes_said.take();
-        if !opening.is_empty() && !said.is_some_and(|said| said.swap(true, Ordering::Relaxed)) {
+        // Kept while another copy has said them: it may give them back ([`SourceLayer::unsay_opening`]).
+        if !self.opening_notes.is_empty() && !self.opening_notes_said.as_ref().is_some_and(|said| said.swap(true, Ordering::Relaxed)) {
+            let opening = std::mem::take(&mut self.opening_notes);
+            self.opening_said_here = self.opening_notes_said.take();
             let later = std::mem::take(&mut self.read_notes);
             self.saw_read_notes(&opening);
             self.read_notes.extend(later);
@@ -1911,6 +1936,33 @@ impl SourceLayer {
         self.read_notes.retain(|waiting| !said.contains(&read_note_kind(waiting)));
     }
 
+    /// `copy`, made of this one, has said what its reads lost: no kind of it is said again here.
+    /// Nothing for a source opened afresh since.
+    pub fn read_notes_said_by(&mut self, copy: &SourceLayer) {
+        if !self.same_opening(copy) {
+            return;
+        }
+        for kind in &copy.read_note_kinds {
+            if !self.read_note_kinds.contains(kind) {
+                self.read_note_kinds.push(kind.clone());
+            }
+        }
+        self.read_notes.retain(|waiting| !copy.read_note_kinds.contains(&read_note_kind(waiting)));
+    }
+
+    /// What opening it said here reached no one (an output drawn on this copy was cancelled): the
+    /// layer it was made of says it.
+    pub fn unsay_opening(&mut self) {
+        if let Some(said) = self.opening_said_here.take() {
+            said.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a read of it gave notes, said or not.
+    pub fn has_read_notes(&self) -> bool {
+        !self.read_note_kinds.is_empty()
+    }
+
     /// Forgets which read notes were said, so the next view read says them again: the source was
     /// opened anew, its file written, or it is a copy an output is drawn on. A page copy made before
     /// the command gives none of its own back, but not because of this: the engine lands a copy's
@@ -1920,6 +1972,7 @@ impl SourceLayer {
         self.read_note_kinds.clear();
         self.opening_notes.clear();
         self.opening_notes_said = None;
+        self.opening_said_here = None;
     }
 
     /// For an undo snapshot: drops the notes not yet said, which the live layer says, and keeps
@@ -1940,8 +1993,10 @@ impl SourceLayer {
             self.opening_notes.clone_from(&live.opening_notes);
             self.opening_notes_said.clone_from(&live.opening_notes_said);
             self.unread_kinds_said = live.unread_kinds_said;
+            self.rounded_kinds_said = live.rounded_kinds_said;
             if let Some(fields) = self.info().map(|info| info.fields.clone()) {
                 self.unread_dates.clear_said(&fields, self.unread_kinds_said);
+                self.rounded_dates.clear_said(&fields, self.rounded_kinds_said);
             }
         }
     }
@@ -2551,7 +2606,7 @@ impl SourceLayer {
     /// project, returning a plain notice when features disappeared and updating `saved_count`.
     /// Keeps the check pending when the open reports no count; skips embedded uploads and live
     /// databases.
-    fn take_saved_count_drop_note(&mut self, current: Option<u64>) -> Option<rustgis_data::loss::Note> {
+    fn check_saved_feature_count(&mut self, current: Option<u64>) -> Option<rustgis_data::loss::Note> {
         if self.embedded.is_some() || self.is_database() {
             self.saved_count_checked = true;
             return None;
@@ -2568,7 +2623,7 @@ impl SourceLayer {
     /// Records the one-time saved-count check for an already opened source after the owning
     /// layer has accepted its schema.
     pub(crate) fn record_saved_count_drop(&mut self) {
-        if let Some(note) = self.take_saved_count_drop_note(self.info().and_then(|i| i.count)) {
+        if let Some(note) = self.check_saved_feature_count(self.info().and_then(|i| i.count)) {
             self.saw_read_notes(&[note]);
         }
     }
@@ -2583,7 +2638,7 @@ impl SourceLayer {
                 self.handle = new.handle;
                 self.conversion_info = new.conversion_info;
                 self.conversion_notes_unsaid = self.conversion_info.as_ref().map(|info| info.notes.clone()).unwrap_or_default();
-                if let Some(note) = self.take_saved_count_drop_note(self.info().and_then(|i| i.count)) {
+                if let Some(note) = self.check_saved_feature_count(self.info().and_then(|i| i.count)) {
                     self.conversion_notes_unsaid.push(note);
                 }
                 self.conversion_notes_said = None;
@@ -3301,7 +3356,7 @@ impl SourceLayer {
                 let mut notes = s.info().notes.clone();
                 let count = s.info().count;
                 self.handle = Some(s);
-                if let Some(note) = self.take_saved_count_drop_note(count) {
+                if let Some(note) = self.check_saved_feature_count(count) {
                     notes.push(note);
                 }
                 self.forget_window();
@@ -3561,8 +3616,8 @@ impl SourceLayer {
         // A new opening may hold other values: what was said of the last one doesn't hold.
         self.unread_dates = Tally::default();
         self.rounded_dates = Tally::default();
-        self.unread_kinds_said = UnreadKindsSaid::default();
-        self.rounded_dates_said = false;
+        self.unread_kinds_said = KindsSaid::default();
+        self.rounded_kinds_said = KindsSaid::default();
         self.null_text = Tally::default();
         self.null_text_said = false;
         self.not_utf8 = Tally::default();
@@ -3657,7 +3712,7 @@ impl SourceLayer {
             unread_dates: _,
             rounded_dates: _,
             unread_kinds_said: _,
-            rounded_dates_said: _,
+            rounded_kinds_said: _,
             null_text: _,
             null_text_said: _,
             not_utf8: _,
@@ -3667,6 +3722,7 @@ impl SourceLayer {
             read_note_kinds: _,
             opening_notes: _,
             opening_notes_said: _,
+            opening_said_here: _,
             window: _,
             row_order: _,
             row_order_refused: _,
@@ -3798,18 +3854,18 @@ impl SourceLayer {
         if !self.same_opening(copy) {
             return false;
         }
-        let (mut unread, rounded) = (std::mem::take(&mut copy.unread_dates), std::mem::take(&mut copy.rounded_dates));
+        let (mut unread, mut rounded) = (std::mem::take(&mut copy.unread_dates), std::mem::take(&mut copy.rounded_dates));
         // Without the fields the kinds said can't be told apart: take in nothing more, as before.
-        if self.unread_kinds_said.any() {
-            match self.info() {
-                Some(info) => unread.clear_said(&info.fields, self.unread_kinds_said),
-                None => unread = Tally::default(),
+        for (tally, said) in [(&mut unread, self.unread_kinds_said), (&mut rounded, self.rounded_kinds_said)] {
+            if said.any() {
+                match self.info() {
+                    Some(info) => tally.clear_said(&info.fields, said),
+                    None => *tally = Tally::default(),
+                }
             }
         }
         self.unread_dates.take_in(unread);
-        if !self.rounded_dates_said {
-            self.rounded_dates.take_in(rounded);
-        }
+        self.rounded_dates.take_in(rounded);
         let null_text = std::mem::take(&mut copy.null_text);
         if !self.null_text_said {
             self.null_text.take_in(null_text);
@@ -4414,7 +4470,7 @@ impl SourceLayer {
             unread_dates: _,
             rounded_dates: _,
             unread_kinds_said: _,
-            rounded_dates_said: _,
+            rounded_kinds_said: _,
             null_text: _,
             null_text_said: _,
             not_utf8: _,
@@ -4424,6 +4480,7 @@ impl SourceLayer {
             read_note_kinds: _,
             opening_notes: _,
             opening_notes_said: _,
+            opening_said_here: _,
             gdal,
             duckdb,
             postgis,
@@ -4749,9 +4806,8 @@ mod tests {
         assert_eq!(live.take_conversion_fallback().as_deref(), Some("saved copy"));
     }
 
-    /// Taking a copy's counts does not repeat a field kind the live layer already said.
-    #[test]
-    fn take_noted_keeps_only_the_copys_unsaid_unread_field_kinds() {
+    /// An open source with a date, a number and a yes/no field.
+    fn open_values() -> super::SourceLayer {
         use rustgis_data::{Field, FieldType, GeometryType, source::SourceInfo};
         use std::sync::{Arc, atomic::AtomicU8};
 
@@ -4760,7 +4816,11 @@ mod tests {
                 name: "values".into(),
                 format: "test",
                 geometry_type: GeometryType::Point,
-                fields: vec![Field::new("at", FieldType::Date), Field::new("amount", FieldType::Double)],
+                fields: vec![
+                    Field::new("at", FieldType::Date),
+                    Field::new("amount", FieldType::Double),
+                    Field::new("ok", FieldType::Boolean),
+                ],
                 extent: rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0),
                 count: None,
                 crs: "EPSG:4326".into(),
@@ -4771,22 +4831,62 @@ mod tests {
             },
             outcome: Arc::new(AtomicU8::new(3)),
         };
-        let mut live = super::SourceLayer { handle: Some(Arc::new(handle)), ..Default::default() };
+        super::SourceLayer { handle: Some(Arc::new(handle)), ..Default::default() }
+    }
+
+    const ROUNDED_DATE_TIME: &str = "1 date-time was rounded to the microsecond, as more digits than that aren't kept, in 'at'";
+    const ROUNDED_NUMBERS: &str = "2 numbers were rounded to the nearest decimal number, changing digits before the point, as a decimal field doesn't keep more than 15 or 16 digits, in 'amount'";
+
+    /// Taking a copy's counts does not repeat a field kind the live layer already said.
+    #[test]
+    fn take_noted_keeps_only_the_copys_unsaid_field_kinds() {
+        let mut live = open_values();
         let mut copy = live.clone();
         let window = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
 
-        live.saw_unread_dates(&window, &[1, 0], &[]);
+        live.saw_unread_dates(&window, &[1, 0], &[1, 0]);
         let (dates, rounded) = live.take_unread_dates();
         assert_eq!(dates.unwrap().0.text, "1 value isn't a date and was read as empty, in 'at'");
-        assert!(rounded.is_none());
+        assert_eq!(rounded.unwrap().text, ROUNDED_DATE_TIME);
 
-        copy.saw_unread_dates(&window, &[2, 3], &[]);
+        copy.saw_unread_dates(&window, &[2, 3], &[4, 2]);
         live.take_noted(&mut copy, true);
         let (numbers, rounded) = live.take_unread_dates();
         let (note, lead) = numbers.unwrap();
         assert_eq!(lead, "some values in its number fields aren't numbers and show as empty");
         assert_eq!(note.text, "3 values aren't numbers and were read as empty, in 'amount'");
-        assert!(rounded.is_none());
+        assert_eq!(rounded.map(|note| note.text).as_deref(), Some(ROUNDED_NUMBERS));
+    }
+
+    /// Rounded date-times and rounded numbers are each said once, whichever a view read finds first.
+    #[test]
+    fn rounded_field_kinds_are_said_independently() {
+        let window = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
+        let said = |reads: &[&[usize]]| {
+            let mut source = open_values();
+            let mut say = |rounded: &&[usize]| {
+                source.saw_unread_dates(&window, &[], rounded);
+                source.take_unread_dates().1.map(|note| note.text)
+            };
+            reads.iter().map(&mut say).collect::<Vec<_>>()
+        };
+        let (date_time, numbers) = (Some(ROUNDED_DATE_TIME.to_string()), Some(ROUNDED_NUMBERS.to_string()));
+        // The second read finds the said kind again beside the new one; the third finds only said kinds.
+        assert_eq!(
+            [said(&[&[1, 0], &[3, 2], &[3, 4]]), said(&[&[0, 2], &[1, 3], &[3, 4]])],
+            [[date_time.clone(), numbers.clone(), None], [numbers, date_time.clone(), None]]
+        );
+        // The note calls whatever isn't a number a date-time, so either covers the other.
+        assert_eq!(said(&[&[1, 0], &[0, 0, 5]]), [date_time.clone(), None]);
+        let yes_no = "5 date-times were rounded to the microsecond, as more digits than that aren't kept, in 'ok'";
+        assert_eq!(said(&[&[0, 0, 5], &[1, 0]]), [Some(yes_no.to_string()), None]);
+        // A count past the fields is added to the numbers the note names: date-times aren't said yet.
+        let past = ROUNDED_NUMBERS.replace("2 numbers", "3 numbers");
+        assert_eq!(said(&[&[0, 2, 0, 1], &[1, 0]]), [Some(past), date_time.clone()]);
+        // Alone, the note calls it a date-time.
+        let alone = said(&[&[0, 0, 0, 1], &[1, 0], &[0, 2]]);
+        assert!(alone[0].as_ref().is_some_and(|text| text.starts_with("1 date-time was rounded")), "{alone:?}");
+        assert_eq!(alone[1..], [None, Some(ROUNDED_NUMBERS.to_string())]);
     }
 
     /// A copy that holds no window for a moment doesn't make the one it read before news again.
@@ -5487,10 +5587,10 @@ mod tests {
         assert_eq!(source.take_unread_dates(), (None, None));
     }
 
-    /// A layer brought back by undo keeps the unread kinds its live opening said since.
+    /// A layer brought back by undo keeps the unread and rounded kinds its live opening said since.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_restored_layer_keeps_the_unread_kinds_said() {
+    fn a_restored_layer_keeps_the_kinds_said() {
         use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value};
         let fields = vec![Field::new("at", FieldType::DateTime), Field::new("amount", FieldType::Double)];
         let mut ds = Dataset::new("values", GeometryType::Point, fields);
@@ -5502,12 +5602,12 @@ mod tests {
         let window = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
         // The snapshot has both dates and numbers waiting. The live layer re-reads the same
         // window with only numbers before saying them, so dates remain unsaid for this opening.
-        live.saw_unread_dates(&window, &[1, 2], &[]);
+        live.saw_unread_dates(&window, &[1, 2], &[1, 2]);
         let snapshot = live.clone();
-        live.saw_unread_dates(&window, &[0, 2], &[]);
+        live.saw_unread_dates(&window, &[0, 2], &[0, 2]);
         let (numbers, rounded) = live.take_unread_dates();
         assert_eq!(numbers.unwrap().1, "some values in its number fields aren't numbers and show as empty");
-        assert!(rounded.is_none());
+        assert_eq!(rounded.unwrap().text, ROUNDED_NUMBERS);
 
         let mut restored = snapshot.clone();
         restored.keep_read_notes(&live);
@@ -5515,8 +5615,8 @@ mod tests {
         let (date_note, date_lead) = dates.unwrap();
         assert_eq!(date_lead, "some values in its date fields aren't dates and show as empty");
         assert_eq!(date_note.text, "1 value isn't a date and was read as empty, in 'at'");
-        assert!(rounded.is_none());
-        restored.saw_unread_dates(&window, &[0, 2], &[]);
+        assert_eq!(rounded.unwrap().text, ROUNDED_DATE_TIME);
+        restored.saw_unread_dates(&window, &[0, 2], &[0, 2]);
         assert_eq!(restored.take_unread_dates(), (None, None), "numbers were said by the live layer");
     }
 
@@ -5578,6 +5678,41 @@ mod tests {
         source.saw_unread_dates(&a, &[1], &[1]);
         assert_eq!(std::mem::take(&mut source.unread_dates).total(), Some(vec![1]));
         assert_eq!(std::mem::take(&mut source.rounded_dates).total(), Some(vec![1]));
+    }
+
+    /// What a copy said of its reads is taken over by the layer it was made of, waiting or not yet
+    /// read, and not by one opened afresh since.
+    #[test]
+    fn a_layer_takes_over_the_read_notes_its_copy_said() {
+        let mut live = super::SourceLayer { path: Some("a.shp".into()), ..Default::default() };
+        let mut copy = live.clone();
+        copy.forget_read_notes();
+        copy.saw_read_notes(&["2 shape(s) left out".into(), "a date was rounded".into()]);
+        assert!(copy.take_read_notes().len() == 2 && copy.has_read_notes() && !live.has_read_notes());
+        live.saw_read_notes(&["3 shape(s) left out".into()]);
+        let mut other = super::SourceLayer { path: Some("b.shp".into()), ..live.clone() };
+        live.read_notes_said_by(&copy);
+        live.saw_read_notes(&["2 shape(s) left out".into(), "a date was rounded".into(), "a name was cut".into()]);
+        assert_eq!(live.take_read_notes().iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["a name was cut"]);
+        other.read_notes_said_by(&copy);
+        assert_eq!(other.take_read_notes().len(), 1);
+        // What a copy said of the shared open, and gave back, the layer says.
+        let said = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let opened = || super::SourceLayer {
+            opening_notes: std::iter::once(rustgis_data::loss::Note::plain("1 ring closed")).collect(),
+            opening_notes_said: Some(said.clone()),
+            ..Default::default()
+        };
+        let (mut live, mut copy) = (opened(), opened());
+        assert_eq!(copy.take_read_notes().len(), 1);
+        assert!(live.take_read_notes().is_empty(), "said twice");
+        copy.unsay_opening();
+        assert_eq!(live.take_read_notes().len(), 1);
+        // What the layer said itself, a copy made of it since doesn't give back.
+        let mut copy = live.clone();
+        copy.forget_read_notes();
+        copy.unsay_opening();
+        assert!(opened().take_read_notes().is_empty());
     }
 
     /// A view read's notes are said once for each kind, whatever count a later read of another
@@ -6243,19 +6378,19 @@ mod tests {
     }
 
     #[test]
-    fn take_saved_count_drop_note_keeps_check_pending_when_count_is_unknown() {
+    fn check_saved_feature_count_keeps_check_pending_when_count_is_unknown() {
         let mut src = super::SourceLayer { path: Some("pts.fgb".into()), saved_count: Some(5), ..Default::default() };
-        assert!(src.take_saved_count_drop_note(None).is_none());
+        assert!(src.check_saved_feature_count(None).is_none());
         assert_eq!(src.saved_count, Some(5));
         assert!(!src.saved_count_checked);
 
-        let note = src.take_saved_count_drop_note(Some(4)).expect("expected drop note once count is known");
+        let note = src.check_saved_feature_count(Some(4)).expect("expected drop note once count is known");
         assert!(note.loss.is_none());
         assert_eq!(note.text, "4 features, 5 when the project was saved");
         assert_eq!(src.saved_count, Some(4));
         assert!(src.saved_count_checked);
 
-        assert!(src.take_saved_count_drop_note(Some(2)).is_none());
+        assert!(src.check_saved_feature_count(Some(2)).is_none());
         assert_eq!(src.saved_count, Some(2));
     }
 

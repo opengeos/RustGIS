@@ -385,7 +385,7 @@ const TURNED: &str = "turned, it is drawn from its overview, not at the resoluti
 
 /// Whether `rotation` (degrees) turns the raster: anything but a whole number of turns. A hair
 /// either side of none (`-1e-7` as much as `1e-7`) isn't one.
-fn turned(rotation: f64) -> bool {
+pub(crate) fn turned(rotation: f64) -> bool {
     let r = rotation.rem_euclid(360.0);
     r.min(360.0 - r) > 1e-6
 }
@@ -1165,6 +1165,12 @@ fn screen_bounds(r: &Raster, view: &View, place: Place, direct: Option<&Reprojec
     })
 }
 
+/// Whether any of `r`'s bounds falls in `view`: false off its sides, and on a globe's far side.
+pub(crate) fn reaches_view(r: &Raster, view: &View, place: Place) -> bool {
+    screen_bounds(r, view, place, direct_of(r, place).as_ref())
+        .is_some_and(|((ax, ay), (bx, by))| ax.min(bx) < view.width && ax.max(bx) > 0.0 && ay.min(by) < view.height && ay.max(by) > 0.0)
+}
+
 /// Fractional bounds in the sampled grid, with the right and bottom edges excluded.
 struct SampleClip {
     cols: std::ops::Range<f64>,
@@ -1216,6 +1222,16 @@ fn cell_ground_m_at(r: &Raster, lonlat: Option<Coord>) -> f64 {
     let (cx, cy) = r.cell_size_ground_m();
     let m = (cx * dc).max(cy * dr);
     if m.is_finite() && m > 0.0 { m } else { 0.0 }
+}
+
+/// The Z factor a Shaded Relief adjusted to the scale (#4000) is lit with in `view`; `None` for
+/// any other style.
+pub(crate) fn adjusted_z(r: &Raster, style: &RasterStyle, view: &View, place: Place) -> Option<f64> {
+    let RasterRenderer::ShadedRelief { z_factor, z_adjust: Some(adjust), .. } = style.renderer else { return None };
+    // `pixel_ground_m` uses the direct operation only when the view's centre has no
+    // longitude/latitude; skip building it on ordinary views.
+    let direct = screen_to_lonlat(view, place, view.width * 0.5, view.height * 0.5).is_none().then(|| direct_of(r, place)).flatten();
+    Some(adjust.z_factor(z_factor, pixel_ground_m(r, view, place, direct.as_ref()).unwrap_or(0.0)))
 }
 
 /// Returns the larger of the horizontal and vertical ground steps (in metres) covered by one
@@ -2617,7 +2633,7 @@ fn renderer_alpha(r: &Raster, renderer: &RasterRenderer) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform};
     use rustgis_geom::lonlat_to_merc;
     use rustgis_map::Camera;
@@ -3454,7 +3470,7 @@ mod tests {
     }
 
     /// A Shaded Relief without a ramp or rock, lit from `azimuth` and `altitude`.
-    fn grey_relief(azimuth: f64, altitude: f64, z_factor: f64, shadow: f64, sky: f64) -> RasterRenderer {
+    pub(crate) fn grey_relief(azimuth: f64, altitude: f64, z_factor: f64, shadow: f64, sky: f64) -> RasterRenderer {
         RasterRenderer::ShadedRelief {
             band: 0,
             ramp: None,

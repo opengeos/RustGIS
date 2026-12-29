@@ -58,7 +58,7 @@ pub use tools::{
     DEGREES_HOLD, FieldsRead, PLAUSIBLE_ELEVATION, SimplifyNotes, TOOLS, area_reads, beyond_degrees, fields_read,
     find_field_case_insensitive, holds_coordinates, in_its_units, layer_raster_crs, max_buffer_bytes, mercator_cut, min_pad, padded_around,
     param_applies, past_pole, points_from, points_held_in_degrees, points_in, projected_crs, raster_crs, raster_crs_in, simplify_geometry,
-    whole_u64, zonal_bands,
+    simplify_shape, whole_u64, zonal_bands,
 };
 
 use rustgis_data::Dataset;
@@ -444,7 +444,7 @@ pub trait Inputs {
 
     /// Builds a raster tile archive with the layer's existing display style, for the file
     /// `file_name`, which a refusal names.
-    fn raster_to_pmtiles(&self, _layer: &str, _min_zoom: u8, _max_zoom: u8, _file_name: &str) -> Result<Vec<u8>, String> {
+    fn raster_to_pmtiles(&self, _layer: &str, _min_zoom: u8, _max_zoom: u8, _webp: bool, _file_name: &str) -> Result<Vec<u8>, String> {
         Err("raster-to-PMTiles export is unavailable in this input provider".into())
     }
 }
@@ -1621,8 +1621,8 @@ impl Inputs for LoopsRead<'_> {
     ) -> Result<(Vec<u8>, Vec<String>), String> {
         self.inner.vector_to_pmtiles(dataset, rows, min_zoom, max_zoom, source_layer, file_name)
     }
-    fn raster_to_pmtiles(&self, layer: &str, min_zoom: u8, max_zoom: u8, file_name: &str) -> Result<Vec<u8>, String> {
-        self.inner.raster_to_pmtiles(layer, min_zoom, max_zoom, file_name)
+    fn raster_to_pmtiles(&self, layer: &str, min_zoom: u8, max_zoom: u8, webp: bool, file_name: &str) -> Result<Vec<u8>, String> {
+        self.inner.raster_to_pmtiles(layer, min_zoom, max_zoom, webp, file_name)
     }
 }
 

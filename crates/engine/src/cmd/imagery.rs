@@ -59,7 +59,7 @@ pub fn commands() -> Vec<C> {
             // The Assistant and MCP ask for a warp on a thread too, as the pane does; a file it writes needs their approval first (#4735).
             .scoped_read(crate::ScopedRead::Native)
             .params(
-            r#"{"layer": raster name|id, "points"?: [[column, row, lon, lat], …] (column and row in the file's pixels, also for a raster read reduced; two or more; each may end with on?: false to leave that point out; with "transform": [column, row, x, y, on?]), "extent"?: [minX, minY, maxX, maxY] in degrees, or in crs when given, | "view" (the map view, in the map's own system on a flat map of the Earth, so the raster fills the view as drawn); not with transform, "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (fits the points and warps the raster onto a north-up grid covering the warped image; without it the points and extent only shift and scale the grid), "pointsCrs"?: EPSG code or "EPSG:n" of the points' x and y (default 4326; with transform only, not with an extent), "crs"?: the output's (default pointsCrs); with an extent of four numbers, their system and the result's, "resampling"?: "nearest"|"bilinear"|"cubic" (default bilinear), "cellSize"?: output units (default about the source pixel's size on the ground), "name"?: new layer for the result (default replaces the layer's raster; on a fitted scan, with transform and no keepSource or path, the new layer is made from its file and the scan stays as it is), "path"?: "*.tif" (also writes the warp as a cloud-optimised GeoTIFF), "keepSource"?: true (a scan with no coordinates, with transform: the layer keeps its file and the fit and is warped from them again, so a second fit starts from the file and the project saves the fit, not the warped pixels; not with name or path); resampling, cellSize, name, path and keepSource with transform only; with keepSource, or a name on a fitted scan, the answer carries rmse and residuals as raster.gcpFit gives them}"#,
+            r#"{"layer": raster name|id, "points"?: [[column, row, lon, lat], …] (column and row in the file's pixels, also for a raster read reduced; two or more; each may end with on?: false to leave that point out; with "transform": [column, row, x, y, on?]), "extent"?: [minX, minY, maxX, maxY] in degrees, or in crs when given, | "view" (the map view, in the map's own system on a flat map of the Earth, so the raster fills the view as drawn); not with transform, "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (fits the points and warps the raster onto a north-up grid covering the warped image; without it the points and extent only shift and scale the grid), "pointsCrs"?: EPSG code or "EPSG:n" of the points' x and y (default 4326; with transform only, not with an extent), "crs"?: the output's (default pointsCrs); with an extent of four numbers, their system and the result's, "resampling"?: "nearest"|"bilinear"|"cubic" (default bilinear), "cellSize"?: output units (default about the source pixel's size on the ground), "name"?: new layer for the result (default replaces the layer's raster; on a fitted scan, with transform and no keepSource, the new layer is made from its file and the scan stays as it is), "path"?: "*.tif" (also writes the warp as a cloud-optimised GeoTIFF; on a fitted scan with a name, the file is the new layer's), "cog"?: false for a plain GeoTIFF instead (default true; with path only), "keepSource"?: true (a scan with no coordinates, with transform: the layer keeps its file and the fit and is warped from them again, so a second fit starts from the file and the project saves the fit, not the warped pixels; not with name or path); resampling, cellSize, name, path, cog and keepSource with transform only; with keepSource, or a name on a fitted scan, the answer carries rmse and residuals as raster.gcpFit gives them}"#,
         ),
         // A scan laid over another box stays a scan: `raster.georeference` with an extent makes a raster with coordinates of its own.
         C::new("raster.moveScan", "Move Scan", "Imagery › Alignment", move_scan).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -127,7 +127,10 @@ pub fn commands() -> Vec<C> {
         C::new("raster.editPixels", "Pixel Editor", "Imagery › Imagery Tools", edit_pixels).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r#"{"layer": raster name|id, "polygon": [[lon, lat], …], "value"?: number (no-data when omitted), "band"?: 1-based (all when omitted)}"#),
         // Measurements are session results, not project changes: no undo step.
-        C::new("raster.measure", "Mensuration Tools", "Imagery › Mensuration", measure).inputs(measure_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
+        C::new("raster.measure", "Mensuration Tools", "Imagery › Mensuration", measure).inputs(measure_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view()
+            .scoped_read(crate::ScopedRead::Native)
+            .read_ahead("Mensuration Tools", true, |s, p, _| Ok(measure_ahead(s, p).into()))
+            .params(
             r#"{"layer"?: elevation raster name|id, "kind": "distance"|"area"|"height"|"volume", "points": [[lon, lat], …], "base"?: metres (volume)}"#,
         ),
         C::new("raster.measurements", "Results", "Imagery › Mensuration", |s, p| {
@@ -168,7 +171,8 @@ pub fn commands() -> Vec<C> {
         C::new("imagery.mosaic", "Build Mosaic", "Imagery › Ortho Mapping", mosaic).inputs(workspace_mosaic_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Build Mosaic", mosaic_work)
             .params(r#"{"name": workspace, "ran"?: (internal: a raster the app has worked out)}"#),
-        C::new("imagery.mesh", "Export Mesh", "Imagery › Reality Mapping", mesh).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("imagery.mesh", "Export Mesh", "Imagery › Reality Mapping", mesh)
+            .export("Export Mesh", mesh_work).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .params(r#"{"layer": elevation raster name|id, "path"?: "*.obj" (the text is returned without one), "step"?: pixels between vertices}"#),
     ]
@@ -653,7 +657,7 @@ fn placement_plan(s: &Session, p: &Value, r: &Raster) -> Result<(Placement, Opti
     // Without a transform the raster is placed where it is, its pixels kept: what only a warp
     // uses (a new layer or file for its result, a cell size, a resampling) would be passed over,
     // and the layer placed in place of a new one. Refused before anything is copied.
-    if let Some(key) = ["name", "path", "cellSize", "resampling"].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+    if let Some(key) = ["name", "path", "cog", "cellSize", "resampling"].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
         return Err(format!("{key} goes with a transform, which warps the raster into a new grid; without one the layer itself is placed"));
     }
     if let Some([x0, y0, x1, y1]) = extent {
@@ -848,6 +852,9 @@ struct Warped {
     /// A warp asked to write a file, made on a thread: the file staged beside its place (put there as the layer
     /// lands, so a Cancel leaves what was there), what its writer says, and what it answers of the file.
     written: Option<Staged>,
+    /// The warped pixels, counted in what RustGIS holds until the result lands or is dropped, so a
+    /// job that plans meanwhile plans around them (#6156).
+    held: rustgis_data::memory::Holding,
 }
 
 /// A file written beside its place, to be put there once the layer that reads it is added.
@@ -930,10 +937,10 @@ impl WarpPlan {
                 );
             }
         }
-        let mut out = warp::warp(&source, &fit, &self.options)?;
+        let (mut out, held) = warp::warp_holding(&source, &fit, &self.options)?;
         // What the file's read lost is the layer's too, as when the project opens it again.
         if self.keep || self.from_file.is_some() {
-            out.lost = source.lost.clone();
+            after_source_losses(&mut out, source.lost.clone());
         }
         let used = warp::Method::Sample(self.options.resampling).used_on(&source).id().to_string();
         // Resampled from values rounded when the file was read, some or all of them.
@@ -972,8 +979,14 @@ impl WarpPlan {
         } else {
             WarpOut::Raster(Box::new(out))
         };
-        Ok(Warped { out, used, info, crs_used: Vec::new(), crs_converted: Vec::new(), written: None })
+        Ok(Warped { out, used, info, crs_used: Vec::new(), crs_converted: Vec::new(), written: None, held })
     }
+}
+
+/// What reading the source lost, then what the warp says of its own output (#6156).
+fn after_source_losses(out: &mut Raster, mut lost: rustgis_data::loss::Notes) {
+    lost.extend(std::mem::take(&mut out.lost));
+    out.lost = lost;
 }
 
 /// `keepSource` asked: only a scan with no coordinates, from a file or held bytes it is read from
@@ -1127,7 +1140,7 @@ pub(crate) fn warp_fitted_scan(r: Raster, fit: &Value) -> Result<Raster, String>
     match plan.run_with_fit(fitted, false)?.out {
         WarpOut::Raster(out) => {
             let mut out = *out;
-            out.lost = lost;
+            after_source_losses(&mut out, lost);
             // What the Apply said of the systems it was given, said again as the project opens.
             for note in notes {
                 out.lost.push(note);
@@ -1178,7 +1191,21 @@ fn warp_plan(
             plan.from_file = Some(Box::new(raster));
         }
     }
+    // What the session reads is never what is written: the layer's own file (the warp reads it, and a fit made again would read
+    // the warp), another layer's or table's source, the open project. Said before anything is warped, ahead and here alike.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(dest) = &path {
+        super::gp::refuse_own_source(s, std::path::Path::new(dest)).map_err(|why| format!("{dest}: {why}"))?;
+    }
     Ok((plan, path, new_layer, notes))
+}
+
+/// Whether the file a warp writes is a cloud-optimised GeoTIFF (the default) or a plain one (`cog` false).
+fn cog_of(p: &Value) -> Result<bool, String> {
+    match p.get("cog") {
+        None | Some(Value::Null) => Ok(true),
+        Some(v) => v.as_bool().ok_or_else(|| "cog is true or false".into()),
+    }
 }
 
 /// [`warp_plan`] with nothing of the session: what a layer's kept fit is made again from.
@@ -1207,6 +1234,14 @@ fn warp_plan_of(p: &Value, r: &Arc<Raster>) -> Result<(WarpPlan, Option<String>,
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_str().filter(|t| is_tif(t)).ok_or("path is a *.tif or *.tiff file")?.to_string()),
     };
+    // A cloud-optimised file unless `cog` says a plain one; it is the file's, so it needs a path.
+    let cog = cog_of(p)?;
+    if path.is_none() && p.get("cog").is_some_and(|v| !v.is_null()) {
+        return Err(format!(
+            "cog goes with path: it chooses the {} the warp is written as",
+            if cog { "cloud-optimised GeoTIFF" } else { "plain GeoTIFF" }
+        ));
+    }
     let new_layer =
         ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(|n| super::within("name", "a layer's name", n, 200)).transpose()?;
     let name = new_layer.clone().unwrap_or_else(|| r.name.clone());
@@ -1244,6 +1279,7 @@ pub(crate) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
         }
         let r = raster(s, p, "warping the held grid and reporting overview loss")?;
         let (plan, path, ..) = warp_plan(s, p, &r)?;
+        let cog = cog_of(p)?;
         let source = plan.source.clone();
         Ok(Some(super::reads::ahead("Georeference", warp_key(p), move || {
             // The conversions this thread makes are its own: taken here, said by the command as it lands.
@@ -1255,7 +1291,14 @@ pub(crate) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
                 warped.crs_used = rustgis_data::raster::crs::take_used();
                 warped.crs_converted = rustgis_data::raster::crs::take_approximated();
                 if let (Some(path), WarpOut::Raster(out)) = (&path, &warped.out) {
-                    match super::raster::write_cog_staged(out, 0, path, super::raster::RESULT_BAND) {
+                    let written = if cog {
+                        super::raster::write_cog_staged(out, 0, path, super::raster::RESULT_BAND)
+                    } else {
+                        super::raster::plain_file(out, path).and_then(|(bytes, every)| {
+                            super::raster::write_plain_staged(out, 0, every, path, super::raster::RESULT_BAND, Some(&bytes))
+                        })
+                    };
+                    match written {
                         Ok((wrote, file)) => {
                             warped.written =
                                 Some(Staged { file, notes: wrote.notes, cog: wrote.answer.get("cog").cloned().unwrap_or(Value::Null) });
@@ -1275,14 +1318,11 @@ pub(crate) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
 }
 
 /// A new layer made from a fitted scan's file with the points given (Generate Result): a transform, a name that is
-/// text with something in it (a blank or other value names no layer, and would replace the scan), no path and no
-/// `keepSource`. One rule for the refusal and for the effect the policy declares.
+/// text with something in it (a blank or other value names no layer, and would replace the scan) and no `keepSource`; a
+/// `path` writes the layer's file as it is made (#6172). One rule for the refusal and for the effect the policy declares.
 pub(crate) fn is_named_copy(p: &Value) -> bool {
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
-    given("transform")
-        && ps(p, "name").is_some_and(|n| !n.trim().is_empty())
-        && !given("path")
-        && p.get("keepSource") != Some(&Value::Bool(true))
+    given("transform") && ps(p, "name").is_some_and(|n| !n.trim().is_empty()) && p.get("keepSource") != Some(&Value::Bool(true))
 }
 
 /// Its pixels are an earlier fit's and the points are in the file's: only keepSource fits it again, from the file,
@@ -1330,7 +1370,8 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
         Some(_) => return Err(format!("{layer}: the layer changed while the warp ran; apply the control points again")),
         None => plan.run(path.is_none())?,
     };
-    let Warped { out, used, mut info, crs_used, crs_converted, written } = warped;
+    // Held until the command returns, when the session counts the layer itself.
+    let Warped { out, used, mut info, crs_used, crs_converted, written, held: _held } = warped;
     s.crs_used_elsewhere.extend(crs_used);
     s.crs_converted_elsewhere.extend(crs_converted);
     {
@@ -1384,7 +1425,7 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
                     info["cog"] = cog;
                 }
                 None => {
-                    let wrote = super::raster::write_and_report(s, &out, 0, path)?;
+                    let wrote = super::raster::write_and_report(s, &out, 0, path, cog_of(p)?)?;
                     info["cog"] = wrote.get("cog").cloned().unwrap_or(Value::Null);
                 }
             }
@@ -4368,7 +4409,7 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
             // Written beside it, the file is put in its place as the layer is added: a run cancelled
             // before then leaves the file there as it was.
             let stage = |r: &Raster, bytes: Option<&[u8]>| {
-                path.as_deref().map(|p| super::raster::write_plain_staged(r, 0, p, super::raster::RESULT_BAND, bytes)).transpose()
+                path.as_deref().map(|p| super::raster::write_plain_staged(r, 0, false, p, super::raster::RESULT_BAND, bytes)).transpose()
             };
             // The file is the one the layer keeps when it holds every band: encoded once then.
             let (layer, wrote) = if path.is_some() && raster::geotiff::written_bands(&out, 0).len() == out.band_count() {
@@ -4733,6 +4774,198 @@ fn ellipsoid_along(legs: &[(f64, f64)], along: f64) -> f64 {
 /// The most points `raster.measure` takes.
 const MAX_MEASURE_POINTS: usize = 10_000;
 
+/// The points `raster.measure` measures.
+fn measure_points(p: &Value) -> Result<Vec<Coord>, String> {
+    let given = p.get("points").and_then(Value::as_array).ok_or("points is required")?;
+    // Refused over the limit: a measurement of the first points would read as the whole
+    // geometry's (#1896).
+    if given.len() > MAX_MEASURE_POINTS {
+        return Err(format!("points has {} entries: a measurement takes at most {MAX_MEASURE_POINTS}", given.len()));
+    }
+    given.iter().map(point).collect()
+}
+
+/// The volume `raster.measure` gives, and how many cells in its polygon have no elevation.
+#[derive(Clone, Copy)]
+struct Volume {
+    above: f64,
+    below: f64,
+    base: f64,
+    cells: usize,
+    none: usize,
+}
+
+/// A volume worked out before its command, and what it was worked out from ([`measure_ahead`]).
+struct VolumeAhead {
+    asked: Value,
+    held: Arc<Raster>,
+    body: rustgis_geom::Body,
+    /// The read of the layer's file, with what it says, for a layer read in place from one.
+    ground: Option<super::workflows::Ground>,
+    volume: Result<Volume, String>,
+    /// The systems it converted through with a datum grid missing, for the command to say.
+    converted: Vec<(String, String)>,
+}
+
+/// What a volume worked out ahead is kept by.
+const VOLUME_AHEAD: &str = "raster.measure:volume";
+
+/// What `raster.measure` has worked out before it runs on the app's window thread, which would
+/// wait for it (#5183): a volume, read and scanned, and the part of a file a distance or a height
+/// reads. `None` for the rest, and for a measurement the command refuses, which it says as it runs.
+fn measure_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
+    let pts = measure_points(p).ok()?;
+    if s.map().projection == rustgis_map::Projection::Engineering {
+        return None;
+    }
+    let kind = ps(p, "kind")?;
+    let path = match kind {
+        "distance" if pts.len() >= 2 => pts.as_slice(),
+        "height" => pts.get(..2)?,
+        "volume" if pts.len() >= 3 => pts.as_slice(),
+        _ => return None,
+    };
+    let input = super::workspace::ground_input(s, p, &[path]).ok()?;
+    if kind != "volume" {
+        #[cfg(not(target_arch = "wasm32"))]
+        return super::workflows::ground_ahead(input, super::workflows::Along::of(&[path]), "raster.measure")
+            .map(|work| work.named("Mensuration Tools"));
+        #[cfg(target_arch = "wasm32")]
+        return None;
+    }
+    let held =
+        raster_named(s, super::given_layer_name(s.map(), p, "layer").ok()??, "a volume scans the cells of the raster or of its file")
+            .ok()?;
+    held.require_coordinates_coded().ok()?;
+    let (asked, body, base) = (p.clone(), *s.map().body(), f(p, "base"));
+    Some(super::reads::ahead("Mensuration Tools", VOLUME_AHEAD.into(), move || {
+        #[cfg(not(target_arch = "wasm32"))]
+        let ground = super::workflows::Ground::read(&input, &super::workflows::Along::of(&[&pts]));
+        #[cfg(target_arch = "wasm32")]
+        let (ground, _) = (None, input);
+        #[cfg(not(target_arch = "wasm32"))]
+        let read = ground.as_ref().map_or(Ok(&*held), |g| g.raster(&held));
+        #[cfg(target_arch = "wasm32")]
+        let read: Result<&Raster, String> = Ok(&*held);
+        // The conversions this thread makes are its own: taken here, said by the command as it lands.
+        let _ = rustgis_data::raster::crs::take_approximated();
+        let volume = rustgis_data::raster::crs::on_worker(|| read.and_then(|d| volume(d, &held, &pts, base, &body)));
+        let converted = rustgis_data::raster::crs::take_approximated();
+        VolumeAhead { asked, held, body, ground, volume, converted }
+    }))
+}
+
+/// Whether `raster.measure` with `p` has something to work out before it runs on the desktop app's
+/// window thread ([`measure_ahead`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn measure_reads_ahead(s: &Session, p: &Value) -> bool {
+    measure_ahead(s, p).is_some()
+}
+
+/// The volume of the ground of `d` above and below `base` (its lowest cell in the polygon, when not
+/// given) in the polygon of `pts`: `d` is `whole`, the raster the layer holds, or a part of its file.
+fn volume(d: &Raster, whole: &Raster, pts: &[Coord], base: Option<f64>, body: &rustgis_geom::Body) -> Result<Volume, String> {
+    let rings = vec![pts.to_vec()];
+    // A geographic raster's cells are degrees, measured on the Earth: on the map's body, at
+    // the latitude of the raster the layer holds, not of the part of its file read, so a
+    // part measures its cells as the whole does.
+    let (cx, cy) = if d.crs.is_geographic() {
+        let (cx, cy) = d.cell_size_m_on(&whole.extent());
+        (body.length(cx), body.length(cy))
+    } else {
+        d.cell_size_ground_m()
+    };
+    let mut e = Extent::EMPTY;
+    pts.iter().for_each(|c| e.expand(*c));
+    let (cols, rows) = pixel_window(d, &e)?;
+    fn scan_volume_cells(
+        d: &Raster,
+        cols: &std::ops::Range<u32>,
+        rows: &std::ops::Range<u32>,
+        e: &Extent,
+        rings: &[Vec<Coord>],
+        mut visit: impl FnMut(Option<f64>),
+    ) -> Result<(), String> {
+        let tr = d.transformer();
+        let inside = |col: i64, row: i64| {
+            let w = d.transform.to_world(col as f64 + 0.5, row as f64 + 0.5);
+            tr.to_lonlat(w).is_some_and(|ll| e.contains(ll) && rustgis_data::geometry::polygon_contains(rings, ll))
+        };
+        for row in rows.clone().map(i64::from) {
+            if cols.is_empty() {
+                rustgis_data::progress::check().map_err(|err| err.to_string())?;
+                continue;
+            }
+            for (step, col) in cols.clone().map(i64::from).enumerate() {
+                if step % 4096 == 0 {
+                    rustgis_data::progress::check().map_err(|err| err.to_string())?;
+                }
+                if !inside(col, row) {
+                    continue;
+                }
+                let mut v = d.value(0, col, row);
+                // A cell with no data in one of two columns that hold the same ground takes
+                // the other's (#4853). Where the polygon has that one too, the pair is counted
+                // once: with its own value, or as no data at the column met first.
+                if v.is_none()
+                    && let Some(other) = d.repeated_col(col)
+                {
+                    let partner_in = u32::try_from(other).is_ok_and(|c| cols.contains(&c)) && inside(other, row);
+                    if partner_in && (d.value(0, other, row).is_some() || col > other) {
+                        continue;
+                    }
+                    if !partner_in {
+                        v = d.value(0, other, row);
+                    }
+                }
+                visit(v.map(f64::from));
+            }
+        }
+        Ok(())
+    }
+    let empty = |none: usize| match none {
+        0 => "no cells fall in the polygon".to_string(),
+        1 => "the one cell in the polygon has no elevation".to_string(),
+        _ => format!("none of the {none} cells in the polygon has an elevation"),
+    };
+    let base = match base {
+        Some(b) => b,
+        None => {
+            let mut lowest = f64::INFINITY;
+            let (mut any, mut none) = (false, 0usize);
+            scan_volume_cells(d, &cols, &rows, &e, &rings, |v| match v {
+                Some(v) => {
+                    lowest = lowest.min(v);
+                    any = true;
+                }
+                None => none += 1,
+            })?;
+            if !any {
+                return Err(empty(none));
+            }
+            lowest
+        }
+    };
+    let (mut above, mut below, mut n, mut none) = (0.0, 0.0, 0usize, 0usize);
+    scan_volume_cells(d, &cols, &rows, &e, &rings, |v| {
+        let Some(v) = v else {
+            none += 1;
+            return;
+        };
+        let dz = v - base;
+        if dz > 0.0 {
+            above += dz * cx * cy;
+        } else {
+            below -= dz * cx * cy;
+        }
+        n += 1;
+    })?;
+    if n == 0 {
+        return Err(empty(none));
+    }
+    Ok(Volume { above, below, base, cells: n, none })
+}
+
 /// `raster.measure`: one measurement of `points` on the map's body (a distance, with its length
 /// over the surface when `layer` gives heights; an area and perimeter; a height between two points;
 /// or a volume above a base), recorded in the session's results. The Earth measures on the WGS 84
@@ -4740,23 +4973,17 @@ const MAX_MEASURE_POINTS: usize = 10_000;
 ///
 /// For a layer read in place from a file, distance, height and volume read the part of the file
 /// under their points through [`super::workflows::ground_along`], or read the held overview with
-/// an `approximated.overview` notice on the app's window thread (which doesn't wait for a file;
-/// moving Mensuration onto the desktop read queue is part 2 of #4740). The volume scan holds no
-/// per-cell list beyond the read raster and checks Cancel (`rustgis_data::progress::check`) across
-/// its rows and columns.
+/// an `approximated.overview` notice where a script runs it on the app's window thread, which
+/// doesn't wait for a file: the app itself has that part, and all of a volume, worked out before
+/// the command ([`measure_ahead`]). The volume scan holds no per-cell list beyond the read raster
+/// and checks Cancel (`rustgis_data::progress::check`) across its rows and columns.
 ///
 /// Where the ground has no elevation, a distance over the surface takes it as level and a volume
 /// leaves it out, and either says how much (#4838): a distance how many of the points it reads, a
 /// volume how many of the raster's cells in its polygon. What of the polygon lies off the raster
 /// has no cells, so it isn't counted.
 fn measure(s: &mut Session, p: &Value) -> CmdResult {
-    let given = p.get("points").and_then(Value::as_array).ok_or("points is required")?;
-    // Refused over the limit: a measurement of the first points would read as the whole
-    // geometry's (#1896).
-    if given.len() > MAX_MEASURE_POINTS {
-        return Err(format!("points has {} entries: a measurement takes at most {MAX_MEASURE_POINTS}", given.len()));
-    }
-    let pts: Vec<Coord> = given.iter().map(point).collect::<Result<_, _>>()?;
+    let pts = measure_points(p)?;
     let kind = ps(p, "kind").ok_or("kind is required")?;
     // Its points are longitude/latitude, measured on the ellipsoid, which a local engineering
     // drawing's map has none of (#1971).
@@ -4774,7 +5001,21 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
     // and a volume read are the file's under the points, or the run says it read the overview
     // (#4740).
     // A call its points refuse reads nothing and says nothing: its own checks below give the error.
+    let prepared = super::reads::take::<VolumeAhead>(s, VOLUME_AHEAD);
+    let (ground, worked) = match prepared {
+        Some(v) if v.asked == *p && v.body == *s.map().body() && held.as_ref().is_some_and(|h| Arc::ptr_eq(h, &v.held)) => {
+            s.crs_converted_elsewhere.extend(v.converted);
+            (v.ground, Some(v.volume))
+        }
+        // Working it out again here would hold the window.
+        Some(_) => return Err("the volume was worked out for another raster, map body or request: measure it again".into()),
+        None => (None, None),
+    };
     let read = match (&held, kind) {
+        (Some(_), "volume") if worked.is_some() => {
+            let input = super::workspace::ground_input(s, p, &[&pts])?;
+            Some(super::workflows::ground_prepared(s, &input, &super::workflows::Along::of(&[&pts]), "raster.measure", ground)?)
+        }
         (Some(_), "distance") if pts.len() >= 2 => Some(super::workspace::ground(s, p, &[&pts], "raster.measure")?),
         (Some(_), "volume") if pts.len() >= 3 => Some(super::workspace::ground(s, p, &[&pts], "raster.measure")?),
         (Some(_), "height") => match pts.get(..2) {
@@ -4882,110 +5123,15 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
             json!({"kind": "height", "metres": zc - za, "base": za, "top": zc})
         }
         "volume" => {
-            let d = dem.as_ref().ok_or("a volume needs an elevation raster (layer)")?;
+            let d = dem.ok_or("a volume needs an elevation raster (layer)")?;
             if pts.len() < 3 {
                 return Err("a volume needs a polygon of three or more points".into());
             }
-            let base = f(p, "base");
-            let rings = vec![pts.clone()];
-            // A geographic raster's cells are degrees, measured on the Earth: on the map's body, at
-            // the latitude of the raster the layer holds, not of the part of its file read, so a
-            // part measures its cells as the whole does.
-            let (cx, cy) = match &held {
-                Some(whole) if d.crs.is_geographic() => {
-                    let (cx, cy) = d.cell_size_m_on(&whole.extent());
-                    (body.length(cx), body.length(cy))
-                }
-                _ => d.cell_size_ground_m(),
+            let worked = match worked {
+                Some(worked) => worked?,
+                None => volume(d, held.as_deref().unwrap_or(d), &pts, f(p, "base"), body)?,
             };
-            let mut e = Extent::EMPTY;
-            pts.iter().for_each(|c| e.expand(*c));
-            let (cols, rows) = pixel_window(d, &e)?;
-            fn scan_volume_cells(
-                d: &Raster,
-                cols: &std::ops::Range<u32>,
-                rows: &std::ops::Range<u32>,
-                e: &Extent,
-                rings: &[Vec<Coord>],
-                mut visit: impl FnMut(Option<f64>),
-            ) -> Result<(), String> {
-                let tr = d.transformer();
-                let inside = |col: i64, row: i64| {
-                    let w = d.transform.to_world(col as f64 + 0.5, row as f64 + 0.5);
-                    tr.to_lonlat(w).is_some_and(|ll| e.contains(ll) && rustgis_data::geometry::polygon_contains(rings, ll))
-                };
-                for row in rows.clone().map(i64::from) {
-                    if cols.is_empty() {
-                        rustgis_data::progress::check().map_err(|err| err.to_string())?;
-                        continue;
-                    }
-                    for (step, col) in cols.clone().map(i64::from).enumerate() {
-                        if step % 4096 == 0 {
-                            rustgis_data::progress::check().map_err(|err| err.to_string())?;
-                        }
-                        if !inside(col, row) {
-                            continue;
-                        }
-                        let mut v = d.value(0, col, row);
-                        // A cell with no data in one of two columns that hold the same ground takes
-                        // the other's (#4853). Where the polygon has that one too, the pair is counted
-                        // once: with its own value, or as no data at the column met first.
-                        if v.is_none()
-                            && let Some(other) = d.repeated_col(col)
-                        {
-                            let partner_in = u32::try_from(other).is_ok_and(|c| cols.contains(&c)) && inside(other, row);
-                            if partner_in && (d.value(0, other, row).is_some() || col > other) {
-                                continue;
-                            }
-                            if !partner_in {
-                                v = d.value(0, other, row);
-                            }
-                        }
-                        visit(v.map(f64::from));
-                    }
-                }
-                Ok(())
-            }
-            let empty = |none: usize| match none {
-                0 => "no cells fall in the polygon".to_string(),
-                1 => "the one cell in the polygon has no elevation".to_string(),
-                _ => format!("none of the {none} cells in the polygon has an elevation"),
-            };
-            let base = match base {
-                Some(b) => b,
-                None => {
-                    let mut lowest = f64::INFINITY;
-                    let (mut any, mut none) = (false, 0usize);
-                    scan_volume_cells(d, &cols, &rows, &e, &rings, |v| match v {
-                        Some(v) => {
-                            lowest = lowest.min(v);
-                            any = true;
-                        }
-                        None => none += 1,
-                    })?;
-                    if !any {
-                        return Err(empty(none));
-                    }
-                    lowest
-                }
-            };
-            let (mut above, mut below, mut n, mut none) = (0.0, 0.0, 0usize, 0usize);
-            scan_volume_cells(d, &cols, &rows, &e, &rings, |v| {
-                let Some(v) = v else {
-                    none += 1;
-                    return;
-                };
-                let dz = v - base;
-                if dz > 0.0 {
-                    above += dz * cx * cy;
-                } else {
-                    below -= dz * cx * cy;
-                }
-                n += 1;
-            })?;
-            if n == 0 {
-                return Err(empty(none));
-            }
+            let Volume { above, below, base, cells: n, none } = worked;
             if none > 0 {
                 let layer =
                     super::given_layer(s.map(), p, "layer").and_then(Result::ok).map_or_else(String::new, |l| format!(" {}", l.name));
@@ -5394,10 +5540,25 @@ fn mosaic_crs(w: &Workspace, imgs: &[Arc<Raster>]) -> Result<(Crs, Option<String
 
 /// A surface model as a triangle mesh (Wavefront OBJ), in metres from its south-west corner.
 fn mesh(s: &mut Session, p: &Value) -> CmdResult {
-    let written = s.notice_mark();
-    if ps(p, "path").is_some_and(|path| !path.to_ascii_lowercase().ends_with(".obj")) {
-        return Err("the mesh is written to an .obj file".into());
+    if ps(p, "path").is_some() {
+        return super::exports::write_here(s, p, "imagery.mesh");
     }
+    let (r, step, overview_loss) = mesh_grid(s, p)?;
+    let mut obj = Vec::new();
+    let (v, faces) = write_surface(&mut obj, &r, step)?;
+    let text = String::from_utf8(obj).map_err(|e| e.to_string())?;
+    if let Some(message) = overview_loss {
+        s.notify_loss(LossCode::ApproximatedOverview, message);
+    }
+    Ok(json!({"text": text, "vertices": v, "faces": faces}))
+}
+
+/// A mesh's grid, the cells between two of its vertices, and what is lost when the grid is an
+/// overview.
+type MeshGrid = (Arc<Raster>, i64, Option<crate::notice_text::NoticeText>);
+
+/// What `imagery.mesh` builds its mesh from.
+fn mesh_grid(s: &Session, p: &Value) -> Result<MeshGrid, String> {
     let r = raster(s, p, "building a mesh from the held elevation grid")?;
     // The mesh is laid out in metres on the ground, which a scan has none of.
     r.require_coordinates_coded()?;
@@ -5407,39 +5568,26 @@ fn mesh(s: &mut Session, p: &Value) -> CmdResult {
         return Err("the mesh would be too large; use a larger step".into());
     }
     let overview_loss = super::raster::overview_inputs([((), raster_name(s.map(), p)?, r.as_ref())]);
-    match ps(p, "path") {
-        Some(_) if s.downloads_files() => super::exports::download_command(s, "imagery.mesh", p, |s, out| {
-            let mut counts = (0, 0);
-            let obj = out.file(|w| {
-                counts = write_surface(w, &r, step)?;
-                Ok(())
-            })?;
-            let answer = json!({"path": out.path, "vertices": counts.0, "faces": counts.1});
-            if let Some(message) = overview_loss {
-                s.notify_loss(LossCode::ApproximatedOverview, message);
-            }
-            Ok(super::exports::Made::new(obj, answer))
-        }),
-        Some(path) => {
-            let mut obj = Vec::new();
-            let (v, faces) = write_surface(&mut obj, &r, step)?;
-            rustgis_data::io::write_atomic(std::path::Path::new(path), &obj).map_err(|e| super::exports::io_error(&e, path))?;
-            if let Some(message) = overview_loss {
-                s.notify_loss(LossCode::ApproximatedOverview, message);
-            }
-            s.retain_written_notices(written);
-            Ok(json!({"path": path, "vertices": v, "faces": faces}))
-        }
-        None => {
-            let mut obj = Vec::new();
-            let (v, faces) = write_surface(&mut obj, &r, step)?;
-            let text = String::from_utf8(obj).map_err(|e| e.to_string())?;
-            if let Some(message) = overview_loss {
-                s.notify_loss(LossCode::ApproximatedOverview, message);
-            }
-            Ok(json!({"text": text, "vertices": v, "faces": faces}))
-        }
+    Ok((r, step, overview_loss))
+}
+
+/// `imagery.mesh` with a `path`: the mesh written there.
+fn mesh_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    if ps(p, "path").is_some_and(|path| !path.to_ascii_lowercase().ends_with(".obj")) {
+        return Err("the mesh is written to an .obj file".into());
     }
+    let (r, step, overview_loss) = mesh_grid(s, p)?;
+    super::exports::copied_export(s, p, &[], move |s, _, out| {
+        let mut counts = (0, 0);
+        let obj = out.file(|w| {
+            counts = write_surface(w, &r, step)?;
+            Ok(())
+        })?;
+        if let Some(message) = overview_loss {
+            s.notify_loss(LossCode::ApproximatedOverview, message);
+        }
+        Ok(super::exports::Made::new(obj, json!({"path": out.path, "vertices": counts.0, "faces": counts.1})))
+    })
 }
 
 /// Writes surface model `r`, every `step`th cell, to `w` as an OBJ mesh, a line at a time: how
@@ -5452,6 +5600,7 @@ fn write_surface(w: &mut dyn std::io::Write, r: &Raster, step: i64) -> Result<(u
     let mut ids = vec![0usize; (nc * nr) as usize];
     let mut v = 0usize;
     for j in 0..nr {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         for i in 0..nc {
             if let Some(z) = r.value(0, i * step, j * step) {
                 v += 1;
@@ -5465,6 +5614,7 @@ fn write_surface(w: &mut dyn std::io::Write, r: &Raster, step: i64) -> Result<(u
     let id = |i: i64, j: i64| ids.get((j * nc + i) as usize).copied().unwrap_or(0);
     let mut faces = 0;
     for j in 0..nr - 1 {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         for i in 0..nc - 1 {
             let (a, b2, c, d) = (id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1));
             if a > 0 && b2 > 0 && c > 0 {
@@ -5820,6 +5970,18 @@ mod held_by_a_refit_tests {
     }
 
     #[test]
+    fn the_warps_own_note_follows_the_sources_losses() {
+        use rustgis_data::loss::{LossCode, Note, Notes};
+        let mut out = raster(2, 2);
+        out.lost.push(Note::loss(LossCode::ApproximatedWarpGrid, "wider cells"));
+        let mut read = Notes::new();
+        read.push(Note::plain("the file's read"));
+        after_source_losses(&mut out, read);
+        let said: Vec<_> = out.lost.iter().map(|n| (n.loss, n.text.as_str())).collect();
+        assert_eq!(said, [(None, "the file's read"), (Some(LossCode::ApproximatedWarpGrid), "wider cells")]);
+    }
+
+    #[test]
     fn a_refit_counts_the_layers_own_pixels_on_the_warps_grid() {
         // On the file's own grid: the file, the layer's pixels and the output, three of the same size.
         assert_eq!(held_by_a_refit(10, 10, &raster(10, 10), None), 3 * 10 * 10 * 3 * 4);
@@ -5893,6 +6055,41 @@ mod kept_fit_tests {
                 assert!((c - col).abs() < 1e-6 && (r - row).abs() < 1e-6, "{click}: {c} {r}");
             }
         }
+    }
+
+    /// #6156: a fit made again as its project opens keeps what the warp says of its own output beside
+    /// what the file's read lost.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_fit_made_again_on_open_says_its_grid_was_made_coarser() {
+        use rustgis_data::loss::{LossCode, Note};
+        // A phone's lower floor, so a small warp passes the limit: it is the whole process's.
+        const CHILD: &str = "RUSTGIS_TEST_WARP_REOPEN";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cmd::imagery::kept_fit_tests::a_fit_made_again_on_open_says_its_grid_was_made_coarser"])
+                .env(CHILD, "1")
+                .env_remove(rustgis_data::memory::OVERRIDE)
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && out.contains("1 passed"), "{out}");
+            return;
+        }
+        assert!(rustgis_data::memory::set_phone(64 << 20, || None));
+        // 5 m × 0.00002 m pixels: cells of the pixel's size make one row of 5 million, past the limit.
+        let points =
+            json!([[0, 0, 500_000, 1000], [10_000, 0, 550_000, 1000], [0, 1, 500_000, 999.999_98], [10_000, 1, 550_000, 999.999_98]]);
+        let fit =
+            json!({"transform": "affine", "points": points, "pointsCrs": 32613, "sourceSize": [10_000, 1], "sourceFileSize": [10_000, 1]});
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let data = vec![vec![1.0; 10_000]];
+        let mut scan =
+            Raster::new("scan", 10_000, 1, data, gt, Crs::LonLat, None, rustgis_data::raster::ColorHint::Gray, "Float32").unwrap();
+        scan.lost.push(Note::plain("the file's read"));
+        let out = warp_fitted_scan(scan, &fit).unwrap();
+        let said: Vec<_> = out.lost.iter().map(|n| n.loss).collect();
+        assert_eq!(said, [None, Some(LossCode::ApproximatedWarpGrid)], "{:?}", out.lost);
     }
 
     #[test]

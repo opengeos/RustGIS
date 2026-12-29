@@ -31,6 +31,16 @@ const TESTED_AS_FILE_COMMANDS: &[&str] = &[
     "share.saveWebScene",
     "share.saveWebLinkChart",
     "share.upload",
+    "share.export3d",
+    "presentation.export",
+    "time.export",
+    "imagery.hostedImagery",
+    "imagery.mesh",
+    "map.save",
+    "layer.save",
+    "project.package",
+    "map.package",
+    "gp.package",
 ];
 
 /// The declared background exports these tests list.
@@ -127,6 +137,7 @@ fn a_browser_export_by_path_downloads_the_desktops_file_and_says_the_same() {
         ("share.exportRaster", json!({"layer": "Dem"}), "dem.tif", true),
         ("share.exportRaster", json!({"layer": "Dem", "cog": true}), "cog.tif", true),
         ("share.exportMap", json!({"width": 64, "height": 64}), "map.png", false),
+        ("share.exportMap", json!({"width": 64, "height": 64}), "map.pdf", false),
         ("share.exportMap", json!({"width": 64, "height": 64}), "map.tif", true),
         ("share.exportMap", json!({"width": 64, "height": 64, "cog": true}), "mapcog.tif", true),
         ("layout.export", json!({"layout": "Page", "dpi": 72}), "page.pdf", false),
@@ -881,6 +892,19 @@ fn a_browser_file_command_over_the_limit_is_stopped_as_it_is_made() {
     }
 }
 
+/// A time animation is offered to save where files are (a phone; the browser build has no encoder).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_time_animation_is_offered_as_a_download() {
+    let files = Files::new();
+    let mut s = items(&files, true);
+    s.run("time.set", &json!({"dates": ["2001-01-01", "2001-02-01"], "date": "2001-01-01"})).unwrap();
+    let pending = s.run("time.export", &json!({"path": "steps.zip", "width": 64, "height": 64})).unwrap();
+    let (name, bytes, answer) = deliver(&mut s, &pending, None);
+    assert!(name.ends_with("steps.zip") && bytes.starts_with(b"PK"), "{name}");
+    assert_eq!(answer.unwrap()["frames"], 2);
+}
+
 /// An item the interface downloads itself (the ribbon's save buttons) is held to the same room as
 /// the command that saves it, and takes none of the queue's places.
 #[test]
@@ -938,24 +962,29 @@ fn a_read_for_a_download_without_a_limit_has_none() {
     }
 }
 
-/// Print Map's PDF, which the interface downloads itself, is held to the room a download has.
+/// A map's PDF, which Print Map downloads, is held to the room a download has.
 #[test]
 fn a_browsers_printed_map_is_held_to_its_room() {
     let files = Files::new();
     let mut s = session(&files, true);
+    let params = json!({"path": "map.pdf"});
     s.download_cap = Some(100);
-    let e = crate::cmd::share::map_pdf(&mut s, 96.0).unwrap_err();
+    let e = s.run("share.exportMap", &params).unwrap_err();
     assert!(e.contains(".pdf: stopped once the file passed"), "{e}");
     s.download_cap = None;
-    let whole = crate::cmd::share::map_pdf(&mut s, 96.0).unwrap();
+    let pending = s.run("share.exportMap", &params).unwrap();
+    let (_, whole, _) = deliver(&mut s, &pending, None);
     s.download_cap = Some(whole.len() - 1);
-    assert!(crate::cmd::share::map_pdf(&mut s, 96.0).is_err());
+    assert!(s.run("share.exportMap", &params).is_err());
     // By the file's own size, not the drawing's, which is compressed as it is written.
     s.download_cap = Some(whole.len());
-    assert_eq!(crate::cmd::share::map_pdf(&mut s, 96.0).unwrap(), whole);
+    let pending = s.run("share.exportMap", &params).unwrap();
+    assert_eq!(deliver(&mut s, &pending, None).1, whole);
     // Written, nothing holds it, and it is the same file.
-    s.queue_gp_files = false;
-    assert_eq!(crate::cmd::share::map_pdf(&mut s, 96.0).unwrap(), whole);
+    let mut s = session(&files, false);
+    let path = files.path().join("written.pdf");
+    s.run("share.exportMap", &json!({"path": path})).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), whole);
 }
 
 /// An STL's room is for the triangles it keeps: zero-area ones, which it leaves out, take none of
@@ -1192,9 +1221,19 @@ fn spots(files: &Files, browser: bool) -> Session {
 /// it is refused as it is made, nothing waits, and the history keeps the failed run.
 #[test]
 fn a_browser_tool_file_is_held_to_its_room_as_it_is_made() {
-    for (tool, input, file) in [("vectorToPmtiles", "Spots", "spots.pmtiles"), ("rasterToPmtiles", "Dem", "dem.pmtiles")] {
+    for (tool, input, file, webp) in [
+        ("vectorToPmtiles", "Spots", "spots.pmtiles", false),
+        ("rasterToPmtiles", "Dem", "dem.pmtiles", false),
+        ("rasterToPmtiles", "Dem", "webp.pmtiles", true),
+    ] {
         let files = Files::new();
-        let params = |output: &str| json!({"tool": tool, "params": {"input": input, "minZoom": 0, "maxZoom": 3, "output": output}});
+        let params = |output: &str| {
+            let mut p = json!({"input": input, "minZoom": 0, "maxZoom": 3, "output": output});
+            if webp {
+                p["format"] = json!("WebP");
+            }
+            json!({"tool": tool, "params": p})
+        };
         let mut desktop = spots(&files, false);
         let path = files.path().join(file);
         desktop.run("gp.run", &params(path.to_str().unwrap())).unwrap();
