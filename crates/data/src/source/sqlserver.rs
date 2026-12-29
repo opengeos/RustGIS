@@ -429,16 +429,14 @@ fn check_ca(config: &Config) -> Result<()> {
 }
 
 /// The deadline includes TCP, TLS, authentication and session setup, also after a dropped client.
+/// Cancel is looked at every 100 ms meanwhile.
 fn open_on(rt: &tokio::runtime::Runtime, config: &Config, password: Option<&str>) -> Result<(Client, u32, String, u32)> {
     check_ca(config)?;
-    rt.block_on(async {
-        tokio::time::timeout(config.connect_timeout, async {
-            let mut client = open_client(config, password).await?;
-            let (major, schema, compatibility) = session(&mut client).await?;
-            Ok((client, major, schema, compatibility))
-        })
-        .await
-    })
+    rt.block_on(within(config.connect_timeout, async {
+        let mut client = open_client(config, password).await?;
+        let (major, schema, compatibility) = session(&mut client).await?;
+        Ok((client, major, schema, compatibility))
+    }))?
     .map_err(|_| DataError::Format(format!("couldn't connect within {} s", config.connect_timeout.as_secs())))?
     .map_err(|e| err(e).redact_secret(password.unwrap_or("")))
 }
@@ -453,6 +451,9 @@ fn connect_blocking(config: &Config, password: Option<&str>) -> Result<(tokio::r
 }
 
 impl Conn {
+    /// `sql`'s rows, or `None` when they take longer than `secs`. Cancel is looked at every 100 ms
+    /// of the wait. A statement given up either way closes its connection, as a walk's does
+    /// ([`Conn::walk`]), and the next one opens another.
     fn query_within(&self, sql: &str, params: &[&str], secs: u64) -> Result<Option<Vec<Row>>> {
         let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
         for attempt in 0..2 {
@@ -460,16 +461,20 @@ impl Conn {
                 *guard = Some(open_on(&self.rt, &self.config, self.password.as_deref())?.0);
             }
             let client = guard.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
-            let result = self.rt.block_on(async {
-                tokio::time::timeout(Duration::from_secs(secs), async {
-                    let mut q = tiberius::Query::new(sql);
-                    for p in params {
-                        q.bind(*p);
-                    }
-                    q.query(client).await?.into_first_result().await
-                })
-                .await
-            });
+            let result = self.rt.block_on(within(Duration::from_secs(secs), async {
+                let mut q = tiberius::Query::new(sql);
+                for p in params {
+                    q.bind(*p);
+                }
+                q.query(client).await?.into_first_result().await
+            }));
+            let result = match result {
+                Ok(result) => result,
+                Err(cancelled) => {
+                    *guard = None;
+                    return Err(cancelled);
+                }
+            };
             match result {
                 Err(_) => {
                     *guard = None;
@@ -505,9 +510,8 @@ impl Conn {
     fn walk(&self, sql: &str, params: &[&str], idle: Duration, mut row: impl FnMut(Row) -> Result<()>) -> Result<()> {
         let secret = self.password.as_deref().unwrap_or("");
         // Tokio lets threads `block_on` one current-thread runtime at once, so a shared client's
-        // statements run beside this one. `open_on` doesn't check Cancel during sign-in (bounded
-        // by `connect_timeout`); `progress::check()` runs right after so no statement is sent if
-        // Cancel was pressed meanwhile.
+        // statements run beside this one. `progress::check()` runs right after the sign-in, so no
+        // statement is sent if Cancel was pressed as it ended.
         if let Ok((mut own, ..)) = open_on(&self.rt, &self.config, self.password.as_deref()) {
             crate::progress::check()?;
             return self.walk_on(&mut own, sql, params, idle, &mut row).map_err(|failed| {
@@ -579,6 +583,15 @@ enum Walked {
     /// The server had let the client go before the statement started.
     Dropped(tiberius::error::Error),
     Failed(DataError),
+}
+
+/// Awaits `work` for at most `limit` (an elapsed error past it), looking at Cancel every 100 ms
+/// meanwhile, which fails it.
+async fn within<T>(
+    limit: Duration,
+    work: impl std::future::Future<Output = T>,
+) -> Result<std::result::Result<T, tokio::time::error::Elapsed>> {
+    awaited(tokio::time::timeout(limit, work), Duration::MAX).await
 }
 
 /// Awaits `work`, looking at Cancel every 100 ms meanwhile, and fails once it has waited `idle`.
@@ -1790,6 +1803,83 @@ mod tests {
             assert!(shared_res.is_err());
             assert!(walked.is_err());
         });
+    }
+
+    /// The next message sent, a packet of at most a few KB, whatever it holds.
+    fn read_message(stream: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let mut header = [0u8; 8];
+        stream.read_exact(&mut header).unwrap();
+        let mut rest = vec![0; usize::from(u16::from_be_bytes([header[2], header[3]])) - header.len()];
+        stream.read_exact(&mut rest).unwrap();
+    }
+
+    /// Sends `payload` as a whole TDS response.
+    fn send_response(stream: &mut std::net::TcpStream, payload: &[u8]) {
+        use std::io::Write;
+        let len = u16::try_from(payload.len() + 8).unwrap().to_be_bytes();
+        stream.write_all(&[&[4, 1, len[0], len[1], 0, 0, 1, 0], payload].concat()).unwrap();
+    }
+
+    /// Cancel ends a wait for the server within a moment, while it signs in and while it runs a
+    /// statement, and the connection it was waiting on is let go (#6214).
+    #[test]
+    fn cancel_ends_a_wait_for_the_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conn = Conn {
+            config: config(&format!("mssql://sa@127.0.0.1:{port}/gis?encrypt=false&connect-timeout=30")).unwrap(),
+            password: Some("secret".into()),
+            major: 16,
+            schema: "dbo".into(),
+            compatibility: 160,
+            rt: tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().unwrap(),
+            client: Mutex::new(None),
+            geodatabase: OnceLock::new(),
+            geodatabase_problem: Mutex::new(None),
+        };
+        for signed_in in [false, true] {
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            std::thread::scope(|s| {
+                let (conn, stop) = (&conn, cancel.clone());
+                let asked = std::thread::Builder::new()
+                    .spawn_scoped(s, move || {
+                        if signed_in {
+                            // Without the encryption a sign-in of the app's asks for at least once.
+                            let mut cfg = tiberius::Config::new();
+                            cfg.encryption(tiberius::EncryptionLevel::NotSupported);
+                            cfg.authentication(tiberius::AuthMethod::sql_server("sa", "secret"));
+                            let client = conn.rt.block_on(async {
+                                let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                                Client::connect(cfg, tcp.compat_write()).await
+                            });
+                            *conn.client.lock().unwrap() = Some(client.unwrap());
+                        }
+                        let _run = crate::progress::also_stop_when(stop);
+                        let started = std::time::Instant::now();
+                        (conn.query_within("SELECT 1", &[], 60), started.elapsed())
+                    })
+                    .unwrap();
+                let mut server = super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).unwrap();
+                server.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                read_message(&mut server);
+                if signed_in {
+                    // The version, and no encryption offered.
+                    send_response(&mut server, &[0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xff, 16, 0, 0, 0, 0, 0, 2]);
+                    read_message(&mut server);
+                    // The login taken (TDS 7.4), and the response done.
+                    send_response(&mut server, &[0xad, 10, 0, 1, 0x74, 0, 0, 4, 0, 16, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                    // The statement, never answered.
+                    read_message(&mut server);
+                }
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                let (answer, took) = asked.join().unwrap();
+                let why = answer.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(why.contains("cancelled"), "signed in: {signed_in}: {why}");
+                assert!(took < Duration::from_secs(20), "{took:?}");
+                assert!(conn.client.lock().unwrap().is_none(), "the client is let go");
+            });
+        }
     }
 
     /// Only an address that signs in as the Windows user is kept as one projects may sign in to,
