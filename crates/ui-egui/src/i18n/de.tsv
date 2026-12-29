@@ -7014,6 +7014,7 @@ Turn Labels Off	Beschriftungen ausschalten
 Turn labels on or off.	Beschriftungen ein- oder ausschalten.
 Turn Off	Ausschalten
 Turn off for collections without eo:cloud_cover	Für Sammlungen ohne eo:cloud_cover ausschalten
+Turn off Lock to see the labels that don't fit.	Schalten Sie „Sperren“ aus, um die nicht platzierbaren Beschriftungen zu sehen.
 Turn on Callouts or Move crowded labels apart first.	Aktivieren Sie zuerst „Führungslinien“ oder „Gedrängte Beschriftungen auseinanderrücken“.
 Turn On Editing	Bearbeitung einschalten
 Turn on or off the optional parts of RustGIS, such as Imagery.	Optionale Teile von RustGIS ein- oder ausschalten, etwa Imagery.

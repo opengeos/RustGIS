@@ -7023,6 +7023,7 @@ Turn Labels Off	關閉標註
 Turn labels on or off.	開啟或關閉標註。
 Turn Off	關閉
 Turn off for collections without eo:cloud_cover	對於沒有 eo:cloud_cover 的集合請關閉
+Turn off Lock to see the labels that don't fit.	若要檢視無法放置的標註，請關閉「鎖定」。
 Turn on Callouts or Move crowded labels apart first.	請先開啟「引線」或「移開擁擠的標註」。
 Turn On Editing	啟用編輯
 Turn on or off the optional parts of RustGIS, such as Imagery.	開啟或關閉 RustGIS 的選用元件，例如影像。

@@ -7014,6 +7014,7 @@ Turn Labels Off	ラベルをオフ
 Turn labels on or off.	ラベルのオン/オフを切り替えます。
 Turn Off	オフにする
 Turn off for collections without eo:cloud_cover	eo:cloud_cover のないコレクションではオフにします
+Turn off Lock to see the labels that don't fit.	配置できないラベルを表示するには [ロック] をオフにしてください。
 Turn on Callouts or Move crowded labels apart first.	先に [引き出し線] または [混み合うラベルを離す] をオンにしてください。
 Turn On Editing	編集をオンにする
 Turn on or off the optional parts of RustGIS, such as Imagery.	画像など、RustGIS のオプション部分をオン/オフにします。

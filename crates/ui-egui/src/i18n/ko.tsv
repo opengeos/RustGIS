@@ -7014,6 +7014,7 @@ Turn Labels Off	라벨 끄기
 Turn labels on or off.	라벨을 켜거나 끕니다.
 Turn Off	끄기
 Turn off for collections without eo:cloud_cover	eo:cloud_cover가 없는 컬렉션에서는 끄세요
+Turn off Lock to see the labels that don't fit.	맞지 않는 라벨을 보려면 잠금을 끄세요.
 Turn on Callouts or Move crowded labels apart first.	먼저 지시선 또는 밀집된 라벨 떼어 놓기를 켜세요.
 Turn On Editing	편집 켜기
 Turn on or off the optional parts of RustGIS, such as Imagery.	영상 같은 RustGIS의 선택적 부분을 켜거나 끕니다.

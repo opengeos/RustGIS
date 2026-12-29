@@ -7014,6 +7014,7 @@ Turn Labels Off	Etiketleri Kapat
 Turn labels on or off.	Etiketleri aç veya kapat.
 Turn Off	Kapat
 Turn off for collections without eo:cloud_cover	eo:cloud_cover içermeyen koleksiyonlar için kapatın
+Turn off Lock to see the labels that don't fit.	Sığmayan etiketleri görmek için Kilitle'yi kapatın.
 Turn on Callouts or Move crowded labels apart first.	Önce Belirtme Çizgileri veya Sıkışık etiketleri birbirinden uzaklaştır seçeneğini açın.
 Turn On Editing	Düzenlemeyi Aç
 Turn on or off the optional parts of RustGIS, such as Imagery.	RustGIS’in Görüntüler gibi isteğe bağlı parçalarını açın veya kapatın.

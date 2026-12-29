@@ -7134,6 +7134,7 @@ Turn Labels Off	Label বন্ধ করুন
 Turn labels on or off.	Label চালু বা বন্ধ করুন।
 Turn Off	বন্ধ করুন
 Turn off for collections without eo:cloud_cover	eo:cloud_cover ছাড়া collection-এর জন্য বন্ধ করুন
+Turn off Lock to see the labels that don't fit.	জায়গা না পাওয়া label দেখতে লক বন্ধ করুন।
 Turn on Callouts or Move crowded labels apart first.	আগে “কলআউট” বা “ঘন লেবেল পরস্পর থেকে সরান” চালু করুন।
 Turn On Editing	সম্পাদনা চালু করুন
 Turn on or off the optional parts of RustGIS, such as Imagery.	RustGIS-এর ঐচ্ছিক অংশ, যেমন Imagery, চালু বা বন্ধ করুন।

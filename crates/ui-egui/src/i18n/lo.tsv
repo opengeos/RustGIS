@@ -7014,6 +7014,7 @@ Turn Labels Off	ປິດປ້າຍກຳກັບ
 Turn labels on or off.	ເປີດ ຫຼື ປິດ ປ້າຍກຳກັບ.
 Turn Off	ປິດ
 Turn off for collections without eo:cloud_cover	ປິດສຳລັບຊຸດຂໍ້ມູນ (Collection) ທີ່ບໍ່ມີ eo:cloud_cover
+Turn off Lock to see the labels that don't fit.	ປິດ “ລັອກ” ເພື່ອເບິ່ງປ້າຍກຳກັບທີ່ບໍ່ພໍດີ.
 Turn on Callouts or Move crowded labels apart first.	ເປີດ “ເສັ້ນຊີ້ (Callout)” ຫຼື “ຍ້າຍປ້າຍທີ່ແອອັດອອກຫ່າງກັນ” ກ່ອນ.
 Turn On Editing	ເປີດການແກ້ໄຂ
 Turn on or off the optional parts of RustGIS, such as Imagery.	ເປີດ ຫຼື ປິດສ່ວນທາງເລືອກຂອງ RustGIS, ເຊັ່ນ Imagery.

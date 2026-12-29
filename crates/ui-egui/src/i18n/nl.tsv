@@ -7014,6 +7014,7 @@ Turn Labels Off	Labels uitschakelen
 Turn labels on or off.	Labels in- of uitschakelen.
 Turn Off	Uitschakelen
 Turn off for collections without eo:cloud_cover	Uitzetten voor collecties zonder eo:cloud_cover
+Turn off Lock to see the labels that don't fit.	Zet ‘Vergrendelen’ uit om de labels te zien die niet passen.
 Turn on Callouts or Move crowded labels apart first.	Schakel eerst Verwijslijnen of Dicht opeenstaande labels uit elkaar schuiven in.
 Turn On Editing	Bewerken inschakelen
 Turn on or off the optional parts of RustGIS, such as Imagery.	Schakel de optionele onderdelen van RustGIS in of uit, zoals Beelden.

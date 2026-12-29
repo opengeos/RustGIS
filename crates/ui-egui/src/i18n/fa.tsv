@@ -7014,6 +7014,7 @@ Turn Labels Off	خاموش‌کردن برچسب‌ها
 Turn labels on or off.	روشن یا خاموش‌کردن برچسب‌ها.
 Turn Off	خاموش‌کردن
 Turn off for collections without eo:cloud_cover	برای مجموعه‌های بدون eo:cloud_cover خاموش کنید
+Turn off Lock to see the labels that don't fit.	برای دیدن برچسب‌هایی که جا نشدند، «قفل» را خاموش کنید.
 Turn on Callouts or Move crowded labels apart first.	ابتدا «خط‌های راهنما» یا «دور کردن برچسب‌های فشرده از هم» را روشن کنید.
 Turn On Editing	روشن کردن ویرایش
 Turn on or off the optional parts of RustGIS, such as Imagery.	بخش‌های اختیاری RustGIS، مانند Imagery، را روشن یا خاموش کنید.

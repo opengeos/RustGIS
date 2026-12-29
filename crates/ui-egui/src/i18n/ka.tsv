@@ -7014,6 +7014,7 @@ Turn Labels Off	წარწერების გამორთვა
 Turn labels on or off.	წარწერების ჩართვა ან გამორთვა.
 Turn Off	გამორთვა
 Turn off for collections without eo:cloud_cover	გამორთეთ eo:cloud_cover-ის არმქონე კოლექციებისთვის
+Turn off Lock to see the labels that don't fit.	წარწერების სანახავად, რომლებიც არ ეტევა, გამორთეთ „ჩაკეტვა“.
 Turn on Callouts or Move crowded labels apart first.	ჯერ ჩართეთ „მიმთითებელი ხაზები“ ან „შეჯგუფებული წარწერების დაშორება“.
 Turn On Editing	რედაქტირების ჩართვა
 Turn on or off the optional parts of RustGIS, such as Imagery.	ჩართეთ ან გამორთეთ RustGIS-ის არჩევითი ნაწილები, როგორიცაა Imagery.

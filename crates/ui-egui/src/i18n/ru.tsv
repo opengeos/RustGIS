@@ -7014,6 +7014,7 @@ Turn Labels Off	Выключить подписи
 Turn labels on or off.	Включить или выключить подписи.
 Turn Off	Выключить
 Turn off for collections without eo:cloud_cover	Отключите для коллекций без eo:cloud_cover
+Turn off Lock to see the labels that don't fit.	Чтобы увидеть неразмещённые подписи, выключите «Закрепить».
 Turn on Callouts or Move crowded labels apart first.	Сначала включите «Выноски» или «Раздвигать скученные подписи».
 Turn On Editing	Включить редактирование
 Turn on or off the optional parts of RustGIS, such as Imagery.	Включение и отключение необязательных частей RustGIS, например «Изображения».
