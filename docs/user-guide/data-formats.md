@@ -1008,10 +1008,9 @@ a GeoPackage or PostGIS table with a place for them. A SQL Server table's are ke
 of curves and of geographies larger than a hemisphere, which the server makes straight without them,
 and so are a File Geodatabase's, except the measures of multipatches. Sources read through GDAL or
 DuckDB keep them too, and a layer converted to longitude/latitude keeps its heights as they were.
-GDAL makes curves straight without their measures, and without the heights of a `MULTISURFACE` or a
-collection of curves; and it gives 0 to a vertex without a height in a GeoJSON Sequence, so in a
-file where a shape has heights on only some vertices, 0 is read as none. Adding the file says so.
-Every other format is read in x and y only.
+GDAL makes curves straight without their measures, and without the heights of a `MULTISURFACE`; with
+a collection of curves, every shape of its kind is read in x and y. Adding the file says so. Every
+other format is read in x and y only.
 When such a source has Z or M values (heights or measures), adding it says they were dropped, and
 exporting or converting the layer (or exporting a standalone table that holds geometry), or sharing
 it as a web map, web layer or OGC API Features, says what's written lacks them. A project keeps the

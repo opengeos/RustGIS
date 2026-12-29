@@ -16444,12 +16444,12 @@ mod tests {
                 .collect(),
         };
         let curves = |n| (Counted::CurveZm, n);
-        let parts = [part("a", &[]), part("b", &[curves(1)]), part("c", &[curves(2), (Counted::ZeroHeight, 4)])];
+        let parts = [part("a", &[]), part("b", &[curves(1)]), part("c", &[curves(2), (Counted::CollectionZm, 4)])];
         let said = super::lost_notes("f.dwg", &parts);
         assert!(said.iter().all(|n| n.loss == Some(LossCode::DroppedZm) && n.text.starts_with("f.dwg: ")), "{said:?}");
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(said[0].text.contains("2 layers: ") && said[0].text.contains("3 features with curves"), "{said:?}");
-        assert!(said[1].text.contains("c: ") && said[1].text.contains("4 features had a height of 0"), "{said:?}");
+        assert!(said[1].text.contains("c: ") && said[1].text.contains("4 features lost Z or M values"), "{said:?}");
         assert!(super::lost_notes("f.dwg", &parts[..1]).is_empty());
     }
 

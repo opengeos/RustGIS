@@ -1284,10 +1284,9 @@ pub enum Counted {
     InfiniteZm,
     /// Features with curves, whose Z or M values GDAL loses as it makes them straight.
     CurveZm,
-    /// Collections with curves, which GDAL makes straight in x and y only, their whole layer with them.
+    /// Features with Z or M values read in x and y only, as GDAL makes the curves of a collection among
+    /// them straight only so.
     CollectionZm,
-    /// Features with a height of 0 where GDAL also writes 0 for a vertex without one.
-    ZeroHeight,
     /// Rows that couldn't be read while checking a replacement.
     UnreadableRows,
     /// A layer with no declared coordinate system, left unprojected: its count is 1.
@@ -1338,14 +1337,8 @@ impl Tally {
                 format!("{n} {features} with curves lost Z or M values (heights or measures) as the curves were made straight")
             }
             (Counted::CollectionZm, _) => {
-                let features = if self.count == Some(1) { "feature is a collection" } else { "features are collections" };
-                format!("{n} {features} with curves, so every shape read with them lost its Z and M values (heights and measures)")
-            }
-            (Counted::ZeroHeight, _) => {
                 let features = if self.count == Some(1) { "feature" } else { "features" };
-                format!(
-                    "{n} {features} had a height of 0, which is read as missing: the file has shapes with heights on only some vertices, and GDAL gives the others 0"
-                )
+                format!("{n} {features} lost Z or M values (heights or measures), as a collection with curves is read with them")
             }
             (Counted::UnreadableRows, _) => format!("{n} rows could not be read while checking the replacement"),
             // Said of each layer that has none, so with no count.
