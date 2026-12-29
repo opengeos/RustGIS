@@ -78,17 +78,17 @@ fn jaxa_status() -> Value {
 /// 60 s, kept for the run once read (one that failed after 5 s or more is asked for again only 10
 /// minutes later). Elsewhere they are waited for here.
 fn open(s: &mut Session, p: &Value) -> CmdResult {
-    let entry = find(entry_id(p)?)?;
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(ahead) = super::reads::take::<Result<Opened, String>>(s, OPENING) {
-        let Opened { asked, read, licence } = ahead?;
+        // The entry as it was read, though the hosted list may have come in since.
+        let Opened { entry, asked, read, licence } = ahead?;
         let r = match read {
             CubeOrZarr::Cube(read) => read.land(s)?,
             CubeOrZarr::Zarr(read) => read.land(s, &asked.params)?,
         };
         return Ok(asked.answer(s, &entry, r, licence));
     }
-    open_entry(s, &entry, p)
+    open_entry(s, &find(entry_id(p)?)?, p)
 }
 
 fn entry_id(p: &Value) -> Result<&str, String> {
@@ -104,6 +104,7 @@ type Licence = Option<Result<jaxa::Licence, String>>;
 /// An entry read, to be added: a STAC cube or a Zarr variable.
 #[cfg(not(target_arch = "wasm32"))]
 struct Opened {
+    entry: Entry,
     asked: Asked,
     read: CubeOrZarr,
     licence: Licence,
@@ -124,6 +125,7 @@ fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Resul
 #[cfg(not(target_arch = "wasm32"))]
 fn entry_read(s: &mut Session, entry: &Entry, p: &Value) -> Result<impl FnOnce() -> Result<Opened, String> + Send + use<>, String> {
     let asked = Asked::of(s, entry, p)?;
+    let entry = entry.clone();
     let mut credited = None;
     let work: Box<dyn FnOnce() -> Result<CubeOrZarr, String> + Send> = if asked.zarr {
         let zarr = super::zarr::AddAsked::of(s, &asked.params);
@@ -144,7 +146,7 @@ fn entry_read(s: &mut Session, entry: &Entry, p: &Value) -> Result<impl FnOnce()
             }
             None => None,
         };
-        Ok(Opened { asked, read, licence })
+        Ok(Opened { entry, asked, read, licence })
     })
 }
 
@@ -371,6 +373,7 @@ mod tests {
         assert!(stopped >= 6, "{stopped}");
         assert!(matches!(opened.read, CubeOrZarr::Cube(_)));
         // The search's server has no licence to give: read, and why it wasn't is kept.
-        assert!(opened.licence.is_some_and(|l| l.is_err()));
+        assert!(opened.licence.is_some_and(|l| l.is_err_and(|why| !why.contains("cancelled"))));
+        assert_eq!(opened.entry.url, entry.url, "it lands as the entry it was read for");
     }
 }
