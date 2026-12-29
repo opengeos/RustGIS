@@ -12,6 +12,7 @@ use crate::shapes::{Laid, Shapes};
 use crate::{Coord, Feature, Geometry, Shape, Value, ValueRef, memory::allocation_block};
 use std::borrow::Cow;
 use std::collections::{TryReserveError, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// The most rows a part holds: about 100 KB per column of values, small enough that one edit copies
@@ -2030,6 +2031,13 @@ impl Table {
         Some((self.parts.get_mut(p)?, i))
     }
 
+    /// The rows kept in one part with row `row`.
+    pub(crate) fn part_rows(&self, row: usize) -> Option<Range<usize>> {
+        let (p, i) = self.part_of(row)?;
+        let start = row.checked_sub(i)?;
+        Some(start..start.saturating_add(p.len()))
+    }
+
     pub(crate) fn part_of(&self, row: usize) -> Option<(&Part, usize)> {
         let (p, i) = self.locate(row)?;
         Some((self.parts.get(p)?, i))
@@ -2535,6 +2543,100 @@ impl Table {
         make_shapes_mut(&mut p.geoms, copy).replace(i, shape)
     }
 
+    /// [`Table::set_shape`] for each of `shapes` (a row and its shape) in turn, rows past the end
+    /// skipped, telling `lost` each time a write takes away heights or measures the row had
+    /// (as [`crate::Features::set_shape`] counts them): the writes to a part, taken while they
+    /// follow one another, go in together ([`Table::write_part`]), so a part is rebuilt at most
+    /// once for them, not moved along for each. Only one part's writes are held at a time.
+    pub(crate) fn set_shapes(
+        &mut self,
+        shapes: &mut dyn Iterator<Item = (usize, Option<Shape>)>,
+        copy: &mut dyn FnMut(usize),
+        lost: &mut dyn FnMut(),
+    ) {
+        let kinds = |shape: &Shape| shape.zm().map_or((false, false), |zm| (zm.z().is_some(), zm.m().is_some()));
+        let mut at = None;
+        let mut writes: Vec<(usize, Option<Shape>)> = Vec::new();
+        // Where in `writes` each row of the part is, plus one; 0 for a row not written yet.
+        let mut slots: Vec<u32> = Vec::new();
+        for (row, shape) in shapes {
+            let Some((p, i)) = self.locate(row) else { continue };
+            if at != Some(p) {
+                if let Some(q) = at {
+                    self.write_part(q, std::mem::take(&mut writes), copy);
+                }
+                at = Some(p);
+                slots.clear();
+                slots.resize(self.parts.get(p).map_or(0, Part::len), 0);
+            }
+            let Some(part) = self.parts.get(p) else { continue };
+            let slot = slots.get(i).map_or(0, |&k| k as usize);
+            // What the row has now: its last write here, or what it holds.
+            let had = match slot.checked_sub(1).and_then(|k| writes.get(k)) {
+                Some((_, written)) => written.as_ref().map(kinds),
+                None => part.geoms.is_some(i).then(|| {
+                    let (z, m) = part.geoms.saved_lists(i);
+                    (z.is_some(), m.is_some())
+                }),
+            };
+            if let (Some((z, m)), Some((had_z, had_m))) = (shape.as_ref().map(kinds), had)
+                && ((had_z && !z) || (had_m && !m))
+            {
+                lost();
+            }
+            match slot.checked_sub(1).and_then(|k| writes.get_mut(k)) {
+                Some((_, written)) => *written = shape,
+                None => {
+                    writes.push((i, shape));
+                    if let Some(s) = slots.get_mut(i) {
+                        *s = u32::try_from(writes.len()).unwrap_or(u32::MAX);
+                    }
+                }
+            }
+        }
+        if let Some(q) = at {
+            self.write_part(q, writes, copy);
+        }
+    }
+
+    /// Writes `writes` (rows of part `p` and their shapes, each row once) into it. A row laid out
+    /// as the one it replaces is written over it in place; when no more than [`SPLICED_ROWS`] are
+    /// left, each is laid in its row's place, the rows after it moved along, as one write is;
+    /// otherwise the part's geometry is built again once with them ([`Shapes::rebuilt`]), beside
+    /// the part it replaces, and from it where another owner shares it, without copying it first.
+    /// Where the room for that is refused, the rows are written one at a time, as
+    /// [`Table::set_shape`] writes them (memory running out then ends the program, as it does there).
+    fn write_part(&mut self, p: usize, mut writes: Vec<(usize, Option<Shape>)>, copy: &mut dyn FnMut(usize)) {
+        let Some(part) = self.parts.get_mut(p) else { return };
+        writes.sort_unstable_by_key(|(i, _)| *i);
+        let len = part.geoms.len();
+        writes.retain(|(i, _)| *i < len);
+        if writes.is_empty() {
+            return;
+        }
+        let one_at_a_time = |geoms: &mut Shapes, writes: Vec<(usize, Option<Shape>)>| {
+            writes.into_iter().for_each(|(i, shape)| geoms.write(i, shape));
+        };
+        if Arc::strong_count(&part.geoms) > 1 && writes.len() > SPLICED_ROWS {
+            copy(part.geoms.heap_bytes(&allocation_block));
+            match part.geoms.rebuilt(writes) {
+                Ok(geoms) => part.geoms = Arc::new(geoms),
+                Err(writes) => one_at_a_time(Arc::make_mut(&mut part.geoms), writes),
+            }
+            return;
+        }
+        let geoms = make_shapes_mut(&mut part.geoms, copy);
+        writes.retain(|(i, shape)| !geoms.overwrite(*i, shape.as_ref()));
+        if writes.len() <= SPLICED_ROWS {
+            one_at_a_time(geoms, writes);
+            return;
+        }
+        match geoms.rebuilt(writes) {
+            Ok(rebuilt) => *geoms = rebuilt,
+            Err(writes) => one_at_a_time(geoms, writes),
+        }
+    }
+
     pub(crate) fn set_id(&mut self, row: usize, id: u64, copy: &mut dyn FnMut(usize)) -> Option<u64> {
         let (p, i) = self.part_mut(row)?;
         p.ids.get(i)?;
@@ -2896,6 +2998,8 @@ impl Table {
     fn keep(&mut self, keep: &[bool], fill: bool, copy: &mut dyn FnMut(usize)) {
         let parts = std::mem::take(&mut self.parts);
         let mut out: Vec<Part> = Vec::with_capacity(parts.len());
+        // Whether each output part was rebuilt or took rows from the next.
+        let mut changed: Vec<bool> = Vec::with_capacity(parts.len());
         let mut row = 0usize;
         let mut last_lost = false;
         for p in parts {
@@ -2910,23 +3014,32 @@ impl Table {
                 let (part_ids, part_geoms, part_cols) = p.kept(k, count, copy);
                 Part::of(part_ids, part_geoms, part_cols)
             } else {
+                // Its neighbors meet: a short one may take the other's rows.
+                last_lost = true;
                 continue;
             };
+            let mut joined = false;
             if let Some(left) = out.last_mut()
                 && (fill || ((lost || last_lost) && left.len().saturating_add(p.len()) <= PART))
+                && left.fill_from(&mut p)
             {
-                left.fill_from(&mut p);
+                joined = true;
+                if let Some(c) = changed.last_mut() {
+                    *c = true;
+                }
             }
             if p.len() > 0 {
                 out.push(p);
+                changed.push(lost || joined);
                 last_lost = lost;
             } else {
                 last_lost |= lost;
             }
         }
         // A short output part can still hold almost a full part's capacity after
-        // giving its prefix away. Trim the spare capacity in the owned buffers.
-        for p in out.iter_mut().filter(|p| p.len() < PART / 2) {
+        // giving its prefix away. Trim the spare capacity in the owned buffers: of every short
+        // part when filling, otherwise of those rebuilt or joined, leaving the others as they are.
+        for (p, _) in out.iter_mut().zip(changed).filter(|(p, changed)| p.len() < PART / 2 && (fill || *changed)) {
             trim_buffer(&mut p.ids);
             // As `trim_buffer`: a smaller buffer refused, it keeps its spare room.
             if let Some(geoms) = Arc::get_mut(&mut p.geoms) {
@@ -3155,6 +3268,10 @@ fn make_mut<'a, T: Clone + CellBytes>(v: &'a mut Arc<Vec<T>>, copy: &mut dyn FnM
 }
 
 /// [`make_mut`] for a part's geometry.
+/// The most rows of a part [`Table::write_part`] lays in their places one at a time, each moving
+/// the rows after it along, before it builds the part again instead.
+const SPLICED_ROWS: usize = 2;
+
 fn make_shapes_mut<'a>(v: &'a mut Arc<Shapes>, copy: &mut dyn FnMut(usize)) -> &'a mut Shapes {
     if Arc::strong_count(v) > 1 {
         copy(v.heap_bytes(&allocation_block));
@@ -3946,6 +4063,30 @@ mod tests {
         t.remove_unkept(&keep, &mut |_| panic!("unshared storage must move"));
         assert_eq!(t.parts().iter().map(Part::len).collect::<Vec<_>>(), [PART, 20, PART, PART]);
         assert_eq!(ids(&t), (0..5 * PART).filter(|&r| keep[r]).map(|r| r as u64 + 1).collect::<Vec<_>>());
+
+        // A part wholly gone between two short ones: they meet, and join.
+        let mut t = layer();
+        let keep: Vec<bool> =
+            (0..t.len()).map(|r| !(PART + 10..2 * PART).contains(&r) && !(3 * PART + 10..4 * PART).contains(&r)).collect();
+        t.remove_unkept(&keep, &mut |_| panic!("unshared storage must move"));
+        assert_eq!(t.parts().iter().map(Part::len).collect::<Vec<_>>(), [PART, 10, PART, 10, PART]);
+        let left = ids(&t);
+        let keep: Vec<bool> = (0..t.len()).map(|r| !(PART + 10..2 * PART + 10).contains(&r)).collect();
+        t.remove_unkept(&keep, &mut |_| panic!("unshared storage must move"));
+        assert_eq!(t.parts().iter().map(Part::len).collect::<Vec<_>>(), [PART, 20, PART]);
+        assert_eq!(ids(&t), left.iter().enumerate().filter(|(r, _)| keep[*r]).map(|(_, id)| *id).collect::<Vec<_>>());
+        // A short part the edit doesn't touch keeps its spare room: only those rebuilt or joined
+        // are trimmed.
+        let mut t = layer();
+        for i in 0..10 {
+            t.push(Feature::new(i + 1, Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Int(0)]), &mut |_| {});
+        }
+        let room = |t: &Table| t.parts().last().map(|p| (p.geoms.kinds_ptr(), p.geoms.fit_peak_bytes(&|b| b + 1), p.ids.capacity()));
+        let before = room(&t);
+        assert!(before.is_some_and(|(_, spare, _)| spare > 0), "{before:?}");
+        let keep: Vec<bool> = (0..t.len()).map(|r| r != PART + 7).collect();
+        t.remove_unkept(&keep, &mut |_| panic!("unshared storage must move"));
+        assert_eq!(room(&t), before);
     }
 
     #[test]

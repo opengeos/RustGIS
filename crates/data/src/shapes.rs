@@ -98,6 +98,12 @@ thread_local! {
     pub(crate) static TRIES_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`Shapes::rebuilt`] has built a part, in tests.
+    pub(crate) static REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// In tests, a refusal once [`TRIES_LEFT`] runs out.
 #[cfg(test)]
 fn refused() -> Result<(), TryReserveError> {
@@ -301,6 +307,24 @@ impl Laid {
         false
     }
 
+    /// Takes in rows `rows` of `from`, none of them kept whole, copied as [`Shapes::extend_from`]
+    /// copies them: with `from`'s list of heights (or measures) where it has one.
+    fn add_copied(&mut self, from: &Shapes, rows: Range<usize>) {
+        let polys = start(&from.rows, rows.start)..start(&from.rows, rows.end);
+        let rings = start(&from.polys, polys.start)..start(&from.polys, polys.end);
+        let coords = start(&from.rings, rings.start)..start(&from.rings, rings.end);
+        let before = self.coords;
+        self.rows = self.rows.saturating_add(rows.len());
+        self.polys = self.polys.saturating_add(polys.len());
+        self.rings = self.rings.saturating_add(rings.len());
+        self.coords = self.coords.saturating_add(coords.len());
+        for (list, given) in [(&mut self.z, !from.z.is_empty()), (&mut self.m, !from.m.is_empty())] {
+            if given || *list > 0 {
+                *list = before.saturating_add(coords.len());
+            }
+        }
+    }
+
     /// The bytes its buffers hold at exactly these lengths, rows and offsets included; not what
     /// the rows kept whole hold outside their slots.
     pub(crate) fn bytes(&self) -> usize {
@@ -314,6 +338,14 @@ impl Laid {
         .into_iter()
         .fold(0, usize::saturating_add)
     }
+}
+
+/// What [`Shapes::rebuilt`] lays down in turn: a run of rows copied as they are, a row kept whole
+/// copied on its own, or the `k`th row written.
+enum Step<'a> {
+    Run(Range<usize>),
+    Whole(&'a Shape),
+    Write(usize),
 }
 
 impl Shapes {
@@ -1051,10 +1083,78 @@ impl Shapes {
             return None;
         }
         let old = self.shape(i);
+        self.write(i, shape);
+        Some(old)
+    }
+
+    /// [`Shapes::replace`] without building the row it replaces: over it where `shape` is laid out
+    /// as it is, otherwise in its place, the rows after it moved along. `i` is one of its rows.
+    pub(crate) fn write(&mut self, i: usize, shape: Option<Shape>) {
         if !self.overwrite(i, shape.as_ref()) {
             let Ok(()) = self.splice_in::<Grows>(i, shape);
         }
-        Some(old)
+    }
+
+    /// These rows with each of `writes` (a row of these and its shape, each row once, in row
+    /// order) in its row's place, as [`Shapes::write`] on each would leave them to read: built in
+    /// one pass, every buffer reserved first at just its size ([`Laid`]), so the rows after each
+    /// written one are moved once, not once for each. `writes` comes back when that room is
+    /// refused. A row kept whole that isn't written is copied, as a copy of a shared part copies
+    /// it.
+    pub(crate) fn rebuilt(&self, writes: Vec<(usize, Option<Shape>)>) -> Result<Shapes, Vec<(usize, Option<Shape>)>> {
+        let rows: Vec<usize> = writes.iter().map(|(i, _)| *i).collect();
+        let mut laid = Laid::default();
+        self.steps(&rows, &mut |step| match step {
+            Step::Run(run) => laid.add_copied(self, run),
+            Step::Whole(shape) => {
+                laid.add(Some(shape.geometry()), shape.zm());
+            }
+            Step::Write(k) => {
+                let shape = writes.get(k).and_then(|(_, s)| s.as_ref());
+                laid.add(shape.map(Shape::geometry), shape.and_then(Shape::zm));
+            }
+        });
+        let mut out = Shapes::default();
+        if out.try_reserve_laid(&laid).is_err() {
+            return Err(writes);
+        }
+        #[cfg(test)]
+        REBUILDS.with(|n| n.set(n.get() + 1));
+        let mut shapes: Vec<Option<Shape>> = writes.into_iter().map(|(_, s)| s).collect();
+        // Within the room reserved: nothing grows from here on.
+        self.steps(&rows, &mut |step| match step {
+            Step::Run(run) => out.extend_from(self, run),
+            Step::Whole(shape) => out.push(Some(shape.clone())),
+            Step::Write(k) => out.push(shapes.get_mut(k).and_then(Option::take)),
+        });
+        Ok(out)
+    }
+
+    /// The rows in order as [`Shapes::rebuilt`] lays them down with rows `written` (in row order,
+    /// each once) replaced: runs of rows kept as they are, broken at each row written and at each
+    /// row kept whole.
+    fn steps(&self, written: &[usize], f: &mut dyn FnMut(Step<'_>)) {
+        let mut next = written.iter().enumerate().peekable();
+        let (mut run, mut whole) = (0, 0);
+        for i in 0..self.len() {
+            let write = next.next_if(|&(_, &r)| r == i).map(|(k, _)| k);
+            let spilled = self.kind(i) == SPILLED;
+            if write.is_some() || spilled {
+                if run < i {
+                    f(Step::Run(run..i));
+                }
+                run = i.saturating_add(1);
+            }
+            match (write, self.spilled.get(whole)) {
+                (Some(k), _) => f(Step::Write(k)),
+                (None, Some(shape)) if spilled => f(Step::Whole(shape)),
+                _ => {}
+            }
+            whole += usize::from(spilled);
+        }
+        if run < self.len() {
+            f(Step::Run(run..self.len()));
+        }
     }
 
     /// Lays `shape` out in row `i`'s place, moving the rows after it along in their buffers: the
@@ -1147,7 +1247,7 @@ impl Shapes {
     /// Writes `shape` over row `i` where it has as many polygons, rings and vertices in each as
     /// the row, of the same kind, with heights and measures where the row has them, a value for
     /// each vertex; false, and nothing changes, otherwise.
-    fn overwrite(&mut self, i: usize, shape: Option<&Shape>) -> bool {
+    pub(crate) fn overwrite(&mut self, i: usize, shape: Option<&Shape>) -> bool {
         let Some(shape) = shape else { return false };
         let (flags, kind) = (self.kinds.get(i).copied().unwrap_or(NONE), self.kind(i));
         let zm = shape.zm();

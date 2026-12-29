@@ -779,6 +779,34 @@ impl Features {
         Some(old)
     }
 
+    /// [`Features::set_shape`] of each of `shapes` (a row and its shape) in turn, as it would
+    /// leave the rows and count `drops`, rows past the end skipped; a row given twice ends with
+    /// its last shape. The rows a piece of storage holds ([`Features::rows_stored_with`]) are
+    /// written together where they come one after another, the piece built again at most once,
+    /// so a command that gives many rows a geometry of another size takes time in proportion to
+    /// the layer, not to its rows times their pieces' size. One piece's shapes are held at a time,
+    /// as `shapes` gives them, and the piece built beside the one it replaces. The rows' old shapes
+    /// aren't built: a caller that keeps them takes them first, as [`RowRef::to_feature`] does.
+    ///
+    /// When the room to build a piece again is refused, its rows are written one at a time, as
+    /// [`Features::set_shape`] writes them.
+    pub fn set_shapes(&mut self, shapes: impl IntoIterator<Item = (usize, Option<Shape>)>, drops: &mut ZmDrops) {
+        let len = self.len();
+        let mut shapes = shapes.into_iter().filter(|(row, _)| *row < len).peekable();
+        if shapes.peek().is_none() {
+            return;
+        }
+        let (t, mut copy) = self.table_mut(true);
+        t.set_shapes(&mut shapes, &mut copy, &mut || drops.add_row());
+    }
+
+    /// The rows kept in one piece of storage with row `row` (empty past the end): a caller that
+    /// works its rows out from the layer as it writes them gives [`Features::set_shapes`] these at
+    /// once, holding no more than a piece's shapes.
+    pub fn rows_stored_with(&self, row: usize) -> std::ops::Range<usize> {
+        self.table.part_rows(row).unwrap_or(row..row)
+    }
+
     /// Sets row `row`'s id, returning the one it replaced; `None`, and nothing changes, when there
     /// is no row `row`.
     pub fn set_id(&mut self, row: usize, id: u64) -> Option<u64> {
@@ -1798,6 +1826,100 @@ mod tests {
             }
         }
         assert!(!ds.features.has_geometry(shapes.len()), "past the end");
+    }
+
+    /// Writing many rows' shapes together gives what writing them one at a time does: the rows,
+    /// the heights and measures counted as dropped, and no more memory. Over a layer of four
+    /// parts: a part with most of its rows given other sizes, a part with two rows written (given
+    /// last first), rows of another part given before and after the first's, a row given twice,
+    /// rows past the end, rows taken away, rows kept whole made flat and the reverse, rows written
+    /// as they are laid out, and heights or measures on some rows only. Shared with an Undo step,
+    /// the step keeps its rows; owned, a part is built again once, and one not written keeps its
+    /// storage. With the room to build a part again refused, the rows are still written.
+    #[test]
+    fn shapes_written_together_are_those_written_one_at_a_time() {
+        use crate::Shape;
+        let part = crate::columns::PART;
+        let n = part * 3 + 100;
+        let line = |i: usize, k: usize| Geometry::Line(vec![(0..k).map(|v| crate::Coord::new((i * 3 + v) as f64, v as f64)).collect()]);
+        let tall = |i: usize, k: usize, z: bool, m: bool| {
+            let values = |on: bool| on.then(|| (0..k).map(|v| (i + v) as f64).collect());
+            Shape::with_zm(line(i, k), crate::Zm::new(values(z), values(m)).unwrap()).ok()
+        };
+        let row = |i: usize| {
+            let shape = match i % 7 {
+                0 => tall(i, 3, true, true),
+                1 => tall(i, 2, true, false),
+                2 if i % 1000 == 2 => Some(Shape::flat(line(i, 1 << 16))),
+                3 => None,
+                _ => Some(Shape::flat(line(i, 2 + i % 4))),
+            };
+            Feature::with_shape(i as u64 + 1, shape, vec![Value::Int(i as i64)])
+        };
+        let layer = Features::from((0..n).map(row).collect::<Vec<_>>());
+        // What row `i` becomes: by turns another size, heights alone, none, kept whole, and its
+        // own layout moved along (written in place where it can be).
+        let shape = |i: usize| match i % 5 {
+            0 => Some(Shape::flat(line(i + 1, 5))),
+            1 => tall(i + 1, 3, true, false),
+            2 => None,
+            3 => Some(Shape::flat(line(i + 1, 1 << 16))),
+            _ => layer.row(i).and_then(|r| r.shape()).and_then(|s| {
+                let along = |g: Geometry| match g {
+                    Geometry::Line(parts) => Ok::<_, ()>(Geometry::Line(
+                        parts.into_iter().map(|p| p.into_iter().map(|c| crate::Coord::new(c.x + 1.0, c.y)).collect()).collect(),
+                    )),
+                    g => Ok(g),
+                };
+                s.moved_by(along, &mut crate::ZmDrops::default()).ok()
+            }),
+        };
+        let mut writes: Vec<(usize, Option<Shape>)> = Vec::new();
+        writes.extend((2 * part..2 * part + 40).step_by(3).map(|i| (i, shape(i))));
+        writes.extend((0..part).filter(|i| i % 3 != 1).map(|i| (i, shape(i))));
+        writes.extend([(part + 900, shape(part + 900)), (part + 7, shape(part + 7))]);
+        writes.extend((2 * part + 1..2 * part + 60).step_by(4).map(|i| (i, shape(i))));
+        writes.extend([(5, tall(5, 4, false, true)), (5, Some(Shape::flat(line(5, 2)))), (n + 3, shape(1)), (n, None)]);
+        let one_at_a_time = |mut f: Features| {
+            let mut drops = crate::ZmDrops::default();
+            for (r, s) in writes.clone() {
+                f.set_shape(r, s, &mut drops);
+            }
+            (f, drops.rows())
+        };
+        let together = |mut f: Features| {
+            let mut drops = crate::ZmDrops::default();
+            f.set_shapes(writes.clone(), &mut drops);
+            (f, drops.rows())
+        };
+        let before = layer.to_rows();
+        // Shared with the layer, as an Undo step shares it.
+        let (want, want_drops) = one_at_a_time(layer.clone());
+        let (got, got_drops) = together(layer.clone());
+        assert!(want_drops > 0);
+        assert_eq!(got_drops, want_drops);
+        assert_eq!(got.to_rows(), want.to_rows());
+        assert_eq!(layer.to_rows(), before, "the step keeps its rows");
+        // Owned.
+        let owned = || Features::from(before.clone());
+        let (want, _) = one_at_a_time(owned());
+        let mut f = owned();
+        let untouched = std::sync::Arc::as_ptr(&f.table.parts()[3].geoms);
+        crate::shapes::REBUILDS.with(|r| r.set(0));
+        let mut drops = crate::ZmDrops::default();
+        f.set_shapes(writes.clone(), &mut drops);
+        // The first part once, the third twice (its rows come in two runs); the second spliced.
+        assert_eq!(crate::shapes::REBUILDS.with(std::cell::Cell::get), 3);
+        assert_eq!(drops.rows(), want_drops);
+        assert_eq!(f.to_rows(), want.to_rows());
+        assert_eq!(std::sync::Arc::as_ptr(&f.table.parts()[3].geoms), untouched);
+        assert!(f.held_bytes() <= want.held_bytes(), "{} over {}", f.held_bytes(), want.held_bytes());
+        // Refused the room to build a part again: written one at a time all the same.
+        let mut f = owned();
+        crate::shapes::TRIES_LEFT.with(|t| t.set(0));
+        f.set_shapes(writes.clone(), &mut crate::ZmDrops::default());
+        crate::shapes::TRIES_LEFT.with(|t| t.set(usize::MAX));
+        assert_eq!(f.to_rows(), want.to_rows());
     }
 
     #[test]

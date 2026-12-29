@@ -141,10 +141,13 @@ fn cut_polygon_with(s: &mut Session, id: u32, line: &[Coord], own: Option<super:
     }
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     let (mut changes, mut selection) = (Vec::new(), Vec::new());
+    // The first pieces written together (`set_shapes`), so the layer's vertices after each polygon
+    // aren't moved along for every polygon cut.
+    let mut firsts = Vec::with_capacity(cuts.len());
     for (r, before, pieces) in cuts {
         let mut pieces = pieces.into_iter();
         if let Some(first) = pieces.next() {
-            l.dataset.features.set_shape(r, Some(first), &mut drops);
+            firsts.push((r, Some(first)));
         }
         changes.push(Change { before: Some(before.clone()), row: Some(r) });
         selection.push(r);
@@ -155,6 +158,7 @@ fn cut_polygon_with(s: &mut Session, id: u32, line: &[Coord], own: Option<super:
             selection.push(row);
         }
     }
+    l.dataset.features.set_shapes(firsts, &mut drops);
     let cut = changes.iter().filter(|c| c.before.is_some()).count();
     let pieces = selection.len();
     l.selection = selection;

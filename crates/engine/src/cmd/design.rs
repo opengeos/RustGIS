@@ -2317,32 +2317,51 @@ fn explode(s: &mut Session, _: &Json) -> CmdResult {
     let mut sel = l.selection.clone();
     sel.sort_unstable();
     sel.dedup();
-    for r in sel {
-        let Some(f) = l.dataset.features.row(r) else { continue };
-        let part_count = match f.geometry().as_deref() {
-            Some(Geometry::MultiPoint(v)) => v.len(),
-            Some(Geometry::Line(p)) => p.len(),
-            Some(Geometry::Polygon(p)) => p.len(),
-            _ => 0,
-        };
-        if part_count < 2 {
-            continue;
+    // The first part of each feature goes in its row, the rows a piece of storage holds written
+    // together (`set_shapes`), so the layer's vertices after each aren't moved along for every
+    // feature; the other parts are added after the last row as they come. Only one piece's first
+    // parts are held at a time.
+    let mut next = 0;
+    while let Some(&from) = sel.get(next) {
+        let stored = l.dataset.features.rows_stored_with(from);
+        let rows = sel.get(next..).unwrap_or_default().iter().take_while(|&&r| r < stored.end).count().max(1);
+        let mut firsts = Vec::new();
+        for &r in sel.get(next..next + rows).unwrap_or_default() {
+            let Some(f) = l.dataset.features.row(r) else { continue };
+            let part_count = match f.geometry().as_deref() {
+                Some(Geometry::MultiPoint(v)) => v.len(),
+                Some(Geometry::Line(p)) => p.len(),
+                Some(Geometry::Polygon(p)) => p.len(),
+                _ => 0,
+            };
+            if part_count < 2 {
+                continue;
+            }
+            // Each part's vertices with their heights and measures (#726).
+            let parts = f.shape().map(|shape| GeometryZ::of(&shape).into_parts()).unwrap_or_default();
+            let parts = match parts.into_iter().map(shape_of).collect::<Result<Vec<_>, _>>() {
+                Ok(parts) => parts,
+                Err(e) => {
+                    // As written so far when it stops: the features before this one exploded.
+                    l.dataset.features.set_shapes(firsts, &mut drops);
+                    return Err(e);
+                }
+            };
+            let f = f.to_feature();
+            let mut it = parts.into_iter();
+            if let Some(first) = it.next() {
+                firsts.push((r, Some(first)));
+                changes.push(Change { before: Some(f.clone()), row: Some(r) });
+            }
+            for g in it {
+                l.dataset.push_shape(Some(g), f.as_row().values().map(|v| v.to_value()).collect());
+                let nr = l.dataset.features.len() - 1;
+                new_rows.push(nr);
+                changes.push(Change { before: None, row: Some(nr) });
+            }
         }
-        // Each part's vertices with their heights and measures (#726).
-        let parts = f.shape().map(|shape| GeometryZ::of(&shape).into_parts()).unwrap_or_default();
-        let parts = parts.into_iter().map(shape_of).collect::<Result<Vec<_>, _>>()?;
-        let f = f.to_feature();
-        let mut it = parts.into_iter();
-        if let Some(first) = it.next() {
-            l.dataset.features.set_shape(r, Some(first), &mut drops);
-            changes.push(Change { before: Some(f.clone()), row: Some(r) });
-        }
-        for g in it {
-            l.dataset.push_shape(Some(g), f.as_row().values().map(|v| v.to_value()).collect());
-            let nr = l.dataset.features.len() - 1;
-            new_rows.push(nr);
-            changes.push(Change { before: None, row: Some(nr) });
-        }
+        l.dataset.features.set_shapes(firsts, &mut drops);
+        next += rows;
     }
     if changes.is_empty() {
         return Err("no selected feature has several parts".into());
@@ -2578,14 +2597,18 @@ impl Cuts {
     /// the same values.
     fn write(&mut self, l: &mut rustgis_map::Layer, drops: &mut rustgis_data::ZmDrops) -> Vec<Change> {
         let mut changes = Vec::new();
+        // The first pieces written together once the rows are taken (`set_shapes`), so the layer's
+        // vertices after each line aren't moved along for every line cut.
+        let mut firsts = Vec::with_capacity(self.pieces.len());
         for (r, a, b) in std::mem::take(&mut self.pieces) {
             let Some(before) = l.dataset.features.row(r).map(RowRef::to_feature) else { continue };
             let attrs = before.as_row().values().map(|v| v.to_value()).collect();
-            l.dataset.features.set_shape(r, Some(a), drops);
+            firsts.push((r, Some(a)));
             l.dataset.push_shape(Some(b), attrs);
             changes.push(Change { before: Some(before), row: Some(r) });
             changes.push(Change { before: None, row: Some(l.dataset.features.len() - 1) });
         }
+        l.dataset.features.set_shapes(firsts, drops);
         l.touch_geometry();
         changes
     }
