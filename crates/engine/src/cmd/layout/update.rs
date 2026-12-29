@@ -389,7 +389,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let new_name = crate::cmd::name_given(p, "an element's name", 200)?;
     let new_text =
         ps(p, "text").map(|t| crate::cmd::within("text", "a text element's text", t, rustgis_map::layout::MAX_TEXT_CHARS)).transpose()?;
-    let new_title = ps(p, "title").map(|t| crate::cmd::within("title", "a legend's, colorbar's or chart's title", t, 200)).transpose()?;
+    let new_title = ps(p, "title")
+        .map(|t| crate::cmd::within("title", "a legend's, colorbar's or chart's title", t, rustgis_map::layout::MAX_TITLE_CHARS))
+        .transpose()?;
     let li = index(s, p)?;
     if let (Some(n), Some(l)) = (&new_name, s.project.layouts.get(li)) {
         name_free(l, id, n)?;
@@ -1033,11 +1035,18 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         return Err(ONLY_LEGEND_PATCH_SHAPE.into());
     }
     let new_patch_shape = legend_patch_shape_param(p)?;
+    if gives(p, "linePatch") && !is_legend {
+        return Err(ONLY_LEGEND_LINE_PATCH.into());
+    }
+    // `null` gives the zigzag back.
+    let new_line_patch = legend_line_patch_param(p)?.or_else(|| p.get("linePatch").map(|_| LegendLinePatch::default()));
     let new_patch = (legend_patch_width_param(p)?, legend_patch_height_param(p)?);
     if !is_legend {
+        only_legend_scaling(p)?;
         only_legend_levels(p)?;
     }
     // Checked before anything changes; read again over the legend's own below.
+    legend_scaling_param(p, Default::default())?;
     legend_styles_param(p, Default::default())?;
     if p.get("textSize").is_some_and(|v| !v.is_null()) && !sized && !is_table && !is_colorbar && new_key.is_none() {
         return Err(ONLY_LAYOUT_TEXT_SIZE.into());
@@ -1309,6 +1318,8 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             patch_width,
             patch_height,
             patch_shape,
+            line_patch,
+            scaling,
             wrap_width,
             font,
             font_name,
@@ -1317,6 +1328,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             ..
         } => {
             *styles = legend_styles_param(p, *styles)?;
+            *scaling = legend_scaling_param(p, *scaling)?;
             if let Some(h) = new_halo {
                 *halo = h;
             }
@@ -1337,6 +1349,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             }
             if let Some(shape) = new_patch_shape {
                 *patch_shape = shape;
+            }
+            if let Some(line) = new_line_patch {
+                *line_patch = line;
             }
             if let Some(text) = new_subtitle {
                 *subtitle = text;

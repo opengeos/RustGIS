@@ -2304,6 +2304,36 @@ fn permission_policy_a_report_s_page_with_web_tiles_reaches_the_network() {
     assert_eq!(refused(&s), (false, [false; 3]));
     s.run("layout.update", &json!({"element":frame,"theme":"Web"})).unwrap();
     assert_eq!(refused(&s), (true, [false, true, true]), "the theme's tiles");
+    // A PNG holds the first page only: a layout anywhere after it doesn't count there (#6227).
+    for name in ["Covered", "Ended", "Renamed"] {
+        s.run("report.new", &json!({"layer":"Cities","name":name})).unwrap();
+    }
+    s.run("report.supplementalPage", &json!({"report":"Covered","title":"Cover","end":false})).unwrap();
+    s.run("report.existingTemplate", &json!({"report":"Covered","layout":"Page","end":false})).unwrap();
+    s.run("report.existingTemplate", &json!({"report":"Ended","layout":"Page","end":true})).unwrap();
+    // One gone makes no page: the next is the first.
+    s.run("layout.new", &json!({"name":"Gone","template":"blank"})).unwrap();
+    for layout in ["Gone", "Page"] {
+        s.run("report.existingTemplate", &json!({"report":"Renamed","layout":layout,"end":false})).unwrap();
+    }
+    s.run("layout.remove", &json!({"layout":"Gone"})).unwrap();
+    for (name, first, any) in [
+        ("Plain", false, false),
+        ("Paged", true, true),
+        ("Main", false, true),
+        ("Covered", false, true),
+        ("Ended", false, true),
+        ("Renamed", true, true),
+    ] {
+        let i = s.project.reports.iter().position(|r| r.name == name).unwrap();
+        let (_, pages) = crate::cmd::report::pages(&s, i).unwrap();
+        let drawn = |page: &rustgis_render::report::Page| matches!(page, rustgis_render::report::Page::Layout(_));
+        assert_eq!((pages.first().is_some_and(drawn), pages.iter().any(drawn)), (first, any), "{name}'s pages");
+        for (file, reaches) in [("rustgis-never.png", first), ("rustgis-never.PNG", first), ("rustgis-never.pdf", any)] {
+            let call = Call::command("report.export", json!({"report":name,"path":std::env::temp_dir().join(file)}));
+            assert_eq!(matches!(s.review(&scope, &call), Outcome::Refused(_)), reaches, "{name} as {file}");
+        }
+    }
 }
 
 /// In-memory range reads need Network, while local paths and external drivers retain Files.
@@ -4760,12 +4790,224 @@ fn a_scoped_warp_of_a_fitted_scan_that_writes_its_file_is_approved_first_and_lan
     assert!(s.map().layer_by_name("portrait").unwrap().raster.as_ref().unwrap().georef.is_some(), "the scan keeps its fit");
 }
 
-/// A declaration can opt an additional command into scoped preparation only deliberately.
+/// #2008: an export the Assistant or an MCP client asks for writes its file on its read's thread,
+/// asked first as before, and lands as the window's own exports do: the file it wrote isn't taken
+/// for one it would replace. Saves stay where they run, one at a time with the window's.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn agents_exports_are_written_off_the_window() {
+    use crate::BackgroundCaller::{Assistant, Mcp};
+    use rustgis_analysis::control::Control;
+    let mut s = super::world();
+    for command in crate::cmd::all().into_iter().filter(|c| crate::cmd::exports::runs_in_background(c.id).is_some()) {
+        let saves = matches!(command.id, "project.save" | "project.saveAs");
+        for caller in [Assistant, Mcp] {
+            assert_eq!(s.starts_in_background_on(command.id, &json!({"path": "out"}), caller, true), !saves, "{} {caller:?}", command.id);
+            assert!(!s.starts_in_background_on(command.id, &json!({}), caller, false), "{} in the browser", command.id);
+        }
+    }
+    // Without a path these answer with their text, which has no file to wait for.
+    assert!(!s.starts_in_background("data.convert", &json!({"to": "geojson"}), Mcp));
+    assert!(!s.starts_in_background("imagery.mesh", &json!({}), Assistant));
+    let folder = TempFolder::new("scoped-export");
+    let file = folder.0.join("countries.geojson");
+    let call = Call::command("share.exportLayer", json!({"layer": "Countries", "path": file.display().to_string()}));
+    let (scope, _) = assistant(2008);
+    let refused = s.start_scoped_archive_read(scope.clone(), &call, None).err().expect("a file write needs approval");
+    assert!(refused.contains("approval-required"), "{refused}");
+    let start = |s: &mut Session| s.start_scoped_archive_read(scope.clone(), &call, Some(pending(s, &scope, &call).allow())).unwrap();
+    let ahead = start(&mut s);
+    assert!(ahead.reads() && !file.exists(), "nothing is written before its thread runs");
+    let read = ahead.run(&Control::new()).unwrap();
+    assert!(read.exported() && file.exists());
+    let mark = s.notice_mark();
+    let answer = crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert_eq!(answer["path"], json!(file.display().to_string()));
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("countries.geojson")), "{:?}", s.notices_since(mark));
+
+    // The command's conditions are asked before it is prepared, as they are before it runs.
+    let raster = json!({"layer": "Countries", "path": folder.0.join("no.tif").display().to_string()});
+    let unready = Call::command("share.exportRaster", raster);
+    let permit = pending(&s, &scope, &unready).allow();
+    let refused = s.start_scoped_archive_read(scope.clone(), &unready, Some(permit)).err().expect("refused before it is prepared");
+    let permit = pending(&s, &scope, &unready).allow();
+    assert_eq!(refused, s.run_permitted(scope.clone(), permit, &unready).unwrap_err().to_string());
+
+    // Cancelled: nothing written, and the one there is kept.
+    let kept = std::fs::read(&file).unwrap();
+    let stopped = Control::stoppable();
+    stopped.cancel();
+    let read = start(&mut s).run(&stopped).unwrap();
+    assert!(!read.exported());
+    assert!(crate::cmd::reads::read_land(&mut s, read).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), kept);
+
+    // Written, then the project was replaced: refused, and the refusal says the file is there.
+    let read = start(&mut s).run(&Control::new()).unwrap();
+    s.run("project.new", &json!({})).unwrap();
+    let said = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+    assert!(said.contains("countries.geojson"), "{said}");
+}
+
+/// `map.extractTiles` as the Assistant's or an MCP client's export: it reads the approved layer's
+/// archive and writes the approved file, nothing before the approval, nothing once revoked, and
+/// never over an archive the map reads. A plugin without the files and network permissions can't
+/// run it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_scoped_pmtiles_extract_reads_and_writes_only_what_was_approved() {
+    use crate::BackgroundCaller::{Assistant, Mcp};
+    use rustgis_analysis::control::Control;
+    if isolate_process_test("tests::permission_policy::a_scoped_pmtiles_extract_reads_and_writes_only_what_was_approved") {
+        return;
+    }
+    /// Revoked as soon as the server has answered something.
+    struct UntilServed(Arc<std::sync::atomic::AtomicUsize>);
+    impl Revocation for UntilServed {
+        fn allows(&self, _: Effects) -> bool {
+            self.0.load(Ordering::SeqCst) == 0
+        }
+    }
+    let folder = TempFolder::new("scoped-extract");
+    let (url, sent) = super::serve_ranges(super::extract_fixture());
+    let served = || sent.load(Ordering::SeqCst);
+    let mut s = super::extract_session(Session::new(Project::default()), &url);
+    let params = |path: &std::path::Path| json!({"name":"Atlas","bounds":[0,0,12,45],"minZoom":1,"maxZoom":1,"path":path});
+    let call = |path: &std::path::Path| Call::command("map.extractTiles", params(path));
+    let file = folder.0.join("east.pmtiles");
+    let extract = call(&file);
+    let mcp = Scope::agent(AgentAccess::Level(AssistantAccess::Ask), true, "relay", None, Arc::new(Live(AtomicBool::new(true))));
+    for caller in [Assistant, Mcp] {
+        assert!(s.starts_in_background("map.extractTiles", &json!({"path":file}), caller));
+    }
+    for scope in [assistant(557).0, mcp] {
+        let refused = s.start_scoped_archive_read(scope.clone(), &extract, None).err().expect("it asks first");
+        assert!(refused.contains("approval-required"), "{refused}");
+
+        // Another layer took the approved one's name and place: the approval was of its address.
+        let permit = pending(&s, &scope, &extract).allow();
+        let address = std::mem::replace(&mut s.map_mut().tiles[0].url, "https://tiles.invalid/other.pmtiles".into());
+        assert!(s.start_scoped_archive_read(scope.clone(), &extract, Some(permit)).is_err(), "the layer changed");
+        s.map_mut().tiles[0].url = address;
+
+        // The archive of a layer in the map, approved or not.
+        let open = folder.0.join("open.pmtiles");
+        std::fs::write(&open, super::extract_fixture()).unwrap();
+        s.run("map.addTiles", &json!({"id":"local","name":"Local","url":open})).unwrap();
+        let over = call(&open);
+        let permit = pending(&s, &scope, &over).allow();
+        let refused = s.start_scoped_archive_read(scope.clone(), &over, Some(permit)).err().expect("the map reads it");
+        assert!(refused.contains("the archive of tile layer 'Local'"), "{refused}");
+        assert_eq!(std::fs::read(&open).unwrap(), super::extract_fixture());
+        s.run("map.removeTiles", &json!({"name":"Local"})).unwrap();
+
+        let permit = pending(&s, &scope, &extract).allow();
+        let ahead = s.start_scoped_archive_read(scope.clone(), &extract, Some(permit)).unwrap();
+        assert!(!file.exists() && served() == 0, "nothing is read or written before its thread runs");
+        let read = ahead.run(&Control::new()).unwrap();
+        assert!(read.exported() && file.exists());
+        let answer = crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert_eq!((&answer["path"], &answer["tiles"]), (&json!(file), &json!(1)));
+        std::fs::remove_file(&file).unwrap();
+        crate::render::rustgis_tiles::cache::reload_archive(&s.map().tiles[0].url);
+        sent.store(0, Ordering::SeqCst);
+    }
+
+    // Revoked after the header: no tile is asked for and nothing is written.
+    let scope = Scope::assistant(558, Arc::new(UntilServed(sent.clone())));
+    let permit = pending(&s, &scope, &extract).allow();
+    let ahead = s.start_scoped_archive_read(scope, &extract, Some(permit)).unwrap();
+    let read = ahead.run(&Control::new());
+    assert!(!read.is_ok_and(|read| read.exported()) && !file.exists());
+    assert!((1..=16 << 10).contains(&served()), "only the header: {} bytes", served());
+
+    sent.store(0, Ordering::SeqCst);
+    let pkg = rustgis_plugins::Package::from_zip(&rustgis_plugins::testing::package("eng-extract", &["edit"])).unwrap();
+    let plugin = rustgis_plugins::load(pkg, "test").unwrap();
+    let refused = s.as_session_plugin(plugin, |s| s.run("map.extractTiles", &params(&file))).unwrap().unwrap_err();
+    assert!(refused.contains("map.extractTiles"), "{refused}");
+    assert!(served() == 0 && !file.exists());
+    rustgis_plugins::unload("eng-extract");
+}
+
+/// A bug while an export lands is said as one, with the file it wrote, and doesn't reach the
+/// window (#2008).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_panic_as_an_export_lands_is_an_error_that_names_its_file() {
+    use rustgis_analysis::control::Control;
+    let mut s = super::world();
+    let folder = TempFolder::new("panicked-export");
+    let file = folder.0.join("countries.geojson");
+    let call = Call::command("share.exportLayer", json!({"layer": "Countries", "path": file.display().to_string()}));
+    let (scope, _) = assistant(2008);
+    let permit = pending(&s, &scope, &call).allow();
+    let read = s.start_scoped_archive_read(scope.clone(), &call, Some(permit)).unwrap().run(&Control::new()).unwrap();
+    let (started, wrote) = read.into_export().ok().unwrap();
+    let mut wrote = wrote.unwrap();
+    wrote.then = Some(Box::new(|_, _| panic!("landing")));
+    let said = crate::cmd::exports::export_land(&mut s, started, Ok(wrote)).unwrap_err();
+    assert!(said.contains("failed unexpectedly") && said.contains("countries.geojson"), "{said}");
+    s.run("map.new", &json!({})).unwrap();
+}
+
+/// A declaration can opt an additional command into scoped preparation only deliberately. An
+/// export is one by its own declaration.
 #[test]
 fn scoped_background_read_declarations_have_the_reviewed_ids() {
-    let mut declared: Vec<_> =
-        crate::cmd::all().into_iter().filter(crate::CommandSpec::declares_scoped_read).map(|command| command.id).collect();
-    declared.sort_unstable();
+    let (exports, declared): (Vec<_>, Vec<_>) = crate::cmd::all()
+        .into_iter()
+        .filter(|command| command.declares_scoped_read())
+        .partition(|command| matches!(command.scoped_read, crate::ScopedRead::Export));
+    let ids = |commands: Vec<crate::CommandSpec>| {
+        let mut ids: Vec<_> = commands.iter().map(|command| command.id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(
+        ids(exports),
+        [
+            "animation.export",
+            "data.convert",
+            "gp.package",
+            "imagery.hostedImagery",
+            "imagery.mesh",
+            "layer.save",
+            "layout.export",
+            "map.exportBlock",
+            "map.exportOrbit",
+            "map.extractTiles",
+            "map.package",
+            "map.save",
+            "offline.package",
+            "pg.exportLayer",
+            "presentation.export",
+            "project.package",
+            "report.export",
+            "share.analyzeGeoLens",
+            "share.export3d",
+            "share.exportLayer",
+            "share.exportMap",
+            "share.exportRaster",
+            "share.exportTable",
+            "share.geodataService",
+            "share.linkChart",
+            "share.locator",
+            "share.publishGeoLens",
+            "share.replaceWebLayer",
+            "share.saveWebLinkChart",
+            "share.saveWebMap",
+            "share.saveWebScene",
+            "share.upload",
+            "share.webLayer",
+            "share.webMap",
+            "share.webScene",
+            "source.publish",
+            "stac.download",
+            "time.export",
+        ]
+    );
+    let declared = ids(declared);
     assert_eq!(
         declared,
         [

@@ -3466,7 +3466,7 @@ fn a_legend_leaves_out_the_layers_unticked() {
     app.run("layout.update", json!({"element": legend, "exclude": ["Cities"]})).unwrap();
     app.layout.selected = Some(legend);
     let mut fonts = false;
-    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 1100.0)).build_ui_state(
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 1200.0)).build_ui_state(
         move |ui, app: &mut RustGisApp| {
             if !fonts {
                 crate::theme::install_fonts(ui.ctx(), &[], None);
@@ -6288,6 +6288,71 @@ fn a_legends_wrap_starts_from_the_columns_it_is_drawn_in() {
         .expect("the sample's map");
     assert!(entries > MAX_LEGEND_COLUMNS, "{entries} entries: more than a legend's columns box takes");
     assert_eq!(start(&mut h), room_in(&h, entries), "one row, a column for each entry");
+}
+
+/// A legend's line rows are made straight or a zigzag in the Format pane through layout.update, each
+/// choice one undo step; the one already set sends nothing (#3736).
+#[test]
+fn a_legends_line_patch_is_picked_in_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, LegendLinePatch};
+    let (mut h, li, legend) = legend_format(vec2(1200.0, 900.0));
+    let set = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(legend).unwrap().kind {
+        ElementKind::Legend { line_patch, .. } => *line_patch,
+        other => panic!("{other:?}"),
+    };
+    let shown = |h: &egui_kittest::Harness<'_, RustGisApp>| h.get_by_role_and_label(Role::ComboBox, "Line patch").value();
+    let pick = |h: &mut egui_kittest::Harness<'_, RustGisApp>, item: &str| {
+        h.get_by_role_and_label(Role::ComboBox, "Line patch").click();
+        h.run_steps(2);
+        // The item, not the combo box showing the same words.
+        h.get_by_role_and_label(Role::Button, item).click();
+        h.run_steps(3);
+    };
+    let depth = h.state().session.undo_depth();
+    assert_eq!(shown(&h).as_deref(), Some("Zigzag"));
+    pick(&mut h, "Zigzag");
+    assert_eq!(h.state().session.undo_depth(), depth, "the one already set is no step");
+    pick(&mut h, "Straight");
+    assert_eq!(set(&h), LegendLinePatch::Straight);
+    assert_eq!(shown(&h).as_deref(), Some("Straight"));
+    pick(&mut h, "Zigzag");
+    assert_eq!(set(&h), LegendLinePatch::Zigzag);
+    assert_eq!(h.state().session.undo_depth(), depth + 2, "a step each");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!((set(&h), shown(&h).as_deref()), (LegendLinePatch::Straight, Some("Straight")));
+}
+
+/// A legend's point symbols and row spacing are set in the Format pane through layout.update, each
+/// one undo step, a value out of range settling on its limit (#3736).
+#[test]
+fn a_legend_takes_its_point_size_and_row_spacing_in_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::ElementKind;
+    let (mut h, li, legend) = legend_format(vec2(1200.0, 900.0));
+    let set = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(legend).unwrap().kind {
+        ElementKind::Legend { scaling, .. } => (scaling.points_with_text, scaling.point_scale, scaling.row_gap),
+        other => panic!("{other:?}"),
+    };
+    let depth = h.state().session.undo_depth();
+    h.get_by_role_and_label(Role::ComboBox, "Point symbols").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "With the text").click();
+    h.run_steps(3);
+    assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Point symbols").value().as_deref(), Some("With the text"));
+    for (label, text) in [("Point scale", "150"), ("Row spacing", "900")] {
+        h.get_by_role_and_label(Role::SpinButton, label).focus();
+        h.run();
+        h.event(egui::Event::Text(text.into()));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+    }
+    assert_eq!(set(&h), (true, 1.5, 3.0));
+    assert_eq!(h.state().session.undo_depth(), depth + 3, "a step each");
 }
 
 /// The three levels of a legend's texts, as its element holds them.

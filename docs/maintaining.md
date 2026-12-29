@@ -83,8 +83,11 @@ same files. New and changed code follows these rules; not every existing reader 
   (`rustgis_shortcuts` version 1) and saved keymap preferences list `requires` whenever any saved
   binding's `params` need a capability (using an object envelope `{"requires", "bindings"}` in
   preferences so older builds expecting a plain array refuse instead of misinterpreting them), and
-  refuse unknown capabilities on load (#2642). Presentation and notebook readers
-  don't check `requires` yet. A release reads
+  refuse unknown capabilities on load (#2642). A presentation (`.rgispres`) or notebook
+  (`.rgisnb`) saved on its own has the header only when it needs a capability. Reports, bookmarks,
+  colour ramps and locators hold nothing that needs one yet, so they are written without a header,
+  but their readers refuse one they don't know. A deep learning package has its version in
+  `package.json`. A release reads
   `.rgis` format 2 before any writes it (`READ_FORMAT` and `CAPABILITIES` in
   `crates/engine/src/project.rs`), so what is added to format 2 after that comes with a capability
   name, added to `CAPABILITIES` where it is read.
@@ -135,6 +138,10 @@ given as `mask` by a saved `layer.tone` step),
 `unique-keep-order` (Unique Values classes kept in the order they are listed in, stored as
 `keep_order` on a layer or in a saved style, or brought by a saved `style.add`, `style.import`,
 `layer.addLayerFile`, `map.import` or `project.openText` step whose inline text has it),
+`unique-heading` (a heading over Unique Values' classes, stored as `heading` on a layer or in a
+saved style, or brought by a saved step's inline text as `unique-keep-order` is; or a saved
+`layer.symbology` step of type `unique` with `"heading"`, `null` included: given alone it leaves the
+classes as they are, where an older reader ignores it and makes them anew),
 `shaded-relief-effects` (cast shadows, sky visibility, fill light or rock colour),
 `shaded-relief-rock-hachures` (a Shaded Relief's rock hachures, stored as `rock_hachures`, left out
 when none, or set by a saved step's `"rockHachures"` object on a Shaded Relief or in a recorded
@@ -725,6 +732,10 @@ Projects with a section that has `ticks`, or a profile at its frame's scale (`sc
 `frame_scale`), require `layout-section-scale` (#5194), and so do the saved commands and layout
 files that give them.
 
+A profile with a `highlight` (#5194) requires `layout-profile-highlight`, and so do the saved
+commands and layout files that give one. A saved command that gives a path section its `points`
+requires `layout-section-points`; the section it saves is a path as any other.
+
 A profile with `fills` (#5194) requires `layout-profile-fills`, and so do the saved commands and
 layout files that give it one.
 
@@ -821,6 +832,20 @@ and saving the legend again without the shape (#3835). Saved `layout.addElement`
 `layout.update` commands whose `patchShape` is `rounded` or `circle` require it too; `rectangle`
 and `null` need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a
 legend requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend whose line rows are straight (`line_patch` on a legend element) require
+`layout-legend-line-patch`, so an older reader refuses them instead of drawing zigzags and saving
+the legend again without it (#3736). Saved `layout.addElement` and `layout.update` commands whose
+`linePatch` is `straight` require it too; `zigzag` and `null` need nothing. A saved
+`layout.import` or `report.existingTemplate` carrying such a legend requires it as well, and a
+layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend whose point symbols or rows aren't sized and spaced as usual (`scaling` on a
+legend element) require `layout-legend-scaling`, so an older reader refuses them instead of saving
+the legend again without it (#3736). Saved `layout.addElement` and `layout.update` commands whose
+`pointSymbols` is `text`, or whose `pointScale` or `rowGap` isn't 1, require it too; `null` needs
+nothing. A saved `layout.import` or `report.existingTemplate` carrying such a legend requires it as
+well, and a layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend whose names and labels are broken at a width (`wrap_width` on a legend
 element) require `layout-legend-wrap`, so an older reader refuses them instead of drawing one line

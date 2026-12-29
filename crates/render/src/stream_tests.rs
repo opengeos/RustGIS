@@ -869,6 +869,8 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            line_patch: Default::default(),
+            scaling: Default::default(),
             wrap_width: None,
             font: Default::default(),
             font_name: None,

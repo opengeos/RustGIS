@@ -2075,7 +2075,7 @@ impl ZmHeld {
             "parquet" | "geoparquet" => ZmHeld::HeightsOrNan,
             "geojson" | "json" => ZmHeld::Heights,
             "gpkg" | "fgb" => ZmHeld::Both,
-            "shp" | "zip" => ZmHeld::BothInOneSystem,
+            "shp" | "zip" | "wkt" => ZmHeld::BothInOneSystem,
             _ => ZmHeld::Neither,
         }
     }

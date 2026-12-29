@@ -682,13 +682,18 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
   are dropped, with a notice. Minimum Bounding Geometry gives a hull the values of the vertices it
   runs through (where several are at one place, the first's), and the one hull of a whole layer has
   them when every feature in it does.
-- *Keeps those of the features it leaves unchanged*: Repair Geometry, Check Geometry, Clip, Erase
-  and Bend Lines. A repaired, cut or bent feature has none, nor has one written without its
-  geometry, with a notice.
+- *Keeps those of the features it leaves unchanged*: Repair Geometry, Check Geometry and Bend
+  Lines. A repaired or bent feature has none, nor has one written without its geometry, with a
+  notice.
+- *Keeps source values and interpolates along source edges*: Clip, Erase, Intersect, Identity,
+  Union, Symmetrical Difference, Update and Split. Where both layers give a value the input
+  feature's value takes precedence. A cut vertex can use the other layer's value when both layers
+  record the same vertical system. A vertex without a source value is left empty. The run counts
+  interpolated and missing values.
 - *Interpolates them along the edge*: Points Along Lines, with a notice. Between a vertex with a
   height and one without, a point has none.
 - *Drops them*, with a notice: every other tool that makes features from its input's, such as
-  Buffer, Intersect and Dissolve, which work in x and y.
+  Buffer and Dissolve, which work in x and y.
 
 No tool makes up a height, and one the data doesn't give is never written as 0. A result's heights
 are recorded in the vertical system of the layer they came from. Heights are not converted: when
@@ -2479,7 +2484,7 @@ click them on the map:
 | Process | Clips a raster to the view or to a polygon layer, or resamples it ([below](#zonal-statistics-and-polygon-clipping)) |
 | Mosaic Rasters | Joins tiles of one grid into one raster, in the order listed, and can write it to a GeoTIFF ([under Imagery](#imagery)) |
 | Suitability Modeler | Scores rasters 1–10 and adds them with weights |
-| Visibility Analysis | A viewshed from a point on an elevation raster, with the Earth's curvature and the refraction of visible light (1/7, as `gdal_viewshed`). The ground along each ray is the cell each point falls in by default; `heights: "bilinear"` (**Ground heights › Between cells (bilinear)** in the Workflows pane) reads it between the cells' centres instead. Both are estimates of the ground between cell centres; between cells is closer on ground that bulges (a hill seen from its top), where the nearest cell can hide cells just inside the horizon. With no radius, or one longer than the raster's diagonal, the viewshed covers the whole raster. The map's **Viewshed N km Here** reads the ground as the Workflows pane's **Ground heights** says. On a raster round the whole Earth the rays don't cross its east–west edge, which the analysis says when the radius reaches it and the way across is shorter: the ground just across the edge is left out, worked out the long way round where the radius reaches the far edge through the raster too (always with no radius), or partly both, near the observer's row and not farther from it. The observer's height must be from 0 to 10,000 m. Ground with no data hides nothing, and next to it bilinear heights take the nearest cell's height; the analysis says how many cells this touched, in a notice. The answer gives both counts (0 when there is nothing to say): `acrossNoData` counts the visible cells whose rays crossed ground with no data (a hidden cell stays hidden whatever that ground is, so it isn't counted, and 0 doesn't mean no ray crossed any); `readNearest` counts every cell, visible or hidden, whose ray took a nearest height next to no data in bilinear mode |
+| Visibility Analysis | A viewshed from a point on an elevation raster, with the Earth's curvature and the refraction of visible light (1/7, as `gdal_viewshed`). The ground along each ray is read between the cells' centres by default (`heights: "bilinear"`, **Ground heights › Between cells (bilinear)** in the Workflows pane); `heights: "nearest"` (**Ground heights › Nearest cell**) reads the cell each point falls in instead. Both are estimates of the ground between cell centres; between cells is closer on ground that bulges (a hill seen from its top), where the nearest cell can hide cells just inside the horizon. With no radius, or one longer than the raster's diagonal, the viewshed covers the whole raster. The map's **Viewshed N km Here** reads the ground as the Workflows pane's **Ground heights** says. On a raster round the whole Earth the rays don't cross its east–west edge, which the analysis says when the radius reaches it and the way across is shorter: the ground just across the edge is left out, worked out the long way round where the radius reaches the far edge through the raster too (always with no radius), or partly both, near the observer's row and not farther from it. The observer's height must be from 0 to 10,000 m. Ground with no data hides nothing, and next to it bilinear heights take the nearest cell's height; the analysis says how many cells this touched, in a notice. The answer gives both counts (0 when there is nothing to say): `acrossNoData` counts the visible cells whose rays crossed ground with no data (a hidden cell stays hidden whatever that ground is, so it isn't counted, and 0 doesn't mean no ray crossed any); `readNearest` counts every cell, visible or hidden, whose ray took a nearest height next to no data in bilinear mode |
 | Exploratory 3D Analysis | A line of sight between two points, split into seen and hidden parts, with the same curvature and refraction. The ground is read between the cells' centres (bilinear) at 400 points along the line, or at one more point than the line is cells long when that is more (counted along its longer axis on the grid, as the viewshed's rays step), so that each cell along its longer axis is read, as a viewshed's ray reads it (a line clipping a cell's corner can still miss that cell). The points are spread evenly in longitude and latitude; on a projected grid, where that path can bend (a parallel near a pole is an arc on a polar grid), more are read until no two are more than a cell apart. That is at most 10,000 points: a line 10,000 cells long or more on the grid reads them farther apart than a cell, as does a shorter one on a grid whose scale changes a lot along it (Web Mercator toward a pole) where its cells are smallest, and a ridge between two of them can be missed, which a notice ([`approximated.sight-line`](loss-codes.md#approximated.sight-line)) says with the spacing. Points off the raster or on no-data count as hidden and hide nothing behind them, and a notice under the same code says how many. On a raster read in place from a file on this computer, the part of the file under the line is read, at full resolution when it fits what a run holds, in the app on a thread of its own before the line is drawn; read from a coarser level of the file, or from the overview the layer holds where the line crosses 180° or the edge of a raster round the world, or runs on from it, or where the app couldn't read it first (a desktop script's line, the Assistant, or an agent attached to the app), a notice ([`approximated.overview`](loss-codes.md#approximated.overview)) says which level, its size and the raster's |
 | Geostatistical Wizard | An IDW surface from feature values, using 12 nearest neighbours by default |
 | Network Analysis | The shortest (or cheapest, by a cost field) route over a line layer |
@@ -2488,7 +2493,7 @@ click them on the map:
 | Data Engineering | Counts, nulls, distinct values, min, max and mean of every field |
 | Exploratory Analysis | Histograms and correlations of numeric fields |
 | Embeddings | The features most like the selected one, by their numeric attributes |
-| Data Interop | KML, GPX, CSV with WKT, GeoJSON or CSV |
+| Data Interop | KML, GPX, CSV with WKT (including heights and measures), GeoJSON or CSV |
 
 Data Engineering uses every resident row, independently of the layer's selection and map filters.
 Its min, max and mean of a numeric field leave out values that aren't finite numbers (NaN,
@@ -3435,10 +3440,11 @@ and a **Mann–Kendall** test of whether the trend is significant.
     again. A file's no-data value is skipped, from its header or from its asset's metadata
     (`raster:bands` `nodata`). Where two tiles' files overlap on a date (items without a tile
     name are told apart by footprint), a cell is the mean of their values, while the data cube on
-    the map shows one of them. This source is given as parameters (a script, the assistant, the
-    command line); on the desktop, `cube.trend` waits for the search and the reads with no Cancel,
-    the app with it, as for a Zarr store's address, so keep the area and period small there, or
-    run a large one from the command line (see **Long runs** below). The web app reads it too
+    the map shows one of them. This source is given as parameters (Command Search, a script, the
+    assistant, the command line). In the desktop app, one run from Command Search searches and
+    reads on a thread of its own, with progress and **Cancel**, as for a Zarr store's address; from
+    a script or the assistant the app waits for it with no Cancel, so keep the area and period
+    small there, or run a large one from the command line (see **Long runs** below). The web app reads it too
     (see **In the web app** below).
   - an entry of the catalog of data cubes (see [Web data](web-data.md)), by its id: `{"cube":
     "bdc-mod13q1-ndvi", "bbox": [-46, -10.95, -40.35, -2.7], "start": "2001", "end": "2025"}`
@@ -3489,8 +3495,9 @@ and a **Mann–Kendall** test of whether the trend is significant.
   million values a piece, 50 million pairs of dates for a trend), the summaries waiting to be
   added hold at most 512 MB together, and the files' servers have to allow the browser's requests
   (CORS). A layer, a raster's bands or a Zarr variable is worked out in the call, as before.
-- **Long runs:** in the desktop app, a trend run from the Script pane or the assistant waits with no
-  Cancel, so it takes a tenth of the panes' limit on pairs compared (2 billion), as Python does.
+- **Long runs:** in the desktop app, a trend run from Command Search takes the panes' limit on
+  pairs compared (20 billion). One run from the Script pane or the assistant waits with no Cancel,
+  so it takes a tenth of that (2 billion), as Python does.
   `rustgis-cli run`, where nothing but a shell waits on it, takes the panes' limit (20 billion):
   Piauí's 576 composites at about 1 km with the seasonal test (about 4.4 billion pairs)
   run in one call there, and `rustgis-cli run` prints its progress (`cube.trend: 42%`). There, a
@@ -3605,7 +3612,8 @@ and firstDate is the data cube summary's only.
   cell, and 4 more for the best date's rank).
   `rustgis-cli run` takes a STAC collection's search up to
   10,000 items, as for a trend (the app and Python 2,000), and prints a summary's progress
-  (`cube.reduce: 42%`). The layers
+  (`cube.reduce: 42%`). In the desktop app, one run from Command Search reads on a thread of its
+  own, with progress and **Cancel**. The layers
   are named after what they hold (`NDVI mean 2001`, `NDVI mean 2001–2025 month 03`, or the
   `"name"` given and the group) and kept in the project as GeoTIFFs.
 

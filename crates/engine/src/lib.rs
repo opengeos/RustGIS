@@ -158,6 +158,8 @@ pub(crate) enum ScopedRead {
     AmbiguousAreas,
     /// Both callers select package listing on native targets.
     Package,
+    /// Both callers have an export's file written off the window on native targets.
+    Export,
 }
 
 /// Whether a script can run a command on a copy and replay the line on the live session.
@@ -303,9 +305,12 @@ impl CommandSpec {
         };
         self
     }
-    /// An export's progress label and the preparation function that captures its inputs.
+    /// An export's progress label and the preparation function that captures its inputs. One an
+    /// agent asks for is written off the window too, unless `scoped_read` after this says not.
     pub(crate) const fn export(mut self, name: &'static str, start: cmd::exports::Start) -> Self {
         self.off_the_window = OffTheWindow::Export { name, start, opens: None };
+        debug_assert!(matches!(self.scoped_read, ScopedRead::None), "scoped_read follows export, which sets its own");
+        self.scoped_read = ScopedRead::Export;
         self
     }
     /// What an export opens in the session before its preparation function reads it (a saved login
@@ -1495,6 +1500,9 @@ pub struct Session {
     pub(crate) saved_over: Vec<rustgis_map::source::Versions>,
     /// The feature cache fills itself after projection changes (Data › Feature Cache).
     pub auto_cache: bool,
+    /// How many times that was turned off, by anyone: a turn-on asked for before the last of them
+    /// doesn't turn it back on when its fill lands.
+    pub auto_cache_offs: u64,
     /// The scale a lone point is zoomed to (the app's Point Scale setting); None: the point's
     /// neighbourhood. Not in the project. A script or model's copy (`workflows::ahead_on_copy`)
     /// takes it; other copies (a layout preview, a QGIS import) run no zoom to a point.
@@ -1834,6 +1842,14 @@ pub struct Session {
     /// ([`cmd::gp::Ahead::Taking`]), or which that copy records ([`cmd::gp::Ahead::Recording`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) tools_ahead: Option<cmd::gp::Ahead>,
+    /// On a copy of a session a script runs ahead on, the layers' rows it started with, by
+    /// identity: the ones its lines changed aren't among them ([`cmd::labels`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) copied_rows: Vec<std::sync::Weak<rustgis_data::Table>>,
+    /// Hashes of rows a script changed, by the rows' identity, so that each is made once however
+    /// many of its lines ask ([`cmd::labels`]). Those of rows since gone are dropped.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) row_hashes: Vec<(std::sync::Weak<rustgis_data::Table>, u64)>,
     /// The files a batch read on that copy, which the batch's run here takes
     /// ([`cmd::gp::FilesAhead`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -2515,6 +2531,7 @@ impl Session {
             topology_errors: Vec::new(),
             measurements: Vec::new(),
             auto_cache: false,
+            auto_cache_offs: 0,
             point_scale: None,
             packages_folder: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2645,6 +2662,10 @@ impl Session {
             statistics_window_thread: None,
             #[cfg(not(target_arch = "wasm32"))]
             tools_ahead: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            copied_rows: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            row_hashes: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             files_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -6697,11 +6718,25 @@ impl Session {
         }
     }
 
-    /// Saved model revisions reachable through project Undo or Redo. The
-    /// Designer uses these to retire old confirmations when history is pruned.
+    /// Project snapshots held by Undo, Redo and retained checkpoints.
+    fn history_projects(&self) -> impl Iterator<Item = &Project> {
+        let kept = self.undo_memory.checkpoints.iter().map(|c| &c.project);
+        self.undo.iter().chain(&self.redo).map(|step| &step.0).chain(kept)
+    }
+
+    /// Saved model revisions reachable through project Undo or Redo.
     pub fn model_history_revisions<'a>(&'a self, name: &'a str) -> impl Iterator<Item = u64> + 'a {
-        let kept = self.undo_memory.checkpoints.iter().map(move |c| c.project.model_revision(name));
-        self.undo.iter().chain(&self.redo).map(move |step| step.0.model_revision(name)).chain(kept)
+        self.history_projects().map(move |p| p.model_revision(name))
+    }
+
+    /// A rename can change the input names without changing the model revision.
+    /// Borrow the reachable graphs so the Designer can recognize intermediate
+    /// spellings even when several renames occurred between canvas refreshes.
+    pub fn model_history<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (u64, Option<&'a project::ModelGraph>)> + 'a {
+        self.history_projects().filter_map(move |p| {
+            let model = p.models.iter().find(|m| m.name.eq_ignore_ascii_case(name))?;
+            Some((p.model_revision(name), model.graph.as_ref()))
+        })
     }
 
     /// How many changes can be undone.
@@ -7293,7 +7328,9 @@ pub(crate) fn style_read_notices<'a>(
     use rustgis_data::loss::LossCode;
     let layers: Vec<_> = layers.into_iter().collect();
     let styles: Vec<_> = styles.into_iter().collect();
-    let mut notices: Vec<_> = levels_unread_notice(layers.iter().copied(), styles.iter().copied()).into_iter().collect();
+    let unread: Vec<_> =
+        layers.iter().map(|l| (&l.name, l.levels_unread.all)).chain(styles.iter().map(|s| (&s.name, s.levels_unread))).collect();
+    let mut notices = unread_notices(&unread);
     for (dropped, code, message) in [
         (true, LossCode::DroppedOverLimit, "{n} line stroke(s) past the limit of {limit} in {names} dropped while reading"),
         (false, LossCode::ChangedRepaired, "{n} line stroke setting(s) in {names} brought into range while reading"),
@@ -7324,22 +7361,33 @@ pub(crate) fn style_read_notices<'a>(
     notices
 }
 
-/// Fill or outline levels read otherwise, named only for the items the read retains.
-fn levels_unread_notice<'a>(
-    layers: impl IntoIterator<Item = &'a rustgis_map::Layer>,
-    styles: impl IntoIterator<Item = &'a project::StyleItem>,
-) -> Option<(rustgis_data::loss::LossCode, notice_text::NoticeText)> {
-    let read = layers.into_iter().map(|l| (&l.name, l.levels_unread.all)).chain(styles.into_iter().map(|s| (&s.name, s.levels_unread)));
-    let (mut n, mut names) = (0u64, Vec::new());
-    for (name, count) in read.filter(|(_, count)| *count > 0) {
-        n += u64::from(count);
-        names.push(format!("'{}'", project::short_name(name)).into());
-    }
-    (n > 0).then(|| {
-        let text = notice_text::NoticeText::format(
+/// Fill or outline levels read otherwise and settings that didn't read, each named only for the
+/// items the read retains.
+fn unread_notices(read: &[(&String, rustgis_map::fills::Unread)]) -> Vec<(rustgis_data::loss::LossCode, notice_text::NoticeText)> {
+    use notice_text::NoticeText;
+    use rustgis_data::loss::LossCode;
+    let said = |code: LossCode, message: &'static str, of: fn(&rustgis_map::fills::Unread) -> u32| {
+        let (mut n, mut names) = (0u64, Vec::new());
+        for (name, count) in read.iter().map(|(name, unread)| (name, of(unread))).filter(|(_, count)| *count > 0) {
+            n = n.saturating_add(u64::from(count));
+            names.push(format!("'{}'", project::short_name(name)).into());
+        }
+        let args = |names| [("n", n.to_string().into()), ("names", NoticeText::list_capped(names))];
+        (n > 0).then(|| (code, NoticeText::format(message, args(names))))
+    };
+    [
+        said(
+            LossCode::ApproximatedLevels,
             "{n} fill or outline level(s) in {names} that aren't whole numbers from 0 to 255 read as the nearest one, or as none (a fill at its place in its stack, an outline with its feature's top fill)",
-            [("n", n.to_string().into()), ("names", notice_text::NoticeText::list_capped(names))],
-        );
-        (rustgis_data::loss::LossCode::ApproximatedLevels, text)
-    })
+            |unread| unread.levels,
+        ),
+        said(
+            LossCode::DroppedValue,
+            "{n} setting(s) in {names} left out (damaged, a later version's, or past a limit): each is as if the file didn't give it, except that a colour ramp with an unknown name is drawn gray",
+            |unread| unread.settings,
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
