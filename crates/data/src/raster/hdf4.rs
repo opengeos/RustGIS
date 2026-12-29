@@ -44,15 +44,16 @@ pub fn is_hdf_name(name: &str) -> bool {
     Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("hdf"))
 }
 
-/// Whether `path` is an HDF4 file on disk: a regular file named `.hdf` with HDF4's first bytes.
+/// Whether `path` is an HDF4 file on disk: a regular file named `.hdf` with HDF4's first bytes. One
+/// the run's guard refuses isn't opened to tell: it counts as one, and reading it says why.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn is_hdf4_file(path: &Path) -> bool {
     use std::io::Read;
     let mut head = [0; 4];
     is_hdf_name(&path.to_string_lossy())
         && path.metadata().is_ok_and(|m| m.is_file())
-        && std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok()
-        && is_hdf4(&head)
+        && (crate::open_guard::check(path).is_err()
+            || (std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && is_hdf4(&head)))
 }
 
 fn bad(e: impl std::fmt::Display) -> DataError {
@@ -485,6 +486,15 @@ mod tests {
             assert!(matches!(&e, DataError::Io(e) if crate::open_guard::refusal(e)), "{e}");
             assert!(with_guard(guard(dir.path().join("elsewhere")), read).is_ok());
         }
+        // Nor is it opened to tell what it is, whatever it holds.
+        std::fs::write(&path, HDF5_SIGNATURE).unwrap();
+        assert!(!is_hdf4_file(&path));
+        let refused = |read: &dyn Fn() -> Result<Raster>| {
+            let e = with_guard(guard(dir.path().canonicalize().unwrap()), read).err().unwrap();
+            assert!(matches!(&e, DataError::Io(e) if crate::open_guard::refusal(e)), "{e}");
+        };
+        refused(&|| super::super::read_path(&path));
+        refused(&|| super::super::read_path_with(&path, Some("ll"), None));
     }
 
     /// Whole chunks at a time, but not a whole field that is one chunk, however large.

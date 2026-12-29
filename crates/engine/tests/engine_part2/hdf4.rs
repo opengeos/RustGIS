@@ -61,6 +61,8 @@ fn an_hdf4_upload_that_cannot_be_read_is_refused() {
     let mut s = crate::common::new_session(Project::default());
     let e = upload(&mut s, json!({"layer": "ndvi"})).unwrap_err();
     assert!(e.contains("grids.hdf") && e.contains("no subdataset 'ndvi'"), "{e}");
+    let e = upload(&mut s, json!({"layer": 2})).unwrap_err();
+    assert!(e.contains("layer must be"), "{e}");
     let e = upload(&mut s, json!({"crs": 4326})).unwrap_err();
     assert!(e.contains("crs must be"), "{e}");
     for (bytes, said) in [(&b"\x89HDF\r\n\x1a\n"[..], "HDF5"), (&GRIDS[..200], "HDF4")] {
@@ -88,6 +90,8 @@ fn an_hdf4_file_added_by_path_is_as_its_upload() {
     std::fs::write(&path, GRIDS).unwrap();
     let e = crate::common::new_session(Project::default()).run("layer.addData", &json!({"path": path, "crs": 4326})).unwrap_err();
     assert!(e.contains("crs must be"), "{e}");
+    let e = crate::common::new_session(Project::default()).run("layer.addData", &json!({"path": path, "layer": 2})).unwrap_err();
+    assert!(e.contains("layer must be"), "{e}");
     for layer in [Value::Null, json!("ybx")] {
         let mut s = crate::common::new_session(Project::default());
         s.run("layer.addData", &json!({"path": path, "layer": layer})).unwrap();
@@ -150,6 +154,7 @@ fn an_hdf4_download_is_read_off_the_frame() {
     use rustgis_engine::cmd::raster::download_page;
     let found = download_page("https://example.org/MOD13.hdf", &json!({"layer": " ybx "}), GRIDS);
     assert_eq!(found, Some(("MOD13.hdf".to_string(), Some("ybx".to_string()), true, false)));
+    assert_eq!(download_page("https://example.org/MOD13.hdf", &json!({"layer": 2}), GRIDS), None);
     let (sniffed, ..) = download_page("https://example.org/granule?id=7", &json!({}), GRIDS).unwrap();
     assert!(rustgis_data::raster::hdf4::is_hdf_name(&sniffed), "{sniffed}");
 }

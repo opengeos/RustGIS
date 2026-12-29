@@ -1705,7 +1705,7 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
             || reads_rows(n)
             || (raster::grads::is_descriptor_name(n) && raster::grads::is_pack(bytes))
     })?;
-    let page = if raster::hdf4::is_hdf_name(&name) { text(p, "layer").map(str::to_string) } else { pdf_page(&name, p).ok()? };
+    let page = if raster::hdf4::is_hdf_name(&name) { layer_text(p).ok()?.map(str::to_string) } else { pdf_page(&name, p).ok()? };
     let scan = wants_scan(p, &name).ok()?;
     let layers = wants_pdf_layers(&name, p, page.as_deref(), scan).ok()?;
     Some((name, page, !scan, layers))
@@ -2436,7 +2436,8 @@ pub(crate) fn add_gdal_read(s: &mut Session, p: &Value, path: &str, scaled: bool
     let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
     let mut rl = RasterLayer::from_path(r, full).with_scaled(scaled);
     rl.subdataset = subdataset;
-    rl.crs = text(p, "crs").map(str::to_string);
+    // One that isn't text is refused here too: a geodatabase's rasters land without `add_gdal_path`.
+    rl.crs = crs_text(p)?.map(str::to_string);
     add_file_raster(s, &name, rl, None, None)
 }
 
@@ -2444,10 +2445,10 @@ pub(crate) fn add_gdal_read(s: &mut Session, p: &Value, path: &str, scaled: bool
 /// subdataset (a NetCDF variable) and `"crs"` gives a coordinate system the file doesn't say.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn add_gdal_path(s: &mut Session, p: &Value, path: &str) -> CmdResult {
-    let (scaled, crs) = (super::layer::scaled(p), crs_text(p)?);
+    let (scaled, layer, crs) = (super::layer::scaled(p), layer_text(p)?, crs_text(p)?);
     let (subdataset, r) = match super::reads::take::<GdalRead>(s, &gdal_key(path, scaled)) {
         Some(read) => read,
-        None => read_gdal(path, text(p, "layer"), crs, scaled),
+        None => read_gdal(path, layer, crs, scaled),
     }?;
     add_gdal_read(s, p, path, scaled, subdataset, r)
 }
@@ -2463,10 +2464,10 @@ fn add_hdf4_bytes(
     zoom: Option<bool>,
     drawn: Option<DownloadRead>,
 ) -> CmdResult {
-    let crs = crs_text(p)?;
+    let (layer, crs) = (layer_text(p)?, crs_text(p)?);
     let mut r = match drawn {
         Some(DownloadRead::Page(r)) => r,
-        _ => raster::hdf4::read_bytes(&name, &bytes, text(p, "layer"), crs).map_err(|e| e.with_context(&name))?.raster,
+        _ => raster::hdf4::read_bytes(&name, &bytes, layer, crs).map_err(|e| e.with_context(&name))?.raster,
     };
     // The one read, so that opening the project doesn't name the file's others again.
     let subdataset = raster::hdf4::subdataset_of(&name, &r);
@@ -2477,6 +2478,15 @@ fn add_hdf4_bytes(
     rl.subdataset = subdataset;
     rl.crs = crs.map(str::to_string);
     add_file_raster(s, &title, rl, zoom, None)
+}
+
+/// The `"layer"` parameter's text, which names a raster of the file, trimmed; `None` when absent,
+/// null or blank. A number isn't one: it is refused rather than another raster read.
+fn layer_text(p: &Value) -> Result<Option<&str>, String> {
+    match p.get("layer") {
+        None | Some(Value::Null | Value::String(_)) => Ok(text(p, "layer")),
+        Some(_) => Err("layer must be the name of one of the file's rasters, as text, or null".into()),
+    }
 }
 
 /// A text parameter given, trimmed.
@@ -2679,7 +2689,7 @@ pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
         && bytes_source_options(p, &name).is_ok()
     {
         // One that isn't text is refused where the command runs.
-        crs_text(p).ok()?;
+        layer_text(p).and(crs_text(p)).ok()?;
         let key = grid_bytes_key(&name, p)?;
         let given = |key| text(p, key).map(str::to_string);
         let (data, layer, crs, scaled) = (data.to_string(), given("layer"), given("crs"), super::layer::scaled(p));

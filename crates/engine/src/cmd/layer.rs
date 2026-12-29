@@ -18401,6 +18401,18 @@ mod geodatabase_tests {
         assert_eq!(int8.raster.as_ref().and_then(|r| r.subdataset.as_deref()), Some("int8"));
         assert!(s_ok.notices_since(mark).is_empty(), "{:?}", s_ok.notices_since(mark));
 
+        // A "crs" that isn't text refuses each raster read ahead; the native layers stay.
+        let mut s_crs = Session::new(crate::Project::default());
+        let mark = s_crs.notice_mark();
+        let read = HashMap::from([("int8".into(), Ok(make_raster("int8", 10.0))), ("dem".into(), Ok(make_raster("dem", 20.0)))]);
+        super::super::reads::taking(&mut s_crs, &key, super::GdbRastersRead::Ready(read), |s| {
+            super::add_geodatabase(s, &json!({"path": mixed_path, "crs": 4326}), &mixed_path)
+        })
+        .unwrap();
+        assert_eq!(s_crs.map().layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["roads"]);
+        let said = s_crs.notices_since(mark);
+        assert!(said.iter().any(|n| n.text.contains("2 raster datasets") && n.text.contains("crs must be")), "{said:?}");
+
         // 3. GDAL probe error on a mixed .gdb: native layers/tables are kept, one DroppedFeature notice.
         let mut s_probe = Session::new(crate::Project::default());
         let mark = s_probe.notice_mark();
