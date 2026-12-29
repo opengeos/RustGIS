@@ -862,7 +862,7 @@ impl GpkgSource {
                 if piecewise {
                     pending_progress = pending_progress.saturating_add(1);
                 }
-                let (cells, decoded) = feature_workspace(r, fields, true);
+                let (cells, decoded) = feature_workspace(r, self.columns_of(fields), true);
                 if cells.saturating_add(decoded) > left {
                     return Err(area_too_large());
                 }
@@ -984,8 +984,23 @@ impl GpkgSource {
             (None, RowOrder::Key) => "rowid".into(),
         };
         let mut cols = vec![id, self.geometry_sql()];
-        cols.extend(fields.iter().map(|f| quote(&f.name)));
+        cols.extend(self.columns_of(fields).filter(|(_, _, column)| *column > 0).map(|(_, f, _)| quote(&f.name)));
         cols.join(", ")
+    }
+
+    /// `fields` with the place of each and of its column in [`GpkgSource::select_list_of`]. An
+    /// attribute table's key is read from the first, not selected again: a table of as many columns
+    /// as SQLite allows leaves no room for another.
+    fn columns_of<'a>(&'a self, fields: &'a [Field]) -> impl ExactSizeIterator<Item = (usize, &'a Field, usize)> {
+        let key = self.pk.as_deref().filter(|_| self.geom.is_none());
+        let mut next = 2;
+        fields.iter().enumerate().map(move |(k, f)| {
+            if key == Some(f.name.as_str()) {
+                return (k, f, 0);
+            }
+            next += 1;
+            (k, f, next - 1)
+        })
     }
 
     /// The order a scan of the table gives, written out (` ORDER BY …`) by its key or rowid so
@@ -1024,10 +1039,10 @@ impl GpkgSource {
         let mut attrs = || -> Result<Vec<Value>> {
             let mut values = Vec::new();
             values.try_reserve_exact(fields.len()).map_err(|_| DataError::Format("not enough memory for the GeoPackage fields".into()))?;
-            for (k, f) in fields.iter().enumerate() {
+            for (k, f, column) in self.columns_of(fields) {
                 values.push(
                     match r
-                        .get_ref(k + 2)
+                        .get_ref(column)
                         .map(|v| value(v, f.ty, &mut out.unread_dates, Some(&mut out.rounded_dates), &mut out.not_utf8, k))
                     {
                         Ok(v) => v,
@@ -1613,7 +1628,7 @@ impl GpkgSource {
             crate::progress::step(1)?;
             let decoder = if let Some(check) = workspace {
                 let st = r.as_ref();
-                let (cells, decoded) = feature_workspace(r, fields, keep_geometry);
+                let (cells, decoded) = feature_workspace(r, self.columns_of(fields), keep_geometry);
                 let rest = cache_bytes.saturating_add(cells).saturating_add(counts).saturating_add(lengths);
                 let statement = if guarded {
                     prepared_bytes
@@ -1659,7 +1674,11 @@ impl GpkgSource {
 
 /// SQLite's row buffers and the Rust allocations needed to decode them, with the heights and
 /// measures only when the geometry is kept.
-fn feature_workspace(r: &rusqlite::Row<'_>, fields: &[Field], keep_geometry: bool) -> (usize, usize) {
+fn feature_workspace<'a>(
+    r: &rusqlite::Row<'_>,
+    fields: impl ExactSizeIterator<Item = (usize, &'a Field, usize)>,
+    keep_geometry: bool,
+) -> (usize, usize) {
     use crate::memory::allocation_block as block;
     let st = r.as_ref();
     let cells = (0..st.column_count()).fold(0usize, |bytes, col| {
@@ -1676,12 +1695,13 @@ fn feature_workspace(r: &rusqlite::Row<'_>, fields: &[Field], keep_geometry: boo
         }
         _ => 0,
     };
-    let text = fields.iter().enumerate().filter_map(|(k, f)| match r.get_ref(k + 2) {
+    let count = fields.len();
+    let text = fields.filter_map(|(_, f, column)| match r.get_ref(column) {
         Ok(ValueRef::Text(bytes)) => Some((bytes, f.ty == FieldType::Text)),
         Ok(ValueRef::Blob(bytes)) if f.ty == FieldType::Text => Some((bytes, true)),
         _ => None,
     });
-    let attrs = super::gpkg_blob::attrs_workspace(fields.len(), text);
+    let attrs = super::gpkg_blob::attrs_workspace(count, text);
     (cells, geometry.saturating_add(attrs))
 }
 
@@ -2091,20 +2111,20 @@ pub(crate) fn write_features_in(
     }
     check_new_destination(path)?;
     let (mut multi_points, mut mixed, mut keep_ids) = (None, false, true);
-    let mut key = key_field(geometry_type, fields);
-    // Each choice changes at most once.
-    for _ in 0..5 {
+    let mut keys = key_fields(geometry_type, fields);
+    // Each choice changes at most once, and each field is tried as the key once.
+    for _ in 0..4 + MAX_KEY_FIELDS {
         let tmp = temp_database_beside(path)?;
         let conn = Connection::open(&tmp).map_err(err)?;
         let mut make = |multi, mixed, first: &[crate::Feature]| {
             let first: Vec<crate::RowRef<'_>> = first.iter().take(PAGE_SAMPLE).map(crate::Feature::as_row).collect();
-            create(&conn, name, geometry_type, fields, key, crs, multi, mixed, &first)
+            create(&conn, name, geometry_type, fields, keys.first().copied(), crs, multi, mixed, &first)
         };
         match fill(&conn, multi_points, mixed, keep_ids, &mut make, feed)? {
             Err(Redo::MultiPoints) => multi_points = Some(true),
             Err(Redo::Mixed) => mixed = true,
             Err(Redo::Renumber) => keep_ids = false,
-            Err(Redo::OwnKey) => key = None,
+            Err(Redo::OwnKey) => drop(keys.drain(..1)),
             Ok((layout, held)) => {
                 finish(&conn, &layout, &held, pinned)?;
                 install(conn, tmp, path)?;
@@ -2234,8 +2254,11 @@ fn build(conn: &Connection, ds: &crate::Dataset, name: &str, crs: &FileCrs, pinn
     let kind = table_kind(ds);
     let mixed = ds.features.rows().any(|f| other_kind(f, kind));
     let first: Vec<crate::RowRef<'_>> = ds.features.rows().take(PAGE_SAMPLE).collect();
-    let mut seen = std::collections::HashSet::new();
-    let key = key_field(kind, &ds.fields).filter(|&k| ds.features.rows().all(|f| key_value(f, k).is_some_and(|v| seen.insert(v))));
+    let own = |k: usize| {
+        let mut seen = std::collections::HashSet::new();
+        ds.features.rows().all(|f| key_value(f, k).is_some_and(|v| seen.insert(v)))
+    };
+    let key = key_fields(kind, &ds.fields).into_iter().find(|&k| own(k));
     let layout = create(conn, name, kind, &ds.fields, key, crs, multi_points, mixed, &first)?;
     // Feature ids are kept when they are unique and fit; otherwise SQLite numbers the rows.
     let mut seen = std::collections::HashSet::new();
@@ -2286,7 +2309,7 @@ struct Layout {
     geom: String,
     columns: Vec<String>,
     fields: Vec<Field>,
-    /// The field that is the table's key ([`key_field`]); without one the key is a column of its own.
+    /// The field that is the table's key ([`key_fields`]); without one the key is a column of its own.
     key: Option<usize>,
     has_geom: bool,
     multi_points: bool,
@@ -2495,19 +2518,37 @@ fn plan(
     }
 }
 
-/// The field a standalone table's key is written from: a whole-number field named `fid`, the name
-/// GDAL gives a key, as GDAL writes it. Each row must hold a value of its own there
-/// ([`Redo::OwnKey`]); otherwise the field is a column like any other, beside a new key. A feature
-/// table's key isn't read back as a field, so a layer's `fid` field stays a column.
-fn key_field(geometry_type: GeometryType, fields: &[Field]) -> Option<usize> {
-    let named = |f: &Field| f.ty == FieldType::Integer && f.name.eq_ignore_ascii_case("fid");
-    fields.iter().position(named).filter(|_| geometry_type == GeometryType::None)
+/// The most fields tried as a table's key ([`key_fields`]), as each may start an export again.
+const MAX_KEY_FIELDS: usize = 3;
+
+/// The fields a standalone table's key can be written from, the first to try first: a whole-number
+/// field named `fid`, the name GDAL gives a key, as GDAL writes it, then one named `fid_1` and so
+/// on, the key an earlier export wrote beside a `fid` that couldn't be it, so that exporting such a
+/// table again adds no other. Each row must hold a value of its own in it ([`Redo::OwnKey`]);
+/// otherwise it is a column like any other, beside a new key. A feature table's key isn't read back
+/// as a field, so a layer's `fid` field stays a column.
+fn key_fields(geometry_type: GeometryType, fields: &[Field]) -> Vec<usize> {
+    if geometry_type != GeometryType::None {
+        return Vec::new();
+    }
+    let whole = || fields.iter().enumerate().filter(|(_, f)| f.ty == FieldType::Integer);
+    let fid = whole().filter(|(_, f)| f.name.eq_ignore_ascii_case("fid"));
+    let later = whole().filter(|(_, f)| {
+        let number = f.name.get(..4).filter(|start| start.eq_ignore_ascii_case("fid_")).and_then(|_| f.name.get(4..));
+        number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    });
+    fid.chain(later).map(|(k, _)| k).take(MAX_KEY_FIELDS).collect()
 }
+
+/// 2^63, past the largest key.
+const TWO_TO_63: f64 = 9_223_372_036_854_775_808.0;
 
 /// The key the field `k` gives row `f`; `None` when it holds no whole number.
 fn key_value(f: crate::RowRef<'_>, k: usize) -> Option<i64> {
     match sql_value(f.value(k), FieldType::Integer) {
         rusqlite::types::Value::Integer(id) => Some(id),
+        // A whole number held as a float, within what a key holds.
+        rusqlite::types::Value::Real(x) if x.fract() == 0.0 && (-TWO_TO_63..TWO_TO_63).contains(&x) => Some(x as i64),
         _ => None,
     }
 }
@@ -3158,6 +3199,35 @@ mod tests {
                 assert_eq!((back.value(0, 2), back.value(1, 2)), (ds.value(0, 1), ds.value(1, 1)));
             }
         }
+        // Read and exported again, the key made then stays the key: no column is added each time.
+        for ds in [
+            table("fid", FieldType::Integer, &[Value::Int(1), Value::Int(1)]),
+            table("fid", FieldType::Text, &whole.clone().map(|v| Value::Text(v.to_string()))),
+        ] {
+            let mut now = ds;
+            for _ in 0..3 {
+                let paths = export(&now);
+                for path in &paths {
+                    assert_eq!(columns(path), is(&[("fid_1", true), ("name", false), ("fid", false)]), "{path:?}");
+                }
+                now = read(&paths[0]);
+            }
+        }
+        // Whole numbers held as floats are keys; a fraction isn't.
+        let floats = |last: f64| table("fid", FieldType::Integer, &[Value::Float(1.0), Value::Float(last)]);
+        for path in export(&floats(2.0)) {
+            assert_eq!(columns(&path), is(&[("name", false), ("fid", true)]), "{path:?}");
+        }
+        for path in export(&floats(2.5)) {
+            assert_eq!(columns(&path), is(&[("fid_1", true), ("name", false), ("fid", false)]), "{path:?}");
+        }
+        // A table of as many columns as SQLite allows is read with its key as a field.
+        let path = dir.path().join("wide.gpkg");
+        write(&table("fid", FieldType::Integer, &[Value::Int(4)]), &path).unwrap();
+        let more: String = (0..1_997).map(|i| format!("ALTER TABLE owners ADD COLUMN c{i} INTEGER;")).collect();
+        Connection::open(&path).unwrap().execute_batch(&format!("BEGIN;{more}UPDATE owners SET c1996 = 8;COMMIT")).unwrap();
+        let wide = materialize(&GpkgSource::open(&path, Some("owners")).unwrap()).unwrap().0;
+        assert_eq!((wide.fields.len(), wide.value(0, 1), wide.value(0, 1_998)), (1_999, crate::ValueRef::Int(4), crate::ValueRef::Int(8)));
         // A feature table's key isn't read as a field, so writing the field there would lose it.
         let mut points = Dataset::new("owners", GeometryType::Point, vec![Field::new("fid", FieldType::Integer)]);
         points.push_next(Some(crate::Geometry::Point(crate::Coord::new(1.0, 2.0))), vec![Value::Int(7)]);
