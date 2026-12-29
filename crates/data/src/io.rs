@@ -13513,9 +13513,6 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// A GeoJSON file's fields come in the order its features first give them, not sorted as a
-    /// parsed object holds its members (#4196): a key's escapes are read, a feature left out for
-    /// its geometry still names fields, and a single Feature keeps its order too.
     /// A refusal for memory says what to do, and shared code's errors name the format (#6300). The
     /// system can't be made to refuse an allocation here, so only the words are checked.
     #[test]
@@ -13530,6 +13527,9 @@ mod tests {
         assert!(matches!(of_geojson(DataError::Cancelled), DataError::Cancelled));
     }
 
+    /// A GeoJSON file's fields come in the order its features first give them, not sorted as a
+    /// parsed object holds its members (#4196): a key's escapes are read, a feature left out for
+    /// its geometry still names fields, and a single Feature keeps its order too.
     #[test]
     fn geojson_fields_come_in_the_files_order() {
         let names = |ds: &Dataset| ds.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
