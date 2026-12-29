@@ -3188,7 +3188,7 @@ commands described here aren't on the tab or part of the extension, and run whet
   projection, on a turned map and on a tilted one, where a box on the screen is not a box in degrees) and chooses the
   Explore tool: a drag off the scan is a box with Select, and with Measure or another tool it is that tool's own.
   The mode ends when its button is pressed again, a tool is chosen, another layer is chosen in the section or another
-  section is opened, or **Pick on Map** or a row's **Edit** is started (selecting a layer in Contents does not change the
+  section is opened, or **Pick on Map** or a row's pencil button is pressed (selecting a layer in Contents does not change the
   section's layer); a drag outside the scan pans the map as always. The phone interface doesn't show the
   pane.
 

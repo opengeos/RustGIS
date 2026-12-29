@@ -10174,7 +10174,9 @@ mod tests {
     }
 
     /// The points table is no wider than the pane, however narrow, with or without residuals: both
-    /// buttons of a row show whole, and each cell keeps some room (#6333).
+    /// buttons of a row show whole, each cell keeps some room, and the scroll bar is clear of them
+    /// from the first count of points that needs it (#6333).
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_control_points_buttons_fit_a_narrow_pane() {
         use egui::accesskit::Role;
@@ -10182,7 +10184,7 @@ mod tests {
         // Inside the pane's margins at its narrowest and default width, and in a wide one.
         for width in [236.0, 296.0, 600.0] {
             for residuals in [None, Some(vec![json!({"pixels": [12.25, 3.5]}); 40])] {
-                for rows in [2, 40] {
+                for rows in (1..=16).chain([40]) {
                     let cells = ["1200.5", "800.25", "-412305.123", "4926696.456"].map(String::from);
                     let points: super::GeorefRows = vec![(true, cells); rows];
                     let heads = ["Column", "Row", "X", "Y"].map(String::from);
@@ -10203,9 +10205,29 @@ mod tests {
                     for cell in h.query_all_by_role(Role::TextInput) {
                         assert!(cell.rect().width() >= 20.0 && cell.rect().right() < edit.left(), "{said}: {:?}", cell.rect());
                     }
-                    h.get_by_label("Remove point 1").click();
+                    // At its very edge: none of it is cut off by its column, or under the scroll bar.
+                    let edge = remove.right_center() - vec2(1.0, 0.0);
+                    h.hover_at(edge);
                     h.run();
+                    for pressed in [true, false] {
+                        let button = egui::PointerButton::Primary;
+                        h.event(egui::Event::PointerButton { pos: edge, button, pressed, modifiers: egui::Modifiers::NONE });
+                        h.run();
+                    }
                     assert_eq!(h.state().len(), rows - 1, "{said}");
+                    // And by the keyboard: Tab goes from a row's last cell to Edit and then to ×.
+                    if rows > 1 {
+                        h.query_all_by_role(Role::TextInput).nth(3).unwrap().focus();
+                        h.run();
+                        for name in ["Edit point 1", "Remove point 1"] {
+                            h.key_press(egui::Key::Tab);
+                            h.run();
+                            assert!(h.get_by_label(name).is_focused(), "{said}: {name}");
+                        }
+                        h.key_press(if rows % 2 == 0 { egui::Key::Enter } else { egui::Key::Space });
+                        h.run();
+                        assert_eq!(h.state().len(), rows - 2, "{said}");
+                    }
                 }
             }
         }
