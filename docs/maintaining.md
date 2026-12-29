@@ -732,6 +732,10 @@ Projects with a section that has `ticks`, or a profile at its frame's scale (`sc
 `frame_scale`), require `layout-section-scale` (#5194), and so do the saved commands and layout
 files that give them.
 
+A profile with a `highlight` (#5194) requires `layout-profile-highlight`, and so do the saved
+commands and layout files that give one. A saved command that gives a path section its `points`
+requires `layout-section-points`; the section it saves is a path as any other.
+
 A profile with `fills` (#5194) requires `layout-profile-fills`, and so do the saved commands and
 layout files that give it one.
 
@@ -835,6 +839,13 @@ the legend again without it (#3736). Saved `layout.addElement` and `layout.updat
 `linePatch` is `straight` require it too; `zigzag` and `null` need nothing. A saved
 `layout.import` or `report.existingTemplate` carrying such a legend requires it as well, and a
 layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend whose point symbols or rows aren't sized and spaced as usual (`scaling` on a
+legend element) require `layout-legend-scaling`, so an older reader refuses them instead of saving
+the legend again without it (#3736). Saved `layout.addElement` and `layout.update` commands whose
+`pointSymbols` is `text`, or whose `pointScale` or `rowGap` isn't 1, require it too; `null` needs
+nothing. A saved `layout.import` or `report.existingTemplate` carrying such a legend requires it as
+well, and a layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend whose names and labels are broken at a width (`wrap_width` on a legend
 element) require `layout-legend-wrap`, so an older reader refuses them instead of drawing one line

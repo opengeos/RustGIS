@@ -54,6 +54,7 @@ mod embeddingsui;
 mod exportjob;
 mod exprcomplete;
 mod extensionsui;
+mod extracttiles;
 mod failureui;
 mod fieldlists;
 mod fieldmenu;
@@ -114,6 +115,7 @@ mod pointscaleui;
 mod popupmedia;
 mod portalsui;
 mod problemreport;
+mod profilelayout;
 mod publicationwizard;
 mod readbudgetui;
 mod scalelistui;
@@ -5473,6 +5475,12 @@ impl RustGisApp {
     /// Retires the off-frame reads of the project just replaced, noting the one now open.
     fn retire_reads_of_replaced_project(&mut self) {
         self.ui.reads_opened = self.session.opened;
+        // The Profile pane's chart, and a read of one under way, are of the old project's layers
+        // (#5194). One asked of the new project is kept.
+        if self.ws.profile_source.as_ref().is_some_and(|s| !s.of_project(self.session.opened)) {
+            (self.ws.profile, self.ws.profile_source) = (None, None);
+            self.ws.profile_request = self.ws.profile_request.wrapping_add(1);
+        }
         self.ui.data_links.clear();
         self.ui.starting_link = None;
         if self.dialogs.open.is_none() {
@@ -9377,6 +9385,17 @@ impl RustGisApp {
                     });
                     return Ok(Value::Null);
                 }
+                if which == "extractTiles" {
+                    let form = extracttiles::Form::new(&self.session, p)?;
+                    self.dialogs.replace_with(dialogs::Dialogs {
+                        open: Some("extractTiles"),
+                        extract: Some(form),
+                        ask_focus: true,
+                        reset_collapse: true,
+                        ..Default::default()
+                    });
+                    return Ok(Value::Null);
+                }
                 if matches!(which, "repairSource" | "repairTiles") {
                     let form = (|| {
                         let target = if which == "repairSource" {
@@ -11315,6 +11334,7 @@ impl RustGisApp {
         #[cfg(not(target_arch = "wasm32"))]
         panes::poll_tool_run(self, ctx);
         self.poll_downloads();
+        extracttiles::poll(self, ctx);
         let _ = self.deliver_gp_files(Ok(Value::Null));
         // A value picked under Dynamic Text lasts while the text tool does, however the tool
         // changes (Esc, another tool, a text placed without Keep Tool, a command).
@@ -11775,6 +11795,7 @@ impl RustGisApp {
             return;
         }
         i18n::set_current(self.lang());
+        extracttiles::progress(self, &ctx);
         let t = theme::Tokens::get(&ctx);
         // Before the shortcuts and the panes: the text being typed in the Format pane is saved
         // while the window is behind another.
