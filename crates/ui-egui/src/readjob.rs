@@ -1281,7 +1281,17 @@ fn land_reads(app: &mut RustGisApp) -> bool {
             crate::graphicformat::commit_drafts(app);
         }
         let waiting_left = job.cancel_waiting && job.control.is_cancelled();
+        // An export's file that is written stays, whatever was cancelled or changed since: the
+        // engine says it was, and what became of its delivery.
+        let wrote = done.as_ref().is_ok_and(reads::Read::wrote_file);
         match (job.gone, placed(app, &job.asked)) {
+            _ if wrote => {
+                let p = job.asked.params.clone();
+                let _ = complete_here(app, job.asked, p, done);
+                if waiting_left {
+                    leave_waiting(app);
+                }
+            }
             (Some(why), _) | (None, Err(why)) => {
                 leave(app, &mut left, &job.asked, why);
                 if waiting_left {
@@ -1378,7 +1388,18 @@ pub fn stop(app: &mut RustGisApp, wait: std::time::Duration) {
         while job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() && !ended() && std::time::Instant::now() < end {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        abandon_asked(app, &job.asked, why.clone());
+        let done = job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        match done {
+            // An export that wrote its file: its agent hears so.
+            Some(Ok(read)) if read.wrote_file() => {
+                let said = match reads::read_land(&mut app.session, read) {
+                    Ok(answer) => format!("{why}: {answer}"),
+                    Err(refused) => format!("{why}: {refused}"),
+                };
+                abandon_asked(app, &job.asked, said);
+            }
+            _ => abandon_asked(app, &job.asked, why.clone()),
+        }
     }
     for asked in &waiting {
         abandon_asked(app, asked, why.clone());
@@ -6115,6 +6136,38 @@ mod tests {
         BufReader::new(client).read_line(&mut text).unwrap();
         assert!(text.contains("sign in to Earth Engine first"), "{text}");
         relay.stop();
+    }
+
+    /// An MCP client's export is written on the queue's thread, and its reply waits for the file
+    /// (#2008). One written before a Cancel reached it is said to be there, not cancelled.
+    #[test]
+    fn a_relay_export_is_written_off_the_window() {
+        use std::io::{BufRead, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        for cancelled in [false, true] {
+            let file = dir.path().join(format!("countries-{cancelled}.geojson"));
+            let mut app = RustGisApp::with_sample();
+            app.reads_off_frame = true;
+            let p = json!({"layer": "Countries", "path": file});
+            let (relay, _grant, client, ahead) = paused_relay(&mut app, relay_command(1, "share.exportLayer", p));
+            assert!(!file.exists(), "nothing is written on the window's thread");
+            admitted(&mut app, ahead, relay.clone());
+            assert!(busy(&app));
+            if cancelled {
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                let written = |app: &RustGisApp| app.reads.job.as_ref().is_some_and(|j| j.slot.lock().unwrap().is_some());
+                while !written(&app) && std::time::Instant::now() < end {
+                    std::thread::yield_now();
+                }
+                app.reads.cancel_for_tests();
+            }
+            landed(&mut app, 60);
+            assert!(file.exists());
+            let mut text = String::new();
+            BufReader::new(client).read_line(&mut text).unwrap();
+            assert!(text.contains(&format!("countries-{cancelled}.geojson")) && text.contains("\"isError\":false"), "{text}");
+            relay.stop();
+        }
     }
 
     /// Stopping Record Task (`ui.taskRecord`) is blocked while a recorded mutating readjob is

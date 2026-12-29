@@ -4760,11 +4760,67 @@ fn a_scoped_warp_of_a_fitted_scan_that_writes_its_file_is_approved_first_and_lan
     assert!(s.map().layer_by_name("portrait").unwrap().raster.as_ref().unwrap().georef.is_some(), "the scan keeps its fit");
 }
 
+/// #2008: an export the Assistant or an MCP client asks for writes its file on its read's thread,
+/// asked first as before, and lands as the window's own exports do: the file it wrote isn't taken
+/// for one it would replace. Saves stay where they run, one at a time with the window's.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn agents_exports_are_written_off_the_window() {
+    use crate::BackgroundCaller::{Assistant, Mcp};
+    use rustgis_analysis::control::Control;
+    let mut s = super::world();
+    for command in crate::cmd::all().into_iter().filter(|c| crate::cmd::exports::runs_in_background(c.id).is_some()) {
+        let saves = matches!(command.id, "project.save" | "project.saveAs");
+        for caller in [Assistant, Mcp] {
+            assert_eq!(s.starts_in_background_on(command.id, &json!({"path": "out"}), caller, true), !saves, "{} {caller:?}", command.id);
+            assert!(!s.starts_in_background_on(command.id, &json!({}), caller, false), "{} in the browser", command.id);
+        }
+    }
+    // Without a path these answer with their text, which has no file to wait for.
+    assert!(!s.starts_in_background("data.convert", &json!({"to": "geojson"}), Mcp));
+    assert!(!s.starts_in_background("imagery.mesh", &json!({}), Assistant));
+    let folder = TempFolder::new("scoped-export");
+    let file = folder.0.join("countries.geojson");
+    let call = Call::command("share.exportLayer", json!({"layer": "Countries", "path": file.display().to_string()}));
+    let (scope, _) = assistant(2008);
+    let refused = s.start_scoped_archive_read(scope.clone(), &call, None).err().expect("a file write needs approval");
+    assert!(refused.contains("approval-required"), "{refused}");
+    let start = |s: &mut Session| s.start_scoped_archive_read(scope.clone(), &call, Some(pending(s, &scope, &call).allow())).unwrap();
+    let ahead = start(&mut s);
+    assert!(ahead.reads() && !file.exists(), "nothing is written before its thread runs");
+    let read = ahead.run(&Control::new()).unwrap();
+    assert!(read.wrote_file() && file.exists());
+    let mark = s.notice_mark();
+    let answer = crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert_eq!(answer["path"], json!(file.display().to_string()));
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("countries.geojson")), "{:?}", s.notices_since(mark));
+
+    // Cancelled: nothing written, and the one there is kept.
+    let kept = std::fs::read(&file).unwrap();
+    let stopped = Control::stoppable();
+    stopped.cancel();
+    let read = start(&mut s).run(&stopped).unwrap();
+    assert!(!read.wrote_file());
+    assert!(crate::cmd::reads::read_land(&mut s, read).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), kept);
+
+    // Written, then the project was replaced: refused, and the refusal says the file is there.
+    let read = start(&mut s).run(&Control::new()).unwrap();
+    s.run("project.new", &json!({})).unwrap();
+    let said = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+    assert!(said.contains("countries.geojson"), "{said}");
+}
+
 /// A declaration can opt an additional command into scoped preparation only deliberately.
 #[test]
 fn scoped_background_read_declarations_have_the_reviewed_ids() {
     let mut declared: Vec<_> =
-        crate::cmd::all().into_iter().filter(crate::CommandSpec::declares_scoped_read).map(|command| command.id).collect();
+        // Every export is one, by its own declaration (`agents_exports_are_written_off_the_window`).
+        crate::cmd::all()
+            .into_iter()
+            .filter(|command| command.declares_scoped_read() && !matches!(command.scoped_read, crate::ScopedRead::Export))
+            .map(|command| command.id)
+            .collect();
     declared.sort_unstable();
     assert_eq!(
         declared,
