@@ -1583,8 +1583,8 @@ fn values_header(
     crate::render::rustgis_tiles::cog::window_info_until(href, cancel)
 }
 
-/// The flag given [`values_header`] by a caller with no Cancel to hand: the first read of a
-/// file's header is one step Cancel doesn't interrupt there.
+/// The flag given [`values_header`] by a caller with none to hand: only the Cancel of the run it is
+/// in, if it has one, interrupts the first read of a file's header there.
 #[cfg(not(target_arch = "wasm32"))]
 fn uncancelled() -> std::sync::atomic::AtomicBool {
     std::sync::atomic::AtomicBool::new(false)
@@ -1833,8 +1833,8 @@ trait SliceReads {
     }
 }
 
-/// Reads waited for, as the desktop's readers wait: `stop` heard within each (a header's first
-/// read is a step it doesn't interrupt; see [`values_header`]).
+/// Reads waited for, as the desktop's readers wait: `stop` and the run's Cancel heard within each,
+/// and none asked for once the run is cancelled (a step may read several).
 #[cfg(not(target_arch = "wasm32"))]
 struct Waiting<'a> {
     stop: &'a std::sync::atomic::AtomicBool,
@@ -1843,6 +1843,7 @@ struct Waiting<'a> {
 #[cfg(not(target_arch = "wasm32"))]
 impl SliceReads for Waiting<'_> {
     fn header(&mut self, href: &str, anonymous: bool) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let fetch = crate::service_logins::fetch_url(anonymous, href);
         Ok(values_header(&fetch, self.stop)?)
     }
@@ -1855,6 +1856,7 @@ impl SliceReads for Waiting<'_> {
         cols: (u32, u32),
         rows: (u32, u32),
     ) -> Result<std::sync::Arc<Values>, Miss> {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let fetch = crate::service_logins::fetch_url(anonymous, href);
         let read = crate::render::rustgis_tiles::cog::read_values_counted_blocking(info, &fetch, level, 0, cols, rows, self.stop)?;
         Ok(std::sync::Arc::new(read))
@@ -3154,6 +3156,19 @@ mod tests {
 
     /// Only the Planetary Computer's own Azure files are signed, so only its cubes and trends are refused for it (#3752).
     #[cfg(not(target_arch = "wasm32"))]
+    /// Once the run is cancelled, no header or window is asked for: a step may read several.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn no_read_is_asked_for_once_the_run_is_cancelled() {
+        use super::{Miss, SliceReads as _, Waiting, uncancelled};
+        let _cancelled = rustgis_data::progress::also_stop_when(std::sync::Arc::new(true.into()));
+        let said = rustgis_data::progress::check().unwrap_err().to_string();
+        let stop = uncancelled();
+        let Err(Miss::Failed(e)) = (Waiting { stop: &stop }).header("https://headers.invalid/a.tif", true) else { panic!("read") };
+        // Not a wait given up, which names the file it asked for.
+        assert_eq!(e, said);
+    }
+
     #[test]
     fn a_cube_of_signed_files_is_refused_for_the_planetary_computer_only() {
         let azure = ["https://overturemapswestus2.blob.core.windows.net/release/a.tif".to_string()];
