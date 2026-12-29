@@ -391,7 +391,7 @@ fn heights_that_cant_be_read_are_said() {
     assert!(zm_of(&ds, 0).0.is_some() && zm_of(&ds, 1) == (Some(vec![1.0, 3.0]), None) && zm_of(&ds, 2) == (None, None));
     assert!(ds.features.rows().all(|r| r.geometry().is_some()) && ds.zm_dropped);
     assert_eq!(lost_zm(&report), 1);
-    assert!(report.messages.says(&format!("Survey: {}", crate::zm_note(Some(2)))), "{:?}", report.messages);
+    assert!(report.messages.says(&format!("Survey: {}", unread(2))), "{:?}", report.messages);
 }
 
 /// The vertical system the WKT names is recorded for a layer with heights, and is still said to be
@@ -461,6 +461,31 @@ fn a_shape_without_measures_is_told_from_a_first_vertex_without_one() {
     }
 }
 
+/// A multipatch's measures are always lost: a shape of another kind in its table whose own can't be
+/// read is said beside them.
+#[test]
+fn other_shapes_in_a_multipatch_table_are_counted_too() {
+    let floor = multipatch(&[(2, vec![(0.0, 0.0, 3.0), (0.0, 10.0, 4.0), (10.0, 10.0, 4.0), (0.0, 0.0, 3.0)])]);
+    let point = zm_blob(11, &[&[[1.0, 2.0, 3.0, 7.0]]], None);
+    let cut = point[..point.len() - 1].to_vec();
+    for (blobs, notes) in [(vec![floor.clone(), point], 1), (vec![floor, cut], 2)] {
+        let (_, report) = read_zm(9, LONLAT, blobs);
+        assert!(report.messages.says(&format!("Survey: {}", crate::zm_note(Some(1)))), "{:?}", report.messages);
+        assert_eq!(
+            (lost_zm(&report), report.messages.says(&format!("Survey: {}", unread(1)))),
+            (notes, notes == 2),
+            "{:?}",
+            report.messages
+        );
+    }
+}
+
+/// What `n` features with values that can't be read say.
+fn unread(n: usize) -> String {
+    let features = if n == 1 { "1 feature".to_string() } else { format!("{n} features") };
+    format!("{features} had Z or M values (heights or measures) that can't be read, which were dropped; any others are kept")
+}
+
 /// A row's heights, then its measures, as text: NaN isn't equal to itself.
 fn told(ds: &Dataset, row: usize) -> String {
     let (z, m) = zm_of(ds, row);
@@ -507,7 +532,8 @@ fn heights_gdal_writes_are_read() {
     let polygon = "POLYGON ZM ((0 0 1 11,0 9 2 12,9 9 -3 13,9 0 4 14,0 0 1 11),(1 1 5 15,2 1 6 16,2 2 7 17,1 1 5 15))";
     std::fs::write(&csv, format!("WKT,name\n\"{polygon}\",a\n")).unwrap();
     let args = ["-f", "OpenFileGDB", "-a_srs", "EPSG:28992+5709", "-nlt", "POLYGONZM", "-nln", "zones"];
-    assert!(std::process::Command::new("ogr2ogr").args(args).arg(&gdb).arg(&csv).status().is_ok_and(|s| s.success()));
+    let ogr2ogr = crate::source::gdal::program("ogr2ogr").unwrap();
+    assert!(std::process::Command::new(ogr2ogr).args(args).arg(&gdb).arg(&csv).status().is_ok_and(|s| s.success()));
     let read = read_dir(&gdb, None).unwrap().layers;
     let (ds, report) = &read[0];
     let near = |got: Option<Vec<f64>>, want: &[f64]| {
@@ -920,7 +946,7 @@ fn a_multipatch_keeps_its_footprint_without_its_heights() {
     let z_min = ds.fields.iter().position(|f| f.name == "z_min").unwrap();
     assert_eq!([0, 1].map(|k| ds.value(k, z_min).as_f64()), [Some(1.0), None]);
     assert_eq!((lost_zm(report), report.skipped), (1, 0), "{:?}", report.messages);
-    assert!(report.messages.says(&format!("Buildings: {}", crate::zm_note(Some(1)))), "{:?}", report.messages);
+    assert!(report.messages.says(&format!("Buildings: {}", unread(1))), "{:?}", report.messages);
 }
 
 #[test]

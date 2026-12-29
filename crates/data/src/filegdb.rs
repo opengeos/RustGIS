@@ -1131,8 +1131,8 @@ fn read_table_sharing(
     let generation = crate::raster::crs::grid_generation();
     // Multipatches with points but no footprint: too few, all on one line, or not finite numbers.
     let mut no_footprint = 0usize;
-    // Multipatches decoded (their M values go even when one has no footprint).
-    let mut decoded = 0usize;
+    // Multipatches with measures (theirs go even when one has no footprint).
+    let mut measured_patches = 0usize;
     // Shapes whose heights or measures can't be read, or are infinite.
     let (mut unread_zm, mut infinite_zm, mut flat_rings) = (0usize, 0u64, 0usize);
     // Multipatches drawn as a footprint or the outline of their points.
@@ -1175,7 +1175,7 @@ fn read_table_sharing(
                     shape = Some(read.shape);
                 }
                 Ok(Decoded::Patch(patch)) => {
-                    decoded += 1;
+                    measured_patches += usize::from(patch_measures);
                     unread_zm += usize::from(patch.unread_z);
                     infinite_zm += u64::from(patch.infinite_z);
                     if let (Some((lo, hi)), Some(at)) = (patch.z, z_at) {
@@ -1232,7 +1232,15 @@ fn read_table_sharing(
     }
     // A multipatch table declares its measures for every shape.
     let from = report.messages.len();
-    ds.drop_zm(&mut report, if patch_measures { decoded } else { unread_zm });
+    ds.drop_zm(&mut report, measured_patches);
+    if unread_zm > 0 {
+        ds.zm_dropped = true;
+        let features = if unread_zm == 1 { "1 feature".to_string() } else { format!("{unread_zm} features") };
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedZm,
+            format!("{features} had Z or M values (heights or measures) that can't be read, which were dropped; any others are kept"),
+        ));
+    }
     report.messages.count_infinite_zm(infinite_zm);
     let lost: Vec<crate::loss::Note> = report.messages.drain(from..).map(|n| n.prefixed(name)).collect();
     report.messages.extend(lost);
