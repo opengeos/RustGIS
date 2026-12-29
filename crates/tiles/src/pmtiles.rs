@@ -1575,7 +1575,13 @@ pub(crate) mod tests {
 
         // Tiles in step would fit in the root however many they are: past its most entries, in
         // leaves, each gzipped by itself.
-        let many = write(all(7).map(|(z, x, y)| (z, x, y, vec![(tile_id(z, x, y) % 2) as u8])).collect(), &about).unwrap();
+        let first = |count: u64| {
+            let tiles = all(7).filter(|&(z, x, y)| tile_id(z, x, y) < count);
+            write(tiles.map(|(z, x, y)| (z, x, y, vec![(tile_id(z, x, y) % 2) as u8])).collect(), &about).unwrap()
+        };
+        let most = MAX_ROOT_ENTRIES as u64;
+        assert_eq!([most, most + 1].map(|count| u64_at(&first(count), 48).unwrap() > 0), [false, true]);
+        let many = first(21_845);
         let root = parse_dir(&gunzip(&section(&many, 8)).unwrap()).unwrap();
         let leaves = section(&many, 40);
         let mut ids = Vec::new();

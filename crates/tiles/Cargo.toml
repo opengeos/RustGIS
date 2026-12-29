@@ -21,7 +21,7 @@ tiny-skia = { workspace = true }
 image = { workspace = true, features = ["jpeg", "webp"] }
 # Vector tiles are sometimes served gzipped without saying so.
 miniz_oxide = { workspace = true }
-# The directories of the PMTiles archives written are gzipped.
+# The directories and metadata of the PMTiles archives written are gzipped.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # PMTiles archives may be compressed with Brotli or Zstandard instead of gzip.
 brotli-decompressor = { workspace = true }
