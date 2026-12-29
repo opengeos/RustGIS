@@ -233,9 +233,9 @@ fn format_revocation_failure(failure: &arcgis_auth::RevocationFailure) -> String
 pub fn poll_revocation(app: &mut RustGisApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        // Check Sending before draining notices so a completion racing with this poll is either
-        // caught right below or triggers the scheduled repaint.
-        if matches!(arcgis_auth::revoked(), Some(arcgis_auth::Revoked::Sending)) {
+        // Check in-flight revocations before draining notices so a completion racing with this
+        // poll (or an earlier revocation superseded by NotRevoked) still wakes the UI.
+        if arcgis_auth::revoking() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         let failures = arcgis_auth::take_revocation_notices();

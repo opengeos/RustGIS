@@ -59,8 +59,13 @@ pub fn status() -> Value {
 /// How the last sign-out's revocation at the portal went; null when none was sent.
 #[cfg(not(target_arch = "wasm32"))]
 fn revocation() -> Value {
+    revocation_json(arcgis_auth::revocation_status())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn revocation_json(status: Option<(arcgis_auth::Revoked, usize)>) -> Value {
     use arcgis_auth::Revoked;
-    let Some((state, not_revoked)) = arcgis_auth::revocation_status() else {
+    let Some((state, not_revoked)) = status else {
         return Value::Null;
     };
     let mut out = match state {
@@ -264,26 +269,17 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: poll background revocation completion without busy-spinning
         }
 
-        // Mixed sign-out (all sessions): one OAuth session and one static token forgotten together
-        // preserve both the OAuth revocation state and the static token note.
-        let _ = arcgis_auth::add_token(server, "synthetic-mixed-token").unwrap();
-        arcgis_auth::sign_in(portal, "client123", grant(), arcgis_auth::scopes_for(portal, None, &[]));
-        let mixed = s.run("arcgis.signOut", &json!({})).unwrap();
-        assert!(mixed["signedOut"].as_u64().unwrap_or(0) >= 2, "{mixed}");
-        assert!(matches!(mixed["signOut"]["state"].as_str(), Some("revoking" | "failed")), "{mixed}");
-        assert!(mixed["signOut"]["notRevoked"].as_u64().unwrap_or(0) >= 1, "{mixed}");
-        assert!(mixed["signOut"]["note"].as_str().is_some_and(|n| n.contains("forgotten here")), "{mixed}");
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(15); // test-wait: bound the mixed loopback revocation reply
-        loop {
-            let st = s.run("arcgis.status", &json!({})).unwrap();
-            if st["signOut"]["state"] == "failed" {
-                assert!(st["signOut"]["notRevoked"].as_u64().unwrap_or(0) >= 1, "{st}");
-                assert!(st["signOut"]["note"].as_str().is_some_and(|n| n.contains("forgotten here")), "{st}");
-                break;
-            }
-            assert!(std::time::Instant::now() < end, "mixed revocation stayed in {st}");
-            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: poll mixed background revocation completion
-        }
+        // Mixed sign-out formatting: preserves both OAuth revocation state and unrevoked static
+        // token note without calling portal-less signOut on the process-wide session store.
+        let mixed_revoking = revocation_json(Some((arcgis_auth::Revoked::Sending, 1)));
+        assert_eq!(mixed_revoking["state"], "revoking");
+        assert_eq!(mixed_revoking["notRevoked"], 1);
+        assert!(mixed_revoking["note"].as_str().is_some_and(|n| n.contains("forgotten here")));
+        let mixed_failed = revocation_json(Some((arcgis_auth::Revoked::Failed("portal offline".into()), 2)));
+        assert_eq!(mixed_failed["state"], "failed");
+        assert_eq!(mixed_failed["error"], "portal offline");
+        assert_eq!(mixed_failed["notRevoked"], 2);
+        assert!(mixed_failed["note"].as_str().is_some_and(|n| n.contains("forgotten here")));
         // Drain notices so other tests see a clean state.
         let _ = arcgis_auth::take_revocation_notices();
     }

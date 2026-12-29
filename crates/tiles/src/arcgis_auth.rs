@@ -853,7 +853,9 @@ mod native {
         /// Which sign-out [`revoked`] tells: an earlier revocation finishing late doesn't
         /// overwrite a later sign-in or sign-out.
         revocations: u64,
-        /// Completed sign-out revocation failures waiting for the desktop UI to show.
+        /// Number of background or cancelled-sign-in revocation requests currently in flight.
+        in_flight_revocations: usize,
+        /// Completed sign-out or cancelled-sign-in revocation failures waiting for the desktop UI.
         revocation_notices: Vec<RevocationFailure>,
     }
 
@@ -864,9 +866,39 @@ mod native {
             revoked: None,
             not_revoked: 0,
             revocations: 0,
+            in_flight_revocations: 0,
             revocation_notices: Vec::new(),
         });
         F.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push_revocation_notice(f: &mut Flow, failure: RevocationFailure) {
+        // Bound the queue so headless callers that never drain UI notices cannot grow it unboundedly.
+        if f.revocation_notices.len() >= super::MAX_SESSIONS {
+            f.revocation_notices.remove(0);
+        }
+        f.revocation_notices.push(failure);
+    }
+
+    struct InFlightRevocation;
+
+    impl InFlightRevocation {
+        fn enter() -> Self {
+            flow().in_flight_revocations = flow().in_flight_revocations.saturating_add(1);
+            Self
+        }
+    }
+
+    impl Drop for InFlightRevocation {
+        fn drop(&mut self) {
+            let mut f = flow();
+            f.in_flight_revocations = f.in_flight_revocations.saturating_sub(1);
+        }
+    }
+
+    /// Whether any background or cancelled-sign-in revocation request is currently in flight.
+    pub fn revoking() -> bool {
+        flow().in_flight_revocations > 0
     }
 
     /// The sign-in under way, or how the last one ended.
@@ -1026,7 +1058,7 @@ mod native {
         }
         let pending = Pending { portal, client_id: client_id.to_string(), redirect, verifier, state };
         let spawned = std::thread::Builder::new().name("rustgis-portal-sign-in".into()).spawn(move || {
-            let result = serve(&listener, &cancel, &pending);
+            let result = serve(listener, &cancel, &pending);
             let mut f = flow();
             // A newer sign-in replaced this one: its outcome isn't this one's to tell.
             if !cancel.load(Ordering::SeqCst) {
@@ -1074,7 +1106,7 @@ mod native {
         state: String,
     }
 
-    fn serve(listener: &TcpListener, cancel: &AtomicBool, p: &Pending) -> Result<Info, String> {
+    fn serve(listener: TcpListener, cancel: &AtomicBool, p: &Pending) -> Result<Info, String> {
         let callback = Callback { path: super::CALLBACK, state: &p.state, who: "the portal" };
         serve_callback(
             listener,
@@ -1101,7 +1133,7 @@ mod native {
     /// with another state, is refused and waited past. Shared by the ArcGIS and Earth Engine
     /// sign-ins.
     pub(crate) fn serve_callback<T>(
-        listener: &TcpListener,
+        listener: TcpListener,
         cancel: &AtomicBool,
         cb: &Callback,
         finish: impl FnOnce(&str) -> Result<T, String>,
@@ -1160,6 +1192,8 @@ mod native {
                 respond(&mut stream, 400, "Missing authorization code");
                 continue;
             }
+            // Release the callback port before token exchange or revocation waits on the network.
+            drop(listener);
             let result = finish(code);
             match &result {
                 Ok(signed) => respond(&mut stream, 200, &page("Signed in", &done(signed))),
@@ -1182,9 +1216,11 @@ mod native {
                     None => super::revoke_body(&p.client_id, &grant.access_token, false),
                 },
             };
-            // On the sign-in's own thread already: wait for the portal's answer so a grant
-            // RustGIS doesn't keep isn't left live without a word.
-            if unconfirmed_revocation(post_form_status("the portal", &revocation.endpoint, &revocation.body)).is_some() {
+            // On the sign-in's own thread already: wait for the portal's answer, so a grant
+            // RustGIS has discarded isn't left live without a word.
+            let _in_flight = InFlightRevocation::enter();
+            if let Some(why) = unconfirmed_revocation(post_form_status("the portal", &revocation.endpoint, &revocation.body)) {
+                push_revocation_notice(&mut flow(), RevocationFailure { failed: 1, why });
                 return Err(
                     "the sign-in was cancelled, but the portal didn't confirm revoking its token: it may stay valid there until it expires"
                         .into(),
@@ -1249,11 +1285,12 @@ mod native {
         if let Ok(v) = &json
             && let Some(err) = v.get("error")
         {
-            let detail = err
+            let detail = v
                 .get("error_description")
-                .or_else(|| err.get("message"))
-                .or_else(|| err.get("error"))
                 .and_then(serde_json::Value::as_str)
+                .or_else(|| err.get("error_description").and_then(serde_json::Value::as_str))
+                .or_else(|| err.get("message").and_then(serde_json::Value::as_str))
+                .or_else(|| err.get("error").and_then(serde_json::Value::as_str))
                 .or_else(|| err.as_str())
                 .unwrap_or("error");
             let why: String = format!("the portal refused it: {detail}").chars().take(300).collect();
@@ -1317,6 +1354,10 @@ mod native {
             unconfirmed_revocation(Ok((200, br#"{"error": {"code": 400, "error": "invalid_request"}}"#.to_vec())))
                 .is_some_and(|e| e.contains("invalid_request"))
         );
+        assert!(
+            unconfirmed_revocation(Ok((400, br#"{"error": "invalid_request", "error_description": "Token already expired"}"#.to_vec())))
+                .is_some_and(|e| e.contains("Token already expired"))
+        );
         assert!(unconfirmed_revocation(Ok((200, b"<html>Bad Gateway</html>".to_vec()))).is_some());
         assert!(unconfirmed_revocation(Err("couldn't reach the portal: offline".into())).is_some());
     }
@@ -1368,22 +1409,25 @@ mod native {
             f.revoked = Some(Revoked::Sending);
             f.not_revoked = not_revoked;
             f.revocations = f.revocations.wrapping_add(1);
+            f.in_flight_revocations = f.in_flight_revocations.saturating_add(1);
             f.revocations
         };
         let unsent = revocations.clone();
         let started = spawn(Box::new(move || {
+            let _in_flight = InFlightRevocation;
             let (outcome, failure) = run_revocations(&revocations, post);
             let mut f = flow();
             if f.revocations == generation {
                 f.revoked = Some(outcome);
             }
             if let Some(failure) = failure {
-                f.revocation_notices.push(failure);
+                push_revocation_notice(&mut f, failure);
             }
         }));
         if started.is_err() {
             let msg = unrevoked_message(unsent.len(), "the system refused a thread to send them on");
             let mut f = flow();
+            f.in_flight_revocations = f.in_flight_revocations.saturating_sub(1);
             if f.revocations == generation {
                 f.revoked = Some(Revoked::Failed(msg));
             }
@@ -1402,7 +1446,20 @@ mod native {
         let ok_post = |_: &str, _: &str| Ok((200, br#"{"success": true}"#.to_vec()));
         let err_post = |_: &str, _: &str| Err("couldn't reach the portal: offline".into());
         assert!(revoke_all_with(refuse, ok_post, vec![r(), r()], 0).is_err_and(|unsent| unsent == vec![r(), r()]));
-        assert!(revoke_all_with(|_| Ok(()), ok_post, vec![r()], 0).is_ok());
+        assert!(!revoking());
+        assert!(
+            revoke_all_with(
+                |job| {
+                    job();
+                    Ok(())
+                },
+                ok_post,
+                vec![r()],
+                0
+            )
+            .is_ok()
+        );
+        assert!(!revoking());
         assert!(revoke_all_with(refuse, ok_post, Vec::new(), 0).is_ok());
         assert_eq!(run_revocations(&[r(), r()], ok_post), (Revoked::Done, None));
         assert!(matches!(
