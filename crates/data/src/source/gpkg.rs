@@ -560,8 +560,8 @@ impl GpkgSource {
         let Columns { pk, fields, left_out, generated, .. } = read_columns(&conn, &table, None, first)?;
         let row_order = match view_key {
             ViewKey::First(_) | ViewKey::Missing(_) => RowOrder::Scan,
-            ViewKey::Rowid if view => RowOrder::Key,
-            ViewKey::Rowid => row_order(&conn, &table, pk.is_some()).map_err(err)?,
+            ViewKey::Rowid => RowOrder::Key,
+            ViewKey::Table => row_order(&conn, &table, pk.is_some()).map_err(err)?,
         };
         let kept = kept_count(&conn, &table);
         // A view isn't counted: that would compute all its rows once more.
@@ -1872,7 +1872,9 @@ fn read_columns(conn: &Connection, table: &str, geom: Option<&str>, view_key: Op
 
 /// What a view's rows are told apart by.
 enum ViewKey {
-    /// Its column named `rowid`, or a table's own key: it isn't a view.
+    /// It isn't a view: a table has a key or a rowid of its own.
+    Table,
+    /// Its column named `rowid`, whose values aren't looked at.
     Rowid,
     /// Its first column, which GeoPackage Requirement 150 makes an integer with a value of its own
     /// in every row, under any name.
@@ -1884,7 +1886,7 @@ enum ViewKey {
 /// The key of `table` when it is a view.
 fn view_key(conn: &mut Connection, table: &str) -> Result<ViewKey> {
     if !is_view(conn, table)? {
-        return Ok(ViewKey::Rowid);
+        return Ok(ViewKey::Table);
     }
     let columns = view_columns(conn, table)?;
     if columns.iter().any(|c| c.eq_ignore_ascii_case("rowid")) {
@@ -1904,7 +1906,7 @@ fn view_key(conn: &mut Connection, table: &str) -> Result<ViewKey> {
 /// key is refused, as its features, which are read in place, couldn't be told apart.
 fn feature_view_key(conn: &mut Connection, table: &str) -> Result<Option<String>> {
     match view_key(conn, table)? {
-        ViewKey::Rowid => Ok(None),
+        ViewKey::Table | ViewKey::Rowid => Ok(None),
         ViewKey::First(key) => Ok(Some(key)),
         ViewKey::Missing(first) => Err(DataError::Format(format!(
             "GeoPackage: view '{table}' can't be read: its first column, '{first}', isn't an integer with a value of its own in every row (GeoPackage Requirement 150)"
@@ -1913,10 +1915,11 @@ fn feature_view_key(conn: &mut Connection, table: &str) -> Result<Option<String>
 }
 
 /// As [`view_key`], for an attribute view, whose `rowid` column is a key only when it tells the
-/// rows apart too: a view can give any column that name.
+/// rows apart too: a view can give any column that name. That reads the view once more and holds
+/// its distinct integers meanwhile.
 fn attribute_view_key(conn: &mut Connection, table: &str) -> Result<ViewKey> {
     let key = view_key(conn, table)?;
-    if matches!(key, ViewKey::Rowid) && is_view(conn, table)? && !tells_rows_apart(conn, table, "rowid")? {
+    if matches!(key, ViewKey::Rowid) && !tells_rows_apart(conn, table, "rowid")? {
         return Ok(ViewKey::Missing("rowid".into()));
     }
     Ok(key)
