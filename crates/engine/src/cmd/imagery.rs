@@ -1178,12 +1178,11 @@ fn warp_plan(
             plan.from_file = Some(Box::new(raster));
         }
     }
-    // Its file is read as the warp runs and a fit made again reads it: what is written is never that file.
-    if let (Some(dest), Some(from)) = (&path, &plan.from_file)
-        && let Some(own) = from.path.as_deref().filter(|p| rustgis_map::paths::is_local(p))
-        && super::share::same_file(std::path::Path::new(dest), std::path::Path::new(rustgis_map::paths::local_path(own)))
-    {
-        return Err(format!("path is the scan's own file ({own}): what is written can't replace the file the scan is fitted from"));
+    // What the session reads is never what is written: the layer's own file (the warp reads it, and a fit made again would read
+    // the warp), another layer's or table's source, the open project. Said before anything is warped, ahead and here alike.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(dest) = &path {
+        super::gp::refuse_own_source(s, std::path::Path::new(dest)).map_err(|why| format!("{dest}: {why}"))?;
     }
     Ok((plan, path, new_layer, notes))
 }

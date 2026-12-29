@@ -1487,7 +1487,7 @@ pub(crate) fn null_numbers_note(path: &str, count: usize) -> Option<crate::notic
 }
 
 /// Whether `a` and `b` are the same existing file.
-pub(super) fn same_file(a: &Path, b: &Path) -> bool {
+fn same_file(a: &Path, b: &Path) -> bool {
     matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 

@@ -318,7 +318,7 @@ fn the_file_written_is_never_the_file_the_scan_is_fitted_from() {
                 let mut p = asked("copy", &path);
                 p["cog"] = json!(cog);
                 let here = s.run("raster.georeference", &p).unwrap_err();
-                assert!(here.contains("the scan's own file"), "{here}");
+                assert!(here.contains("is the source of layer 'portrait'"), "{here}");
                 let started = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &p).err();
                 assert_eq!(started.as_deref(), Some(here.as_str()));
                 assert_eq!(std::fs::read(&own).unwrap(), before, "the scan's file is as it was");
@@ -334,7 +334,7 @@ fn the_file_written_is_never_the_file_the_scan_is_fitted_from() {
         let id = s.map().layer_by_name("portrait").unwrap().id;
         s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().path = Some(format!("file://{}", own.display()));
         let said = s.run("raster.georeference", &asked("copy", &link)).unwrap_err();
-        assert!(said.contains("the scan's own file"), "{said}");
+        assert!(said.contains("is the source of layer 'portrait'"), "{said}");
         assert_eq!(std::fs::read(&own).unwrap(), before);
     });
 }
@@ -417,7 +417,6 @@ fn a_grey_scan_keeps_its_transparency_in_a_plain_file_as_in_a_cloud_optimised_on
             assert_eq!(file.bands[1].data[0], 0.0, "{name}: the corner is see-through");
             read.push((name, file));
         }
-        let bits = |r: &rustgis_data::raster::Raster| r.bands.iter().flat_map(|b| b.data.iter().map(|v| v.to_bits())).collect::<Vec<_>>();
         for (name, file) in &read {
             assert_eq!(bits(file), bits(&read[0].1), "{name}: the same pixels as the cloud-optimised file");
         }
@@ -433,5 +432,75 @@ fn a_grey_scan_keeps_its_transparency_in_a_plain_file_as_in_a_cloud_optimised_on
             assert!(e.contains("too_big.tif") && e.contains("memory") && e.contains("cog") && !e.contains("\"band\""), "{e}");
         }
         assert_eq!(listing(&dir), before, "nothing was written");
+    });
+}
+
+/// What the session reads is never overwritten by the file written: a scan not yet fitted or turned, written over through a
+/// link or a hard link to its file.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn a_path_that_is_a_file_something_reads_is_refused_before_anything_is_written() {
+    let dir = std::env::temp_dir().join(format!("rustgis-georef-save-reads-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    clean_after(&dir, || {
+        let own = dir.join("scan.png");
+        image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8 * 6, y as u8 * 10, 0])).save(&own).unwrap();
+        let (link, hard) = (dir.join("link.tif"), dir.join("hard.tif"));
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        std::fs::hard_link(&own, &hard).unwrap();
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": own.display().to_string(), "name": "portrait"})).unwrap();
+        let before = std::fs::read(&own).unwrap();
+        let refused = |s: &mut Session, p: &Value, source: &str| {
+            let here = s.run("raster.georeference", p).unwrap_err();
+            assert!(here.contains(&format!("is the source of layer '{source}'")), "{here}");
+            let started = crate::cmd::reads::read_ahead(s, "raster.georeference", p).err();
+            assert_eq!(started.as_deref(), Some(here.as_str()));
+        };
+        // A scan not yet fitted, written over through a link or a hard link; turned, the same.
+        for path in [&link, &hard] {
+            refused(&mut s, &asked("copy", path), "portrait");
+        }
+        s.run("raster.moveScan", &json!({"layer": "portrait", "extent": [10.0, 20.0, 14.0, 22.0], "turn": 30})).unwrap();
+        refused(&mut s, &asked("copy", &link), "portrait");
+        assert_eq!(std::fs::read(&own).unwrap(), before, "the scan's file is as it was");
+        assert_eq!(listing(&dir), ["hard.tif", "link.tif", "scan.png"], "nothing staged beside them");
+    });
+}
+
+/// What the session reads is never overwritten by the file written: another layer's source, and a raster with coordinates
+/// replaced by its own warp (a second run to the same `path` included); a file nothing reads is written beside them.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_path_that_is_another_layers_source_or_the_rasters_own_file_is_refused() {
+    let dir = std::env::temp_dir().join(format!("rustgis-georef-save-layers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    clean_after(&dir, || {
+        let own = dir.join("scan.png");
+        image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8 * 6, y as u8 * 10, 0])).save(&own).unwrap();
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": own.display().to_string(), "name": "portrait"})).unwrap();
+        let refused = |s: &mut Session, p: &Value, source: &str| {
+            let here = s.run("raster.georeference", p).unwrap_err();
+            assert!(here.contains(&format!("is the source of layer '{source}'")) && here.contains(".tif"), "{here}");
+            let started = crate::cmd::reads::read_ahead(s, "raster.georeference", p).err();
+            assert_eq!(started.as_deref(), Some(here.as_str()));
+        };
+        // Another layer's source: the file a layer made from this scan reads.
+        let first = dir.join("first.tif");
+        ahead(&mut s, &asked("first", &first)).unwrap();
+        let written = std::fs::read(&first).unwrap();
+        refused(&mut s, &asked("second", &first), "first");
+        // A raster with coordinates, warped with no name, replacing its own file.
+        let mut no_name = asked("x", &first);
+        no_name["layer"] = json!("first");
+        no_name.as_object_mut().unwrap().remove("name");
+        refused(&mut s, &no_name, "first");
+        assert_eq!(std::fs::read(&first).unwrap(), written, "the other layer's file is as it was");
+        assert_eq!(listing(&dir), ["first.tif", "scan.png"], "nothing staged beside them");
+        // A file that nothing reads is written, in the folder of the others.
+        assert!(ahead(&mut s, &asked("third", &dir.join("third.tif"))).is_ok());
     });
 }
