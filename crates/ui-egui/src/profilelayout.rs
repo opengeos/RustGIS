@@ -1,7 +1,9 @@
 //! The Profile pane's Add to Layout (#5194): the line it has profiled put on a layout as a path
 //! section of a map frame, with its profile as a free element, in one undo step.
 
+use rustgis_engine::data::{Dataset, Geometry};
 use rustgis_engine::geom::Coord;
+use rustgis_engine::map::Layer;
 use rustgis_engine::map::layout::{ElementKind, Layout, PROFILE_GAP, Section};
 use serde_json::{Value, json};
 
@@ -24,8 +26,11 @@ impl ProfileSource {
         let map = app.session.map();
         let mut params = params.clone();
         let line = params.get("lines").and_then(Value::as_str).and_then(|n| map.layer_by_name(n));
-        if let (Some(row), Some(object)) = (line.and_then(|l| l.selection.first()), params.as_object_mut())
-            && !object.contains_key("row")
+        // All Selected shows the first of the selected lines it can profile, and reads no "row".
+        let all = command == "profile.alongSelected";
+        let row = line.and_then(|l| if all { first_profiled(l) } else { l.selection.first().copied() });
+        if let (Some(row), Some(object)) = (row, params.as_object_mut())
+            && (all || !object.contains_key("row"))
         {
             object.insert("row".into(), json!(row));
         }
@@ -38,6 +43,20 @@ impl ProfileSource {
         }
         ProfileSource { command, params, map: map.name.clone() }
     }
+}
+
+/// The row of the first selected line of `l` that `profile.alongSelected` profiles: a line of two
+/// vertices or more that can be given in longitude/latitude.
+fn first_profiled(l: &Layer) -> Option<usize> {
+    let to = l.dataset.lonlat_conversion().ok()?;
+    l.selection.iter().copied().find(|&row| {
+        let feature = l.dataset.features.row(row);
+        let geometry = feature.as_ref().and_then(|f| f.geometry());
+        geometry.is_some_and(|g| {
+            matches!(&*g, Geometry::Line(parts) if parts.iter().flatten().nth(1).is_some())
+                && Dataset::converted_to_lonlat(&to, &g).is_some()
+        })
+    })
 }
 
 /// A profile's height on a layout page at most (mm), and at most this share of the page's.
@@ -242,6 +261,24 @@ mod tests {
         cant(&mut app, "raster 'DEM' is gone");
         assert_eq!(app.session.undo_depth(), steps + 2, "only the lock and unlock");
         assert!(app.session.project.layouts[0].elements.iter().all(|e| !e.kind.is_profile()));
+    }
+
+    #[test]
+    fn all_selected_puts_the_line_it_shows_on_the_layout() {
+        let mut app = app();
+        let c = Coord::new;
+        let mut ds = data::Dataset::new("Gappy", data::GeometryType::Polyline, Vec::new());
+        ds.push(None, Vec::new());
+        ds.push(Some(data::Geometry::Line(vec![vec![c(8.0, 49.0), c(10.0, 50.0)]])), Vec::new());
+        app.session.map_mut().add_dataset(ds);
+        app.session.run("select.byAttributes", &json!({"layer": "Gappy", "where": "1 = 1"})).unwrap();
+        app.run("layout.new", json!({"page": "a4", "template": "map"})).unwrap();
+        // The first selected row has no geometry: the profile shown is the second's.
+        let p = json!({"layer": "DEM", "lines": "Gappy"});
+        let source = ProfileSource::of(&app, "profile.alongSelected", &p);
+        let shown = app.run("profile.alongSelected", p).unwrap()[0].clone();
+        add(&mut app, 0, &source, &shown);
+        assert!(!said(&app).1, "{:?}", said(&app));
     }
 
     #[test]
