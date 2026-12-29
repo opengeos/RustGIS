@@ -7342,6 +7342,8 @@ fn hostile_junk() -> Vec<Value> {
         json!({"kind": "legend", "element": 1, "patchWidth": -1e308, "patchHeight": 1e308}),
         json!({"kind": "legend", "element": 1, "patchShape": [{"x": f64::MAX}]}),
         json!({"kind": "legend", "element": 1, "patchShape": "x".repeat(5000)}),
+        json!({"kind": "legend", "element": 1, "linePatch": [{"x": f64::MAX}]}),
+        json!({"kind": "legend", "element": 1, "linePatch": "x".repeat(5000)}),
         json!({"kind": "legend", "element": 1, "wrapWidth": [{"x": f64::MAX}]}),
         json!({"kind": "legend", "element": 1, "wrapWidth": 1e308}),
         json!({"kind": "legend", "element": 1, "layerOrder": vec!["x".repeat(64); 1001]}),
@@ -50237,6 +50239,8 @@ fn export_raster_puts_a_tile_layer_s_tiles_together() {
     let raster = s.map().layers.iter().find(|l| l.is_raster()).map(|l| l.name.clone()).unwrap();
     let e = s.run("share.exportRaster", &json!({"layer": raster, "path": at(&dir.join("r.tif")), "bbox": [0, 0, 1, 1]})).unwrap_err();
     assert!(e.contains("for a tile layer"), "{e}");
+    // That layer reads the file now, so the rest is written beside it.
+    let path = dir.join("beside.tif");
     // Lossy both ways: a box where nothing is drawn (the see-through quarter) says so…
     let warned = |s: &Session, n: usize, what: &str| {
         s.notices[n..].iter().any(|x| x.severity == rustgis_data::diagnostics::Severity::Warning && x.text.contains(what))
