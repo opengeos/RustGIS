@@ -1,8 +1,8 @@
 //! Recover the ordinates of an output from the source paths that pass through it.
 
+use crate::convert::projected_extent;
 use crate::extent_index::ExtentIndex;
 use crate::heights::{self, Taken};
-use crate::tools::projected_extent;
 use rustgis_data::loss::{LossCode, LossMessage};
 use rustgis_data::{Coord, Dataset, Geometry, HowMany, RowRef, Zm};
 use rustgis_geom::Extent;
@@ -171,25 +171,29 @@ impl<'a> Sources<'a> {
 impl Large<'_> {
     /// The box around the edges that start at each [`RUN`] of the geometry's vertices, over all its
     /// parts, from the second lookup on.
-    fn runs(&self, project: impl Fn(Coord) -> Coord) -> Option<&[Extent]> {
+    fn runs(&self, project: impl Fn(Coord) -> Coord) -> Result<Option<&[Extent]>, String> {
         if self.seen.set(()).is_ok() {
-            return None;
+            return Ok(None);
         }
-        let made = self.runs.get_or_init(|| {
-            let mut runs = vec![Extent::EMPTY; self.geometry.coord_count().div_ceil(RUN)];
-            let mut offset = 0;
-            let each = parts(self.geometry, |part, ring| {
-                for i in 0..part.len() {
-                    if let (Some(run), Some(edge)) = (runs.get_mut((offset + i) / RUN), edge_extent(part, i, ring, &project)) {
-                        *run = run.union(&edge);
-                    }
+        if let Some(known) = self.runs.get() {
+            return Ok(Some(known));
+        }
+        // Threads that need it at the same time each make it: none waits for one that is cancelled.
+        let mut runs = vec![Extent::EMPTY; self.geometry.coord_count().div_ceil(RUN)];
+        let mut offset = 0;
+        parts(self.geometry, |part, ring| {
+            for i in 0..part.len() {
+                if i.is_multiple_of(4096) {
+                    crate::control::check()?;
                 }
-                offset += part.len();
-                Ok(())
-            });
-            each.map_or_else(|_| Box::default(), |()| runs.into_boxed_slice())
-        });
-        Some(made)
+                if let (Some(run), Some(edge)) = (runs.get_mut((offset + i) / RUN), edge_extent(part, i, ring, &project)) {
+                    *run = run.union(&edge);
+                }
+            }
+            offset += part.len();
+            Ok(())
+        })?;
+        Ok(Some(self.runs.get_or_init(|| runs.into_boxed_slice())))
     }
 }
 
@@ -230,7 +234,7 @@ impl Source {
             while from < part.len() {
                 let run = (offset + from) / RUN;
                 let to = if runs.is_some() { part.len().min((run + 1) * RUN - offset) } else { part.len() };
-                let near = |query: Extent| runs.and_then(|runs| runs.get(run)).is_none_or(|run| run.intersects(&query));
+                let near = |query: Extent| runs.and_then(|runs| runs.get(run)).is_none_or(|bounds| bounds.intersects(&query));
                 if window.extent.is_none_or(near) {
                     Self::add_part(vertices, (part, from..to), ring, ordinates, (source, offset), &project, (tool, window))?;
                 }
@@ -668,7 +672,10 @@ impl Notices {
             // Vertex records, packed tree construction and a worst-case candidate list.
             let limit = *limit.get_or_insert_with(rustgis_data::memory::thread_scratch) / (2 * size_of::<Vertex>() + 72);
             let large = scope.and(sources).and_then(|sources| sources.large(&g));
-            let runs = large.as_ref().and_then(|large| large.runs(&project));
+            let runs = match &large {
+                Some(large) => large.runs(&project)?,
+                None => None,
+            };
             Source::add(&mut vertices, &g, ordinates, &project, (tool, Window { extent: scope, limit }), runs)?;
         }
         let whole_dimensions = whole.as_deref().map_or([false; 2], |zm| [zm.z().is_some(), zm.m().is_some()]);
@@ -1059,8 +1066,8 @@ mod tests {
         let values: Vec<f64> = (0..own.coord_count()).map(|i| i as f64).collect();
         let sources = Sources::default();
         let large = sources.large(&Cow::Borrowed(&own)).unwrap();
-        assert!(large.runs(|c| c).is_none(), "the only lookup of a source makes no boxes");
-        let runs = large.runs(|c| c).unwrap();
+        assert!(large.runs(|c| c).unwrap().is_none(), "the only lookup of a source makes no boxes");
+        let runs = large.runs(|c| c).unwrap().unwrap();
         let row = rustgis_data::Feature::new(1, Some(own.clone()), vec![]);
         for _ in 0..2 {
             assert_eq!(Sources::default().extent(row.as_row()), projected_extent(&own));
