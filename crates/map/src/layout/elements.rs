@@ -211,9 +211,9 @@ pub enum ElementKind {
         color: Option<Rgba>,
         /// The size of its layers' names, in points, within [`LAYOUT_TEXT_SIZE`] (#2581); its
         /// classes' labels and subtitle are drawn at 17/18 of it (#4210). Its title, rows, swatches
-        /// and gaps follow in proportion,
-        /// a point symbol keeping the size the map draws it at. [`LEGEND_TEXT_PT`] unless set,
-        /// and left out then, so layouts saved before keep their bytes.
+        /// and gaps follow in proportion, a point symbol keeping the size the map draws it at unless
+        /// `scaling` says otherwise. [`LEGEND_TEXT_PT`] unless set, and left out then, so layouts
+        /// saved before keep their bytes.
         #[serde(default = "legend_text_pt", skip_serializing_if = "is_legend_text_pt")]
         text_size: f64,
         /// How its rows are fitted into its box: in its columns and at its text size as set

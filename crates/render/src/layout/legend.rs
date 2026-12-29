@@ -305,11 +305,14 @@ pub(super) struct Look {
     /// Its classes drawn flush left, as a one-symbol layer's row is: no layer name is shown over
     /// them (#3749). Else they are indented under it.
     pub(super) flush: bool,
+    /// The scale denominator its layers' reference scales are read at, for the ink of its line and
+    /// polygon swatches (#3736); 0 for their own sizes.
+    pub(super) scale: f64,
 }
 
 impl From<Patch> for Look {
     fn from(patch: Patch) -> Self {
-        Look { patch, face: text::Face::default(), styles: LegendStyles::default(), wrap: None, flush: false }
+        Look { patch, face: text::Face::default(), styles: LegendStyles::default(), wrap: None, flush: false, scale: 0.0 }
     }
 }
 
@@ -361,7 +364,7 @@ pub(super) fn legend_size(text_size: f64) -> f32 {
 
 impl<'a> LegendOptions<'a> {
     pub(super) fn look(&self) -> Look {
-        Look { patch: self.patch, face: self.face, styles: self.styles, wrap: self.wrap, flush: !self.names }
+        Look { patch: self.patch, face: self.face, styles: self.styles, wrap: self.wrap, flush: !self.names, scale: self.scale }
     }
 
     /// How many times its symbol's size the legend draws a row of `l`: the layer's own at the
@@ -423,21 +426,36 @@ impl LegendRow<'_> {
         if let LegendRow::Sizes(_, block) = self {
             return block.iter().map(|(_, ink)| ink.side).fold(0.0, f32::max);
         }
-        let (l, patch) = match self {
-            LegendRow::Plain(l, _, patch) => (l, *patch),
-            LegendRow::Class(l, _, own) => (l, own.patch),
-            _ => return 0.0,
-        };
+        let (LegendRow::Plain(l, ..) | LegendRow::Class(l, ..)) = self else { return 0.0 };
         if l.geometry_type() != GeometryType::Point {
             return 0.0;
         }
-        let (s, strokes) = match self {
-            LegendRow::Class(_, en, _) => (en.symbol, row_strokes(l, en)),
-            _ => (l.renderer.symbol_for(&l.dataset, 0), l.line_strokes.as_slice()),
-        };
         // A patch draws the point plain, in its colours and width (#3735).
-        let ((s, strokes, _), _) = patched(l, (s, strokes, &[]), patch, None);
-        point_side(l, &s, &strokes, scale)
+        self.symbol(None).map_or(0.0, |((s, strokes, _), _)| point_side(l, &s, &strokes, scale))
+    }
+
+    /// What it draws as its swatch at `placed`, with the legend's own patch ([`patched`]); `None`
+    /// for a row that isn't one layer's or class's.
+    fn symbol(&self, placed: Option<swatch::Placed>) -> Option<(swatch::Patched<'_>, GeometryType)> {
+        Some(match self {
+            LegendRow::Plain(l, _, patch) => {
+                let s = l.renderer.symbol_for(&l.dataset, 0);
+                patched(l, (s, l.line_strokes.as_slice(), l.fill_layers.as_slice()), *patch, placed)
+            }
+            LegendRow::Class(l, en, own) => patched(l, (en.symbol, row_strokes(l, en), row_fills(l, en)), own.patch, placed),
+            _ => return None,
+        })
+    }
+
+    /// The height its line or polygon swatch needs in the middle of a row `own` points tall for all
+    /// of its ink, in points ([`swatch::swatch_ink`]); 0 for one without ink.
+    fn swatch_height(&self, l: &rustgis_map::Layer, own: f32, size: f32, look: Look) -> f32 {
+        let across = look.patch.across(size, 1.0);
+        let (cell, k) = ((0.0, 0.0, across.width, own), l.size_factor(look.scale));
+        let ink = self
+            .symbol(Some((cell, across, k)))
+            .and_then(|((s, strokes, fills), gt)| swatch::swatch_ink(cell, gt, (&s, &strokes, fills), (across, k)));
+        ink.map_or(0.0, |ink| 2.0 * (own / 2.0 - ink.top()).max(ink.bottom() - own / 2.0))
     }
 
     /// Its height at 1:`scale` in a legend `size` times the default ([`legend_size`]), in points:
@@ -484,19 +502,26 @@ impl LegendRow<'_> {
 
     /// [`LegendRow::height_beside`] with the space the legend leaves between its rows (#3736): an
     /// entry takes more or less of a row of text round it. Closer rows stop where their texts, or a
-    /// point round their symbols, would touch; those that touch already come no closer.
-    fn height_spaced(&self, side: f32, size: f32, look: Look) -> f32 {
+    /// point round their symbols' ink, would touch, and names `broken` into lines as far apart as
+    /// their lines are; those that touch already come no closer.
+    fn height_spaced(&self, side: f32, size: f32, look: Look, broken: bool) -> f32 {
         let own = self.height_beside(side, size, look);
-        let least = match self {
-            LegendRow::Plain(l, ..) | LegendRow::Class(l, ..) => {
-                let point = l.geometry_type() == GeometryType::Point;
-                let symbol = if point { grown(side, look.patch.scaling.points(size)) } else { look.patch.height * size };
-                self.label(size, look).map_or(0.0, |(_, pt, _)| pt * 1.33).max(symbol + size)
-            }
-            LegendRow::Sizes(..) | LegendRow::Heat(..) => own,
-            _ => return own,
+        if !matches!(self, LegendRow::Plain(..) | LegendRow::Class(..) | LegendRow::Sizes(..) | LegendRow::Heat(..)) {
+            return own;
+        }
+        let spaced = own + (look.patch.scaling.row_gap as f32 - 1.0) * self.text_height(size, look);
+        if spaced >= own {
+            return spaced;
+        }
+        let (LegendRow::Plain(l, ..) | LegendRow::Class(l, ..)) = self else { return own };
+        let symbol = if l.geometry_type() == GeometryType::Point {
+            grown(side, look.patch.scaling.points(size))
+        } else {
+            self.swatch_height(l, own, size, look)
         };
-        (own + (look.patch.scaling.row_gap as f32 - 1.0) * self.text_height(size, look)).max(least.min(own))
+        let line = self.label(size, look).map_or(0.0, |(_, pt, face)| text::styled_clearance(pt * 1.33, face));
+        let lines = if broken { self.broken_lines_pitch(size, look) } else { 0.0 };
+        spaced.max(line.max(lines).max(symbol + size).min(own))
     }
 
     /// Its name or label as a legend `size` times the default drawn as `look` writes it, with its
@@ -727,9 +752,14 @@ impl RowSizes {
     pub(super) fn of(rows: &[LegendRow], sides: &[f32], size: f32, look: impl Into<Look>) -> Self {
         let look: Look = look.into();
         let (patch, flush) = (look.patch, look.flush);
-        let mut heights: Vec<f32> = rows.iter().zip(sides).map(|(row, &side)| row.height_spaced(side, size, look)).collect();
         let (lines, pitches): (Vec<Vec<String>>, Vec<f32>) =
             rows.iter().map(|row| if fit_cancelled() { Default::default() } else { row.broken_lines(size, look) }).unzip();
+        let mut heights: Vec<f32> = rows
+            .iter()
+            .zip(sides)
+            .zip(&lines)
+            .map(|((row, &side), lines)| row.height_spaced(side, size, look, !lines.is_empty()))
+            .collect();
         let mut below: Vec<f32> = lines.iter().zip(pitches).map(|(lines, pitch)| lines.len().saturating_sub(1) as f32 * pitch).collect();
         let paragraphs: Vec<Vec<String>> =
             rows.iter().map(|row| if fit_cancelled() { Vec::new() } else { row.paragraph_lines(size, look) }).collect();
@@ -1419,7 +1449,7 @@ pub(super) fn fit_legend_patched(
     (room_w, room_h): (f32, f32),
     (scale, text_size): (f64, f64),
 ) -> Fitted {
-    fit_measured(rows, &symbol_sides(rows, scale), (columns, fit), (room_w, room_h), (text_size, look.into())).0
+    fit_measured(rows, &symbol_sides(rows, scale), (columns, fit), (room_w, room_h), (text_size, Look { scale, ..look.into() })).0
 }
 
 /// [`fit_legend_patched`] of a legend with the default patch.
@@ -2816,6 +2846,7 @@ impl LegendAsked<'_> {
             styles: self.styles,
             wrap: self.wrap,
             flush: !self.layer_names,
+            scale: 0.0,
         }
     }
 }
@@ -2946,7 +2977,7 @@ fn asked_measures<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl 
     let size = legend_size(asked.text_size);
     asked_rows(map, scale, asked, |rows, unshown| {
         let sides = symbol_sides(rows, scale);
-        let sizes = RowSizes::of(rows, &sides, size, asked.look());
+        let sizes = RowSizes::of(rows, &sides, size, Look { scale, ..asked.look() });
         with(Measured::new(rows, &sides, &sizes), unshown)
     })
 }

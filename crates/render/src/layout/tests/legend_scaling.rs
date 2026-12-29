@@ -1,7 +1,7 @@
 //! How large a legend draws its point symbols and how far apart its rows are (#3736).
 
 use super::*;
-use rustgis_map::layout::{LegendScaling, LegendSizes};
+use rustgis_map::layout::{LegendLinePatch, LegendScaling, LegendSizes};
 
 const RED: Rgba = Rgba::rgb(255, 0, 0);
 
@@ -148,16 +148,98 @@ fn a_row_gap_moves_the_rows_of_layers_and_classes_apart_and_nothing_else() {
 #[test]
 fn closer_rows_stop_short_of_running_into_each_other() {
     let gap = |map: &Map, sizes, gap| heights(map, &with(scaling(false, 1.0, gap), 1.0, sizes));
-    // A small symbol's row comes down to its text's height, a larger one's to a point more than it
+    // A small symbol's row comes down to what its text needs, a larger one's to a point more than it
     // takes, and one its row just holds stays.
     let row = |side| gap(&squares(side), LegendSizes::Rows, 0.5)[0];
-    assert!((row(4.0) - LEGEND_NAME_PT * 1.33).abs() < 1e-3 && row(4.0) < LEGEND_ROW, "{}", row(4.0));
-    assert!((row(10.0) - 13.0).abs() < 1e-3, "{}", row(10.0));
+    let text = text::styled_clearance(LEGEND_NAME_PT * 1.33, text::Face::default());
+    assert!((row(4.0) - text).abs() < 1e-3 && (LEGEND_NAME_PT * 1.33..LEGEND_ROW).contains(&text), "{} {text}", row(4.0));
+    assert!((row(11.5) - 14.8).abs() < 1e-3, "{}", row(11.5));
     assert_eq!(gap(&squares(40.0), LegendSizes::Rows, 0.5), gap(&squares(40.0), LegendSizes::Rows, 1.0));
     let nested = |g| gap(&sized(), LegendSizes::Nested, g);
     assert_eq!(nested(0.5), nested(1.0));
     let apart = nested(2.0).iter().sum::<f32>() - nested(1.0).iter().sum::<f32>();
     assert_eq!(apart, LEGEND_ROW, "round the block, not in it");
+}
+
+/// A line or area layer drawn in one red symbol, its line `width` points wide, over `under`.
+fn stroked(gt: GeometryType, width: f32, under: Option<f32>) -> Map {
+    let s =
+        rustgis_map::Symbol { stroke: RED, stroke_width: width, fill: Rgba::rgb(255, 255, 255), ..rustgis_map::Symbol::default_for(gt, 0) };
+    shape_legend_map(gt, |l| {
+        l.renderer = rustgis_map::Renderer::Single(s);
+        l.line_strokes = under.into_iter().chain([width]).filter(|_| under.is_some()).map(|w| plain_stroke(RED, w)).collect();
+    })
+}
+
+/// The legend of `map` in a white picture 1000 by 600 pixels, 8 pixels a point.
+fn drawn_large(map: &Map, options: LegendOptions) -> Pixmap {
+    let mut pm = Pixmap::new(1000, 600).unwrap();
+    pm.fill(tiny_skia::Color::WHITE);
+    crate::canvas::with_canvas(&mut pm, |c| {
+        legend(c, Rect::from_xywh(0.0, 0.0, 1000.0, 600.0).unwrap(), map, ("", 1), None, options, 8.0);
+    });
+    pm
+}
+
+/// Closer rows never cut a line's or an area's swatch: it has as many rows of ink as at the usual gap.
+#[test]
+fn closer_rows_keep_the_ink_of_wide_outlines_and_lines() {
+    let mut cut = Vec::new();
+    for (what, map, line) in [
+        ("an outline of 4 points", stroked(GeometryType::Polygon, 4.0, None), LegendLinePatch::Zigzag),
+        ("a straight line of 14", stroked(GeometryType::Polyline, 14.0, None), LegendLinePatch::Straight),
+        ("a zigzag of 4 in a casing of 6", stroked(GeometryType::Polyline, 4.0, Some(6.0)), LegendLinePatch::Zigzag),
+    ] {
+        let rows = |gap| {
+            let mut options = with(scaling(false, 1.0, gap), 1.0, LegendSizes::Rows);
+            options.patch.line = line;
+            let (_, _, y0, y1) = found(&drawn_large(&map, options), red);
+            y1 + 1 - y0
+        };
+        if rows(0.5).abs_diff(rows(1.0)) > 1 {
+            cut.push((what, rows(0.5), rows(1.0)));
+        }
+    }
+    assert!(cut.is_empty(), "{cut:?}");
+}
+
+/// The runs of rows with ink, from the first to the last of each, in a legend at the least gap of
+/// point layers called `names`, their symbols not seen on the paper, at 8 pixels a point.
+fn text_runs(names: &[&str], wrap: Option<f64>) -> Vec<(u32, u32)> {
+    let white = Rgba::rgb(255, 255, 255);
+    let s = rustgis_map::Symbol { size: 3.0, fill: white, stroke: white, ..rustgis_map::Symbol::default_for(GeometryType::Point, 0) };
+    let mut map = Map::new("m");
+    for name in names.iter().rev() {
+        let mut ds = rustgis_data::Dataset::new(*name, GeometryType::Point, Vec::new());
+        ds.push(Some(rustgis_data::Geometry::Point(Coord::new(0.0, 0.0))), Vec::new());
+        let id = map.add_dataset(ds);
+        map.layer_mut(id).unwrap().renderer = rustgis_map::Renderer::Single(s);
+    }
+    let pm = drawn_large(&map, LegendOptions { wrap, ..with(scaling(false, 1.0, 0.5), 1.0, LegendSizes::Rows) });
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for y in (0..600).filter(|&y| (0..1000).any(|x| pm.pixel(x, y).is_some_and(|p| p.green() < 250))) {
+        match runs.last_mut() {
+            Some(run) if run.1 + 1 == y => run.1 = y,
+            _ => runs.push((y, y)),
+        }
+    }
+    runs
+}
+
+#[test]
+fn closer_rows_keep_a_descender_off_the_accent_under_it() {
+    // An accent can be a run of its own over its letter.
+    let alone = text_runs(&["Praça"], None).len() + text_runs(&["Área"], None).len();
+    let both = text_runs(&["Praça", "Área"], None);
+    assert_eq!(both.len(), alone, "{both:?}");
+}
+
+#[test]
+fn closer_rows_keep_names_of_two_lines_apart_as_their_lines_are() {
+    let runs = text_runs(&["xoxo xoxo", "oxox oxox"], Some(7.0));
+    let between: Vec<u32> = runs.windows(2).map(|w| w[1].0 - w[0].1).collect();
+    assert_eq!(between.len(), 3, "two names of two lines: {runs:?}");
+    assert!(between[1] + 1 >= between[0].max(between[2]), "{between:?}");
 }
 
 /// The largest symbol and scale stay within what a legend draws, and a wrong value draws as usual.

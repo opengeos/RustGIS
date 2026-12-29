@@ -756,6 +756,15 @@ pub(crate) fn styled_base(px: f32, face: Face) -> f32 {
     })
 }
 
+/// How far apart, in pixels, two lines of text at `px` in `face` are for the descenders of one to
+/// clear the accented capitals of the next: from the foot of its lowest letters to the top of its
+/// highest. An em without a font.
+pub(crate) fn styled_clearance(px: f32, face: Face) -> f32 {
+    /// Large, as bounds are whole pixels.
+    const MEASURED: f32 = 1000.0;
+    styled_bounds("ÂÅÉÇgjpqy", MEASURED, face, 0.0).map_or(px, |ink| ink.height() / MEASURED * px)
+}
+
 /// Ink bounds relative to the pen's start and the line's centre, measured as [`styled_at`]
 /// draws it. Whitespace has no bounds; fallback glyphs, spacing and synthetic italics count.
 pub(crate) fn styled_bounds(text: &str, px: f32, face: Face, spacing: f32) -> Option<Rect> {

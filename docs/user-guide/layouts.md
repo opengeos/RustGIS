@@ -866,7 +866,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   - **Row spacing** (`"rowGap"`, 0.5 to 3, 1 unless set; in percent in the Format pane): how far
     apart the rows of layers and classes are. At 2 a plain row is twice as tall, and a taller one
     (a large symbol, a broken name) has as much more space round it; below 1 rows come closer, but
-    stop where their texts or symbols would touch. A block of nested sizes or a heat map's bar takes
+    stop where their texts or the ink of their symbols would touch. With the usual symbols and Segoe
+    UI, a layer's row stops at about 93 percent of its height and a class's at about 88, so lower
+    values change nothing more; a name broken into lines stays as far from the next as its lines are
+    from each other. A block of nested sizes or a heat map's bar takes
     the space round it, not inside, and never less than now. The title, headings, names over
     classes, web layers' legend pictures and the gap between columns don't change. The columns, the
     fit and the cut-off notice count the new heights. `null` gives the usual back.
@@ -1087,7 +1090,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     or the legend's edge begins, so it doesn't cover its label, another column or what lies past
     the legend). A
     point symbol keeps the size the map draws it at, its row growing only when the symbol needs it,
-    so a legend of proportional symbols still matches the map, unless `"pointSymbols"` is `"text"`.
+    so a legend of proportional symbols still matches the map, unless `"pointSymbols"` is `"text"`
+    or `"pointScale"` isn't 1.
     `"textSize": null` gives the default
     back. A size its box no longer holds says what the legend loses, and so does a box made too
     small for a legend with a size of its own (see Columns for when a legend says so).
