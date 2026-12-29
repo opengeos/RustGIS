@@ -6160,6 +6160,51 @@ mod tests {
         relay.stop();
     }
 
+    /// Waits for the read under way to leave its result, not landed yet.
+    fn written(app: &RustGisApp) {
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while app.reads.job.as_ref().is_some_and(|j| j.slot.lock().unwrap().is_none()) {
+            assert!(std::time::Instant::now() < end, "the export never ended");
+            std::thread::sleep(Duration::from_millis(5)); // test-wait: polls the export's worker
+        }
+    }
+
+    /// RustGIS closing tells an MCP client what became of the export it waits for (#2008): the file
+    /// written, with the code of what it lost and none when it lost nothing, or the file one still
+    /// under way may yet write.
+    #[test]
+    fn a_client_hears_of_its_export_as_rustgis_closes() {
+        use std::io::{BufRead, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        // The map is small enough to leave some of the view out.
+        let map = json!({"width": 64, "height": 48});
+        let layer = json!({"layer": "Countries"});
+        for (command, given, name, ended, lost) in [
+            ("share.exportMap", map, "map.png", true, true),
+            ("share.exportLayer", layer.clone(), "clean.geojson", true, false),
+            ("share.exportLayer", layer, "late.geojson", false, false),
+        ] {
+            let file = dir.path().join(name);
+            let mut app = RustGisApp::with_sample();
+            app.reads_off_frame = true;
+            let mut p = given;
+            p["path"] = json!(file);
+            let (relay, _grant, client, ahead) = paused_relay(&mut app, relay_command(1, command, p));
+            admitted(&mut app, ahead, relay.clone());
+            written(&app);
+            if !ended {
+                app.reads.job.as_mut().unwrap().slot = Default::default();
+            }
+            stop(&mut app, Duration::ZERO);
+            let mut text = String::new();
+            BufReader::new(client).read_line(&mut text).unwrap();
+            assert!(text.contains("RustGIS is closing") && text.contains(name), "{text}");
+            assert_eq!(text.contains("may still finish"), !ended, "{text}");
+            assert_eq!(text.contains("dropped.view-extent"), lost, "{text}");
+            relay.stop();
+        }
+    }
+
     /// An MCP client's export is written on the queue's thread, and its reply waits for the file
     /// (#2008). One written before a Cancel reached it is said to be there, not cancelled.
     #[test]
@@ -6176,11 +6221,7 @@ mod tests {
             admitted(&mut app, ahead, relay.clone());
             assert!(busy(&app));
             if cancelled {
-                let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                let written = |app: &RustGisApp| app.reads.job.as_ref().is_some_and(|j| j.slot.lock().unwrap().is_some());
-                while !written(&app) && std::time::Instant::now() < end {
-                    std::thread::yield_now();
-                }
+                written(&app);
                 app.reads.cancel_for_tests();
             }
             landed(&mut app, 60);

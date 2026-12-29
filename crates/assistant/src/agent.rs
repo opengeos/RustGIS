@@ -2096,15 +2096,14 @@ mod tests {
     #[test]
     fn an_export_is_written_off_the_window_and_said_once_the_project_changed() {
         let dir = tempfile::tempdir().unwrap();
-        for (command, given, name) in [
+        for (command, given, name, replaced) in [
             ("share.exportLayer", json!({"layer": "Countries"}), "countries.geojson"),
             // Small enough to leave some of the view out, which its answer says with its code.
             ("share.exportMap", json!({"width": 64, "height": 48}), "map.png"),
         ]
         .into_iter()
-        .flat_map(|(command, given, name)| [false, true].map(|replaced| (command, given.clone(), format!("{replaced}-{name}"))))
+        .flat_map(|(command, given, name)| [false, true].map(|replaced| (command, given.clone(), format!("{replaced}-{name}"), replaced)))
         {
-            let replaced = name.starts_with("true");
             let mut s = Session::new(rustgis_engine::sample::world_project());
             let mut a = Agent::new(Config { tool_output_token_limit: 300, ..test_cfg() }, &s);
             let file = dir.path().join(&name);
