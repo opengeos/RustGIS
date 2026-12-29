@@ -1,6 +1,7 @@
 //! Home › Project (New Layout, Import Layout), Publish › Map Frames, Map Surrounds and Text, and
 //! Publish › Output (Export Layout) and Save As (Layout File): page layouts.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -11,15 +12,15 @@ use rustgis_map::layout::{
     Anchor, Arrange, ArrowStyle, Background, CHART_BAR, CHART_BARS, CHART_OUTLINE, COLORBAR_TEXT_PT, ChartForm, ChartOrder, ChartOutline,
     ClassDetail, ClassDetails, ClassLabels, CoordFormat, ElementKind, ExtentIndicator, FeatureCounts, FontFamily, FrameShape,
     GRID_LABEL_PT, Grid, GridEdges, GridKind, GridStyle, Guides, HiddenClasses, LAYOUT_TEXT_SIZE, LINE_SPACING, LabelPosition, LayerNames,
-    LayerPatches, Layout, LegendFit, LegendHeading, LegendHeadings, LegendLevel, LegendPatch, LegendPatchShape, LegendPatches, LegendSizes,
-    LegendStyles, LineDir, LineHead, MAX_CHART_BARS, MAX_CHART_DECIMALS, MAX_CHART_OUTLINE_WIDTH, MAX_COLORBAR_DECIMALS,
-    MAX_COLORBAR_TICKS, MAX_GRID_WIDTH, MAX_GUIDES, MAX_LEGEND_CODE_CHARS, MAX_LEGEND_COLUMNS, MAX_LEGEND_LABEL_CHARS, MAX_LEGEND_LABELS,
-    MAX_LEGEND_TEXT_CHARS, MAX_LINE_SPACING, MAX_SCALE_BEFORE_ZERO, MAX_SCALE_DECIMALS, MAX_SCALE_DIVISION_VALUE, MAX_SCALE_DIVISIONS,
-    MAX_SCALE_SUBDIVISIONS, MAX_SECTIONS, MAX_TICK_MM, MAX_UNIT_LABEL_CHARS, MIN_ELEMENT_MM, MIN_LINE_SPACING, MIN_SCALE_DIVISION_VALUE,
-    MapSeries, Orientation, PAGES, PatchForm, SCALE_BAR_TEXT_PT, SECTION_TICKS_KM, ScaleBarFit, ScaleBarStyle, ScaleLabelPosition,
-    ScaleUnits, Section, SectionLine, Shadow, TABLE_TEXT_PT, TEXT_HALO_PT, TEXT_HATCH_SPACING, TEXT_HATCH_WIDTH, TEXT_OUTLINE_PT,
-    TEXT_OUTLINE_WIDTH, TextAlign, TextCase, TextFill, TextHalo, TextHatch, TextOutline, TextVAlign, TickSide, UnitLabelPosition,
-    fit_scale, line_angle, line_at_angle, line_length,
+    LayerPatches, Layout, LegendFit, LegendHeading, LegendHeadings, LegendLevel, LegendLinePatch, LegendPatch, LegendPatchShape,
+    LegendPatches, LegendSizes, LegendStyles, LineDir, LineHead, MAX_CHART_BARS, MAX_CHART_DECIMALS, MAX_CHART_OUTLINE_WIDTH,
+    MAX_COLORBAR_DECIMALS, MAX_COLORBAR_TICKS, MAX_GRID_WIDTH, MAX_GUIDES, MAX_LEGEND_CODE_CHARS, MAX_LEGEND_COLUMNS,
+    MAX_LEGEND_LABEL_CHARS, MAX_LEGEND_LABELS, MAX_LEGEND_TEXT_CHARS, MAX_LINE_SPACING, MAX_SCALE_BEFORE_ZERO, MAX_SCALE_DECIMALS,
+    MAX_SCALE_DIVISION_VALUE, MAX_SCALE_DIVISIONS, MAX_SCALE_SUBDIVISIONS, MAX_SECTIONS, MAX_TICK_MM, MAX_UNIT_LABEL_CHARS, MIN_ELEMENT_MM,
+    MIN_LINE_SPACING, MIN_SCALE_DIVISION_VALUE, MapSeries, Orientation, PAGES, PatchForm, SCALE_BAR_TEXT_PT, SECTION_TICKS_KM, ScaleBarFit,
+    ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, Shadow, TABLE_TEXT_PT, TEXT_HALO_PT, TEXT_HATCH_SPACING,
+    TEXT_HATCH_WIDTH, TEXT_OUTLINE_PT, TEXT_OUTLINE_WIDTH, TextAlign, TextCase, TextFill, TextHalo, TextHatch, TextOutline, TextVAlign,
+    TickSide, UnitLabelPosition, fit_scale, line_angle, line_at_angle, line_length,
 };
 use rustgis_map::report::StatKind;
 use rustgis_map::symbology::{Dash, MAX_DASH_STEP, MAX_DASH_STEPS};
@@ -61,9 +62,9 @@ pub(crate) use legend::LEGEND_LEVEL_KEYS;
 pub(in crate::cmd) use legend::say_unfitted_legends_in;
 use legend::*;
 pub(crate) use legend::{
-    legend_columns_param, legend_counts_param, legend_fit_param, legend_names_param, legend_one_row_param, legend_patch_height_param,
-    legend_patch_shape_param, legend_patch_width_param, legend_sizes_param, legend_styles_param, legend_subtitle_param,
-    legend_wrap_width_param,
+    legend_columns_param, legend_counts_param, legend_fit_param, legend_line_patch_param, legend_names_param, legend_one_row_param,
+    legend_patch_height_param, legend_patch_shape_param, legend_patch_width_param, legend_sizes_param, legend_styles_param,
+    legend_subtitle_param, legend_wrap_width_param,
 };
 mod picture;
 pub(crate) use picture::gives_picture;
@@ -230,7 +231,7 @@ pub fn commands() -> Vec<C> {
             r##"{"layout"?, "page"?: page id (including "slide-16x9"|"slide-4x3", landscape only when named; saved pages keep dimensions, so an orientation-only edit can turn any page), "orientation"?: "landscape"|"portrait", "width"?: mm, "height"?: mm, "decimal"?: "."|"," (the decimal mark of the numbers its surrounds print), "date"?: "yyyy-mm-dd"|"dd/mm/yyyy" (how its texts' {date} reads; left out: as it was), "color"?: "#RRGGBB" (the page's colour, painted under every element in the view and every export; opaque only; null or #FFFFFF: white, the default; left out: as it was)}"##,
         ),
         C::new("layout.addFrame", "Map Frame", "Publish › Map Frames", add_frame).inputs(add_frame_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layout"?, "shape"?: "rectangle"|"circle"|"ellipse"|"polygon"|"lasso"|{"layer": polygon layer of its map, "where"?: filter, "buffer"?: mm, -100 to 100} (the layer's polygons that the filter picks among those its definition query keeps, as the frame draws them, grown by the buffer on the page or shrunk when it is negative: cut to them, its border along them, the page showing outside them; drawn as its rectangle, and said, when they can't shape it), "points"?: [[u, v], …] (polygon/lasso, 0..1 across the frame), "map"?: name, "mapGraticule"?: bool (default true; false leaves the map's own graticule out of the frame, the map view keeping it), "x"?, "y"?, "w"?, "h"?: mm}"#,
+            r#"{"layout"?, "shape"?: "rectangle"|"circle"|"ellipse"|"polygon"|"lasso"|{"layer": polygon layer of its map, "where"?: filter, "buffer"?: mm, -100 to 100} (the layer's polygons that the filter picks among those its definition query keeps, as the frame draws them, grown by the buffer on the page or shrunk when it is negative: cut to them, its border along them, the page showing outside them; drawn as its rectangle, and said, when they can't shape it), "points"?: [[u, v], …] (polygon/lasso, 0..1 across the frame), "map"?: name, "theme"?: the name of one of the map's themes, whose layers the frame shows whatever the map view shows (default: those the map shows), "mapGraticule"?: bool (default true; false leaves the map's own graticule out of the frame, the map view keeping it), "x"?, "y"?, "w"?, "h"?: mm}"#,
         ),
         C::new("layout.addElement", "Add Element", "Publish › Map Surrounds", add_element).inputs(element_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
             concat!(
@@ -274,9 +275,10 @@ pub fn commands() -> Vec<C> {
                 r##""hiddenClasses"?: {"<layer>": ["<class label>"]} (legend: classes it leaves out though the map draws them, by the label the layer shows for each, as classLabels names them; a layer with every class left out goes; a layer or class it can't find is refused), "##,
                 r##""classDetails"?: {"<layer>": {"<class label>": {"code"?: "<text>", "title"?: "<text>", "text"?: "<text>"}}} (legend: what it writes for a class, by the label the layer shows for it, as classLabels names them: the code in the middle of its patch, dark or light by the patch's colour, 20 characters at most; the title in bold in place of its label, so not with a classLabels text, 200 characters at most; the text under the title or label, smaller, broken to wrapWidth or without one only at its own line breaks and past 500 characters, 1000 characters at most; a code on a line or point row, or one its patch has no room for at half the label's size, isn't drawn, and nested sizes keep their labels alone, both said when the legend is drawn), "##,
                 r##""headings"?: [{"text": "<heading>", "layers"?: [layer names], "classes"?: {"<layer>": ["<class label>"]}}] (legend: each heading, bold and a little larger than a layer's name, starts a block of the layers it names and of the classes it names by the label their layer shows, as hiddenClasses names them, a class going under its heading over its layer's; within a block rows keep the map's order, what no heading names stays first, and a block isn't split across columns unless it is taller than one; 100 headings and 200 characters a text at most, naming 1000 layers and classes at most; a heading naming nothing, a layer or class it can't find, or one named twice, is refused; a name the headings hold already is kept when it no longer matches; what one names that the legend doesn't show is said when the legend is added or changed; not with oneRow or columnBreaks), "##,
-                r##""patches"?: {"<layer>": {"fill"?: "#RRGGBB"|"#RRGGBBAA", "outline"?: "#RRGGBB"|"#RRGGBBAA", "width"?: 0..20 points, "shape"?: "box"|"line"}} or {"<layer>": {"<class label>": {…}}} (legend: a patch of its own for all of a layer's rows, or for a class by the label the layer shows for it, drawn plain in place of the symbol's colours and width, each key left out keeping the symbol's; "shape" draws a line or polygon row as a box or a line, refused for a point layer; a layer or class it can't find is refused; a layer drawn as a heat map takes no patch, its row being a colour bar), "##,
+                r##""patches"?: {"<layer>": {"fill"?: "#RRGGBB"|"#RRGGBBAA", "outline"?: "#RRGGBB"|"#RRGGBBAA", "width"?: 0..20 points, "shape"?: "box"|"line"}} or {"<layer>": {"<class label>": {…}}} (legend: a patch of its own for all of a layer's rows, or for a class by the label the layer shows for it. A key left out keeps what the row draws. Line rows: without "outline" the layer's stacked strokes stay. "width" is then the widest stroke's, and the other widths, the dashes and the offsets change in proportion. Offsets grow only as far as the row allows. Marks and arrows keep their size. With "outline" the row is one solid line in that colour. Area rows: without "fill" the stacked fills stay. With "fill" the row has one solid fill. Point rows: drawn plain, without stacked marks. "shape" draws a line or area row as a box or a line. A line drawn as a box has its strokes on the box's edge, without offsets, markers and arrows, and is clear inside without "fill". "shape" is refused for a point layer. A layer or class it can't find is refused. A layer drawn as a heat map takes no patch, as its row is a colour bar), "##,
                 r##""patchWidth"?: 4..100 points (1/96 inch), "patchHeight"?: 3..100 (legend: the points (1/96 inch) a line, polygon or raster class row's patch is wide and tall at the default text size, 16 and 9 unless set; they grow with textSize; a point symbol keeps the size the map draws it at, and a legend of points only keeps the patch width's room before its labels; patchWidth also sizes a heat map's colour bar, patchHeight doesn't; refused for other kinds), "##,
                 r##""patchShape"?: "rectangle"|"rounded"|"circle" (legend: the shape of a polygon, raster class or geometry-less row's patch, a rectangle unless set; rounded corners are a quarter of its shorter side, a circle is as wide as that side; refused for other kinds), "##,
+                r##""linePatch"?: "zigzag" (default) | "straight" (legend: every line row's patch bent up and down within the patch's height, or one horizontal stroke across its width at its middle, with the layer's dashes, markers and stacked strokes at their offsets; refused for other kinds), "##,
                 r##""wrapWidth"?: mm, 5..2000 (legend: a layer name or class label wider than this is broken into lines, at spaces and inside a longer word, its row growing by them; 0 for none, the default; a block of nested sizes and the subtitle stay as they are; refused for other kinds), "##,
                 r##""titleBold"?: bool, "titleColor"?: "#RRGGBB"|"#RRGGBBAA", "layerNameBold"?: bool, "layerNameColor"?: "#RRGGBB"|"#RRGGBBAA", "labelBold"?: bool, "labelColor"?: "#RRGGBB"|"#RRGGBBAA" (legend: the weight and colour of its title, of its layers' names and of its classes' labels; unset, the title and the names over classes are bold, the rest regular, all in the legend's ink; refused for other kinds), "##,
                 r##""titleSizeFactor"?, "layerNameSizeFactor"?, "labelSizeFactor"?: 0.5 to 3 (legend: how many times its usual size that level is drawn at, a larger one's rows growing with it; null gives it back; refused for other kinds), "##,
@@ -294,7 +296,7 @@ pub fn commands() -> Vec<C> {
                 r##""dash"?: [points (1/96 inch), …] (line, arrow, section, and a rectangle's, ellipse's or circle's outline: dash, gap, … in turn, as layer.lineStrokes takes it, at most 8, each 0 to 500; an arrow's heads stay solid; [] or null for solid; refused, null too, for other kinds), "##,
                 r##""dir"?: "horizontal"|"vertical"|"falling"|"rising" (line), "##,
                 r##""head"?: "none"|"end"|"start"|"both" (line; default "end" for an arrow), "##,
-                r##""points"?: [[x, y], …] (line, arrow: 2 to 32 points in mm on the page, the smooth curve through them from its start to its end, each head following it there; given without x, y, w, h, dir, angle or length), "##,
+                r##""points"?: [[x, y], …] (line, arrow: 2 to 32 points in mm on the page, the smooth curve through them from its start to its end, each head following it there; given without x, y, w, h, dir, angle or length; section of direction path: [[longitude, latitude], …] instead of "layer" and "where", the line's vertices, 2 to 10000), "##,
                 r##""angle"?: degrees anticlockwise from pointing right, centred on the page unless x or y is given (line, arrow; it sets the box and the direction, so w, h and dir are not used with it), "##,
                 r##""length"?: mm (line, arrow: how long it is, 0.1 to 5000; along angle with an angle, else along dir (horizontal by default), and without angle not given with w or h; a length under 1.3 that an angle can't draw within 0.025 mm of it, as it draws lines under 0.25 mm across level or upright, is refused; default, with neither, 40% of the page's shorter side and at least 10 mm, which a falling or rising line takes as its box's width, so the line is about 17% longer), "##,
                 r##""image"?: base64, "##,
@@ -349,6 +351,7 @@ pub fn commands() -> Vec<C> {
                 r##""name"?: a section's name, up to 20 characters, its frame's only one of that name (section, default the first free letter; a grid and an extent indicator refuse it, other kinds say they ignore it), "##,
                 r##""direction"?: "horizontal" (the default)|"vertical"|"line"|"path" (section: horizontal and vertical run across the whole frame, straight on the page, named at its left and right ends or its top and bottom ones; line runs from "from" to "to" and path along one feature of a line layer, both straight in longitude/latitude between their places, named A and A' at their ends, drawn only when wholly inside the frame, and their profile is placed anywhere on the page; refused for other kinds), "##,
                 r##""from"?: [longitude, latitude], "to"?: [longitude, latitude] (section of direction line: its A and A' ends), "##,
+                r##""highlight"?: {"from": km, "to": km, "color"?: "#RRGGBB"|"#RRGGBBAA", "label"?: text} or null (profile: the stretch between two ground distances from the section's A end drawn in a colour of its own (default a translucent orange) under and on the curve, with the label over it; on layout.update the keys not given keep theirs, null removes it; default none), "##,
                 r##""where"?: expression (matching one feature; section of direction path, with "layer": a line layer of the frame's map; the section keeps a copy of the feature's vertices, up to 10000, which editing the layer doesn't change), "##,
                 r##""scale"?: "frame" or null (profile of a line or path section: its width is the section's ground length at its frame's scale, so map and profile share a horizontal scale, and w is not used), "##,
                 r##""at"?: [longitude, latitude] (section: the place the line runs through and keeps to when the frame is moved, turned or rescaled, default the frame's centre; a line whose place is outside the frame isn't drawn, which a notice and exports say; refused for other kinds), "##,
@@ -431,6 +434,7 @@ pub fn commands() -> Vec<C> {
                 r##""showLayerNames"?: bool (legend, as in layout.addElement; null leaves it as it is), "##,
                 r##""patchWidth"?: 4..100 points (1/96 inch), "patchHeight"?: 3..100 (legend, as in layout.addElement; null leaves each as it is), "##,
                 r##""patchShape"?: "rectangle"|"rounded"|"circle" (legend, as in layout.addElement; null leaves it as it is), "##,
+                r##""linePatch"?: "zigzag"|"straight" (legend, as in layout.addElement; null gives the zigzag back), "##,
                 r##""wrapWidth"?: mm, 5..2000, or 0 for none (legend, as in layout.addElement; null leaves it as it is), "##,
                 r##""titleBold"?, "titleColor"?, "layerNameBold"?, "layerNameColor"?, "labelBold"?, "labelColor"? (legend, as in layout.addElement; null gives a level its own again, one not given stays), "##,
                 r##""titleSizeFactor"?, "layerNameSizeFactor"?, "labelSizeFactor"? (legend, as in layout.addElement; null gives a level its usual size, one not given stays), "##,
@@ -461,6 +465,7 @@ pub fn commands() -> Vec<C> {
                 r##""unitLabelPosition"?, "divisionValue"?, "##,
                 r##""fit"? (scaleBar or legend, as in layout.addElement, each by its own names; refused for other elements, a null unitLabel too), "##,
                 r##""map"?, "##,
+                r##""theme"?: the name of one of the frame's map's themes | null (map frame: shows the layers the theme records as shown, whatever the map view shows; null: those the map shows; refused for other elements), "##,
                 r##""scale"? (map frame: its N of 1:N; profile: "frame" or null, as in layout.addElement), "##,
                 r##""center"?: [lon, lat], "##,
                 r##""bearing"?: degrees clockwise from north, "##,
@@ -470,7 +475,7 @@ pub fn commands() -> Vec<C> {
                 r##""extentNumbers"?: bool (map frame: numbers its extent indicators 1, 2, 3… in their order, each in its outline's colour at the outline's centre; none where that centre is off the frame or behind a globe's horizon, for an outline in a clear colour, or for a frame with no outline, one showing the whole globe; refused for other elements), "##,
                 r##""mapGraticule"?: bool (map frame: false leaves its map's own graticule out, the map view keeping it; true draws it where the map has it on; refused for other elements), "##,
                 r##""shape"?: "rectangle"|"circle"|"ellipse"|"polygon"|"lasso"|{"layer", "where"?, "buffer"?} (map frame: as layout.addFrame takes it), "points"?: [[x, y], …]|null (line, arrow: the curve's points, as in layout.addElement; null makes it straight again, from its first point to its last, unless a dir is given, and only then with w or h; a curved line takes no dir, angle or length; map frame: a polygon or lasso shape's corners, 0..1 across the frame, given with its "shape"), "border"?: {"color"?: "#RRGGBB"|"#RRGGBBAA", "width"?: points (1/96 inch), 0 to 20, 0 for none} | null (map frame: the outline along its shape, default #303030 and 0.8, the keys not given keeping theirs; null gives the default back; refused for other elements), "##,
-                r##""section"?: {"name": the section line it changes, "newName"?, "direction"?, "at"?, "from"?, "to"?, "layer"?, "where"?, "color"?, "width"?, "dash"? ([] or null for solid), "ticks"? (km or null), as in layout.addElement, the keys not given keeping theirs, "remove"?: true to remove it} (map frame; refused for other elements), "##,
+                r##""section"?: {"name": the section line it changes, "newName"?, "direction"?, "at"?, "from"?, "to"?, "layer"?, "where"?, "points"?, "color"?, "width"?, "dash"? ([] or null for solid), "ticks"? (km or null), as in layout.addElement, the keys not given keeping theirs, "remove"?: true to remove it} (map frame; refused for other elements), "##,
                 r##""layer"?: name|id (colorbar: a raster layer or a vector layer drawn by Graduated Colors; "" for the top visible raster with a colour scale, not drawn by classes; bivariate: a layer drawn by Unique Values as in layout.addElement), "##,
                 r##""field"?, "##,
                 r##""label"?, "##,
@@ -495,7 +500,7 @@ pub fn commands() -> Vec<C> {
                 r##""lineColor"?, "##,
                 r##""lineWidth"?, "##,
                 r##""min"?, "##,
-                r##""guides"?, "exaggeration"?, "fills"? (profile, as in layout.addElement: "section" its line's name, "layer" its raster, "fill", "min" and "max" null for none or its samples' own, "color" its ink; its x, y, w and h set its gap and thickness, along its frame it keeping the frame's; a profile of a line or path section keeps its own x, y, w and h), "##,
+                r##""guides"?, "exaggeration"?, "fills"?, "highlight"? (profile, as in layout.addElement: "section" its line's name, "layer" its raster, "fill", "min" and "max" null for none or its samples' own, "color" its ink; its x, y, w and h set its gap and thickness, along its frame it keeping the frame's; a profile of a line or path section keeps its own x, y, w and h), "##,
                 r##""barOutline"?: {"color"?, "width"?: points (1/96 inch), 0 to 5, a wider one held to 5, the keys not given keeping the outline's}|null (null or a width of 0 for none), "##,
                 r##""hideLabels"?: bool (chart, as in layout.addElement: null leaves each other one as it is; refused for other elements unless null), "##,
                 r##""form"?: "bars"|"treemap"|"range" (chart, as in layout.addElement; a treemap whose statistic becomes a mean, min or max, or a range whose field2 is taken away or whose statistic becomes a count, is drawn as bars again, which a warning says; null leaves it as it is), "##,
@@ -778,6 +783,7 @@ fn frame_kind(s: &Session, map: &str, w: f64, shape: FrameShape) -> ElementKind 
         more_extents: Vec::new(),
         extent_numbers: false,
         hide_graticule: false,
+        theme: None,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing,
@@ -837,6 +843,7 @@ pub(crate) fn new_layout(s: &mut Session, p: &Value) -> CmdResult {
                     patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
                     patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
                     patch_shape: Default::default(),
+                    line_patch: Default::default(),
                     wrap_width: None,
                     font: Default::default(),
                     font_name: None,

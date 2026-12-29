@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{
-    CONTENT_H, Dragged, FilterOf, LABEL_H, big, big_form_menu, big_menu, big_split_form_menu, big_split_menu, choice_button, choice_row,
-    col, filter_submenu, filter_submenu_row, group, holds_settings, menu_item, picked, small, small_form_menu, small_menu, submenu,
-    submenu_row, text_w,
+    CONTENT_H, Dragged, FilterOf, LABEL_H, big, big_form_menu, big_lit_form_menu, big_menu, big_split_form_menu, big_split_menu,
+    choice_button, choice_row, col, filter_submenu, filter_submenu_row, group, holds_settings, menu_item, picked, small, small_form_menu,
+    small_menu, submenu, submenu_row, text_w,
 };
 use crate::{RightPane, RustGisApp, icons};
 
@@ -679,26 +679,28 @@ fn home_tab(app: &mut RustGisApp, ui: &mut Ui) {
         });
     });
     group(ui, "Inspect", |ui| {
-        big_menu(ui, app, "measure", "Measure", "Measure geodesic distances and areas on the map.", |ui, app| {
-            if ui.button(tl!("Measure Distance")).clicked() {
-                let _ = app.run("tool.set", json!({"tool": "measure"}));
-                app.map.cancel_sketch();
-                ui.close();
-            }
-            if ui.button(tl!("Measure Area")).clicked() {
-                let _ = app.run("tool.set", json!({"tool": "measureArea"}));
-                app.map.cancel_sketch();
-                ui.close();
+        let active = matches!(app.session.tool, Tool::Measure | Tool::MeasureArea);
+        // The tool and the units are two settings, so a pick leaves the menu open.
+        let menu = holds_settings(|ui, app| {
+            for tool in [Tool::Measure, Tool::MeasureArea] {
+                let row = ui.radio(app.session.tool == tool, tl!(tool.label()));
+                if row.clicked() {
+                    let _ = app.run("tool.set", json!({"tool": tool.code()}));
+                    app.map.cancel_sketch();
+                }
+                picked(ui, &row);
             }
             ui.separator();
             ui.label(tl!("Measurement units"));
             for (imperial, units, label) in [(false, "metric", "Metric"), (true, "imperial", "Imperial")] {
-                if choice_row(ui, app.ui.measurement_imperial == imperial, tl!(label)).clicked() {
+                let row = ui.radio(app.ui.measurement_imperial == imperial, tl!(label));
+                if row.clicked() {
                     let _ = app.run("ui.measurementUnits", json!({"units": units}));
-                    ui.close();
                 }
+                picked(ui, &row);
             }
         });
+        big_lit_form_menu(ui, app, "measure", "Measure", "Measure geodesic distances and areas on the map.", active, menu);
         small(
             ui,
             app,
@@ -1266,6 +1268,8 @@ fn feature_cache_group(app: &mut RustGisApp, ui: &mut Ui) {
 fn map_labeling_group(app: &mut RustGisApp, ui: &mut Ui) {
     group(ui, "Map Labeling", |ui| {
         let d = app.session.map().label_display;
+        // A tilted map places its labels afresh, lock or not; the globe holds the lock.
+        let locked = d.locked && (app.session.map().projection.is_globe() || app.session.map().camera.pitch == 0.0);
         col(ui, |ui| {
             small(
                 ui,
@@ -1278,16 +1282,15 @@ fn map_labeling_group(app: &mut RustGisApp, ui: &mut Ui) {
                 d.locked,
             );
             small(ui, app, "label_pause", "Pause", "Stop drawing labels, for faster navigation.", "labels.pause", Value::Null, d.paused);
-            small(
-                ui,
-                app,
-                "label_unplaced",
-                "View Unplaced",
-                "Show the labels that don't fit, in red.",
-                "labels.viewUnplaced",
-                Value::Null,
-                d.show_unplaced,
-            );
+            let (icon, label, desc, id) =
+                ("label_unplaced", "View Unplaced", "Show the labels that don't fit, in red.", "labels.viewUnplaced");
+            if locked {
+                // A locked map draws the labels it locked and no others, the red ones included.
+                let why = "Turn off Lock to see the labels that don't fit.";
+                crate::widgets::small_for(ui, app, icon, label, desc, id, Value::Null, Some(why));
+            } else {
+                small(ui, app, icon, label, desc, id, Value::Null, d.show_unplaced);
+            }
         });
         big(
             ui,
@@ -1653,6 +1656,17 @@ fn notebook_group(app: &mut RustGisApp, ui: &mut Ui) {
                 "ui.pane.notebook",
                 Value::Null,
                 app.ui.right == Some(RightPane::Notebook),
+            );
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            small(
+                ui,
+                app,
+                "python",
+                "Open in JupyterLab",
+                "Python notebooks that work on this project: starts JupyterLab and lets it control RustGIS while it runs.",
+                "ui.jupyterLab",
+                Value::Null,
+                false,
             );
         });
     });
@@ -8243,6 +8257,32 @@ mod tests {
         assert!(!has(&h, "Closest") && has(&h, "View Unplaced"), "the map's settings need no layer");
         assert!(!has(&tab_harness(cities(), style_tab), "Closest"), "Style keeps no label groups");
         assert!(!has(&tab_harness(cities(), view_tab), "View Unplaced"), "View keeps no label groups");
+    }
+
+    /// Lock hides the unplaced labels, so View Unplaced is unavailable under it (#6169).
+    #[test]
+    fn view_unplaced_is_unavailable_while_labels_are_locked() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut app = cities();
+        app.run("labels.viewUnplaced", json!({"on": true})).unwrap();
+        app.run("labels.lock", json!({"on": true})).unwrap();
+        let mut h = tab_harness(app, labeling_tab);
+        let button = h.get_by_role_and_label(Role::Button, "View Unplaced");
+        assert!(button.accesskit_node().is_disabled());
+        button.click();
+        h.run();
+        assert!(h.state().session.map().label_display.show_unplaced, "the setting is kept");
+        // Tilted, a lock doesn't apply and the unplaced labels are drawn.
+        h.state_mut().session.map_mut().camera.pitch = 30.0;
+        h.run();
+        assert!(!h.get_by_role_and_label(Role::Button, "View Unplaced").accesskit_node().is_disabled());
+        h.state_mut().session.map_mut().camera.pitch = 0.0;
+        h.run();
+        assert!(h.get_by_role_and_label(Role::Button, "View Unplaced").accesskit_node().is_disabled());
+        h.state_mut().run("labels.lock", json!({"on": false})).unwrap();
+        h.run();
+        assert!(!h.get_by_role_and_label(Role::Button, "View Unplaced").accesskit_node().is_disabled());
     }
 
     /// The Drawing group for the selected layer (Cities), as the Style tab draws it.

@@ -231,6 +231,8 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (styles.iter().any(|s| s.renderer.any_picture(svg_picture)), "svg-markers"),
         // And its class order (#3319): an older reader would apply the style with the classes sorted.
         (styles.iter().any(|s| keeps_class_order(&s.renderer)), UNIQUE_KEEP_ORDER),
+        // And its heading (#2549): an older reader would apply the style without it.
+        (styles.iter().any(|s| has_heading(&s.renderer)), super::UNIQUE_HEADING),
         // And its classes switched off: an older reader would apply the style with them grouped.
         (styles.iter().any(|s| s.renderer.has_off()), super::CLASSES_OFF),
         // And its classes' fill levels: an older reader would apply the style without them.
@@ -350,16 +352,7 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
             .unwrap_or_default(),
         Opened::Notebook => crate::cmd::notebook::parse(text, "Notebook")
             .ok()
-            .filter(|notebook| notebook.language().is_none())
-            .map(|notebook| {
-                let lines = notebook
-                    .cells
-                    .iter()
-                    .filter(|cell| cell.kind == crate::cmd::notebook::CellKind::Code)
-                    .flat_map(|cell| cell.source.lines().take(crate::cmd::workflows::MAX_SCRIPT_LINES))
-                    .filter_map(|line| crate::script_line(line)?.ok());
-                commands_capabilities_at(lines, depth, reads)
-            })
+            .map(|notebook| notebook_requires(&notebook, depth, reads))
             .unwrap_or_default(),
         Opened::Styles => style_file_items(text).map(|styles| style_capabilities(&styles)).unwrap_or_default(),
         Opened::LayerFile => {
@@ -372,6 +365,37 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
             .map(|()| layer_text_requires(text).unwrap_or_else(|| map_text_requires(text, depth, reads)))
             .unwrap_or_default(),
     }
+}
+
+/// What the lines of a notebook's command cells require; a notebook in another language, nothing.
+fn notebook_requires(notebook: &crate::cmd::notebook::Notebook, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
+    if notebook.language().is_some() {
+        return Vec::new();
+    }
+    let lines = notebook
+        .cells
+        .iter()
+        .filter(|cell| cell.kind == crate::cmd::notebook::CellKind::Code)
+        .flat_map(|cell| cell.source.lines().take(crate::cmd::workflows::MAX_SCRIPT_LINES))
+        .filter_map(|line| crate::script_line(line)?.ok());
+    commands_capabilities_at(lines, depth, reads)
+}
+
+/// The notebook file of `notebook`, for the file `out` describes.
+pub(crate) fn notebook_json(notebook: &crate::cmd::notebook::Notebook, out: Output<'_>) -> Result<Vec<u8>, String> {
+    pretty_with_needs(notebook_requires(notebook, 0, &OpenedReads::default()), notebook, out)
+}
+
+/// The presentation file of `presentation`, for the file `out` describes.
+pub(crate) fn presentation_json(presentation: &rustgis_map::presentation::Presentation, out: Output<'_>) -> Result<Vec<u8>, String> {
+    let requires = if presentation_uses_text_statistics(presentation) { vec!["layout-text-statistics"] } else { Vec::new() };
+    pretty_with_needs(requires, presentation, out)
+}
+
+/// `value` with a header listing what it `requires`; without one when that is nothing, as such
+/// files were always written.
+fn pretty_with_needs<T: Serialize>(requires: Vec<&'static str>, value: &T, out: Output<'_>) -> Result<Vec<u8>, String> {
+    if requires.is_empty() { out.json_pretty(value) } else { out.json_pretty(&Item { format: FORMAT, requires, value }) }
 }
 
 /// What the layer file in `text` requires, a group's or one layer's; `None` for text that is
@@ -931,6 +955,8 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-section-line", command_uses_section_line),
     ("layout-profile-fills", command_uses_profile_fills),
     ("layout-section-scale", command_uses_section_scale),
+    ("layout-section-points", command_uses_section_points),
+    ("layout-profile-highlight", command_uses_profile_highlight),
     ("layout-bivariate", command_uses_bivariate),
     ("layout-bivariate-shares", command_uses_bivariate_shares),
     ("layout-text-size", command_uses_text_size),
@@ -945,6 +971,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-subtitle", command_uses_legend_subtitle),
     ("layout-legend-patch-size", command_uses_legend_patch_size),
     ("layout-legend-patch-shape", command_uses_legend_patch_shape),
+    ("layout-legend-line-patch", command_uses_legend_line_patch),
     ("layout-legend-wrap", command_uses_legend_wrap),
     ("layout-legend-font", command_uses_legend_font),
     ("layout-legend-level-style", command_uses_legend_level_style),
@@ -953,6 +980,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-extent-indicators", command_uses_extent_indicators),
     ("layout-extent-numbers", command_numbers_extents),
     ("layout-map-graticule", command_hides_graticule),
+    ("layout-frame-theme", command_themes_frames),
     ("layout-extent-fill", command_fills_extents),
     ("layout-frame-layer-shape", command_shapes_frames_by_layer),
     ("layout-frame-shape-buffer", command_buffers_frame_shapes),
@@ -976,6 +1004,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::POINT_CLUSTERS, command_draws_clusters),
     (super::FEATURES_MERGED, command_merges_features),
     (super::POLYGONS_INVERTED, command_inverts_polygons),
+    (super::UNIQUE_HEADING, command_heads_classes),
     (super::POINT_DISPLACEMENT, command_displaces),
     (super::DISPLACEMENT_CENTRE_OUTLINE, command_outlines_centre),
     ("label-clearance", command_clears_labels),
@@ -997,6 +1026,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layer-tone-mask", command_masks_tone),
     ("tile-resampling", command_resamples_tiles),
     ("tile-source-style", command_styles_tiles),
+    ("pmtiles-flavour", command_chooses_flavour),
     ("tile-mask", command_masks_tiles),
     ("earth-engine-source", command_computes_in_earth_engine),
     ("earth-engine-composite", command_composites_in_earth_engine),
@@ -1648,6 +1678,15 @@ fn command_styles_tiles(id: &str, params: &Value) -> bool {
     }
 }
 
+/// An older reader keeps the generated layers but replays Add with the automatic style.
+fn command_chooses_flavour(id: &str, params: &Value) -> bool {
+    match id {
+        "map.addTiles" => params.get("flavour").is_some_and(|v| !v.is_null()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_chooses_flavour)),
+        _ => false,
+    }
+}
+
 /// A saved `map.setTiles`, `map.addTiles` or `service.add` masking a tile layer by a polygon layer
 /// (#2530): an older reader runs it without the key, saying nothing, so the layer would draw whole.
 /// Null or "" is what an older reader keeps.
@@ -2160,6 +2199,20 @@ fn command_uses_legend_patch_shape(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A layout command that gives a legend straight line rows (#3736): an older reader ignores
+/// `linePatch` and saves the legend again without it, drawing zigzags. A zigzag and `null` ask for
+/// what it draws.
+fn command_uses_legend_line_patch(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => {
+            crate::cmd::layout::legend_line_patch_param(params).is_ok_and(|l| l.is_some_and(|l| !l.is_zigzag()))
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"line_patch\""], legend_line_patch_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_line_patch)),
+        _ => false,
+    }
+}
+
 /// A layout command that gives a legend a width to break its names and labels at (#3854): an
 /// older reader ignores `wrapWidth` and saves the legend again without it, drawing one line each. 0
 /// and `null` ask for what it draws.
@@ -2180,6 +2233,11 @@ fn legend_wrap_features(e: &rustgis_map::layout::Element) -> bool {
 /// Whether a layout element is a legend whose area patches aren't rectangles.
 fn legend_patch_shape_features(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_patch_shape_features()
+}
+
+/// Whether a layout element is a legend whose line rows aren't zigzags.
+fn legend_line_patch_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_line_patch_features()
 }
 
 /// Whether a layout element is a legend whose patches aren't at the default size.
@@ -2240,6 +2298,23 @@ fn command_hides_graticule(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a map frame that leaves out its map's graticule.
 fn hide_graticule_features(e: &rustgis_map::layout::Element) -> bool {
     e.kind.hides_graticule()
+}
+
+/// A layout command that gives a map frame a map theme to follow (#4887): an older reader ignores
+/// `theme`, and a frame saved with it, drawing what the map shows. Any value but `null` counts, as
+/// `null` asks for none.
+fn command_themes_frames(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addFrame" | "layout.update" => params.get("theme").is_some_and(|v| !v.is_null()),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"theme\""], frame_theme_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_themes_frames)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a map frame that follows a map theme.
+fn frame_theme_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.theme().is_some()
 }
 
 /// A layout command that fills an extent indicator (#4019): an older reader refuses the key (on
@@ -2411,7 +2486,7 @@ fn uses_section_line(e: &rustgis_map::layout::Element) -> bool {
 fn command_uses_section_line(id: &str, params: &Value) -> bool {
     let over_ground = |p: &Value| {
         p.get("direction").and_then(Value::as_str).is_some_and(|d| ["line", "path"].iter().any(|k| d.trim().eq_ignore_ascii_case(k)))
-            || ["from", "to", "where"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+            || ["from", "to", "where", "points"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
     };
     let exaggerated = params.get("exaggeration").is_some_and(|v| !v.is_null());
     match id {
@@ -2456,11 +2531,48 @@ fn command_uses_section_scale(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A profile with a highlighted stretch (#5194).
+fn uses_profile_highlight(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::Profile(p) if p.highlight.is_some())
+}
+
+/// A layout command that gives a profile a `highlight` (#5194), which an older reader ignores.
+fn command_uses_profile_highlight(id: &str, params: &Value) -> bool {
+    let marked = params.get("highlight").is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => {
+            marked && params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("profile"))
+        }
+        "layout.update" => marked,
+        // A layout file, read as each of these commands reads its own (`imported_layout_text`).
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"highlight\""], uses_profile_highlight),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_profile_highlight)),
+        _ => false,
+    }
+}
+
+/// A `layout.addElement` of a section line.
+fn adds_section(id: &str, params: &Value) -> bool {
+    id == "layout.addElement" && params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("section"))
+}
+
+/// A layout command that gives a path section its vertices as `points` (#5194), which an older
+/// reader refuses. (The section saved is a path as any other.)
+fn command_uses_section_points(id: &str, params: &Value) -> bool {
+    let given = |p: &Value| p.get("points").is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => adds_section(id, params) && given(params),
+        "layout.update" => params.get("section").is_some_and(given),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_section_points)),
+        _ => false,
+    }
+}
+
 /// The keys of `layout.update` only a profile reads (#2863 part 2), besides a `section` given as a
 /// name, which a map frame takes as an object. A chart drawn as a range takes `min` too (#5314):
 /// an update doesn't say which it changes, and a reader that knows the range knows the profile.
 const PROFILE_ONLY_KEYS: &[&str] =
-    &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min", "exaggeration", "fills"];
+    &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min", "exaggeration", "fills", "highlight"];
 
 /// A layout command that adds, changes or brings in a profile beside a map frame (#2863 part 2): an
 /// older reader refuses the kind `profile` of `layout.addElement`, the keys of `layout.update` only
@@ -2730,7 +2842,10 @@ fn curves(e: &rustgis_map::layout::Element) -> bool {
 fn command_curves_line(id: &str, params: &Value) -> bool {
     match id {
         "layout.addElement" | "layout.update" => {
-            params.get("shape").is_none_or(Value::is_null) && params.get("points").and_then(Value::as_array).is_some_and(|p| !p.is_empty())
+            // A section's `points` are its path's vertices, not a curve's (#5194).
+            !adds_section(id, params)
+                && params.get("shape").is_none_or(Value::is_null)
+                && params.get("points").and_then(Value::as_array).is_some_and(|p| !p.is_empty())
         }
         // As in [`command_marks_text`], an element written as a list names none of its fields.
         "layout.import" | "report.existingTemplate" => {
@@ -4340,6 +4455,23 @@ fn keeps_class_order(renderer: &rustgis_map::Renderer) -> bool {
     matches!(renderer, rustgis_map::Renderer::Unique { keep_order: true, .. })
 }
 
+/// Whether Unique Values keep a heading set by hand (#2549): an older reader would show the field's
+/// name or the expression, and save them so.
+fn has_heading(renderer: &rustgis_map::Renderer) -> bool {
+    matches!(renderer, rustgis_map::Renderer::Unique { heading: Some(_), .. })
+}
+
+/// A saved `layer.symbology` that sets or removes Unique Values' heading (#2549), in a model or
+/// script too: an older reader ignores the key and makes the classes anew, where a heading given
+/// alone leaves them as they are.
+fn command_heads_classes(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.symbology" => params.get("heading").is_some() && crate::cmd::layer::symbology_is_unique(params),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_heads_classes)),
+        _ => false,
+    }
+}
+
 /// Whether two of a map's rasters share one embedded file (the layers of an uploaded PDF, #3442),
 /// which is written once: an older reader would leave the others without it, and save them so.
 fn shares_embedded_files(map: &Map) -> bool {
@@ -4531,6 +4663,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (scan_fit(layer), "scan-fit"),
         (scan_turn(layer), "scan-turn"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
+        (has_heading(&layer.renderer), super::UNIQUE_HEADING),
         (layer.renderer.has_off(), super::CLASSES_OFF),
         (layer.keeps_fill_levels(), super::FILL_LEVELS),
         // An arrow along a line (#882 piece 9b): an older reader would draw a plain line.
@@ -4594,6 +4727,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut turned = false;
     let mut exclusions = false;
     let mut snap_modes = false;
+    let mut headed = false;
     let mut classes_off = false;
     let mut fill_levels = false;
     let mut arrows = false;
@@ -4753,6 +4887,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         fitted |= map.layers.iter().any(scan_fit);
         turned |= map.layers.iter().any(scan_turn);
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
+        headed |= map.layers.iter().any(|layer| has_heading(&layer.renderer));
         classes_off |= map.layers.iter().any(|layer| layer.renderer.has_off());
         fill_levels |= map.layers.iter().any(Layer::keeps_fill_levels);
         arrows |= map.layers.iter().any(Layer::draws_arrows);
@@ -4812,6 +4947,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (fitted, "scan-fit"),
         (turned, "scan-turn"),
         (class_order, UNIQUE_KEEP_ORDER),
+        (headed, super::UNIQUE_HEADING),
         (classes_off, super::CLASSES_OFF),
         (fill_levels, super::FILL_LEVELS),
         (arrows, super::LINE_ARROWS),
@@ -4877,6 +5013,7 @@ fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::
         read_notices: _,
         styles_unread: _,
         unread_rasters: _,
+        converted_tile_settings: _,
         halos_unread: _,
         turns_dropped: _,
         format: _,
@@ -5077,6 +5214,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(uses_section_line), "layout-section-line"),
         (elements().any(uses_profile_fills), "layout-profile-fills"),
         (elements().any(uses_section_scale), "layout-section-scale"),
+        (elements().any(uses_profile_highlight), "layout-profile-highlight"),
         (elements().any(is_bivariate), "layout-bivariate"),
         (elements().any(has_bivariate_shares), "layout-bivariate-shares"),
         (elements().any(|e| e.kind.has_custom_text_size()), "layout-text-size"),
@@ -5094,6 +5232,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
         (elements().any(legend_patch_features), "layout-legend-patch-size"),
         (elements().any(legend_patch_shape_features), "layout-legend-patch-shape"),
+        (elements().any(legend_line_patch_features), "layout-legend-line-patch"),
         (elements().any(legend_wrap_features), "layout-legend-wrap"),
         (elements().any(legends_with_font), "layout-legend-font"),
         (elements().any(legends_with_styles), "layout-legend-level-style"),
@@ -5102,6 +5241,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(extent_indicators_features), "layout-extent-indicators"),
         (elements().any(extent_numbers_features), "layout-extent-numbers"),
         (elements().any(hide_graticule_features), "layout-map-graticule"),
+        (elements().any(frame_theme_features), "layout-frame-theme"),
         (elements().any(extent_fill_features), "layout-extent-fill"),
         (elements().any(frame_layer_shape_features), "layout-frame-layer-shape"),
         (elements().any(frame_shape_buffer_features), "layout-frame-shape-buffer"),
@@ -5799,6 +5939,9 @@ mod tests {
             "layout-legend-patch-shape" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "patchShape": "circle"})).unwrap();
             }
+            "layout-legend-line-patch" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "legend", "linePatch": "straight"})).unwrap();
+            }
             "layout-legend-wrap" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "wrapWidth": 30})).unwrap();
             }
@@ -5881,6 +6024,7 @@ mod tests {
             "shaded-relief-tones",
             "layout-legend-patch-size",
             "layout-legend-patch-shape",
+            "layout-legend-line-patch",
             "layout-legend-wrap",
             "layout-legend-font",
             "layout-legend-level-style",
@@ -6855,6 +6999,7 @@ mod tests {
             (&["layout-extent-indicators"], "layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2})),
             (&["layout-extent-numbers"], "layout.update", json!({"element": 1, "extentNumbers": true})),
             (&["layout-map-graticule"], "layout.update", json!({"element": 1, "mapGraticule": false})),
+            (&["layout-frame-theme"], "layout.update", json!({"element": 1, "theme": "Dry"})),
             (
                 &["layout-extent-indicators", "layout-extent-fill"],
                 "layout.addElement",
@@ -6880,6 +7025,7 @@ mod tests {
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
             (&["layout-legend-patch-shape"], "layout.update", json!({"element": 1, "patchShape": "rounded"})),
+            (&["layout-legend-line-patch"], "layout.update", json!({"element": 1, "linePatch": "straight"})),
             (&["layout-legend-wrap"], "layout.update", json!({"element": 1, "wrapWidth": 30})),
             (&["layout-legend-font"], "layout.addElement", json!({"kind": "legend", "font": "serif"})),
             (&["layout-legend-level-style"], "layout.update", json!({"element": 1, "labelBold": true})),
@@ -6938,6 +7084,12 @@ mod tests {
                 json!({"shape": "displacement", "centerOutline": false}),
             ),
             (&["unique-keep-order"], "style.add", json!({"text": kept_order_style()})),
+            // A heading over Unique Values' classes (#2549), null too: given alone it leaves the
+            // classes, which an older reader makes anew. Another symbology takes only a null.
+            (&["unique-heading"], "layer.symbology", json!({"type": "unique", "heading": "Kinds"})),
+            (&["unique-heading"], "layer.symbology", json!({"type": "Unique", "heading": null})),
+            (&[], "layer.symbology", json!({"type": "single", "heading": null})),
+            (&[], "layer.symbology", json!({"type": "unique", "field": "kind"})),
             (&["label-clearance"], "labels.placement", json!({"clearance": 9})),
             (&["label-duplicates"], "labels.placement", json!({"removeDuplicates": 20})),
             (&["label-stack"], "labels.placement", json!({"stack": true})),
@@ -6959,6 +7111,8 @@ mod tests {
             (&["tile-source-style"], "map.setTiles", json!({"layers": ["roads"]})),
             (&["tile-source-style"], "map.setTiles", json!({"styleLayers": null})),
             (&[], "map.addTiles", json!({"layers": ["roads"]})),
+            (&["pmtiles-flavour"], "map.addTiles", json!({"flavour": "light"})),
+            (&[], "map.addTiles", json!({"flavour": null})),
             (&["tile-mask"], "map.setTiles", json!({"index": 0, "mask": "Countries"})),
             (&["earth-engine-source"], "ee.add", json!({"expression": {"result": "0", "values": {"0": {}}}})),
             (&["earth-engine-source"], "ee.renew", json!({})),
@@ -7147,6 +7301,16 @@ mod tests {
             (&["layout-profile", "layout-section-line"], "layout.addElement", json!({"kind": "profile", "exaggeration": 5})),
             (&["layout-profile", "layout-profile-fills"], "layout.addElement", json!({"kind": "profile", "fills": {"layer": "Geology"}})),
             (&["layout-section-scale"], "layout.update", json!({"element": 2, "scale": "frame"})),
+            (
+                &["layout-profile", "layout-profile-highlight"],
+                "layout.addElement",
+                json!({"kind": "profile", "highlight": {"from": 1, "to": 2}}),
+            ),
+            (
+                &["layout-section", "layout-section-line", "layout-section-points"],
+                "layout.addElement",
+                json!({"kind": "section", "direction": "path", "points": [[0, 0], [1, 1]]}),
+            ),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
             (&["layout-grid-step-y"], "layout.addElement", json!({"kind": "grid", "step": 10, "stepY": 5})),
             // Classify by bounds typed by hand (#4074): breaks alone mean manual, and manual alone
@@ -7263,7 +7427,7 @@ mod tests {
             labels: l.labels.clone(),
             transparency: 0.0,
             stroke_repairs: Default::default(),
-            levels_unread: 0,
+            levels_unread: Default::default(),
         };
         serde_json::to_string(&[item]).unwrap()
     }
@@ -7629,7 +7793,7 @@ mod tests {
         // The fixtures reach each layout capability this RustGIS reads (#3253 follow-up), not
         // a list kept by hand: one added to `CAPABILITIES` with no fixture fails here. A capability
         // only a command asks for, never a saved layout, is named in `ONLY_FOR_COMMANDS`.
-        const ONLY_FOR_COMMANDS: [&str; 7] = [
+        const ONLY_FOR_COMMANDS: [&str; 8] = [
             "layout-legend-class-texts",
             "layout-publication-language",
             "layout-publication-scale",
@@ -7637,6 +7801,8 @@ mod tests {
             "layout-publication-parts",
             "layout-publication-legend",
             "layout-publication-crs",
+            // A path section saved is a path as any other: only a command gives it as `points`.
+            "layout-section-points",
         ];
         for name in ONLY_FOR_COMMANDS {
             assert!(crate::project::CAPABILITIES.contains(&name), "{name} is exempt but is not a capability");

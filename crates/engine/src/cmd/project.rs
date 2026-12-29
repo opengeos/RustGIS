@@ -17,8 +17,9 @@ pub fn commands() -> Vec<C> {
         C::new("project.sample", "World Atlas Sample", "Project", sample).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces)).view(),
         C::new("project.open", "Open Project", "Project", open).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces).with(crate::policy::Effect::Files)).key("Mod+O").view().read_ahead("Open Project", true, open_ahead).params(r#"{"path": string}"#),
         C::new("project.openText", "Open Project (from text)", "Project", open_text).roles(&[crate::ParamRole { key: "text", role: crate::Role::Document(crate::Document::Project) }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces).with(crate::policy::Effect::Network)).view().params(r#"{"text": project JSON, "fileName"?: string, "package"?: "true for package contents: never restore saved layer secrets"}"#),
-        C::new("project.save", "Save Project", "Project", save).inputs(save_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+S").view().export("Save Project", save_work).params(r#"{"path"?: string}"#),
-        C::new("project.saveAs", "Save Project As", "Project", save_as).inputs(save_as_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+Shift+S").view().export("Save Project As", save_as_work).params(r#"{"path": string}"#),
+        // An agent's save is made where it runs: the window allows one save at a time, its own.
+        C::new("project.save", "Save Project", "Project", save).inputs(save_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+S").view().export("Save Project", save_work).scoped_read(crate::ScopedRead::None).params(r#"{"path"?: string}"#),
+        C::new("project.saveAs", "Save Project As", "Project", save_as).inputs(save_as_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+Shift+S").view().export("Save Project As", save_as_work).scoped_read(crate::ScopedRead::None).params(r#"{"path": string}"#),
         C::new("project.rename", "Rename Project", "Project", rename).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"name": string}"#),
         C::new("project.coordinateSystem", "Project Coordinate System", "Project", coordinate_system).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
@@ -2127,8 +2128,13 @@ fn info_with_archive_metadata(s: &mut Session, p: &Value, archive_metadata: bool
                 .elements
                 .iter()
                 .filter_map(|e| match &e.kind {
-                    rustgis_map::layout::ElementKind::MapFrame { map, scale, .. } => {
-                        Some(json!({"id": e.id, "name": e.name, "map": map, "scale": scale.round()}))
+                    rustgis_map::layout::ElementKind::MapFrame { map, scale, theme, .. } => {
+                        let mut frame = json!({"id": e.id, "name": e.name, "map": map, "scale": scale.round()});
+                        // The map theme it follows, when it follows one (#4887).
+                        if let Some(theme) = theme {
+                            frame["theme"] = json!(theme);
+                        }
+                        Some(frame)
                     }
                     _ => None,
                 })

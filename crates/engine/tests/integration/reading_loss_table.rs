@@ -43,7 +43,7 @@ enum Check {
 use Check::{Cases, Gdal, Unchecked};
 
 /// Rows still without a case.
-const UNCHECKED: usize = 18;
+const UNCHECKED: usize = 19;
 
 /// Why rows have no case yet.
 const PARQUET: &str = "needs a binary fixture: RustGIS doesn't write it, and the GDAL CI installs has no Parquet driver";
@@ -81,7 +81,9 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
     ("Shapefile", "a .shx that can't be followed, so shapes are paired with rows in file order", Loses(AssumedShapefileOrder), Gdal(&["Shapefile: a .shx that isn't one"])),
     ("Shapefile", "memo and binary columns", Loses(DroppedColumn), Cases(&["Shapefile: a memo column"])),
     ("Shapefile", "a layer of a zip past the whole-read budget, beside layers that are read", Loses(DroppedOverLimit), Unchecked(BUDGET)),
-    ("FileGDB", "heights or measures", Loses(DroppedZm), Cases(&["FileGDB: a height"])),
+    ("FileGDB", "heights or measures", Keeps, Cases(&["FileGDB: a height"])),
+    ("FileGDB", "the measures of multipatches, and heights or measures that can't be read", Loses(DroppedZm), Unchecked(INVALID)),
+    ("FileGDB", "polygon rings with no area", Loses(DroppedRing), Gdal(&["FileGDB: a ring with no area"])),
     ("FileGDB", "curved segments", Loses(ApproximatedCurve), Gdal(&["FileGDB: a curved segment"])),
     ("FileGDB", "multipatches", Loses(ApproximatedMultipatch), Gdal(&["FileGDB: a multipatch"])),
     ("FileGDB", "multipatches without a footprint, and geometry that can't be read", Loses(DroppedGeometry), Gdal(&["FileGDB: a multipatch without a footprint"])),
@@ -120,7 +122,14 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
         Cases(&["GeoPackage: the undefined Cartesian system"]),
     ),
     ("GeoPackage", "feature views that can't be read", Loses(DroppedFeature), Cases(&["GeoPackage: a feature view that can't be read"])),
+    (
+        "GeoPackage",
+        "attribute tables and views that can't be read",
+        Loses(DroppedFeature),
+        Cases(&["GeoPackage: an attribute view that can't be read"]),
+    ),
     ("GeoPackage", "BLOB columns", Loses(DroppedColumn), Gdal(&["GeoPackage: a BLOB column"])),
+    ("GeoPackage", "generated columns", Loses(DroppedColumn), Cases(&["GeoPackage: a generated column"])),
     ("GeoPackage", "dates that aren't dates", Loses(DroppedValue), Gdal(&["GeoPackage: a date that isn't one"])),
     ("GeoPackage", "date-times past the microsecond", Loses(ChangedRounded), Gdal(&["GeoPackage: a date-time past the microsecond"])),
     ("GeoPackage", "text that isn't UTF-8", Loses(ChangedEncoding), Gdal(&["GeoPackage: text that isn't UTF-8"])),
@@ -186,6 +195,11 @@ const KEPT: &[(&str, fn() -> rustgis_engine::data::Dataset)] = &[
     ("Shapefile: a point measure", || shapefile_row(&[(1.0, 2.0)], None, Some(&[7.0]))),
     ("Shapefile: line heights without measures", || shapefile_row(&[(1.0, 2.0), (3.0, 4.0)], Some(&[5.0, 9.0]), None)),
     ("Shapefile: line heights and measures", || shapefile_row(&[(1.0, 2.0), (3.0, 4.0)], Some(&[5.0, 9.0]), Some(&[7.0, 11.0]))),
+    ("FileGDB: a height", || {
+        let mut ds = shapefile_row(&[(1.0, 2.0)], Some(&[3.0]), None);
+        ds.fields[0].name = "OBJECTID".into();
+        ds
+    }),
     ("GeoPackage: a height", raised),
     ("GeoPackage: a row without geometry", || rows(true)),
     ("GeoParquet: a height", raised),
