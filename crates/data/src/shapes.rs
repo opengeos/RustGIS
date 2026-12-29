@@ -261,6 +261,61 @@ fn put_values<R: Room>(list: &mut Vec<f64>, before: usize, n: usize, values: Opt
     Ok(())
 }
 
+/// How long each of a chunk's buffers is once rows are added, as [`Shapes::push`] lays them out:
+/// for reserving them exactly before the rows are added ([`Shapes::try_reserve_laid`]), and for
+/// an estimate of what rows hold once stored that can't disagree with it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Laid {
+    rows: usize,
+    polys: usize,
+    rings: usize,
+    coords: usize,
+    z: usize,
+    m: usize,
+    whole: usize,
+}
+
+impl Laid {
+    /// Takes in one more row of `geometry` with `zm`, as [`Shapes::push`] lays it out, and says
+    /// whether it is kept whole.
+    pub(crate) fn add(&mut self, geometry: Option<&Geometry>, zm: Option<&Zm>) -> bool {
+        self.rows = self.rows.saturating_add(1);
+        let Some(geometry) = geometry else { return false };
+        let n = counts(geometry);
+        let (z, m) = (zm.and_then(Zm::z), zm.and_then(Zm::m));
+        if n.2 >= WHOLE_VERTICES || !fits_in((self.polys, self.rings, self.coords), n) || !values_fit(z, n.2) || !values_fit(m, n.2) {
+            self.whole = self.whole.saturating_add(1);
+            return true;
+        }
+        let before = self.coords;
+        self.polys = self.polys.saturating_add(n.0);
+        self.rings = self.rings.saturating_add(n.1);
+        self.coords = self.coords.saturating_add(n.2);
+        // As `put_values` makes a list: at the first row given values, padding the rows before;
+        // once made, every row's vertices are in it.
+        for (list, given) in [(&mut self.z, z.is_some()), (&mut self.m, m.is_some())] {
+            if given || *list > 0 {
+                *list = before.saturating_add(n.2);
+            }
+        }
+        false
+    }
+
+    /// The bytes its buffers hold at exactly these lengths, rows and offsets included; not what
+    /// the rows kept whole hold outside their slots.
+    pub(crate) fn bytes(&self) -> usize {
+        [
+            self.rows.saturating_mul(Shapes::ROW_BYTES),
+            self.polys.saturating_add(self.rings).saturating_mul(size_of::<u32>()),
+            self.coords.saturating_mul(size_of::<Coord>()),
+            self.z.saturating_add(self.m).saturating_mul(size_of::<f64>()),
+            self.whole.saturating_mul(size_of::<Shape>()),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+}
+
 impl Shapes {
     /// What each row takes beside its vertices: its kind and where its polygons end.
     pub(crate) const ROW_BYTES: usize = 1 + size_of::<u32>();
@@ -347,18 +402,6 @@ impl Shapes {
             .unwrap_or(0)
     }
 
-    /// Whether a chunk whose rows so far hold `at` polygons, rings and vertices keeps a row of
-    /// `geometry` with `zm` whole, as [`Shapes::push`] decides; `at` takes in a row laid flat.
-    pub(crate) fn laid_whole(at: &mut (usize, usize, usize), geometry: &Geometry, zm: Option<&Zm>) -> bool {
-        let n = counts(geometry);
-        let (z, m) = (zm.and_then(Zm::z), zm.and_then(Zm::m));
-        if n.2 >= WHOLE_VERTICES || !fits_in(*at, n) || !values_fit(z, n.2) || !values_fit(m, n.2) {
-            return true;
-        }
-        *at = (at.0.saturating_add(n.0), at.1.saturating_add(n.1), at.2.saturating_add(n.2));
-        false
-    }
-
     pub(crate) fn spare_vertex_bytes(&self) -> usize {
         let spare = |len: usize, cap: usize, size: usize| cap.saturating_sub(len).saturating_mul(size);
         [
@@ -376,6 +419,38 @@ impl Shapes {
     pub(crate) fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
         self.kinds.try_reserve_exact(additional)?;
         self.rows.try_reserve_exact(additional)
+    }
+
+    /// Its buffers' lengths, to take in rows to be added ([`Laid::add`]).
+    pub(crate) fn laid(&self) -> Laid {
+        Laid {
+            rows: self.len(),
+            polys: self.polys.len(),
+            rings: self.rings.len(),
+            coords: self.coords.len(),
+            z: self.z.len(),
+            m: self.m.len(),
+            whole: self.spilled.len(),
+        }
+    }
+
+    /// Reserves, fallibly, room for exactly the lengths `to` gives each buffer, so adding the rows
+    /// they were worked out from allocates nothing more and leaves no spare room, beyond what a
+    /// buffer already had. On an error the rows are as they were.
+    pub(crate) fn try_reserve_laid(&mut self, to: &Laid) -> Result<(), TryReserveError> {
+        fn exactly<T>(v: &mut Vec<T>, len: usize) -> Result<(), TryReserveError> {
+            #[cfg(test)]
+            refused()?;
+            v.try_reserve_exact(len.saturating_sub(v.len()))
+        }
+        exactly(&mut self.kinds, to.rows)?;
+        exactly(&mut self.rows, to.rows)?;
+        exactly(&mut self.polys, to.polys)?;
+        exactly(&mut self.rings, to.rings)?;
+        exactly(&mut self.coords, to.coords)?;
+        exactly(&mut self.z, to.z)?;
+        exactly(&mut self.m, to.m)?;
+        exactly(&mut self.spilled, to.whole)
     }
 
     /// The heap memory it holds, spare capacity included, an allocation of `n` bytes counted as
@@ -1308,15 +1383,6 @@ impl Shapes {
     pub(crate) fn into_shapes(mut self) -> impl Iterator<Item = Option<Shape>> {
         let mut whole = std::mem::take(&mut self.spilled).into_iter();
         (0..self.len()).map(move |i| if self.kind(i) == SPILLED { whole.next() } else { self.shape(i) })
-    }
-
-    /// What a row of `geometry` with `zm` takes in a chunk beyond [`Shapes::ROW_BYTES`], without
-    /// storing it: for an estimate of what rows hold once stored.
-    /// `lists` counts the heights and the measures its chunk keeps, which it keeps for every
-    /// vertex once one row has them.
-    pub(crate) fn stored_bytes(geometry: Option<&Geometry>, lists: usize) -> usize {
-        let (np, nr, nc) = geometry.map_or((0, 0, 0), counts);
-        np.saturating_add(nr).saturating_mul(size_of::<u32>()).saturating_add(nc.saturating_mul(size_of::<Coord>() + 8 * lists))
     }
 }
 

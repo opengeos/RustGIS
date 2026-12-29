@@ -8562,3 +8562,54 @@ fn an_area_filter_reads_a_loop_by_the_side_its_source_says() {
         assert_eq!(filter.refusal(), None);
     }
 }
+
+/// An area read admitted on its estimate holds no more than that once its rows are columns: a
+/// budget of just the estimate takes it, the geometry copied into buffers reserved at its size.
+#[test]
+fn an_area_read_within_its_estimate_holds_no_more() {
+    struct Source(SourceInfo);
+    impl FeatureSource for Source {
+        fn info(&self) -> &SourceInfo {
+            &self.0
+        }
+
+        fn read(&self, _: &Request) -> Result<Batch> {
+            Err(DataError::Format("not read".into()))
+        }
+    }
+    let src = Source(SourceInfo {
+        name: "lines".into(),
+        format: "Test",
+        geometry_type: GeometryType::Polyline,
+        fields: vec![Field::new("n", FieldType::Integer)],
+        extent: Extent::EMPTY,
+        count: None,
+        crs: "EPSG:4326".into(),
+        indexed: false,
+        notes: Default::default(),
+        zm_dropped: false,
+        crs_block: None,
+    });
+    let line = |i: usize, n: usize| Geometry::Line(vec![(0..n).map(|j| Coord::new(j as f64, i as f64)).collect()]);
+    let features: Vec<Feature> = (0..6_000usize)
+        .map(|i| {
+            let shape = match i % 4 {
+                0 => None,
+                // Heights on some rows only, so the rest of their part is padded.
+                1 if i > 3_000 => {
+                    let z = (0..5).map(|j| j as f64).collect();
+                    Some(crate::Shape::with_zm(line(i, 5), crate::Zm::new(Some(z), None).unwrap()).unwrap())
+                }
+                // One row kept whole.
+                2 if i == 10 => Some(crate::Shape::flat(line(i, 1 << 16))),
+                _ => Some(crate::Shape::flat(line(i, 2 + i % 7))),
+            };
+            Feature::with_shape(i as u64 + 1, shape, vec![Value::Int(i as i64)])
+        })
+        .collect();
+    let budget = chunk_memory::features_bytes(&features).max(crate::Features::held_bytes_for_rows(&features)) as u64;
+    let batch = Batch { matched: features.len() as u64, complete: true, features, ..Batch::default() };
+    let (ds, _) = finish_extent(&src, batch, budget, "box").unwrap();
+    assert_eq!(ds.features.len(), 6_000);
+    assert!(ds.features.held_bytes() as u64 <= budget, "{} over {budget}", ds.features.held_bytes());
+}

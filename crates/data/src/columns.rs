@@ -8,7 +8,7 @@
 //! Rows stay dense and in order: removing rows moves the rows after them up, so a row's position
 //! is what selection, labels and caches key on. Only parts with rows appear in the row index.
 
-use crate::shapes::Shapes;
+use crate::shapes::{Laid, Shapes};
 use crate::{Coord, Feature, Geometry, Shape, Value, ValueRef, memory::allocation_block};
 use std::borrow::Cow;
 use std::collections::{TryReserveError, VecDeque};
@@ -1411,6 +1411,22 @@ fn column_buffer_bytes(len: usize) -> usize {
     allocation_block(len.saturating_mul(size_of::<Value>())).saturating_add(allocation_block(size_of::<Col>() + 2 * size_of::<usize>()))
 }
 
+/// `laid` once `rows` are added, as [`Shapes::push`] lays them out.
+fn laid_out(mut laid: Laid, rows: &[Feature]) -> Laid {
+    for f in rows {
+        laid.add(f.geometry.as_ref(), f.zm());
+    }
+    laid
+}
+
+/// What the geometry buffers [`Table::try_extend_read`] reserves for `rows` hold, beside the rows
+/// themselves: their vertices are copied in (a row kept whole is moved, and adds only its slot).
+/// Laid out a part's worth at a time, which a batch that begins in an unfinished part can only
+/// overstate: a part's heights or measures padded for rows of another part.
+pub(crate) fn read_geometry_bytes(rows: &[Feature]) -> usize {
+    rows.chunks(PART).fold(0, |n, part| n.saturating_add(laid_out(Laid::default(), part).bytes()))
+}
+
 fn row_bytes(width: usize) -> usize {
     size_of::<u64>().saturating_add(Shapes::ROW_BYTES).saturating_add(width.saturating_mul(size_of::<Value>()))
 }
@@ -2023,34 +2039,23 @@ impl Table {
         let width = rows.iter().map(|row| row.attrs.len()).max().unwrap_or(0);
         let parts = rows.len().div_ceil(PART);
         let part = size_of::<Part>().saturating_add(size_of::<usize>()).saturating_add(width.saturating_mul(size_of::<Arc<Col>>()));
-        let buffers =
-            row_bytes(width).saturating_mul(rows.len()).saturating_add(part.saturating_mul(parts)).saturating_add(size_of::<usize>());
+        // A row's id and values; its kind and offset are the geometry's, below.
+        let row = size_of::<u64>().saturating_add(width.saturating_mul(size_of::<Value>()));
+        let buffers = row.saturating_mul(rows.len()).saturating_add(part.saturating_mul(parts)).saturating_add(size_of::<usize>());
         let bytes = |n: usize| n;
-        // Parts of `PART` rows, as `from_rows` makes them: a part keeps heights (or measures) for
-        // every vertex of its rows laid flat once one of those has them, and none without. A row
-        // kept whole (as `Shapes::push` decides) keeps its own, in its entry, with its slot.
+        // Parts of `PART` rows, their geometry buffers as long as `Shapes::push` lays the rows
+        // out (`try_extend_read` reserves them at just that): heights or measures for every
+        // vertex of a part's rows laid flat once one of those has them, and none without. A row
+        // kept whole keeps its own, in its entry, with its slot.
         rows.chunks(PART).fold(buffers, |n, part| {
-            let mut at = (0, 0, 0);
-            let whole: Vec<bool> =
-                part.iter().map(|f| f.geometry.as_ref().is_some_and(|g| Shapes::laid_whole(&mut at, g, f.zm()))).collect();
-            let flat = || part.iter().zip(&whole).filter(|(_, whole)| !**whole).map(|(f, _)| f);
-            // As `put_values` makes a list: at the first flat row given values once there are
-            // vertices, that row's included (one of no vertices before any makes none).
-            let has = |list: fn(&crate::Zm) -> Option<&[f64]>| {
-                let mut vertices = 0usize;
-                usize::from(flat().any(|f| {
-                    vertices = vertices.saturating_add(f.geometry.as_ref().map_or(0, Geometry::coord_count));
-                    vertices > 0 && f.zm().and_then(list).is_some()
-                }))
-            };
-            let lists = has(crate::Zm::z) + has(crate::Zm::m);
-            part.iter().zip(&whole).fold(n, |n, (f, whole)| {
-                let geometry = match (&f.geometry, whole) {
-                    (Some(g), true) => size_of::<Shape>().saturating_add(Shape::heap_bytes_of(g, f.zm(), &bytes)),
-                    (g, _) => Shapes::stored_bytes(g.as_ref(), lists),
-                };
-                n.saturating_add(geometry).saturating_add(f.attrs.iter().fold(0usize, |v, cell| v.saturating_add(cell.heap_bytes(&bytes))))
-            })
+            let mut laid = Laid::default();
+            part.iter()
+                .fold(n, |n, f| {
+                    let whole = laid.add(f.geometry.as_ref(), f.zm());
+                    let entry = f.geometry.as_ref().filter(|_| whole).map_or(0, |g| Shape::heap_bytes_of(g, f.zm(), &bytes));
+                    n.saturating_add(entry).saturating_add(f.attrs.iter().fold(0usize, |v, cell| v.saturating_add(cell.heap_bytes(&bytes))))
+                })
+                .saturating_add(laid.bytes())
         })
     }
 
@@ -2418,8 +2423,10 @@ impl Table {
     }
 
     /// Appends a read batch to a table owned by its reader. All variable-sized destination
-    /// buffers are reserved before filling them. A part's numbers are typed only within `scratch`
-    /// bytes (if given) beyond what the reader holds. The reader discards the table on error.
+    /// buffers are reserved before filling them, the geometry's and the index's at just what the
+    /// rows take, as [`Table::held_bytes_for_rows`] counts them, so nothing is left to fit. A
+    /// part's numbers are typed only within `scratch` bytes (if given) beyond what the reader
+    /// holds. The reader discards the table on error.
     pub(crate) fn try_extend_read(
         &mut self,
         rows: Vec<Feature>,
@@ -2432,8 +2439,10 @@ impl Table {
         let mut rows = rows.into_iter();
         let tail = self.parts.last().map_or(0, |p| PART.saturating_sub(p.len())).min(rows.len());
         let new_parts = (rows.len() - tail).div_ceil(PART);
-        self.parts.try_reserve(new_parts)?;
-        self.starts.try_reserve(new_parts)?;
+        // The index too at just its size, a start for each part and one past the last, as
+        // `held_bytes_for_rows` counts it.
+        self.parts.try_reserve_exact(new_parts)?;
+        self.starts.try_reserve_exact(self.parts.len().saturating_add(new_parts).saturating_add(1).saturating_sub(self.starts.len()))?;
         if width > self.ncols {
             for p in &mut self.parts {
                 let n = p.len();
@@ -2452,7 +2461,7 @@ impl Table {
             let ids = Arc::make_mut(&mut p.ids);
             let geoms = Arc::make_mut(&mut p.geoms);
             ids.try_reserve_exact(tail)?;
-            geoms.try_reserve_exact(tail)?;
+            geoms.try_reserve_laid(&laid_out(geoms.laid(), rows.as_slice().get(..tail).unwrap_or_default()))?;
             let len = geoms.len();
             let mut cols = reserved(width)?;
             for c in &mut p.cols {
@@ -2481,7 +2490,8 @@ impl Table {
         while !rows.as_slice().is_empty() {
             let n = rows.len().min(PART);
             let mut ids = reserved(n)?;
-            let mut geoms = Shapes::try_with_capacity(n)?;
+            let mut geoms = Shapes::default();
+            geoms.try_reserve_laid(&laid_out(Laid::default(), rows.as_slice().get(..n).unwrap_or_default()))?;
             let mut values = reserved(width)?;
             let mut cols = reserved(width)?;
             for _ in 0..width {
@@ -2500,11 +2510,6 @@ impl Table {
             // values they replace; nothing else is encoded: a bounded area read checks its budget
             // against dense rows.
             cols.extend(values.into_iter().map(|c| Arc::new(Col::typed_or_dense(c, scratch))));
-            // Fitting makes each smaller buffer beside the one it replaces, one at a time: within
-            // `scratch` where it is given; otherwise the part keeps its spare room.
-            if scratch.is_none_or(|left| geoms.fit_peak_bytes(&allocation_block) <= left) {
-                geoms.try_fit()?;
-            }
             self.parts.push(Part { ids: Arc::new(ids), geoms: Arc::new(geoms), cols });
         }
         self.restart();
@@ -3367,20 +3372,69 @@ mod tests {
         assert!(roomy.held_bytes() < held_at_fit);
     }
 
-    /// A read batch's part is fitted within the scratch bytes it is given, and kept with its
-    /// spare room where they don't hold the copy fitting makes.
+    /// Rows of every layout a read meets, `ids` in order: none, lines with heights from row
+    /// `heights_from` on (padded before), a line with measures, polygons with holes, points, and
+    /// rows `whole` of so many vertices they are kept whole.
+    fn mixed_read_rows(ids: std::ops::Range<usize>, heights_from: usize, whole: &[usize]) -> Vec<Feature> {
+        let ring = |x: f64, d: f64| vec![Coord::new(x, 0.0), Coord::new(x + d, 0.0), Coord::new(x + d, d), Coord::new(x, 0.0)];
+        ids.map(|i| {
+            let at = i as f64;
+            let shape = if whole.contains(&i) {
+                line_with(1 << 16, at, i >= heights_from, false)
+            } else {
+                match i % 6 {
+                    0 => None,
+                    1 => line_with(3, at, i >= heights_from, false),
+                    2 => line_with(4, at, false, false),
+                    3 => Some(Shape::flat(Geometry::Polygon(vec![vec![ring(at, 4.0), ring(at + 1.0, 1.0)], vec![ring(at + 9.0, 1.0)]]))),
+                    4 => line_with(2, at, false, true),
+                    _ => Some(Shape::flat(Geometry::Point(Coord::new(at, at)))),
+                }
+            };
+            Feature::with_shape(i as u64 + 1, shape, vec![Value::Int(i as i64)])
+        })
+        .collect()
+    }
+
+    /// Whether every geometry buffer of every part holds exactly its rows, with no spare room.
+    fn exactly_held(t: &Table) -> bool {
+        t.parts().iter().all(|p| p.geoms.fit_peak_bytes(&|bytes| bytes.saturating_add(1)) == 0)
+    }
+
+    /// A read batch reserves each part's geometry buffers at just what its rows take, so none is
+    /// left with spare room to fit, whatever scratch it has, and the table holds no more than
+    /// [`Table::held_bytes_for_rows`] admitted it on.
     #[test]
-    fn a_read_batch_is_fitted_within_its_scratch() {
-        let rows =
-            || (0..PART).map(|i| Feature::with_shape(i as u64 + 1, line_with(3, i as f64, false, false), Vec::new())).collect::<Vec<_>>();
-        let peak = |t: &Table| t.parts().first().map_or(0, |p| p.geoms.fit_peak_bytes(&allocation_block));
-        let mut roomy = Table::default();
-        roomy.try_extend_read(rows(), 0, None).unwrap();
-        assert_eq!(peak(&roomy), 0, "fitted");
-        let mut tight = Table::default();
-        tight.try_extend_read(rows(), 0, Some(0)).unwrap();
-        assert!(peak(&tight) > 0, "the spare room is kept");
-        assert_eq!(table_rows(&tight), table_rows(&roomy));
+    fn a_read_batch_reserves_its_geometry_exactly() {
+        let rows = || mixed_read_rows(0..PART + 50, 40, &[7, PART + 3]);
+        let mut first = None;
+        for scratch in [Some(0), None] {
+            let mut t = Table::default();
+            t.try_extend_read(rows(), 1, scratch).unwrap();
+            assert!(exactly_held(&t), "{scratch:?}");
+            assert!(t.bytes() <= Table::held_bytes_for_rows(&rows()), "{} over {}", t.bytes(), Table::held_bytes_for_rows(&rows()));
+            let got = table_rows(&t);
+            assert_eq!(got, rows());
+            assert_eq!(*first.get_or_insert_with(|| got.clone()), got);
+        }
+    }
+
+    /// A part filled over two batches, the second bringing the first heights, holds its rows as
+    /// exactly as one filled by one batch, and as the rows read in one batch.
+    #[test]
+    fn a_part_filled_over_two_batches_reserves_its_geometry_exactly() {
+        let all = || mixed_read_rows(0..PART + 50, PART / 2 + 10, &[7, PART - 2]);
+        let mut t = Table::default();
+        let mut rows = all();
+        let later = rows.split_off(PART / 2 + 3);
+        t.try_extend_read(rows, 1, Some(0)).unwrap();
+        t.try_extend_read(later, 1, Some(0)).unwrap();
+        assert!(exactly_held(&t));
+        assert!(t.bytes() <= Table::held_bytes_for_rows(&all()), "{} over {}", t.bytes(), Table::held_bytes_for_rows(&all()));
+        let mut whole = Table::default();
+        whole.try_extend_read(all(), 1, Some(0)).unwrap();
+        assert_eq!(table_rows(&t), table_rows(&whole));
+        assert_eq!(table_rows(&t), all());
     }
 
     /// The push that fills a part foretells the most fitting its vertices holds beside it.
