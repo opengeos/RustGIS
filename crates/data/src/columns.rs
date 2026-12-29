@@ -1599,9 +1599,14 @@ impl ReadBuilder {
             .saturating_add(width.saturating_mul(allocation_block(rows.saturating_mul(size_of::<Value>()))))
     }
 
+    /// A part's shared headers, each with an `Arc`'s two counts: its ids, its geometry and each
+    /// column, and the list of its columns.
     fn part_metadata(width: usize) -> usize {
-        let arc = allocation_block(size_of::<Col>() + 2 * size_of::<usize>());
-        arc.saturating_mul(width.saturating_add(2)).saturating_add(allocation_block(width.saturating_mul(size_of::<Arc<Col>>())))
+        let arc = |header: usize| allocation_block(header + 2 * size_of::<usize>());
+        arc(size_of::<Vec<u64>>())
+            .saturating_add(arc(size_of::<Shapes>()))
+            .saturating_add(arc(size_of::<Col>()).saturating_mul(width))
+            .saturating_add(allocation_block(width.saturating_mul(size_of::<Arc<Col>>())))
     }
 
     pub(crate) fn held_bytes(&self) -> usize {
@@ -2007,15 +2012,19 @@ impl Table {
             return 0;
         }
         let width = rows.iter().map(|row| row.attrs.len()).max().unwrap_or(0);
-        let has = |list: fn(&crate::Zm) -> Option<&[f64]>| usize::from(rows.iter().any(|f| f.zm().and_then(list).is_some()));
-        let lists = has(crate::Zm::z) + has(crate::Zm::m);
         let parts = rows.len().div_ceil(PART);
-        let part = size_of::<Part>().saturating_add(size_of::<usize>()).saturating_add(width.saturating_mul(size_of::<Arc<Vec<Value>>>()));
+        let part = size_of::<Part>().saturating_add(size_of::<usize>()).saturating_add(width.saturating_mul(size_of::<Arc<Col>>()));
         let buffers =
             row_bytes(width).saturating_mul(rows.len()).saturating_add(part.saturating_mul(parts)).saturating_add(size_of::<usize>());
-        rows.iter().fold(buffers, |n, f| {
-            n.saturating_add(Shapes::stored_bytes(f.geometry.as_ref(), lists))
-                .saturating_add(f.attrs.iter().fold(0usize, |v, cell| v.saturating_add(cell.heap_bytes(&|bytes| bytes))))
+        // Parts of `PART` rows, as `from_rows` makes them: a part keeps heights (or measures) for
+        // every vertex once one of its rows has them, and a part without them keeps none.
+        rows.chunks(PART).fold(buffers, |n, part| {
+            let has = |list: fn(&crate::Zm) -> Option<&[f64]>| usize::from(part.iter().any(|f| f.zm().and_then(list).is_some()));
+            let lists = has(crate::Zm::z) + has(crate::Zm::m);
+            part.iter().fold(n, |n, f| {
+                n.saturating_add(Shapes::stored_bytes(f.geometry.as_ref(), lists))
+                    .saturating_add(f.attrs.iter().fold(0usize, |v, cell| v.saturating_add(cell.heap_bytes(&|bytes| bytes))))
+            })
         })
     }
 
@@ -2883,10 +2892,9 @@ impl Table {
     /// geometry and ids it leaves, row by row, its heights and measures with a geometry of as many
     /// vertices ([`Shape::of_feature`]). A part's geometry another owner holds stays with it, and
     /// `copy` is told what is made in its place, for every such part before the first run is
-    /// built, as a copy of them all would be (Undo history let go to make room is let go
-    /// then). Each part's new
-    /// geometry is kept aside until every run is done, then put in its place, so an error from
-    /// `f` (a refusal or a Cancel) leaves the table as it was. What is held meanwhile is the
+    /// built, as a copy of them all would be (Undo history let go to make room is let go then).
+    /// Each part's new geometry is kept aside until every run is done, then put in its place, so
+    /// an error from `f` (a refusal or a Cancel) leaves the table as it was. What is held meanwhile is the
     /// geometry as stored, the geometry made from it, and one run of rows built.
     pub(crate) fn try_geometry_runs<E>(
         &mut self,
@@ -3254,6 +3262,23 @@ mod tests {
 
     fn rows(n: usize) -> Vec<Feature> {
         (0..n).map(|i| Feature::new(i as u64 + 1, None, vec![Value::Int(i as i64), Value::Text(format!("r{i}"))])).collect()
+    }
+
+    /// Heights in one part are charged to that part's vertices only: a part without them keeps
+    /// none, so its rows aren't charged for them, and the estimate stays at or above what the
+    /// installed table holds.
+    #[test]
+    fn heights_are_charged_to_their_own_part() {
+        let tall = crate::Shape::with_zm(Geometry::Point(Coord::new(1.0, 2.0)), crate::Zm::new(Some(vec![3.0]), None).unwrap()).unwrap();
+        let mut rows = vec![Feature::with_shape(1, Some(tall), vec![])];
+        rows.extend((2..=PART as u64).map(|id| Feature::new(id, None, vec![])));
+        let line: Vec<Coord> = (0..60_000).map(|i| Coord::new(f64::from(i), 0.0)).collect();
+        rows.push(Feature::new(PART as u64 + 1, Some(Geometry::Line(vec![line])), vec![]));
+        let estimate = Table::held_bytes_for_rows(&rows);
+        let held = Table::from_rows(rows).bytes();
+        assert!(estimate >= held, "{estimate} < {held}");
+        // Charging the line's part for heights too would add 8 bytes for each of its vertices.
+        assert!(estimate < held + 60_000 * 8, "{estimate} vs {held}");
     }
 
     #[test]

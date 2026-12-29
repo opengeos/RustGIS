@@ -1460,20 +1460,29 @@ fn move_planes(
     stays: impl Fn((u32, usize)) -> bool,
     reach_m: f64,
 ) -> Result<(HashMap<(u32, usize), Coord>, usize, usize), String> {
+    // A feature with a place that can't be given in longitude/latitude isn't moved ([`modify_in`]
+    // counts it), nor one of a layer moved along its own grid (`own`).
+    let layers = s.map().layers.iter().filter(|l| !l.is_raster() && !l.selection.is_empty() && !own.contains_key(&l.id));
+    let mut conversions = Vec::new();
+    for l in layers {
+        conversions.push((l, l.dataset.shown_conversion()?));
+    }
+    // Most moves stay within the square: then no feature needs grouping, and no geometry is built.
+    // A row with no geometry, or with no place there, doesn't `stay`: it is left out below.
+    if conversions.iter().all(|(l, _)| l.selection.iter().all(|r| stays((l.id, *r)))) {
+        return Ok((HashMap::new(), 0, 0));
+    }
     // In longitude/latitude, from each layer's own coordinates.
     let mut selected: Vec<((u32, usize), std::borrow::Cow<'_, Geometry>)> = Vec::new();
-    // A feature with a place that can't be given there isn't moved ([`modify_in`] counts it), nor
-    // one of a layer moved along its own grid (`own`).
-    for l in s.map().layers.iter().filter(|l| !l.is_raster() && !l.selection.is_empty() && !own.contains_key(&l.id)) {
-        let to = l.dataset.shown_conversion()?;
+    for (l, to) in &conversions {
         for r in &l.selection {
             let Some(g) = l.dataset.features.geometry(*r) else { continue };
-            if let Some(g) = rustgis_data::Dataset::converted_row_to_lonlat(&to, g) {
+            if let Some(g) = rustgis_data::Dataset::converted_row_to_lonlat(to, g) {
                 selected.push(((l.id, *r), g));
             }
         }
     }
-    // Most moves stay within the square: then no feature needs grouping.
+    // The same holds when every feature that has a place there stays.
     let stay: Vec<bool> = selected.iter().map(|(key, _)| stays(*key)).collect();
     if stay.iter().all(|s| *s) {
         return Ok((HashMap::new(), 0, 0));
@@ -2269,12 +2278,11 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
     } else {
         rustgis_data::Shape::flat(merged)
     };
-    let mut changes = Vec::new();
-    for r in sel.iter().skip(1).rev() {
-        if let Some(before) = l.dataset.features.remove_row(*r) {
-            changes.push(Change { before: Some(before), row: None });
-        }
-    }
+    // The others in one pass over the layer; the changes in reverse row order, as removing each
+    // in turn.
+    let others: Vec<usize> = sel.iter().skip(1).rev().copied().collect();
+    let mut changes: Vec<Change> =
+        l.dataset.features.remove_rows(&others).into_iter().map(|before| Change { before: Some(before), row: None }).collect();
     let before = l.dataset.features.row(keep).map(RowRef::to_feature).ok_or("no such row")?;
     // The heights and measures the merged shape hasn't are said as dropped: the removed rows' here,
     // the kept one's by its write.

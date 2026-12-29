@@ -1199,6 +1199,29 @@ impl Features {
         t.remove_row(row, &mut copy)
     }
 
+    /// Removes the rows at `rows` and returns them, in the order given; a row given twice or
+    /// past the end is skipped, as [`Features::remove_row`] skips it. The rows go in one pass,
+    /// copying only the parts that lose rows ([`Features::retain_rows`]): a scattered selection
+    /// doesn't move the rows after each of its rows once for every one. Rows given in descending
+    /// order come back as removing them one at a time with `remove_row` gives them.
+    pub fn remove_rows(&mut self, rows: &[usize]) -> Vec<Feature> {
+        let mut keep = vec![true; self.len()];
+        let mut removed = Vec::new();
+        for &row in rows {
+            if let Some(kept) = keep.get_mut(row).filter(|kept| **kept) {
+                *kept = false;
+                removed.extend(self.row(row).map(RowRef::to_feature));
+            }
+        }
+        if removed.is_empty() {
+            return removed;
+        }
+        self.max_id = None;
+        let (t, mut copy) = self.table_mut(true);
+        t.retain(&keep, &mut copy);
+        removed
+    }
+
     /// Keeps the rows `keep` says yes to, in order, asking it once per row. When it keeps them
     /// all, nothing changes and the rows stay shared; otherwise only the parts that lose rows are
     /// copied.
@@ -1325,6 +1348,66 @@ impl Features {
 #[cfg(test)]
 mod tests {
     use crate::{Dataset, Feature, Features, Field, FieldType, Geometry, GeometryType, RowRef, Value, ValueRef};
+
+    /// Removing rows in one pass gives what removing them one at a time from the last does: the
+    /// rows returned, in the order given, and the rows left, ids and all. Scattered, contiguous,
+    /// all or none, given twice or past the end, across parts, with heights and measures and rows
+    /// kept whole; an Undo step sharing the rows keeps its own.
+    #[test]
+    fn rows_removed_in_one_pass_are_those_removed_one_at_a_time() {
+        let n = crate::columns::PART * 2 + 300;
+        let row = |i: usize| {
+            let line = |k: usize| Geometry::Line(vec![(0..k).map(|v| crate::Coord::new((i * 3 + v) as f64, v as f64)).collect()]);
+            let shape = match i % 7 {
+                // Heights and measures, heights alone, and a row of 65,536 vertices, kept whole.
+                0 => {
+                    crate::Shape::with_zm(line(3), crate::Zm::new(Some(vec![1.0, 2.0, i as f64]), Some(vec![0.0, 5.0, 9.0])).unwrap()).ok()
+                }
+                1 => crate::Shape::with_zm(line(2), crate::Zm::new(Some(vec![i as f64, 4.0]), None).unwrap()).ok(),
+                2 if i % 1000 == 2 => Some(crate::Shape::flat(line(1 << 16))),
+                3 => None,
+                _ => Some(crate::Shape::flat(line(2 + i % 4))),
+            };
+            Feature::with_shape(i as u64 * 10 + 1, shape, vec![Value::Int(i as i64), Value::Text(format!("r{i}"))])
+        };
+        let layer = Features::from((0..n).map(row).collect::<Vec<_>>());
+        let part = crate::columns::PART;
+        let selections: Vec<(&str, Vec<usize>)> = vec![
+            ("scattered", (0..n).step_by(2).collect()),
+            ("contiguous", (part - 50..part + 70).collect()),
+            ("all", (0..n).collect()),
+            ("none", vec![]),
+            ("twice and past the end", vec![3, 3, 9, n, n + 7, part * 2 + 1, 9]),
+            ("across parts", vec![0, part - 1, part, part * 2 - 1, n - 1]),
+        ];
+        for (what, rows) in selections {
+            let mut sorted = rows.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            let mut one_by_one = layer.clone();
+            let singly: Vec<Feature> = sorted.iter().rev().filter_map(|&r| one_by_one.remove_row(r)).collect();
+            let mut at_once = layer.clone();
+            let undo = at_once.clone();
+            let descending: Vec<usize> = sorted.iter().rev().copied().collect();
+            let removed = at_once.remove_rows(&descending);
+            assert_eq!(removed, singly, "{what}: the rows returned");
+            assert!(at_once == one_by_one, "{what}: the rows left");
+            // The next row's id, as one past the largest left.
+            let next = |f: &mut Features| {
+                f.push_with_new_id(None, vec![]);
+                f.rows().next_back().map(RowRef::id)
+            };
+            assert_eq!(next(&mut at_once.clone()), next(&mut one_by_one.clone()), "{what}: the next id");
+            assert!(undo == layer, "{what}: the shared step keeps its rows");
+            // In the order given, each row once.
+            let mut given = layer.clone();
+            let firsts: Vec<u64> = given.remove_rows(&rows).iter().map(|f| f.id).collect();
+            let mut seen = std::collections::HashSet::new();
+            let want: Vec<u64> = rows.iter().filter(|&&r| r < n && seen.insert(r)).map(|&r| r as u64 * 10 + 1).collect();
+            assert_eq!(firsts, want, "{what}: in the order given");
+            assert!(given == at_once, "{what}");
+        }
+    }
 
     impl Features {
         fn subset_all(&self, rows: &[usize]) -> Features {

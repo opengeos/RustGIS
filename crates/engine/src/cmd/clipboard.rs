@@ -183,12 +183,9 @@ fn cut(s: &mut Session, _: &Value) -> CmdResult {
     let mut sel = copied.clone();
     sel.sort_unstable();
     sel.dedup();
-    let mut gone = std::collections::HashMap::new();
-    for r in sel.into_iter().rev() {
-        if let Some(before) = l.dataset.features.remove_row(r) {
-            gone.insert(r, before);
-        }
-    }
+    // In one pass over the layer, each removed feature by its row.
+    sel.retain(|&r| r < l.dataset.features.len());
+    let gone: std::collections::HashMap<usize, Feature> = sel.iter().copied().zip(l.dataset.features.remove_rows(&sel)).collect();
     l.touch_geometry();
     // The archive gets the removed features in the order they were copied, as stored, in the
     // layer's own coordinates, as the clipboard holds them.

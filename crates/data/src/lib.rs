@@ -1135,8 +1135,8 @@ impl Features {
     }
 
     /// Appends a row with the id one past the largest. `max_id` stays right because every change
-    /// that removes or reorders rows clears it (`remove_row`, `retain_rows`, `truncate_rows`), and
-    /// the pushes keep it.
+    /// that removes or reorders rows clears it (`remove_row`, `remove_rows`, `retain_rows`,
+    /// `truncate_rows`), and the pushes keep it.
     fn push_with_new_id(&mut self, shape: Option<Shape>, attrs: Vec<Value>) {
         let max = self.max_id.unwrap_or_else(|| self.highest_row_id()).max(self.id_floor);
         let id = max.saturating_add(1);
