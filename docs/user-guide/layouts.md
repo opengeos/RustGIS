@@ -867,7 +867,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     apart the rows of layers and classes are. At 2 a plain row is twice as tall, and a taller one
     (a large symbol, a broken name) has as much more space round it; below 1 rows come closer, but
     stop where their texts or the ink of their symbols would touch. With the usual symbols and Segoe
-    UI, a layer's row stops at about 93 percent of its height and a class's at about 88, so lower
+    UI, a layer's row stops at about 95 percent of its height and a class's at about 90, so lower
     values change nothing more; a name broken into lines stays as far from the next as its lines are
     from each other. A block of nested sizes or a heat map's bar takes
     the space round it, not inside, and never less than now. The title, headings, names over

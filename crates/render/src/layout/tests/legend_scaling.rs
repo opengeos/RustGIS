@@ -203,9 +203,25 @@ fn closer_rows_keep_the_ink_of_wide_outlines_and_lines() {
     assert!(cut.is_empty(), "{cut:?}");
 }
 
-/// The runs of rows with ink, from the first to the last of each, in a legend at the least gap of
-/// point layers called `names`, their symbols not seen on the paper, at 8 pixels a point.
-fn text_runs(names: &[&str], wrap: Option<f64>) -> Vec<(u32, u32)> {
+/// The faces texts are tried in: the default, and families whose cedilla or accents reach as far as
+/// any letter. One that isn't installed is left out, and said.
+fn faces() -> Vec<(&'static str, text::Face)> {
+    let mut faces = vec![("the default", text::Face::default())];
+    crate::families::installed();
+    for name in ["DejaVu Sans", "Georgia"] {
+        let face = legend_face(rustgis_map::layout::FontFamily::default(), Some(name));
+        if face.family.is_some() {
+            faces.push((name, face));
+        } else {
+            eprintln!("skipped: {name} is not installed");
+        }
+    }
+    faces
+}
+
+/// The runs of rows with ink, from the first to the last of each, in a legend in `face` at the least
+/// gap of point layers called `names`, their symbols not seen on the paper, at 8 pixels a point.
+fn text_runs(names: &[&str], wrap: Option<f64>, face: text::Face) -> Vec<(u32, u32)> {
     let white = Rgba::rgb(255, 255, 255);
     let s = rustgis_map::Symbol { size: 3.0, fill: white, stroke: white, ..rustgis_map::Symbol::default_for(GeometryType::Point, 0) };
     let mut map = Map::new("m");
@@ -215,7 +231,7 @@ fn text_runs(names: &[&str], wrap: Option<f64>) -> Vec<(u32, u32)> {
         let id = map.add_dataset(ds);
         map.layer_mut(id).unwrap().renderer = rustgis_map::Renderer::Single(s);
     }
-    let pm = drawn_large(&map, LegendOptions { wrap, ..with(scaling(false, 1.0, 0.5), 1.0, LegendSizes::Rows) });
+    let pm = drawn_large(&map, LegendOptions { wrap, face, ..with(scaling(false, 1.0, 0.5), 1.0, LegendSizes::Rows) });
     let mut runs: Vec<(u32, u32)> = Vec::new();
     for y in (0..600).filter(|&y| (0..1000).any(|x| pm.pixel(x, y).is_some_and(|p| p.green() < 250))) {
         match runs.last_mut() {
@@ -229,17 +245,25 @@ fn text_runs(names: &[&str], wrap: Option<f64>) -> Vec<(u32, u32)> {
 #[test]
 fn closer_rows_keep_a_descender_off_the_accent_under_it() {
     // An accent can be a run of its own over its letter.
-    let alone = text_runs(&["Praça"], None).len() + text_runs(&["Área"], None).len();
-    let both = text_runs(&["Praça", "Área"], None);
-    assert_eq!(both.len(), alone, "{both:?}");
+    let mut touching = Vec::new();
+    for (name, face) in faces() {
+        let runs = |names: &[&str]| text_runs(names, None, face);
+        let both = runs(&["Praça", "Área"]);
+        if both.len() != runs(&["Praça"]).len() + runs(&["Área"]).len() {
+            touching.push((name, both));
+        }
+    }
+    assert!(touching.is_empty(), "{touching:?}");
 }
 
 #[test]
 fn closer_rows_keep_names_of_two_lines_apart_as_their_lines_are() {
-    let runs = text_runs(&["xoxo xoxo", "oxox oxox"], Some(7.0));
-    let between: Vec<u32> = runs.windows(2).map(|w| w[1].0 - w[0].1).collect();
-    assert_eq!(between.len(), 3, "two names of two lines: {runs:?}");
-    assert!(between[1] + 1 >= between[0].max(between[2]), "{between:?}");
+    for (name, face) in faces() {
+        let runs = text_runs(&["xoxo xoxo", "oxox oxox"], Some(7.0), face);
+        let between: Vec<u32> = runs.windows(2).map(|w| w[1].0 - w[0].1).collect();
+        assert_eq!(between.len(), 3, "{name}: two names of two lines: {runs:?}");
+        assert!(between[1] + 1 >= between[0].max(between[2]), "{name}: {between:?}");
+    }
 }
 
 /// The largest symbol and scale stay within what a legend draws, and a wrong value draws as usual.

@@ -1102,10 +1102,10 @@ pub struct LegendScaling {
     /// keep the size the map draws them at.
     #[serde(skip_serializing_if = "is_default")]
     pub points_with_text: bool,
-    /// How many times that its point symbols are drawn, within [`LEGEND_POINT_SCALE`].
+    /// How many times that size its point symbols are drawn at, within [`LEGEND_POINT_SCALE`].
     #[serde(skip_serializing_if = "is_once")]
     pub point_scale: f64,
-    /// How many times the usual a row and the space round it take, within [`LEGEND_ROW_GAP`].
+    /// How many times the usual space its rows take, within [`LEGEND_ROW_GAP`].
     #[serde(skip_serializing_if = "is_once")]
     pub row_gap: f64,
     /// A value read from a file could not be read and was left as usual: [`Layout::clamp`] clears

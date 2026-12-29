@@ -758,7 +758,7 @@ impl RowSizes {
             .iter()
             .zip(sides)
             .zip(&lines)
-            .map(|((row, &side), lines)| row.height_spaced(side, size, look, !lines.is_empty()))
+            .map(|((row, &side), lines)| if fit_cancelled() { 0.0 } else { row.height_spaced(side, size, look, !lines.is_empty()) })
             .collect();
         let mut below: Vec<f32> = lines.iter().zip(pitches).map(|(lines, pitch)| lines.len().saturating_sub(1) as f32 * pitch).collect();
         let paragraphs: Vec<Vec<String>> =
