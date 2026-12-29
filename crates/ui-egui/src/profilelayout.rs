@@ -2,7 +2,7 @@
 //! section of a map frame, with its profile as a free element, in one undo step.
 
 use rustgis_engine::data::{Dataset, Geometry};
-use rustgis_engine::geom::Coord;
+use rustgis_engine::geom::{Coord, METRES_PER_FOOT};
 use rustgis_engine::map::Layer;
 use rustgis_engine::map::layout::{ElementKind, Layout, MAX_SECTION_VERTICES, PROFILE_GAP, Section};
 use serde_json::{Value, json};
@@ -34,7 +34,7 @@ impl ProfileSource {
         let all = command == "profile.alongSelected";
         let row = line.and_then(|l| if all { first_profiled(l) } else { l.selection.first().copied() });
         if let (Some(row), Some(object)) = (row, params.as_object_mut())
-            && (all || !object.contains_key("row"))
+            && (all || object.get("row").is_none_or(Value::is_null))
         {
             object.insert("row".into(), json!(row));
         }
@@ -136,6 +136,7 @@ pub(crate) fn add(app: &mut RustGisApp, li: usize, source: &ProfileSource, profi
 /// The two commands that add them to layout `li`, its name, and whether the profile goes over its
 /// frame.
 fn script(app: &RustGisApp, li: usize, source: &ProfileSource, profile: &Value) -> Result<(String, String, bool), String> {
+    // On the window's thread: one line, of at most a path section's vertices once it is taken.
     let path = line(app, source, profile)?;
     let layout = app.session.project.layouts.get(li).ok_or_else(no_layout)?;
     let frame = frame(layout, &source.map).ok_or_else(|| {
@@ -159,6 +160,11 @@ fn script(app: &RustGisApp, li: usize, source: &ProfileSource, profile: &Value) 
     // Over the map it needs paper of its own to be read.
     if let Some(object) = add.as_object_mut().filter(|_| over) {
         object.insert("background".into(), json!({}));
+    }
+    // With imperial measurements the page's distance axis reads as the pane's does.
+    if let Some(object) = add.as_object_mut().filter(|_| app.ui.measurement_imperial) {
+        let feet = (profile["length"].as_f64().unwrap_or_default() / METRES_PER_FOOT).round() < 5280.0;
+        object.insert("units".into(), json!(if feet { "feet" } else { "miles" }));
     }
     Ok((format!("layout.addElement {section}\nlayout.addElement {add}"), layout.name.clone(), over))
 }
@@ -208,6 +214,7 @@ mod tests {
     use rustgis_engine::map::layout::SectionLine;
 
     use super::*;
+    use rustgis_engine::map::layout::ScaleUnits;
 
     /// A session of the sample's map with a raster "DEM" and a selected two-leg line "Ridge".
     fn app() -> RustGisApp {
@@ -289,6 +296,36 @@ mod tests {
         cant(&mut app, "raster 'DEM' is gone");
         assert_eq!(app.session.undo_depth(), steps + 2, "only the lock and unlock");
         assert!(app.session.project.layouts[0].elements.iter().all(|e| !e.kind.is_profile()));
+    }
+
+    #[test]
+    fn with_imperial_measurements_the_pages_distance_axis_is_in_feet_or_miles() {
+        let mut app = app();
+        app.run("layout.new", json!({"page": "a4", "template": "map"})).unwrap();
+        let (source, mut profile) = profiled(&mut app);
+        app.ui.measurement_imperial = true;
+        // As the pane: feet under a mile, miles from there.
+        for (length, want) in [(None, ScaleUnits::Miles), (Some(1000.0), ScaleUnits::Feet)] {
+            if let Some(length) = length {
+                profile["length"] = json!(length);
+            }
+            add(&mut app, 0, &source, &profile);
+            assert!(!said(&app).1, "{:?}", said(&app));
+            let last = app.session.project.layouts[0].elements.last().map(|e| &e.kind);
+            assert!(matches!(last, Some(ElementKind::Profile(p)) if p.units == want), "{last:?}");
+        }
+    }
+
+    /// `"row": null` is the first selected line to the command, so it is the one noted.
+    #[test]
+    fn a_null_row_notes_the_selected_line() {
+        let mut app = app();
+        app.run("layout.new", json!({"page": "a4", "template": "map"})).unwrap();
+        let p = json!({"layer": "DEM", "lines": "Ridge", "row": null});
+        let source = ProfileSource::of(&app, "profile.alongLine", &p);
+        let profile = app.run("profile.alongLine", p).unwrap();
+        add(&mut app, 0, &source, &profile);
+        assert!(!said(&app).1, "{:?}", said(&app));
     }
 
     #[test]
