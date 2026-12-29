@@ -246,27 +246,37 @@ impl Nodes {
     fn cell(m: Coord) -> (i64, i64) {
         ((m.x / EPS).floor() as i64, (m.y / EPS).floor() as i64)
     }
-    /// The node at `p`: an earlier one within [`EPS`] (keeping its exact coordinates), or a new one.
-    fn add(&mut self, p: Pt) -> usize {
-        let (cx, cy) = Nodes::cell(p.m);
+    /// The first node found within [`EPS`] of `m`.
+    fn find(&self, m: Coord) -> Option<usize> {
+        let (cx, cy) = Nodes::cell(m);
         for dx in -1..=1 {
             for dy in -1..=1 {
                 // Saturating: an absurd coordinate's cell sits at the edge of the grid.
                 for &i in self.grid.get(&(cx.saturating_add(dx), cy.saturating_add(dy))).into_iter().flatten() {
-                    let Some(q) = self.pts.get_mut(i).filter(|q| dist(q.m, p.m) <= EPS) else { continue };
-                    match (q.from, p.from) {
-                        // The drawn line's point on one of the feature's edges.
-                        (Origin::Drawn, from) => q.from = from,
-                        (Origin::Vertex(kept), Origin::Vertex(left)) if kept != left => self.merged.push((left, kept)),
-                        _ => {}
+                    if self.pts.get(i).is_some_and(|q| dist(q.m, m) <= EPS) {
+                        return Some(i);
                     }
-                    return i;
                 }
             }
         }
+        None
+    }
+    /// The node at `p`: an earlier one within [`EPS`] (keeping its exact coordinates), or a new one.
+    fn add(&mut self, p: Pt) -> usize {
+        if let Some(i) = self.find(p.m) {
+            if let Some(q) = self.pts.get_mut(i) {
+                match (q.from, p.from) {
+                    // The drawn line's point on one of the feature's edges.
+                    (Origin::Drawn, from) => q.from = from,
+                    (Origin::Vertex(kept), Origin::Vertex(left)) if kept != left => self.merged.push((left, kept)),
+                    _ => {}
+                }
+            }
+            return i;
+        }
         self.pts.push(p);
         let i = self.pts.len() - 1;
-        self.grid.entry((cx, cy)).or_default().push(i);
+        self.grid.entry(Nodes::cell(p.m)).or_default().push(i);
         i
     }
     /// Node `i` in metres (the origin for an index that isn't one, which the graph never asks).
@@ -761,8 +771,9 @@ fn drawn(path: &[Pt], line: &[Pt], hits: &[(f64, f64, Coord)], ends: [&(f64, f64
         met.add(Pt { m: h.2, ..meeting(path, line, h) });
     }
     out.extend(between(line, ends[0].0, ends[1].0).into_iter().map(|p| {
-        let at = met.add(p);
-        Pt { from: met.pts.get(at).map_or(p.from, |on| on.from), ..p }
+        // Looked up, not added: a vertex off the path isn't a meeting for the next one.
+        let on = met.find(p.m).and_then(|i| met.pts.get(i));
+        Pt { from: on.map_or(p.from, |on| on.from), ..p }
     }));
     out.push(meeting(path, line, ends[1]));
     out
@@ -1376,6 +1387,19 @@ mod tests {
         for (line, last, merged) in [(&keeps[..], 9.0, true), (&keeps[..], 1.0, false), (&cuts_off[..], 9.0, false)] {
             assert_eq!(super::reshape(&g, Some(&ends(last)), line).unwrap().merged, merged, "{line:?}, {last}");
         }
+    }
+
+    #[test]
+    fn a_drawn_vertex_beside_another_still_has_the_height_of_its_place() {
+        // Metres along the equator. The third vertex is off the line, the fourth on it by less than
+        // the tolerance, and they are within it of each other.
+        let m = |x: f64, y: f64| from_m(Coord::new(x, y));
+        let g = Geometry::Line(vec![vec![m(0.0, 0.0), m(10.0, 0.0)]]);
+        let line = [m(1.0, 0.0), m(5.0, 0.0), m(4.9993, 0.0011), m(4.9997, 0.0007), m(9.0, 0.0)];
+        let zm = Zm::new(Some(vec![0.0, 10.0]), None).unwrap();
+        let done = super::reshape(&g, Some(&zm), &line).unwrap();
+        let z = done.shape.zm().unwrap().z().unwrap();
+        assert!(z.len() == 7 && z[3].is_nan() && (z[4] - 5.0).abs() < 0.01, "{z:?}");
     }
 
     #[test]

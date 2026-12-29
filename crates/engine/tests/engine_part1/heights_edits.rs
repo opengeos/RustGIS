@@ -425,6 +425,7 @@ fn a_cut_or_reshaped_polygon_keeps_its_heights() {
                     assert_eq!((rows(&s), check(&s, 0)), (1, 2), "{held:?}");
                 } else {
                     assert_eq!((rows(&s), check(&s, 0), check(&s, 1)), (2, 1, 1), "{held:?}");
+                    assert_ne!(geometry(&s, 0), geometry(&s, 1), "{held:?}");
                 }
                 s.run("edit.undo", &serde_json::Value::Null).unwrap();
                 assert_eq!((z(&s, 0), m(&s, 0)), (Some(heights.clone()), Some(measures.clone())), "{cmd}, {held:?}: undone");
