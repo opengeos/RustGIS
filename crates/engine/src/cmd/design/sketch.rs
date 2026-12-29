@@ -166,12 +166,12 @@ fn cut_polygon_with(s: &mut Session, id: u32, line: &[Coord], own: Option<super:
     // Each new piece is listed after the row it was cut from: put back in row order.
     l.normalize_selection();
     l.touch_geometry();
-    crate::cmd::edit::say_zm_drops(s, &drops, "Cut Polygon");
-    made.say(s, "Cut Polygon");
     // The pieces are the feature cut up, not new features: no creation defaults.
     let applied = apply_with(s, id, changes, false);
     // Said whatever `apply` answered (a non-atomic plugin step keeps the pieces when it refuses),
     // and after it, so notices from the layer's rules can't push it out of the list.
+    crate::cmd::edit::say_zm_drops(s, &drops, "Cut Polygon");
+    made.say(s, "Cut Polygon");
     crate::cmd::edit::say_dropped_heights(s, source);
     applied?;
     if missed > 0 {
@@ -193,7 +193,7 @@ struct MadeHeights {
 
 const EDGE_INTERPOLATED: &str =
     "{what}: {n} feature(s) got Z or M values (heights or measures) interpolated along their edges, where the line crosses them";
-const LINE_MISSING: &str = "{what}: {n} feature(s) have new vertices with no Z or M value (height or measure): the line drawn has none away from their edges, or a vertex beside it has none";
+const LINE_MISSING: &str = "{what}: {n} feature(s) have new vertices with no Z or M value (height or measure), where the line drawn is off their edges or a vertex beside it has none";
 const PLACE_MERGED: &str =
     "{what}: {n} feature(s) had vertices at one place with different Z or M values (heights or measures), and only one vertex's were kept";
 
@@ -257,12 +257,12 @@ pub(super) fn reshape(s: &mut Session, p: &Value) -> CmdResult {
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     l.dataset.features.set_shape(r, Some(reshaped), &mut drops);
     l.touch_geometry();
+    let applied = apply(s, id, vec![Change { before: Some(before), row: Some(r) }]);
+    // As in Cut Polygon: whatever `apply` answered, and after it.
     crate::cmd::edit::say_zm_drops(s, &drops, "Reshape");
     let mut made = MadeHeights::default();
     made.count(given, merged);
     made.say(s, "Reshape");
-    let applied = apply(s, id, vec![Change { before: Some(before), row: Some(r) }]);
-    // As in Cut Polygon: whatever `apply` answered, and after it.
     crate::cmd::edit::say_dropped_heights(s, p.get("line"));
     applied?;
     let n = holes_removed;

@@ -1,6 +1,6 @@
 //! Edits of features that have heights (Z) and measures (M) (#726): an edit of a feature's own
-//! vertices keeps each vertex's values with it, and one that gives it another shape drops them
-//! and says so. A feature in x and y alone is edited without a word about either.
+//! vertices, a cut or a reshape keeps each vertex's values with it, and one that gives it another
+//! shape drops them and says so. A feature in x and y alone is edited without a word about either.
 
 use rustgis_data::loss::LossCode;
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Shape, Value, Zm, ZmDrops, raster::Crs};
@@ -364,13 +364,32 @@ fn a_cut_or_reshaped_polygon_keeps_its_heights() {
     let ring = [(10.0, 45.0), (10.02, 45.0), (10.02, 45.01), (10.0, 45.01), (10.0, 45.0)];
     let polygon = || Geometry::Polygon(vec![vec![ring.iter().map(|(x, y)| Coord::new(*x, *y)).collect()]]);
     let (heights, measures) = (vec![0.0, 10.0, 20.0, 30.0, 0.0], vec![1.0, 2.0, 3.0, 4.0, 1.0]);
-    // Each vertex's height, rounded to a hundredth and sorted, one with none last.
-    let rounded = |s: &Session, row: usize| -> Vec<Option<i64>> {
-        let mut v: Vec<_> = z(s, row).unwrap().iter().map(|z| (!z.is_nan()).then(|| (z * 100.0).round() as i64)).collect();
-        v.sort_by_key(|z| z.unwrap_or(i64::MAX));
-        v.dedup();
-        v
+    // Checks that each vertex of a row has the height and measure of its place on the ring: along the
+    // south side, or back along the north one, and none off it. Returns how many have none.
+    let check = |s: &Session, row: usize| -> usize {
+        let ds = &s.map().layer_by_name("lines").unwrap().dataset;
+        let row = ds.features.row(row).unwrap();
+        let (own, zm) = (row.geometry().unwrap(), row.zm().unwrap());
+        let (mut i, mut none) = (0, 0);
+        ds.feature_to_lonlat(row.id(), &own).unwrap().for_each_coord(&mut |c: Coord| {
+            let (z, m) = (zm.z().unwrap()[i], zm.m().unwrap()[i]);
+            i += 1;
+            let (east, north) = ((c.x - 10.0) / 0.02, (c.y - 45.0) / 0.01);
+            let want = match north {
+                n if n.abs() < 0.01 => 10.0 * east,
+                n if (n - 1.0).abs() < 0.01 => 30.0 - 10.0 * east,
+                _ => {
+                    assert!(z.is_nan() && m.is_nan(), "{c:?}: {z}, {m}");
+                    none += 1;
+                    return;
+                }
+            };
+            assert!((z - want).abs() < 0.02 && (m - (1.0 + want / 10.0)).abs() < 0.02, "{c:?}: {z}, {m}, not {want}");
+        });
+        assert_eq!(i, zm.vertices());
+        none
     };
+    let rows = |s: &Session| s.map().layer_by_name("lines").unwrap().dataset.features.len();
     let across = json!({"type": "LineString", "coordinates": [[10.005, 44.9], [10.005, 45.005], [10.005, 45.1]]});
     let bump = json!({"type": "LineString", "coordinates": [[10.005, 45.002], [10.005, 44.99], [10.015, 44.99], [10.015, 45.002]]});
     for held in [None, Some(4258), Some(32632)] {
@@ -393,6 +412,7 @@ fn a_cut_or_reshaped_polygon_keeps_its_heights() {
             };
             for (cmd, line) in [("edit.cutPolygon", &across), ("edit.reshape", &bump)] {
                 let mut s = make();
+                let before = geometry(&s, 0);
                 let (_, said) = run(&mut s, cmd, json!({"line": line}));
                 if !tall {
                     assert!(said.is_empty() && z(&s, 0).is_none(), "{cmd}, {held:?}: {said:?}");
@@ -402,16 +422,13 @@ fn a_cut_or_reshaped_polygon_keeps_its_heights() {
                 assert_eq!(codes, [Some(LossCode::ApproximatedZm); 2], "{cmd}, {held:?}: {said:?}");
                 assert!(said[0].1.contains("1 feature(s) got") && said[1].1.contains("1 feature(s) have new"), "{said:?}");
                 if cmd == "edit.reshape" {
-                    let want = [Some(0), Some(250), Some(750), Some(1000), Some(2000), Some(3000), None];
-                    assert_eq!(rounded(&s, 0), want, "{held:?}");
+                    assert_eq!((rows(&s), check(&s, 0)), (1, 2), "{held:?}");
                 } else {
-                    // The larger piece keeps the row.
-                    assert_eq!(rounded(&s, 0), [Some(250), Some(1000), Some(2000), Some(2750), None], "{held:?}");
-                    assert_eq!(rounded(&s, 1), [Some(0), Some(250), Some(2750), Some(3000), None], "{held:?}");
+                    assert_eq!((rows(&s), check(&s, 0), check(&s, 1)), (2, 1, 1), "{held:?}");
                 }
-                assert!(m(&s, 0).is_some());
                 s.run("edit.undo", &serde_json::Value::Null).unwrap();
                 assert_eq!((z(&s, 0), m(&s, 0)), (Some(heights.clone()), Some(measures.clone())), "{cmd}, {held:?}: undone");
+                assert_eq!((rows(&s), geometry(&s, 0)), (1, before), "{cmd}, {held:?}: undone");
             }
         }
     }

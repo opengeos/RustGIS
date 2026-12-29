@@ -755,9 +755,14 @@ fn meeting(path: &[Pt], line: &[Pt], hit: &(f64, f64, Coord)) -> Pt {
 /// vertex of it that lies on the path has its height from there too.
 fn drawn(path: &[Pt], line: &[Pt], hits: &[(f64, f64, Coord)], ends: [&(f64, f64, Coord); 2]) -> Vec<Pt> {
     let mut out = vec![meeting(path, line, ends[0])];
+    // The meetings by place, so a long line isn't compared with each of them.
+    let mut met = Nodes::default();
+    for h in hits {
+        met.add(Pt { m: h.2, ..meeting(path, line, h) });
+    }
     out.extend(between(line, ends[0].0, ends[1].0).into_iter().map(|p| {
-        let on = hits.iter().find(|h| dist(h.2, p.m) <= EPS);
-        Pt { from: on.map_or(p.from, |h| meeting(path, line, h).from), ..p }
+        let at = met.add(p);
+        Pt { from: met.pts.get(at).map_or(p.from, |on| on.from), ..p }
     }));
     out.push(meeting(path, line, ends[1]));
     out
@@ -859,6 +864,12 @@ pub fn reshape(g: &Geometry, zm: Option<&Zm>, line: &[Coord]) -> Result<Reshaped
                             (at - r.len()..at).map(Origin::Vertex).collect()
                         })
                         .collect();
+                    // A ring stored closed has its first vertex twice, and one of them is kept if its
+                    // place is.
+                    let ends = (first + ring.len().saturating_sub(1), first);
+                    let closed = ring.len() == r.len() && ring.len() > 1;
+                    let kept = new.iter().any(|p| p.from == Origin::Vertex(ends.0) || p.from == Origin::Vertex(ends.1));
+                    let merged = closed && kept && differ(zm, &[ends]);
                     let mut part = part.clone();
                     let part_len = part.len();
                     if let (Some(slot), Some(slot_from)) = (part.get_mut(ri), from.get_mut(ri)) {
@@ -916,9 +927,6 @@ pub fn reshape(g: &Geometry, zm: Option<&Zm>, line: &[Coord]) -> Result<Reshaped
                     }
                     let from = (0..first_of_part).map(Origin::Vertex).chain(from.into_iter().flatten());
                     let from: Vec<Origin> = from.chain((all - after..all).map(Origin::Vertex)).collect();
-                    // A ring stored closed gets its closing point's height from its first vertex.
-                    let closed = ring.len() == r.len() && ring.len() > 1;
-                    let merged = closed && differ(zm, &[(first + ring.len() - 1, first)]);
                     return reshaped(Geometry::Polygon(parts), zm, &from, holes_removed, merged);
                 }
             }
@@ -1260,7 +1268,7 @@ mod tests {
         assert_eq!(p[0].first(), Some(&c(0.0, 0.0)));
         assert_eq!(p[0].last(), Some(&c(3.0, 0.0)));
         assert!(!p[0].contains(&c(1.0, 0.0)) && p[0].len() == 6);
-        // Origin a point near the end, out to somewhere new: the end is replaced.
+        // From a point near the end, out to somewhere new: the end is replaced.
         let out = reshape(&g, &[c(2.5, 0.0), c(2.5, 2.0)]).unwrap().geometry;
         let Geometry::Line(p) = &out else { panic!() };
         assert_eq!(p[0].first(), Some(&c(0.0, 0.0)));
@@ -1356,6 +1364,17 @@ mod tests {
         for (top, merged) in [(9.0, true), (2.0, false)] {
             let zm = Zm::new(Some(vec![0.0, 1.0, 2.0, top, 4.0, 0.0]), None).unwrap();
             assert_eq!(super::cut_polygon(&g, Some(&zm), &line, &mut 0).unwrap().unwrap().merged, merged, "{top}");
+        }
+    }
+
+    #[test]
+    fn a_reshape_says_when_one_of_a_rings_two_end_heights_is_left_out() {
+        let g = Geometry::Polygon(vec![vec![square(0.0, 0.0, 10.0, 10.0)]]);
+        let ends = |last: f64| Zm::new(Some(vec![1.0, 2.0, 3.0, 4.0, last]), None).unwrap();
+        // One leaves the corner the ring starts and ends at, the other cuts it off.
+        let (keeps, cuts_off) = ([c(4.0, -1.0), c(4.0, 2.0), c(6.0, 2.0), c(6.0, -1.0)], [c(2.0, -1.0), c(2.0, 2.0), c(-1.0, 2.0)]);
+        for (line, last, merged) in [(&keeps[..], 9.0, true), (&keeps[..], 1.0, false), (&cuts_off[..], 9.0, false)] {
+            assert_eq!(super::reshape(&g, Some(&ends(last)), line).unwrap().merged, merged, "{line:?}, {last}");
         }
     }
 
