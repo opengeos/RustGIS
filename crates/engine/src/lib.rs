@@ -309,6 +309,7 @@ impl CommandSpec {
     /// agent asks for is written off the window too, unless `scoped_read` after this says not.
     pub(crate) const fn export(mut self, name: &'static str, start: cmd::exports::Start) -> Self {
         self.off_the_window = OffTheWindow::Export { name, start, opens: None };
+        debug_assert!(matches!(self.scoped_read, ScopedRead::None), "scoped_read follows export, which sets its own");
         self.scoped_read = ScopedRead::Export;
         self
     }

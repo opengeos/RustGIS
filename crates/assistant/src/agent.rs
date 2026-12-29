@@ -1266,7 +1266,10 @@ impl Agent {
                 // A file an export wrote is there all the same: the engine says so as it refuses
                 // the rest.
                 let wrote = read.ok().filter(rustgis_engine::cmd::reads::Read::wrote_file);
-                let said = wrote.and_then(|read| rustgis_engine::cmd::reads::read_land(s, read).err());
+                let said = wrote.map(|read| match rustgis_engine::cmd::reads::read_land(s, read) {
+                    Ok(answer) => answer.to_string(),
+                    Err(refused) => refused,
+                });
                 a.interrupt_read_batch(said.as_deref());
                 return Step::Done;
             }
