@@ -110,9 +110,9 @@ features build on.
   files, database providers and a time zone for a field's date-times without one are in).
 - Heights and measures in the formats and tools that still leave them out, and heights converted
   between vertical systems, the rest of Phase 1 of
-  [#726](https://github.com/opengeos/RustGIS/issues/726) (projects, GeoPackage, FlatGeobuf,
-  GeoParquet, PostGIS, ArcGIS layers and several tools keep both today, GeoJSON and TopoJSON heights
-  only).
+  [#726](https://github.com/opengeos/RustGIS/issues/726) (projects, GeoPackage, Shapefile,
+  FlatGeobuf, GeoParquet, File Geodatabase, PostGIS, SQL Server, ArcGIS layers, sources read through
+  GDAL or DuckDB and several tools keep both today, GeoJSON and TopoJSON heights only).
 - Persistent attribute joins and virtual fields. _Decide first_ (they change `Feature`; needs an
   issue).
 
