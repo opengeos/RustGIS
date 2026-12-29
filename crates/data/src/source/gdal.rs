@@ -155,6 +155,8 @@ struct LayerInfo {
     /// Whether the layer says its coordinate system.
     has_srs: bool,
     has_zm: bool,
+    /// It has a field of GDAL's name for the types of its shapes ([`TYPE_FIELD`]), which hides them.
+    hides_types: bool,
 }
 
 /// The full source signature guards against hash collisions; the version in the key lets a
@@ -262,7 +264,8 @@ fn list(src: &Path) -> Result<Vec<LayerInfo>> {
             let has_zm = geometry.ends_with(['Z', 'M']) || geometry.starts_with("3D ");
             let has_srs = geom.get("coordinateSystem").is_some_and(|c| !c.is_null());
             let geometry_column = geom.get("name").and_then(|n| n.as_str()).filter(|n| !n.is_empty()).unwrap_or("geometry").to_string();
-            Some(LayerInfo { name, geometry_column, family, count: l.get("featureCount").and_then(|c| c.as_i64()), has_srs, has_zm })
+            let count = l.get("featureCount").and_then(|c| c.as_i64());
+            Some(LayerInfo { name, geometry_column, family, count, has_srs, has_zm, hides_types: hides_types(l) })
         })
         .collect())
 }
@@ -636,6 +639,12 @@ fn own_column(out: &Path, what: &str) -> String {
 /// GDAL's name for a feature's own type in SQL, unless the layer has a field of that name.
 const TYPE_FIELD: &str = "OGR_GEOMETRY";
 
+/// Whether the `layer` ogrinfo describes has a field that hides its shapes' types.
+fn hides_types(layer: &serde_json::Value) -> bool {
+    let named = |f: &serde_json::Value| f.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.eq_ignore_ascii_case(TYPE_FIELD));
+    layer.get("fields").and_then(|fields| fields.as_array()).is_some_and(|fields| fields.iter().any(named))
+}
+
 /// The types GDAL converts to plain lines and polygons, and the collections that may hold them.
 const MADE_PLAIN: &str = "OGR_GEOMETRY IN ('GEOMETRYCOLLECTION', 'CIRCULARSTRING', 'COMPOUNDCURVE', 'MULTICURVE', 'CURVEPOLYGON', 'MULTISURFACE', 'TRIANGLE', 'TIN', 'POLYHEDRALSURFACE')";
 
@@ -645,9 +654,10 @@ const CURVED_COLLECTIONS: &str = "OGR_GEOMETRY = 'GEOMETRYCOLLECTION' AND (OGR_G
 /// Writes the features of the GeoPackage GDAL wrote at `from` ([`Dims::Own`]) as an indexed
 /// FlatGeobuf at `to`, a chunk at a time, in the system it says: NaN where a vertex has no height or
 /// measure and others do. Only those of `family`, when it is given: a collection of points is asked
-/// for with the polygons ([`Family::filter`]), and left out as GDAL leaves it out. What the features
-/// lost is returned.
-fn from_geopackage(from: &Path, to: &Path, family: Option<Family>, marked: bool) -> Result<crate::loss::Notes> {
+/// for with the polygons ([`Family::filter`]), and left out as GDAL leaves it out. `curves` is whether
+/// the source's format has any, and `marked` whether it was given marks ([`sequence`]). What the
+/// features lost is returned.
+fn from_geopackage(from: &Path, to: &Path, family: Option<Family>, curves: bool, marked: bool) -> Result<crate::loss::Notes> {
     use super::FeatureSource;
     use crate::loss::{Counted, Finder, LossCode, Note, Tally};
     crate::provenance::without(|| {
@@ -677,7 +687,8 @@ fn from_geopackage(from: &Path, to: &Path, family: Option<Family>, marked: bool)
             let read = source.visit_chunks(None, CHUNK, &mut |mut rows| {
                 for row in &mut rows {
                     if let Some(kind) = kind {
-                        made_up += u64::from(take_made_up(row, kind, told)?);
+                        let kind = if kind < row.attrs.len() { row.attrs.remove(kind) } else { crate::Value::Null };
+                        made_up += u64::from(curves && take_made_up(row, &kind, told)?);
                     }
                     if marked {
                         take_marks(row)?;
@@ -738,17 +749,13 @@ fn take_marks(row: &mut crate::Feature) -> Result<()> {
     Ok(())
 }
 
-/// Takes the type column `kind` off `row`, and the heights or measures GDAL made up straightening its
+/// Takes off `row`, a shape of GDAL's type `kind`, the heights or measures GDAL made up straightening its
 /// curves, whether there were any. It leaves the measures along an arc unset, so they are 0 or any
 /// other number (GDAL 3.10) and nothing tells them from the others of the shape: all of its measures
 /// go. The heights along an arc are right, but a MULTISURFACE can get 0 for all of its own. Any feature
 /// may be one where the types aren't `told`.
-fn take_made_up(row: &mut crate::Feature, kind: usize, told: bool) -> Result<bool> {
-    if kind >= row.attrs.len() {
-        return Ok(false);
-    }
-    let kind = row.attrs.remove(kind);
-    let kind = if let crate::Value::Text(kind) = &kind { kind.as_ref() } else { "" };
+fn take_made_up(row: &mut crate::Feature, kind: &crate::Value, told: bool) -> Result<bool> {
+    let kind = if let crate::Value::Text(kind) = kind { kind.as_ref() } else { "" };
     let surfaces = match kind {
         _ if !told => true,
         "MULTISURFACE" => true,
@@ -902,12 +909,18 @@ fn convert_one_in(dir: &Path, src: &Path, info: &LayerInfo, request: ConversionR
             let folder = external::reload_workspace(dir)?;
             let copy = folder.path().join(full.file_name().unwrap_or_default());
             sequence::copy_with_missing_heights(&full, &copy)?;
+            // The copy, as GDAL's answers before it, must be of the file the key names.
+            if stamp(&full)? != (len, modified) {
+                return Err(DataError::Format(format!("GDAL: '{layer}': the file changed while it was read; add it again")));
+            }
             Some((folder, copy))
         }
         _ => None,
     };
     let input = marked.as_ref().map_or(full.as_path(), |(_, copy)| copy);
     let run = |dims: Dims, to: &Path, to_lonlat: bool, one: bool| -> std::io::Result<std::process::Output> {
+        // Where the types are hidden, GDAL can't pick a family's features: [`from_geopackage`] does.
+        let family = family.filter(|_| !info.hides_types);
         // A probe keeps nothing, so one that can't write the first feature goes on to the next.
         let mut c = convert_command(ogr2ogr.clone(), drivers, input, to, layer, nlt, dims, family, crs, to_lonlat, fresh && !one);
         if one {
@@ -952,7 +965,7 @@ fn convert_one_in(dir: &Path, src: &Path, info: &LayerInfo, request: ConversionR
         res = run(dims, &own, to_lonlat, false)?;
         if res.status.success() {
             crate::progress::check()?;
-            lost = from_geopackage(&own, &tmp, family.or(info.family), marked)?;
+            lost = from_geopackage(&own, &tmp, family.or(info.family), !is_sequence(drivers), marked)?;
         }
     }
     if !res.status.success() {
@@ -1131,15 +1144,18 @@ fn count_geometry_filter(src: &Path, layer: &str, filter: &str) -> Result<u64> {
     let json: serde_json::Value =
         serde_json::from_slice(&out.stdout).map_err(|e| DataError::Format(format!("GDAL: unreadable geometry count ({e})")))?;
     let layer = json.get("layers").and_then(|layers| layers.as_array()).and_then(|layers| layers.first());
-    let fields = layer.and_then(|layer| layer.get("fields")).and_then(|fields| fields.as_array());
-    let named = |f: &serde_json::Value| f.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.eq_ignore_ascii_case(TYPE_FIELD));
-    if fields.is_some_and(|fields| fields.iter().any(named)) {
+    if layer.is_some_and(hides_types) {
         return Err(DataError::Format(format!("GDAL: a field named {TYPE_FIELD} hides the types of the shapes")));
     }
     layer
         .and_then(|layer| layer.get("featureCount"))
         .and_then(|count| count.as_u64())
         .ok_or_else(|| DataError::Format("GDAL: could not count features of other geometry types".into()))
+}
+
+/// Whether a file is a GeoJSON sequence, whose shapes have no curves.
+fn is_sequence(drivers: &[&str]) -> bool {
+    drivers == ["GeoJSONSeq"]
 }
 
 /// The heights and measures of the features of `layer` (of one `family` of it), counted in up to
@@ -1152,8 +1168,15 @@ fn count_geometry_filter(src: &Path, layer: &str, filter: &str) -> Result<u64> {
 /// said as lost.
 fn dims(src: &Path, layer: &LayerInfo, family: Option<Family>) -> Result<(Dims, crate::loss::Notes)> {
     let none = crate::loss::Notes::new();
+    // Before what the layer declares, which is by the first vertex of each shape.
+    if is_sequence(drivers(src)?) && sequence::some_vertices_lack_heights(src)? {
+        return Ok((Dims::Own { marked: true }, none));
+    }
     if !layer.has_zm && layer.family.is_some() {
         return Ok((Dims::FLAT, none));
+    }
+    if layer.hides_types {
+        return Ok((Dims::Own { marked: false }, none));
     }
     // A driver that can't tell has the features its conversion leaves out counted after it.
     let of_family = |filter: &str| family.map_or_else(|| filter.to_string(), |f| format!("({}) AND {filter}", f.filter()));
@@ -1167,9 +1190,6 @@ fn dims(src: &Path, layer: &LayerInfo, family: Option<Family>) -> Result<(Dims, 
         let tally = crate::loss::Tally::new(crate::loss::Finder::Gdal, crate::loss::Counted::CollectionZm, either);
         let note = crate::loss::Note::tallied(Some(crate::loss::LossCode::DroppedZm), tally);
         return Ok((Dims::FLAT, if lost { [note].into_iter().collect() } else { none }));
-    }
-    if drivers(src)? == ["GeoJSONSeq"] && sequence::some_vertices_lack_heights(src)? {
-        return Ok((Dims::Own { marked: true }, none));
     }
     let own = Dims::Own { marked: false };
     // Only a named type can be given Z and M.
@@ -1738,7 +1758,15 @@ mod tests {
 
     /// A layer of several types, with a coordinate system.
     fn named(name: &str) -> LayerInfo {
-        LayerInfo { name: name.into(), geometry_column: "geometry".into(), family: None, count: None, has_srs: true, has_zm: false }
+        LayerInfo {
+            name: name.into(),
+            geometry_column: "geometry".into(),
+            family: None,
+            count: None,
+            has_srs: true,
+            has_zm: false,
+            hides_types: false,
+        }
     }
 
     /// The heights and measures of each feature of the conversion at `path`, by its `name`.
@@ -1889,11 +1917,14 @@ mod tests {
         let ground = feature("ground", "[[0,0,0],[1,1,4]]");
         let some = feature("some", "[[0,0,0],[1,1],[2,2,9]]");
         let flat = feature("flat", "[[0,0],[1,1]]");
+        let later = feature("later", "[[0,0],[1,1,4],[2,2,0]]");
         // The last is in a system with another datum, which GDAL converts with the heights.
         for (text, crs) in [
             (format!("{ground}\n{some}\n{flat}\n"), None),
             (format!("\u{1e}{some}\n\u{1e}{flat}\n\u{1e}{ground}\n"), None),
             (format!("{some}\n{ground}\n{flat}\n"), Some("EPSG:4277")),
+            // GDAL calls this layer flat, after the first vertex.
+            (format!("{later}\n"), None),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("survey.geojsonl");
@@ -1901,6 +1932,10 @@ mod tests {
             let cache = dir.path().join("cache");
             let check = |path: &Path, lost: &crate::loss::Notes| {
                 let rows = zm_by_name(path);
+                if let Some(later) = rows.get("later") {
+                    assert_eq!((format!("{later:?}"), lost.iter().count()), ("(Some([NaN, 4.0, 0.0]), None)".into(), 0));
+                    return;
+                }
                 assert_eq!(format!("{:?}", rows["ground"]), "(Some([0.0, 4.0]), None)");
                 assert_eq!(format!("{:?}", rows["some"]), "(Some([0.0, NaN, 9.0]), None)");
                 assert_eq!((&rows["flat"], lost.iter().count()), (&(None, None), 0), "{lost:?}");
@@ -1947,11 +1982,34 @@ mod tests {
             );
             assert!(output(c, CONVERT_TIMEOUT, "test").unwrap().status.success());
             let to = dir.path().join(format!("{field}.fgb"));
-            let lost = from_geopackage(&tmp, &to, Some(Family::Lines), false).unwrap();
+            let lost = from_geopackage(&tmp, &to, Some(Family::Lines), true, false).unwrap();
             let rows = zm_by_name(&to);
             assert!(rows.len() == 2 && rows.values().all(|(z, m)| z.is_some() && m.is_none()), "{rows:?}");
             assert_eq!(lost.iter().map(|n| n.tally.as_ref().unwrap().count).collect::<Vec<_>>(), [Some(2)]);
         }
+    }
+
+    /// Nor does it hide which shapes are of a family, or take a height of 0 off a format without curves.
+    #[test]
+    fn a_field_that_hides_the_types_leaves_the_shapes_their_family() {
+        if !test_runs().unwrap() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("survey.geojsonl");
+        let feature = |name: &str, says: &str, kind: &str, at: &str| {
+            format!(
+                r#"{{"type":"Feature","properties":{{"name":"{name}","OGR_GEOMETRY":"{says}"}},"geometry":{{"type":"{kind}","coordinates":{at}}}}}"#
+            )
+        };
+        let line = feature("line", "POINT", "LineString", "[[0,0,0],[1,1,0]]");
+        let point = feature("point", "MULTISURFACE", "Point", "[2,2,0]");
+        std::fs::write(&path, format!("{line}\n{point}\n")).unwrap();
+        let (parts, failed) = convert_in(&dir.path().join("cache"), &path, None, None).unwrap();
+        assert!(failed.is_empty() && parts.len() == 2 && parts.iter().all(|p| p.lost.iter().count() == 0), "{failed:?}");
+        let of = |f: Family| zm_by_name(&parts.iter().find(|p| p.family == Some(f)).unwrap().path);
+        assert_eq!(of(Family::Lines).into_iter().collect::<Vec<_>>(), [("line".into(), (Some(vec![0.0, 0.0]), None))]);
+        assert_eq!(of(Family::Points).into_iter().collect::<Vec<_>>(), [("point".into(), (Some(vec![0.0]), None))]);
     }
 
     /// A family a layer doesn't have is remembered, so the layer isn't converted again for it.
@@ -1972,10 +2030,8 @@ mod tests {
         let key = std::fs::read_dir(dir.path().join("cache")).unwrap().map(|e| e.unwrap().path());
         let key = key.into_iter().find(|p| p.extension().is_some_and(|e| e == "key")).unwrap();
         // A conversion writes its key file anew.
-        let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
         let marked = format!("{} ", std::fs::read_to_string(&key).unwrap());
         std::fs::write(&key, &marked).unwrap();
-        std::fs::File::options().write(true).open(&key).unwrap().set_modified(past).unwrap();
         assert!(convert().is_none());
         assert_eq!(std::fs::read_to_string(&key).unwrap(), marked);
     }
@@ -2222,7 +2278,8 @@ mod tests {
         for (point, expected) in [("POINT M (2 48 100)", [1, 0, 1]), ("POINT ZM (2 48 100 200)", [1, 1, 1]), ("POINT (2 48)", [1, 0, 0])] {
             std::fs::write(&path, format!("WKT,name\n\"{point}\",point\n\"LINESTRING Z (2 48 100,3 48 100)\",line\n")).unwrap();
             let info = list(&path).unwrap().remove(0);
-            assert_eq!(count_zm(&path, &info, Some(Family::Points)).unwrap(), Some(expected));
+            let ZmCount { n, z, m, .. } = count_zm(&path, &info, Some(Family::Points)).unwrap().unwrap();
+            assert_eq!([n, z, m], expected);
         }
     }
 

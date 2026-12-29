@@ -6,10 +6,10 @@ use crate::Result;
 use std::io::{Read, Write};
 use std::path::Path;
 
-/// The height given to a vertex without one: no height anyone measures, and too small to move a
-/// place when GDAL converts between systems, which gives it back as it was.
-pub(super) const MISSING: f64 = 1e-300;
-const MISSING_ORDINATE: &[u8] = b",1e-300";
+/// The height given to a vertex without one: digits no file has, and too small to move a place when
+/// GDAL converts between systems, which gives it back as it was.
+pub(super) const MISSING: f64 = 7.301563248901277e-301;
+const MARK: &[u8] = b"7.301563248901277e-301";
 
 /// More brackets than a geometry nests: what is deeper isn't followed.
 const DEEPEST: usize = 64;
@@ -22,7 +22,7 @@ pub(super) fn some_vertices_lack_heights(src: &Path) -> Result<bool> {
     each_byte(src, |byte, separator| {
         if separator {
             (record, found) = (Record::default(), (false, false));
-        } else if let Some(numbers) = record.position_ends(byte) {
+        } else if let Some((numbers, _)) = record.position_ends(byte) {
             found.0 |= numbers > 2;
             found.1 |= numbers == 2;
             mixed = found == (true, true);
@@ -40,8 +40,11 @@ pub(super) fn copy_with_missing_heights(src: &Path, to: &Path) -> Result<()> {
     each_byte(src, |byte, separator| {
         if separator {
             record = Record::default();
-        } else if record.position_ends(byte) == Some(2) {
-            out.write_all(MISSING_ORDINATE)?;
+        } else if let Some((2, comma)) = record.position_ends(byte) {
+            if !comma {
+                out.write_all(b",")?;
+            }
+            out.write_all(MARK)?;
         }
         out.write_all(&[byte])?;
         Ok(true)
@@ -82,8 +85,9 @@ struct Record {
     open: Vec<Open>,
     /// How many brackets deep it is in something that isn't followed.
     skipped: usize,
-    /// In a string, and after a backslash there.
-    string: Option<bool>,
+    /// The quote that ends the string it is in, and whether it is after a backslash there. GDAL reads
+    /// single quotes too.
+    string: Option<(u8, bool)>,
     /// The last string: the key of what follows, until a comma.
     word: Word,
 }
@@ -91,19 +95,27 @@ struct Record {
 enum Open {
     Object,
     Geometries,
-    /// How many numbers it holds, whether it holds anything else, and whether one is being read.
+    /// How many numbers it holds, whether it holds anything else, whether one is being read, and
+    /// whether a comma came last, which GDAL allows at the end.
     Coordinates {
         numbers: usize,
         others: bool,
         reading: bool,
+        comma: bool,
     },
 }
 
-/// A string's first bytes, enough for the longest key looked for, and its length.
-#[derive(Default)]
+/// A string's first bytes as written, enough for the longest key looked for with every letter
+/// escaped, and its length.
 struct Word {
-    bytes: [u8; 11],
+    bytes: [u8; 66],
     len: usize,
+}
+
+impl Default for Word {
+    fn default() -> Self {
+        Self { bytes: [0; 66], len: 0 }
+    }
 }
 
 impl Word {
@@ -113,30 +125,32 @@ impl Word {
         }
         self.len = self.len.saturating_add(1);
     }
+    /// Whether it is `key`, in any case, as GDAL takes it.
     fn is(&self, key: &str) -> bool {
-        self.bytes.get(..self.len) == Some(key.as_bytes())
+        let Some(word) = self.bytes.get(..self.len).and_then(|word| std::str::from_utf8(word).ok()) else { return false };
+        if word.contains('\\') {
+            return serde_json::from_str::<String>(&format!("\"{word}\"")).is_ok_and(|word| word.eq_ignore_ascii_case(key));
+        }
+        word.eq_ignore_ascii_case(key)
     }
 }
 
 impl Record {
-    /// Reads the next byte; how many numbers a position holds, at the bracket that ends it.
-    fn position_ends(&mut self, byte: u8) -> Option<usize> {
-        if let Some(escaped) = self.string {
-            self.string = match byte {
-                _ if escaped => Some(false),
-                b'\\' => Some(true),
-                b'"' => {
-                    self.string = None;
-                    return None;
-                }
-                _ => Some(false),
-            };
+    /// Reads the next byte; at the bracket that ends a position, how many numbers it holds and
+    /// whether a comma follows the last.
+    fn position_ends(&mut self, byte: u8) -> Option<(usize, bool)> {
+        if let Some((quote, escaped)) = self.string {
+            if byte == quote && !escaped {
+                self.string = None;
+                return None;
+            }
+            self.string = Some((quote, byte == b'\\' && !escaped));
             self.word.push(byte);
             return None;
         }
         match byte {
-            b'"' => {
-                self.string = Some(false);
+            b'"' | b'\'' => {
+                self.string = Some((byte, false));
                 self.word = Word::default();
                 self.holds_other();
             }
@@ -151,20 +165,25 @@ impl Record {
             }
             b'}' | b']' if self.skipped > 0 => self.skipped -= 1,
             b'}' | b']' => {
-                if let Some(Open::Coordinates { numbers, others: false, .. }) = self.open.pop() {
-                    return Some(numbers);
+                if let Some(Open::Coordinates { numbers, others: false, comma, .. }) = self.open.pop() {
+                    return Some((numbers, comma));
                 }
             }
             b',' => {
                 self.word = Word::default();
                 self.between();
+                if let (0, Some(Open::Coordinates { comma, .. })) = (self.skipped, self.open.last_mut()) {
+                    *comma = true;
+                }
             }
             b' ' | b'\t' | b'\r' | b'\n' => self.between(),
             _ => {
-                if let (0, Some(Open::Coordinates { numbers, others, reading })) = (self.skipped, self.open.last_mut())
+                if let (0, Some(Open::Coordinates { numbers, others, reading, comma })) = (self.skipped, self.open.last_mut())
                     && !std::mem::replace(reading, true)
                 {
-                    if byte == b'-' || byte.is_ascii_digit() {
+                    *comma = false;
+                    // GDAL reads NaN and Infinity as well.
+                    if matches!(byte, b'-' | b'N' | b'I') || byte.is_ascii_digit() {
                         *numbers = numbers.saturating_add(1);
                     } else {
                         *others = true;
@@ -177,7 +196,7 @@ impl Record {
 
     /// What a bracket opens here, when it can hold positions.
     fn opens(&self, object: bool) -> Option<Open> {
-        let coordinates = Open::Coordinates { numbers: 0, others: false, reading: false };
+        let coordinates = Open::Coordinates { numbers: 0, others: false, reading: false, comma: false };
         match (self.open.last(), object) {
             (None | Some(Open::Geometries), true) => Some(Open::Object),
             (Some(Open::Object), true) if self.word.is("geometry") => Some(Open::Object),
@@ -221,14 +240,19 @@ mod tests {
         let line = r#"{"type":"Feature","bbox":[0,0],"properties":{"coordinates":[1,2],"geometry":{"coordinates":[3,4]},"s":"\"coordinates\":[5,6]"},"geometry":{"type":"LineString","coordinates":[[0,0,9],[ -1 , 1e2 ],[2,2,0]]}}"#;
         let (mixed, copy) = copied(line);
         assert!(mixed);
-        assert_eq!(copy, line.replace("[ -1 , 1e2 ]", "[ -1 , 1e2 ,1e-300]"));
+        assert_eq!(copy, line.replace("[ -1 , 1e2 ]", &format!("[ -1 , 1e2 ,{MISSING:e}]")));
         let collection = r#"{"type":"GeometryCollection","geometries":[{"coordinates":[[[1,2],[3,4,5]]],"type":"Polygon"},{"type":"Point","coordinates":[6,7]}]}"#;
         let (mixed, copy) = copied(collection);
         assert!(mixed);
-        assert_eq!(copy, collection.replace("[1,2]", "[1,2,1e-300]").replace("[6,7]", "[6,7,1e-300]"));
+        assert_eq!(copy, collection.replace("[1,2]", &format!("[1,2,{MISSING:e}]")).replace("[6,7]", &format!("[6,7,{MISSING:e}]")));
+        assert!(copied(r#"{"type":"LineString","coordinates":[[1,2,NaN],[3,4]]}"#).0);
         // A null isn't a height, nor a place GDAL reads.
         assert!(!copied(r#"{"type":"LineString","coordinates":[[1,2,null],[3,4,5]]}"#).0);
-        assert_eq!(MISSING_ORDINATE, format!(",{MISSING:e}").as_bytes());
+        assert_eq!(MARK, format!("{MISSING:e}").as_bytes());
+        // Forms GDAL reads besides: a comma at the end, a key with escapes or capitals, single quotes.
+        let (mixed, copy) = copied(r#"{"co\u006frdinates":[[1,1, ],[3,4,5]]}"#);
+        assert_eq!((mixed, copy), (true, format!(r#"{{"co\u006frdinates":[[1,1, {MISSING:e}],[3,4,5]]}}"#)));
+        assert!(copied(r#"{"GEOMETRY":{"Coordinates":[[1,1],[3,4,5]]}}"#).0 && copied("{'coordinates':[[1,1],[3,4,5]]}").0);
     }
 
     /// One shape with heights and another without isn't a mix, and what isn't JSON ends with its line,
