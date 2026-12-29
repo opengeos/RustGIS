@@ -3214,8 +3214,11 @@ mod tests {
                         text.insert_str(at, first);
                         let at = at + first.len();
                         let tail = &text[at..];
-                        let offset = tail.find("10\n0\n").unwrap();
-                        text.replace_range(at + offset..at + offset + 5, "10\n1\n");
+                        let endpoint = "10\n0\n20\n0\n";
+                        let offset = tail.find(endpoint).unwrap();
+                        // The varying-height case needs two supplied heights for interpolation.
+                        let end = if kind == "POLYLINE" && unreadable_tail { "10\n1\n20\n0\n30\n0\n" } else { "10\n1\n20\n0\n" };
+                        text.replace_range(at + offset..at + offset + endpoint.len(), end);
                     }
                     if kind == "POLYLINE" {
                         text.push_str("0\nSEQEND\n");
