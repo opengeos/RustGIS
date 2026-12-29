@@ -47,7 +47,7 @@ const MAX_STEPS: usize = if cfg!(target_arch = "wasm32") { 2_000_000 } else { 8_
 const MAX_COUNT: usize = 1_000_000;
 /// The most coordinates one drawing's features hold together (a block of a large polyline inserted
 /// in an array multiplies them).
-/// (Each costs about 40 bytes while read: 20M is under a gigabyte. Tests use a smaller budget.)
+/// (Each costs up to about 48 bytes while read: 20M is under a gigabyte. Tests use a smaller budget.)
 const MAX_TOTAL_VERTICES: usize = if cfg!(test) {
     2_000_000
 } else if cfg!(target_arch = "wasm32") {
@@ -419,6 +419,7 @@ struct Ent {
     /// In paper space (a layout), not the model (group 67).
     paper: bool,
     shape: Shape,
+    has_elevation: bool,
     loss: PathLoss,
 }
 
@@ -433,6 +434,7 @@ struct PathLoss {
     unreadable_faces: u64,
     unreadable_z: u64,
     assumed_extrusion: u64,
+    sampled_heights: u64,
 }
 
 impl PathLoss {
@@ -445,6 +447,7 @@ impl PathLoss {
         self.unreadable_faces = self.unreadable_faces.saturating_add(other.unreadable_faces);
         self.unreadable_z = self.unreadable_z.saturating_add(other.unreadable_z);
         self.assumed_extrusion = self.assumed_extrusion.saturating_add(other.assumed_extrusion);
+        self.sampled_heights = self.sampled_heights.saturating_add(other.sampled_heights);
     }
 }
 
@@ -525,6 +528,13 @@ fn bulge(p1: P3, p2: P3, b: f64) -> Vec<P3> {
     let a0 = (p1[1] - c[1]).atan2(p1[0] - c[0]);
     let mut pts = arc(c, r, a0, theta, p1[2]);
     pts.remove(0);
+    if p1[2] != p2[2] {
+        let steps = pts.len() as f64;
+        for (i, p) in pts.iter_mut().enumerate() {
+            let t = (i + 1) as f64 / steps;
+            p[2] = (1.0 - t) * p1[2] + t * p2[2];
+        }
+    }
     if let Some(last) = pts.last_mut() {
         *last = p2;
     }
@@ -533,7 +543,7 @@ fn bulge(p1: P3, p2: P3, b: f64) -> Vec<P3> {
 
 /// Vertices with their bulges as a path, closed back to the first vertex when `closed`.
 /// Preserve the existing sampled prefix and count every coordinate in unvisited segments.
-fn bulged(vs: &[(P3, f64)], closed: bool, omitted: &mut u64) -> Option<Vec<P3>> {
+fn bulged(vs: &[(P3, f64)], closed: bool, omitted: &mut u64, sampled: &mut u64) -> Option<Vec<P3>> {
     let mut out: Vec<P3> = Vec::new();
     let Some(first) = vs.first() else { return Some(out) };
     out.push(first.0);
@@ -547,7 +557,9 @@ fn bulged(vs: &[(P3, f64)], closed: bool, omitted: &mut u64) -> Option<Vec<P3>> 
         if out.len() > MAX_VERTICES {
             *omitted += bulge_steps(a.0, b.0, a.1) as u64;
         } else {
-            out.extend(bulge(a.0, b.0, a.1));
+            let points = bulge(a.0, b.0, a.1);
+            *sampled += points.len().saturating_sub(1) as u64;
+            out.extend(points);
         }
     }
     Some(out)
@@ -755,7 +767,8 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
                 return None;
             }
             let closed = g.i(70).unwrap_or(0) & 1 == 1;
-            let pts: Vec<P3> = bulged(&vs, closed, &mut loss.capped)?.into_iter().map(|p| ocs.apply(p)).collect();
+            let pts: Vec<P3> =
+                bulged(&vs, closed, &mut loss.capped, &mut loss.sampled_heights)?.into_iter().map(|p| ocs.apply(p)).collect();
             Shape::line(pts)
         }
         "POLYLINE" => {
@@ -799,7 +812,7 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
                 }
                 vs.push((p, vg.f(42).unwrap_or(0.0)));
             }
-            let pts = bulged(&vs, flags & 1 == 1, &mut loss.capped)?;
+            let pts = bulged(&vs, flags & 1 == 1, &mut loss.capped, &mut loss.sampled_heights)?;
             Shape::line(if three_d { pts } else { pts.into_iter().map(|p| ocs.apply(p)).collect() })
         }
         "CIRCLE" => {
@@ -1162,7 +1175,7 @@ fn hatch(g: &G, loss: &mut PathLoss) -> Option<Vec<Vec<P3>>> {
                 let b = if has_bulge { peek_bulge(&mut cur) } else { 0.0 };
                 vs.push(([p[0], p[1], z], b));
             }
-            ring = bulged(&vs, true, &mut loss.capped)?;
+            ring = bulged(&vs, true, &mut loss.capped, &mut 0)?;
         } else {
             let edges = cur.count(93)?;
             for _ in 0..edges {
@@ -1426,6 +1439,8 @@ fn drawing(records: &[Record]) -> Result<Drawing> {
                     height: if matches!(kind, "TEXT" | "MTEXT" | "ATTRIB" | "ATTDEF") { g.f(40) } else { None },
                     rotation: if matches!(kind, "TEXT" | "MTEXT" | "ATTRIB" | "ATTDEF") { g.f(50) } else { None },
                     shape,
+                    has_elevation: g.p.iter().any(|(code, value)| matches!(code, 30..=33 | 38) && num(value).is_some())
+                        || (kind == "POLYLINE" && g.i(70).is_some_and(|flags| flags & (8 | 16 | 64) != 0)),
                     loss,
                 };
                 match &mut block {
@@ -1525,6 +1540,20 @@ fn has_varying_z<'a>(mut points: impl Iterator<Item = &'a P3>, first: Option<P3>
     // Only a source construction and placement proof can dismiss sampled roundoff. A numeric
     // tolerance could instead hide real, exactly representable height differences.
     !constant_z && points.any(|p| p[2] != first[2])
+}
+
+fn draw_heights(points: impl Iterator<Item = P3>, count: usize, keep: bool) -> Result<Vec<f64>> {
+    let mut heights = Vec::new();
+    if keep {
+        heights.try_reserve_exact(count).map_err(|_| DataError::Format("not enough memory for DXF vertex heights".into()))?;
+        for (i, [_, _, z]) in points.enumerate() {
+            if i.is_multiple_of(4096) {
+                crate::progress::check()?;
+            }
+            heights.push(z);
+        }
+    }
+    Ok(heights)
 }
 
 /// Draws entities through `xf` (a block's placement), into `out`.
@@ -1633,6 +1662,7 @@ fn emit(
                         .enumerate()
                         .map(|(i, s)| Ent {
                             kind: e.kind,
+                            has_elevation: e.has_elevation,
                             layer: e.layer.clone(),
                             layer_key: e.layer_key.clone(),
                             color: e.color,
@@ -1726,34 +1756,35 @@ fn emit(
         let preserves_z = xf.0[2][0] == 0.0 && xf.0[2][1] == 0.0;
         let tr = |ps: &[P3]| -> Vec<P3> { ps.iter().map(|p| xf.apply(*p)).collect() };
         let mut loss = e.loss;
-        let (geometry, first, target, varying_z) = match &e.shape {
+        let (geometry, first, target, heights, varying_z) = match &e.shape {
             Shape::UnreadablePoint => {
                 out.bad += 1;
                 continue;
             }
             Shape::Point(p) => {
                 let p = xf.apply(*p);
-                (finite(&[p]).then(|| Geometry::Point(xy(p))), Some(p), 0, false)
+                let ok = finite(&[p]);
+                let heights = draw_heights(std::iter::once(p), 1, ok && e.kind == "POINT" && (e.has_elevation || p[2] != 0.0))?;
+                (ok.then(|| Geometry::Point(xy(p))), Some(p), 0, heights, false)
             }
             Shape::Line { points: ps, constant_z } => {
                 let ps = tr(ps);
                 let ok = ps.len() >= 2 && finite(&ps);
-                (
-                    ok.then(|| Geometry::Line(vec![ps.iter().map(|p| xy(*p)).collect()])),
-                    ps.first().copied(),
-                    1,
-                    has_varying_z(ps.iter(), ps.first().copied(), *constant_z && preserves_z),
-                )
+                let first = ps.first().copied();
+                let varying = has_varying_z(ps.iter(), first, *constant_z && preserves_z);
+                let keep = matches!(e.kind, "LINE" | "LWPOLYLINE" | "POLYLINE")
+                    && (e.has_elevation || first.is_some_and(|p| p[2] != 0.0) || varying);
+                let heights = draw_heights(ps.iter().copied(), ps.len(), ok && keep)?;
+                (ok.then(|| Geometry::Line(vec![ps.iter().map(|p| xy(*p)).collect()])), first, 1, heights, varying && !keep)
             }
             Shape::Polygon(ps) => {
                 let ps = tr(ps);
                 let ok = ps.len() >= 4 && finite(&ps);
-                (
-                    ok.then(|| Geometry::Polygon(vec![vec![ps.iter().map(|p| xy(*p)).collect()]])),
-                    ps.first().copied(),
-                    2,
-                    has_varying_z(ps.iter(), ps.first().copied(), false),
-                )
+                let first = ps.first().copied();
+                let varying = has_varying_z(ps.iter(), first, false);
+                let keep = e.kind == "3DFACE" && (e.has_elevation || first.is_some_and(|p| p[2] != 0.0) || varying);
+                let heights = draw_heights(ps.iter().copied(), ps.len(), ok && keep)?;
+                (ok.then(|| Geometry::Polygon(vec![vec![ps.iter().map(|p| xy(*p)).collect()]])), first, 2, heights, varying && !keep)
             }
             Shape::Rings { rings, constant_z } => {
                 let rings: Vec<Vec<P3>> = rings.iter().map(|r| tr(r)).filter(|r| finite(r)).collect();
@@ -1779,7 +1810,13 @@ fn emit(
                     r.len() >= 4 || (e.kind != "POLYLINE" && r.len() == 3 && r.first().map(|p| xy(*p)) != r.last().map(|p| xy(*p)))
                 });
                 let varying = has_varying_z(kept.flatten(), first, *constant_z && preserves_z);
-                (g, first, 2, varying)
+                let heights = if e.kind == "POLYLINE" && (e.has_elevation || varying || first.is_some_and(|p| p[2] != 0.0)) {
+                    let kept = rings.iter().filter(|r| r.len() >= 4);
+                    draw_heights(kept.clone().flatten().copied(), kept.map(Vec::len).sum(), true)?
+                } else {
+                    Vec::new()
+                };
+                (g, first, 2, heights, varying && e.kind != "POLYLINE")
             }
             Shape::Insert(_) => continue,
         };
@@ -1812,12 +1849,21 @@ fn emit(
             1 => &mut out.lines,
             _ => &mut out.polygons,
         };
+        if heights.is_empty() {
+            loss.sampled_heights = 0;
+        }
         if loss != PathLoss::default()
             && let Some(losses) = out.losses.get_mut(target)
         {
             losses.push((ds.features.len(), loss));
         }
-        ds.push_next(Some(geometry), attrs);
+        let shape = if heights.is_empty() {
+            crate::Shape::flat(geometry)
+        } else {
+            let z = crate::Zm::new(Some(heights), None).map_err(|e| DataError::Format(e.to_string()))?;
+            crate::Shape::with_zm(geometry, z).map_err(|e| DataError::Format(e.to_string()))?
+        };
+        ds.push_next_shape(Some(shape), attrs);
         if let Some(flags) = out.varying_z.get_mut(target) {
             flags.push(varying_z);
         }
@@ -1991,6 +2037,7 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
             ds.zm_dropped = count > 0;
             varying_count += count;
         }
+        ds.record_vertical(None);
         layers.push((ds, rep));
     }
     if let Some((_, report)) = layers.first_mut() {
@@ -2032,6 +2079,14 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
                 report.messages.push(crate::loss::Note::loss(code, format!("{count} {subject} {reason}")));
             }
         }
+    }
+    if recovered.sampled_heights > 0
+        && let Some((_, report)) = layers.first_mut()
+    {
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::ApproximatedZm,
+            format!("{} heights were calculated at vertices inserted along bulged segments", recovered.sampled_heights),
+        ));
     }
     if varying_count > 0
         && let Some((_, report)) = layers.first_mut()
@@ -2532,13 +2587,12 @@ mod tests {
             let bytes = text.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
             let layers = read("a.dxf", bytes.as_bytes(), &Options { crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
             let notes = &layers[0].1.messages;
-            assert_eq!(notes.len(), if bad { 3 } else { 1 });
+            assert_eq!(notes.len(), if bad { 2 } else { 0 });
             for code in crate::loss::LossCode::ALL {
                 assert!(notes.iter().filter(|n| n.loss == Some(*code)).count() <= 1, "{code:?}: {notes:?}");
             }
             let varying: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).collect();
-            assert_eq!(varying.len(), 1);
-            assert!(varying[0].text.contains("1 feature lost varying Z"));
+            assert!(varying.is_empty());
             let unreadable: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedUnreadableZ)).collect();
             let rings: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedRing)).collect();
             assert_eq!(unreadable.len(), usize::from(bad));
@@ -3029,7 +3083,7 @@ mod tests {
         });
         let _guard = crate::progress::install(Some(probe));
         let mut omitted = 0;
-        assert!(bulged(&vs, false, &mut omitted).is_none());
+        assert!(bulged(&vs, false, &mut omitted, &mut 0).is_none());
         assert!(omitted > 0, "cancellation reached the counting tail");
     }
 
@@ -3085,14 +3139,16 @@ mod tests {
                     let Some(Geometry::Line(parts)) = &layers[0].0.features[0].geometry else { panic!("line") };
                     let held = parts[0].len();
                     let total = MAX_VERTICES + tail.len() + if bulge { 35 } else { 0 };
-                    assert_eq!(
-                        layers[0].1.messages.texts().collect::<Vec<_>>(),
-                        [format!(
-                            "{} DXF vertex {} left out at the per-entity vertex limit",
-                            total - held,
-                            if total - held == 1 { "record or generated coordinate was" } else { "records or generated coordinates were" }
-                        )]
-                    );
+                    let mut expected = vec![format!(
+                        "{} DXF vertex {} left out at the per-entity vertex limit",
+                        total - held,
+                        if total - held == 1 { "record or generated coordinate was" } else { "records or generated coordinates were" }
+                    )];
+                    if kind == "POLYLINE" && unreadable_tail && bulge {
+                        expected.push("35 heights were calculated at vertices inserted along bulged segments".into());
+                        assert!(layers[0].1.messages.iter().any(|note| note.loss == Some(crate::loss::LossCode::ApproximatedZm)));
+                    }
+                    assert_eq!(layers[0].1.messages.texts().collect::<Vec<_>>(), expected);
                     assert_eq!(layers[0].1.skipped, 0);
                 }
             }
@@ -3743,14 +3799,8 @@ mod tests {
             .sum();
         assert!(held <= MAX_TOTAL_VERTICES, "{held}");
         assert_eq!(l[0].0.features.len(), MAX_TOTAL_VERTICES / 200_000);
-        assert!(l[0].0.zm_dropped);
-        assert_eq!(
-            l[0].1.messages.iter().filter(|m| m.contains("varying Z")).map(|m| (m.as_str(), m.loss)).collect::<Vec<_>>(),
-            [(
-                &*format!("{} features lost varying Z coordinates; only the elevation attribute is kept", l[0].0.features.len()),
-                Some(crate::loss::LossCode::DroppedZm)
-            )]
-        );
+        assert!(!l[0].0.zm_dropped);
+        assert_eq!(l[0].0.features.zm(0).as_deref().and_then(crate::Zm::z).unwrap().len(), 200_000);
         assert!(l[0].1.messages.iter().any(|m| m.contains("coordinates")), "{:?}", l[0].1.messages);
     }
 
@@ -4079,7 +4129,7 @@ mod tests {
         assert!(!layers[0].0.zm_dropped);
         let lines = &layers[1].0;
         assert_eq!(lines.features.len(), 3);
-        assert!(lines.zm_dropped);
+        assert!(!lines.zm_dropped);
         for (i, (x, y, z)) in [(10.0, 20.0, 13.0), (14.0, 20.0, 13.0), (20.0, 30.0, 3.0)].into_iter().enumerate() {
             assert_eq!(lines.features[i].geometry, Some(Geometry::Line(vec![vec![Coord::new(x, y), Coord::new(x + 1.0, y + 1.0)]])));
             assert_eq!(lines.value(i, 0), &Value::Text("Keep".into()));
@@ -4088,7 +4138,7 @@ mod tests {
         }
         let notes: Vec<&str> =
             layers.iter().flat_map(|(_, r)| &r.messages).filter(|m| m.contains("varying Z")).map(|m| m.as_str()).collect();
-        assert_eq!(notes, ["2 features lost varying Z coordinates; only the elevation attribute is kept"]);
+        assert!(notes.is_empty());
         let no_blocks = read("placed.dxf", text.as_bytes(), &Options { blocks: false, ..opts }).unwrap();
         assert_eq!(no_blocks.len(), 1);
         assert!(no_blocks.iter().all(|(ds, r)| !ds.zm_dropped && r.messages.iter().all(|m| !m.contains("varying Z"))));
@@ -4291,11 +4341,10 @@ mod tests {
             let (ds, report) = &layers[0];
             assert_eq!(ds.features.len(), 1);
             assert_eq!(ds.value(0, 8), &Value::Float(0.0));
-            assert_eq!(ds.zm_dropped, varying, "rotation={rotation}: {:?}", report.messages);
-            let expected =
-                if varying { vec!["1 feature lost varying Z coordinates; only the elevation attribute is kept"] } else { vec![] };
-            assert_eq!(report.messages.texts().collect::<Vec<_>>(), expected);
-            assert!(report.messages.iter().filter(|m| m.contains("varying Z")).all(|m| m.loss == Some(crate::loss::LossCode::DroppedZm)));
+            assert!(!ds.zm_dropped, "rotation={rotation}");
+            assert!(report.messages.is_empty());
+            let zm = ds.features.zm(0).unwrap();
+            assert_eq!(zm.z().unwrap().iter().any(|z| *z != 0.0), varying);
             assert_eq!(report.skipped, 0);
             let Some(Geometry::Line(parts)) = &ds.features[0].geometry else { panic!("rotated line") };
             assert_eq!(parts[0].first(), Some(&Coord::new(0.0, 0.0)));
@@ -4343,19 +4392,16 @@ mod tests {
             assert_eq!(ds.features.len(), 1);
             assert_eq!(ds.features[0].geometry, Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]])));
             assert_eq!(ds.value(0, 8), &Value::Float(0.0));
-            assert!(ds.zm_dropped, "start={start}, offset={offset}");
+            assert!(!ds.zm_dropped, "start={start}, offset={offset}");
             assert_eq!(report.skipped, 0);
-            assert_eq!(
-                report.messages.texts().collect::<Vec<_>>(),
-                ["1 feature lost varying Z coordinates; only the elevation attribute is kept"]
-            );
-            assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedZm));
+            assert!(report.messages.is_empty());
+            assert_eq!(ds.features.zm(0).as_deref().and_then(crate::Zm::z), Some([0.0, 1.0].as_slice()));
         }
     }
 
-    /// The corpus pair retains all XY/attributes, but the second height cannot fit in elevation.
+    /// The elevation field keeps the first height, and the vertices keep both.
     #[test]
-    fn varying_line_height_is_reported() {
+    fn varying_line_height_is_kept() {
         for end in ["5", "9"] {
             let d = dxf(&[
                 (0, "SECTION"),
@@ -4396,18 +4442,15 @@ mod tests {
                 report.messages[0].as_str(),
                 "a DXF drawing doesn't say its coordinate system (give \"crs\", such as EPSG:2263): coordinates are kept as they are"
             );
-            assert_eq!(report.messages.len(), if end == "9" { 2 } else { 1 });
-            if end == "9" {
-                assert_eq!(report.messages[1].as_str(), "1 feature lost varying Z coordinates; only the elevation attribute is kept");
-                assert_eq!(report.messages[1].loss, Some(crate::loss::LossCode::DroppedZm));
-            }
+            assert_eq!(report.messages.len(), 1);
+            assert_eq!(ds.features.zm(0).as_deref().and_then(crate::Zm::z), Some([5.0, end.parse().unwrap()].as_slice()));
         }
     }
 
     /// A feature with no place in longitude/latitude is kept as the drawing holds it (#2032
-    /// C2f-4b), its varying heights dropped and said, as any kept feature's.
+    /// C2f-4b), with its vertex heights.
     #[test]
-    fn varying_heights_of_a_kept_unplaced_feature_are_said() {
+    fn varying_heights_of_a_kept_unplaced_feature_are_kept() {
         let text = "0 SECTION 2 ENTITIES 0 POINT 10 0 20 0 30 5
             0 LINE 10 0 20 100 30 5 11 1 21 100 31 9 0 ENDSEC 0 EOF"
             .split_whitespace()
@@ -4418,7 +4461,8 @@ mod tests {
         assert!(layers.iter().flat_map(|(ds, _)| ds.features.rows()).all(|r| r.geometry().is_some()));
         let messages: Vec<&str> = layers.iter().flat_map(|(_, r)| &r.messages).map(|m| m.as_str()).collect();
         assert!(messages.iter().any(|m| m.contains("EPSG:4269") && m.contains("kept as the file holds them")), "{messages:?}");
-        assert!(messages.iter().any(|m| m.contains("varying Z")), "{messages:?}");
+        assert!(!messages.iter().any(|m| m.contains("varying Z")), "{messages:?}");
+        assert_eq!(layers[1].0.features.zm(0).as_deref().and_then(crate::Zm::z), Some([5.0, 9.0].as_slice()));
     }
 
     #[test]

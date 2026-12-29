@@ -358,7 +358,7 @@ fn read_with(file_name: &str, bytes: &[u8], given: Option<Crs>, keep_named: bool
             }
         };
         let parts = object_parts(&object.geometry, &vertices, templates.as_ref(), &mut placing, &mut counts);
-        let made = object_rows(parts, at_row, &mut counts, &mut budget);
+        let made = object_rows(parts, at_row, &mut counts, &mut budget)?;
         if made.rows.is_empty() {
             // Its attributes stay: its children, in their own rows, are where it is drawn.
             counts.no_geometry += 1;
@@ -375,7 +375,7 @@ fn read_with(file_name: &str, bytes: &[u8], given: Option<Crs>, keep_named: bool
             attributes,
         });
     }
-    finish(file_name, stem, rows, built, counts, notes, crs)
+    finish(file_name, stem, rows, built, counts, notes, crs, system.and_then(line_vertical))
 }
 
 /// An object's surfaces, lines, points and heights, from its geometries. An instance is its

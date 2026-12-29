@@ -18,7 +18,7 @@ pub(super) struct Lost {
     pub(super) listed: usize,
     /// Points left out because an IrregularLine list's numbers don't make whole points.
     pub(super) incomplete: usize,
-    /// Shapes with elevations in an IrregularLine's list.
+    /// Unreadable elevations in an IrregularLine's list.
     pub(super) heights: usize,
 }
 
@@ -26,7 +26,7 @@ pub(super) struct Lost {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Endpoint {
     /// The element was present and read as this coordinate.
-    Present(Coord),
+    Present(Coord, Option<f64>),
     /// The element was present, but its text or `pntRef` couldn't be read.
     Unreadable,
     /// The element was not present.
@@ -34,9 +34,9 @@ pub(super) enum Endpoint {
 }
 
 impl Endpoint {
-    pub(super) fn coord(self) -> Option<Coord> {
+    pub(super) fn point(self) -> Option<(Coord, Option<f64>)> {
         match self {
-            Endpoint::Present(c) => Some(c),
+            Endpoint::Present(c, z) => Some((c, z)),
             Endpoint::Unreadable | Endpoint::Absent => None,
         }
     }
@@ -49,6 +49,11 @@ impl Lost {
         self.listed += shape.listed;
         self.incomplete += shape.incomplete;
         self.heights += shape.heights;
+    }
+
+    pub(super) fn keep_height(&mut self, z: Option<f64>) -> Option<f64> {
+        self.heights += usize::from(z.is_some_and(f64::is_infinite));
+        z.filter(|z| z.is_finite())
     }
 
     /// What `layer` says of the geometry and heights lost from its shapes.
@@ -101,7 +106,8 @@ impl Lost {
             ));
         }
         if self.heights > 0 {
-            notes.push(Note::loss(LossCode::DroppedZm, format!("{layer}: {}", crate::zm_note(Some(self.heights as u64)))));
+            let what = if self.heights == 1 { "elevation was" } else { "elevations were" };
+            notes.push(Note::loss(LossCode::DroppedZm, format!("{layer}: {} infinite {what} left empty", self.heights)));
         }
         notes
     }
@@ -176,10 +182,47 @@ pub(super) fn no_memory() -> DataError {
     DataError::Format("not enough memory for the points of a LandXML shape".into())
 }
 
-/// Adds a point to a path, unless it is the path's last one.
-pub(super) fn push_apart(path: &mut Vec<Coord>, c: Coord) {
-    if path.last() != Some(&c) {
-        path.push(c);
+/// A path and its optional elevations, in the same vertex order.
+pub(super) struct Path {
+    pub(super) xy: Vec<Coord>,
+    pub(super) z: Vec<f64>,
+    capacity: usize,
+    height_room: usize,
+}
+
+impl Path {
+    pub(super) fn reserve(capacity: usize, height_room: usize) -> Result<Self> {
+        let mut xy = Vec::new();
+        xy.try_reserve_exact(capacity).map_err(|_| no_memory())?;
+        Ok(Self { xy, z: Vec::new(), capacity, height_room })
+    }
+
+    fn same(&self, a: usize, b: usize) -> bool {
+        let z = |i: usize| self.z.get(i).copied().filter(|z| z.is_finite());
+        self.xy.get(a) == self.xy.get(b) && z(a) == z(b)
+    }
+
+    /// Shared endpoints are removed only if their ordinates also agree.
+    pub(super) fn push_apart(&mut self, c: Coord, z: Option<f64>) -> Result<()> {
+        if self.xy.last() != Some(&c) || self.z.last().copied().filter(|z| z.is_finite()) != z {
+            self.push(c, z)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn push(&mut self, c: Coord, z: Option<f64>) -> Result<()> {
+        if self.z.is_empty() && z.is_some() {
+            if self.capacity > self.height_room {
+                return Err(no_memory());
+            }
+            self.z.try_reserve_exact(self.capacity).map_err(|_| no_memory())?;
+            self.z.resize(self.xy.len(), f64::NAN);
+        }
+        if !self.z.is_empty() || z.is_some() {
+            self.z.push(z.unwrap_or(f64::NAN));
+        }
+        self.xy.push(c);
+        Ok(())
     }
 }
 
@@ -197,34 +240,33 @@ fn is_reversed(
         return false;
     }
     match (start, end) {
-        (Endpoint::Present(s), Endpoint::Present(e)) if s != e => {
+        (Endpoint::Present(s, _), Endpoint::Present(e, _)) if s != e => {
             (first_entry == Some(e) && (last_entry == Some(s) || (last_entry.is_none() && last_read != Some(e))))
                 || (first_entry.is_none() && first_read != Some(s) && last_entry == Some(s))
                 || (first_entry.is_none() && last_entry.is_none() && first_read == Some(e) && last_read == Some(s))
         }
-        (Endpoint::Present(s), Endpoint::Unreadable) => first_entry != Some(s) && first_read != Some(s) && last_entry == Some(s),
-        (Endpoint::Unreadable, Endpoint::Present(e)) => first_entry == Some(e) && last_entry != Some(e) && last_read != Some(e),
+        (Endpoint::Present(s, _), Endpoint::Unreadable) => first_entry != Some(s) && first_read != Some(s) && last_entry == Some(s),
+        (Endpoint::Unreadable, Endpoint::Present(e, _)) => first_entry == Some(e) && last_entry != Some(e) && last_read != Some(e),
         _ => false,
     }
 }
 
 /// Adds the points of an IrregularLine's list to a path its Start was just added to:
-/// `northing easting` pairs (`PntList2D`), or triples with an elevation (`PntList3D`), which is
-/// dropped; one that isn't a finite number (`NaN`, `INF`) counts as none, as `nez` reads a
+/// `northing easting` pairs (`PntList2D`), or triples with an elevation (`PntList3D`); one that isn't a finite number (`NaN`, `INF`) counts as none, as `nez` reads a
 /// Start's or End's. The schema says the list should repeat the Start and End; one with only the
 /// points between them reads the same, and a list written from End to Start is turned round even
 /// when one endpoint or its copy in the list can't be read. A list whose numbers don't make whole
 /// points is left out whole: one missing from it would put every point after it in the wrong place.
 /// The caller makes the path's room.
-pub(super) fn push_listed(list: &Listed, start: Endpoint, end: Endpoint, path: &mut Vec<Coord>, lost: &mut Lost) -> Result<()> {
+pub(super) fn push_listed(list: &Listed, start: Endpoint, end: Endpoint, path: &mut Path, lost: &mut Lost) -> Result<()> {
     if !list.count.is_multiple_of(list.numbers_per_point) {
         lost.incomplete += list.count.div_ceil(list.numbers_per_point);
         return Ok(());
     }
     let points = list.points();
-    let from = path.len();
+    let from = path.xy.len();
     let (mut first_entry, mut last_entry) = (None, None);
-    let (mut first_read, mut last_read, mut heights) = (None, None, false);
+    let (mut first_read, mut last_read) = (None, None);
     let mut numbers = list.text.split_whitespace().map(|t| t.parse::<f64>().ok());
     for k in 0..points {
         if k.is_multiple_of(1 << 16) {
@@ -235,11 +277,10 @@ pub(super) fn push_listed(list: &Listed, start: Endpoint, end: Endpoint, path: &
         let z = if list.numbers_per_point == 3 { numbers.next().flatten() } else { Some(f64::NAN) };
         let parsed = match (n, e, z) {
             (Some(n), Some(e), Some(z)) if n.is_finite() && e.is_finite() => {
-                heights |= z.is_finite();
                 let c = Coord::new(e, n);
                 first_read.get_or_insert(c);
                 last_read = Some(c);
-                push_apart(path, c);
+                path.push_apart(c, lost.keep_height(Some(z)))?;
                 Some(c)
             }
             _ => {
@@ -254,17 +295,18 @@ pub(super) fn push_listed(list: &Listed, start: Endpoint, end: Endpoint, path: &
             last_entry = parsed;
         }
     }
-    if heights {
-        lost.heights = 1;
-    }
     // A list from the End to the Start is the same line written backwards. If its last point matches
     // the point already before the list (Start, or a preceding segment's End), drop the duplicate
     // before reversing in place.
     if is_reversed(start, end, first_entry, last_entry, first_read, last_read, points) {
-        if path.len() > from && from > 0 && path.last() == path.get(from - 1) {
-            path.pop();
+        if path.xy.len() > from && from > 0 && path.same(path.xy.len() - 1, from - 1) {
+            path.xy.pop();
+            path.z.pop();
         }
-        if let Some(listed) = path.get_mut(from..) {
+        if let Some(listed) = path.xy.get_mut(from..) {
+            listed.reverse();
+        }
+        if let Some(listed) = path.z.get_mut(from..) {
             listed.reverse();
         }
     }
@@ -297,7 +339,7 @@ mod tests {
         let Some(Geometry::Line(bank)) = &layers[1].0.features[0].geometry else { panic!("{:?}", layers[1].0) };
         let said = layers.iter().flat_map(|(_, r)| r.messages.iter().map(|m| (m.as_str().to_string(), m.loss)));
         // Where a place falls outside the system's area isn't asked here.
-        let said = said.filter(|(m, _)| m.contains("LandXML") || m.contains("Z or M")).collect();
+        let said = said.filter(|(m, code)| m.contains("LandXML") || *code == Some(LossCode::DroppedZm)).collect();
         (lot[0][0].clone(), bank[0].clone(), said)
     }
 
@@ -338,14 +380,17 @@ mod tests {
             assert_eq!(line, [vec![at(0.0, 0.0), at(0.0, 100.0)], rest].concat(), "{list}");
             assert_eq!(said, []);
         }
-        // Elevations are dropped, as RustGIS keeps x and y, and said with each layer.
         let river =
-            "<IrregularLine><Start>0 100</Start><End>80 0</End><PntList3D>0 100 5 40 110 6 90 60 7 80 0 8</PntList3D></IrregularLine>";
-        let heights = |layer: &str| (format!("{layer}: {}", crate::zm_note(Some(1))), Some(LossCode::DroppedZm));
-        assert_eq!(river_bank(river), (lot.clone(), bank.clone(), vec![heights("r parcels"), heights("r alignments")]));
-        // An infinite elevation is none, as `NaN` is.
+            "<IrregularLine><Start>0 100 5</Start><End>80 0 8</End><PntList3D>0 100 5 40 110 6 90 60 7 80 0 8</PntList3D></IrregularLine>";
+        let layers = river_layers(river);
+        let z = layers[1].0.features.zm(0).unwrap();
+        assert!(z.z().unwrap()[0].is_nan());
+        assert_eq!(z.z().unwrap().iter().copied().filter(|v| v.is_finite()).collect::<Vec<_>>(), [5.0, 6.0, 7.0, 8.0]);
+        assert!(layers.iter().all(|(ds, _)| !ds.zm_dropped));
+        // Infinite elevations are left empty and counted.
         let river = "<IrregularLine><Start>0 100</Start><End>80 0</End><PntList3D>40 110 INF 90 60 -INF</PntList3D></IrregularLine>";
-        assert_eq!(river_bank(river), (lot.clone(), bank.clone(), Vec::new()));
+        let heights = |layer: &str| (format!("{layer}: 2 infinite elevations were left empty"), Some(LossCode::DroppedZm));
+        assert_eq!(river_bank(river), (lot.clone(), bank.clone(), vec![heights("r parcels"), heights("r alignments")]));
         // `NaN` is no elevation, as in every other point of the file.
         let river = "<IrregularLine><Start>0 100</Start><End>80 0</End><PntList3D>40 110 NaN 90 60 NaN</PntList3D></IrregularLine>";
         assert_eq!(river_bank(river), (lot, bank, Vec::new()));

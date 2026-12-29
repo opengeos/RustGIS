@@ -335,7 +335,7 @@ fn read_with(file_name: &str, bytes: &[u8], given: Option<Crs>, keep_named: bool
                 // A property or a geometry where a feature belongs (malformed): left out, and said.
                 name if !name.starts_with(char::is_uppercase) || is_gml(&object) => reading.said.not_features += 1,
                 _ if only_link(&object) => reading.said.links += 1,
-                _ => reading.object(object, None, &mut targets),
+                _ => reading.object(object, None, &mut targets)?,
             }
         }
     }
@@ -358,7 +358,7 @@ fn read_with(file_name: &str, bytes: &[u8], given: Option<Crs>, keep_named: bool
         ));
     }
     notes.extend(said.notes(index.cut));
-    finish(file_name, stem, rows, built, counts, notes, crs)
+    finish(file_name, stem, rows, built, counts, notes, crs, index.line_vertical)
 }
 
 /// Most vertical systems a file's `srsName`s name that are said one by one, so crafted names can't
@@ -387,6 +387,7 @@ struct Index {
     /// Whether an `srsName` names a vertical part, in metres or not: its unit is the heights', so
     /// the horizontal system's isn't said as theirs.
     vertical_named: bool,
+    line_vertical: Option<crate::crs_block::CrsBlock>,
     /// A system is given in place of those the file names, so `srsName`s that disagree are kept to
     /// the first rather than refused.
     overridden: bool,
@@ -879,6 +880,12 @@ impl Index {
     fn see_system(&mut self, file_name: &str, srs: &str) -> Result<()> {
         if self.system.as_deref() == Some(srs) {
             return Ok(());
+        }
+        let candidate = line_vertical(srs);
+        if self.system.is_none() {
+            self.line_vertical = candidate;
+        } else if self.line_vertical != candidate {
+            self.line_vertical = Some(crate::crs_block::CrsBlock::unknown());
         }
         let named = vertical(srs);
         self.vertical_named |= named.is_some();
@@ -1840,11 +1847,11 @@ impl Reading {
     /// size ([`LINK_READS`]) and the file's, as parsing the member is, and Cancel is looked at
     /// between members. A link that makes another object its part, or makes it a group's part, is
     /// kept to resolve once every member is read.
-    fn object<'a, 'i>(&mut self, e: Node<'a, 'i>, parent: Option<&str>, targets: &mut Targets<'a, 'i>) {
+    fn object<'a, 'i>(&mut self, e: Node<'a, 'i>, parent: Option<&str>, targets: &mut Targets<'a, 'i>) -> Result<()> {
         let ty = local(&e);
         if ty == "TINRelief" {
             self.counts.tin_reliefs += 1;
-            return;
+            return Ok(());
         }
         let id = gml_id(&e);
         let mut parts = ObjectParts::default();
@@ -1954,7 +1961,7 @@ impl Reading {
         self.said.bad_coordinates += links.unexplained();
         self.counts.addresses += usize::from(address);
         let at_row = self.built.len();
-        let made = object_rows(parts, at_row, &mut self.counts, &mut self.budget);
+        let made = object_rows(parts, at_row, &mut self.counts, &mut self.budget)?;
         if made.rows.is_empty() {
             self.counts.no_geometry += 1;
             self.rows.push(Row::without_geometry(at_row));
@@ -1974,15 +1981,16 @@ impl Reading {
             attributes: attributes.into_iter().collect(),
         });
         for child in children {
-            self.object(child, id, targets);
+            self.object(child, id, targets)?;
         }
         for head in heads {
             match (id, gml_id(&head)) {
                 (Some(group), Some(parent)) => self.relations.push((group.to_string(), parent.to_string())),
                 _ => self.said.object_links += 1,
             }
-            self.object(head, None, targets);
+            self.object(head, None, targets)?;
         }
+        Ok(())
     }
 
     /// The element a link points to, in its member or copied from another (`far`), or why it isn't
@@ -2570,7 +2578,7 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
                     self.said.links += 1;
                     return Some(());
                 }
-                let line = self.positions(g)?;
+                let line = self.line_positions(g)?;
                 self.got.lines.push(line);
                 self.drawn += 1;
             }
@@ -2585,7 +2593,7 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
                     return Some(());
                 }
                 self.said.curved += usize::from(curved(&base));
-                let mut line = self.positions(g)?;
+                let mut line = self.line_positions(g)?;
                 if attribute(g, "orientation").map(str::trim) == Some("-") {
                     line.reverse();
                 }
@@ -2763,6 +2771,21 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
     /// none is left (an arc given by its centre gives no points on the curve).
     fn positions(&mut self, n: &Node) -> Option<Vec<P3>> {
         Some(self.tagged(n)?.into_iter().map(|(p, _)| p).collect())
+    }
+
+    fn line_positions(&mut self, node: &Node) -> Option<Vec<P3>> {
+        let positions = self.tagged(node)?;
+        Some(
+            positions
+                .into_iter()
+                .map(|(mut point, has_height)| {
+                    if !has_height && !self.local {
+                        point[2] = f64::NAN;
+                    }
+                    point
+                })
+                .collect(),
+        )
     }
 
     /// The same positions, each with whether it was given with a height (a 3D position).

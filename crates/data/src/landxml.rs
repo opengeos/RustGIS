@@ -18,7 +18,7 @@ use crate::raster::Crs;
 use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
 mod irregular;
-use irregular::{Endpoint, Listed, Lost, max_shape_points, no_memory, push_apart, push_listed, too_many_points};
+use irregular::{Endpoint, Listed, Lost, Path, max_shape_points, no_memory, push_listed, too_many_points};
 
 /// LandXML file types (often plain `.xml`, read when its contents say so).
 pub const EXTENSIONS: &[&str] = &["landxml"];
@@ -78,9 +78,17 @@ fn nez(s: &str) -> Option<(Coord, Option<f64>)> {
     let v: Vec<f64> = s.split_whitespace().map(|t| t.parse().ok()).collect::<Option<_>>()?;
     match v.as_slice() {
         [n, e] if n.is_finite() && e.is_finite() => Some((Coord::new(*e, *n), None)),
-        [n, e, z, ..] if n.is_finite() && e.is_finite() => Some((Coord::new(*e, *n), z.is_finite().then_some(*z))),
+        [n, e, z, ..] if n.is_finite() && e.is_finite() => Some((Coord::new(*e, *n), Some(*z))),
         _ => None,
     }
+}
+
+fn with_heights(g: Geometry, z: Vec<f64>) -> Result<crate::Shape> {
+    if z.is_empty() {
+        return Ok(crate::Shape::flat(g));
+    }
+    let z = crate::Zm::new(Some(z), None).map_err(|e| DataError::Format(e.to_string()))?;
+    crate::Shape::with_zm(g, z).map_err(|e| DataError::Format(e.to_string()))
 }
 
 /// Reads a LandXML file into its layers (those with features). `crs` is the coordinate system of
@@ -130,7 +138,7 @@ fn read_with_limits(
     let mut missing_parcels = 0usize;
     let mut missing_alignments = 0usize;
     // What the shapes kept lost of point references and IrregularLine lists, said with their layer.
-    let (mut parcels_lost, mut alignments_lost) = (Lost::default(), Lost::default());
+    let [mut points_lost, mut parcels_lost, mut alignments_lost, mut surfaces_lost] = [(); 4].map(|_| Lost::default());
     // Total vertices kept across parcel and alignment shapes, bounded by `max_points`.
     let mut shape_points = 0usize;
 
@@ -145,7 +153,7 @@ fn read_with_limits(
             Field::new("elevation", FieldType::Double),
         ],
     );
-    let mut named: HashMap<String, Coord> = HashMap::new();
+    let mut named: HashMap<String, (Coord, Option<f64>)> = HashMap::new();
     for p in elements(&root, "CgPoint") {
         let Some((c, z)) = nez(&text_of(&p)) else {
             skipped += 1;
@@ -153,21 +161,25 @@ fn read_with_limits(
         };
         let attr = |k: &str| p.attribute(k).map(|v| Value::Text(v.to_string())).unwrap_or_default();
         if let Some(n) = p.attribute("name") {
-            named.insert(n.to_string(), c);
+            named.insert(n.to_string(), (c, z));
         }
-        points.push_next(Some(Geometry::Point(c)), vec![attr("name"), attr("code"), attr("desc"), z.map(Value::Float).unwrap_or_default()]);
+        let z = points_lost.keep_height(z);
+        points.push_next_shape(
+            Some(with_heights(Geometry::Point(c), z.into_iter().collect())?),
+            vec![attr("name"), attr("code"), attr("desc"), z.map(Value::Float).unwrap_or_default()],
+        );
     }
     // A point of a parcel or alignment: inline text, or a `pntRef` to a CgPoint.
-    let pt = |n: &Node| -> Option<Coord> {
+    let pt = |n: &Node| -> Option<(Coord, Option<f64>)> {
         let t = text_of(n);
         if !t.trim().is_empty() {
-            return nez(&t).map(|(c, _)| c);
+            return nez(&t);
         }
         named.get(n.attribute("pntRef")?).copied()
     };
     // The points along a CoordGeom: each Line, Curve or Spiral's start (and end), and those of an
     // IrregularLine's list between them.
-    let path = |cg: &Node, lost: &mut Lost, held_points: usize| -> Result<Vec<Coord>> {
+    let path = |cg: &Node, lost: &mut Lost, held_points: usize| -> Result<Path> {
         let segments = || cg.children().filter(|c| c.is_element() && matches!(local(c), "Line" | "Curve" | "Spiral" | "IrregularLine"));
         // The lists are counted first, so the path's room is made once: for each Start and End,
         // every point listed, and the one the caller closes a parcel's ring with.
@@ -182,8 +194,10 @@ fn read_with_limits(
             }
             segs.push((seg, list));
         }
-        let mut pts: Vec<Coord> = Vec::new();
-        pts.try_reserve_exact(most).map_err(|_| no_memory())?;
+        // Account for elevations only on paths with a supplied value. Each takes half the
+        // memory of an XY slot, and is reserved alongside the still-live path.
+        let height_room = max_points.saturating_sub(held_points.saturating_add(most)).saturating_mul(2);
+        let mut pts = Path::reserve(most, height_room)?;
         for (seg, list) in segs {
             // A curve's PI (where its tangents meet) is off the curve: its chord runs Start to End.
             let [start, end] = ["Start", "End"].map(|k| {
@@ -191,29 +205,30 @@ fn read_with_limits(
                     return Endpoint::Absent;
                 };
                 match pt(&node) {
-                    Some(c) => Endpoint::Present(c),
+                    Some((c, z)) => Endpoint::Present(c, lost.keep_height(z)),
                     None => {
                         lost.references += 1;
                         Endpoint::Unreadable
                     }
                 }
             });
-            if let Some(c) = start.coord() {
-                push_apart(&mut pts, c);
+            if let Some((c, z)) = start.point() {
+                pts.push_apart(c, z)?;
             }
             if let Some(list) = list {
                 push_listed(&list, start, end, &mut pts, lost)?;
             }
-            if let Some(c) = end.coord() {
-                push_apart(&mut pts, c);
+            if let Some((c, z)) = end.point() {
+                pts.push_apart(c, z)?;
             }
         }
         // Ends that two segments share, and points repeated or left out, leave room unused. More
         // than a quarter of what is kept, and the buffer shrinks in place to fit what is kept plus
         // the closing point.
-        let kept = pts.len().saturating_add(1);
-        if pts.capacity().saturating_sub(kept) > kept / 4 {
-            pts.shrink_to(kept);
+        let kept = pts.xy.len().saturating_add(1);
+        if pts.xy.capacity().saturating_sub(kept) > kept / 4 {
+            pts.xy.shrink_to(kept);
+            pts.z.shrink_to(kept);
         }
         Ok(pts)
     };
@@ -230,20 +245,21 @@ fn read_with_limits(
         };
         let mut lost = Lost::default();
         let mut ring = path(&cg, &mut lost, shape_points)?;
-        if ring.first() != ring.last()
-            && let Some(f) = ring.first().copied()
+        if ring.xy.first() != ring.xy.last()
+            && let Some(f) = ring.xy.first().copied()
         {
-            ring.push(f);
+            ring.push(f, ring.z.first().copied().filter(|z| z.is_finite()))?;
         }
-        if ring.len() < 4 {
+        if ring.xy.len() < 4 {
             skipped += 1;
             continue;
         }
-        shape_points = shape_points.saturating_add(ring.len());
+        shape_points = shape_points.saturating_add(ring.xy.len()).saturating_add(ring.z.len().div_ceil(2));
         parcels_lost.add(&lost);
         let area = p.attribute("area").and_then(|a| a.parse::<f64>().ok()).map(Value::Float).unwrap_or_default();
         let attr = |k: &str| p.attribute(k).map(|v| Value::Text(v.to_string())).unwrap_or_default();
-        parcels.push_next(Some(Geometry::Polygon(vec![vec![ring]])), vec![attr("name"), area, attr("desc")]);
+        parcels
+            .push_next_shape(Some(with_heights(Geometry::Polygon(vec![vec![ring.xy]]), ring.z)?), vec![attr("name"), area, attr("desc")]);
     }
 
     let mut alignments = Dataset::new(
@@ -260,15 +276,15 @@ fn read_with_limits(
         };
         let mut lost = Lost::default();
         let line = path(&cg, &mut lost, shape_points)?;
-        if line.len() < 2 {
+        if line.xy.len() < 2 {
             skipped += 1;
             continue;
         }
-        shape_points = shape_points.saturating_add(line.len());
+        shape_points = shape_points.saturating_add(line.xy.len()).saturating_add(line.z.len().div_ceil(2));
         alignments_lost.add(&lost);
         let num = |k: &str| a.attribute(k).and_then(|v| v.parse::<f64>().ok()).map(Value::Float).unwrap_or_default();
-        alignments.push_next(
-            Some(Geometry::Line(vec![line])),
+        alignments.push_next_shape(
+            Some(with_heights(Geometry::Line(vec![line.xy]), line.z)?),
             vec![a.attribute("name").map(|v| Value::Text(v.to_string())).unwrap_or_default(), num("length"), num("staStart")],
         );
     }
@@ -297,8 +313,8 @@ fn read_with_limits(
             // A point that can't be read isn't kept. The faces that name it are left out, and
             // counted as features, so the point is said on its own without a code.
             match (p.attribute("id"), nez(&text_of(&p))) {
-                (Some(id), Some(v)) => {
-                    pnts.insert(id, v);
+                (Some(id), Some((xy, z))) => {
+                    pnts.insert(id, (xy, surfaces_lost.keep_height(z)));
                 }
                 _ => surface_points += 1,
             }
@@ -325,8 +341,10 @@ fn read_with_limits(
                 Some([a, b, c]) => {
                     let zs: Vec<f64> = [a.1, b.1, c.1].into_iter().flatten().collect();
                     let z = (zs.len() == 3).then(|| zs.iter().sum::<f64>() / 3.0);
-                    faces.push_next(
-                        Some(Geometry::Polygon(vec![vec![vec![a.0, b.0, c.0, a.0]]])),
+                    let heights =
+                        if zs.is_empty() { Vec::new() } else { [a.1, b.1, c.1, a.1].into_iter().map(|z| z.unwrap_or(f64::NAN)).collect() };
+                    faces.push_next_shape(
+                        Some(with_heights(Geometry::Polygon(vec![vec![vec![a.0, b.0, c.0, a.0]]]), heights)?),
                         vec![Value::Text(sname.clone()), z.map(Value::Float).unwrap_or_default()],
                     );
                 }
@@ -388,8 +406,7 @@ fn read_with_limits(
         Some(c) => Some((c.transformer().map_err(DataError::Format)?, c)),
         None => None,
     };
-    let none = Lost::default();
-    for (mut ds, lost) in [(points, &none), (parcels, &parcels_lost), (alignments, &alignments_lost), (faces, &none)] {
+    for (mut ds, lost) in [(points, points_lost), (parcels, parcels_lost), (alignments, alignments_lost), (faces, surfaces_lost)] {
         if ds.features.is_empty() {
             continue;
         }
@@ -407,6 +424,7 @@ fn read_with_limits(
             rep.messages.extend(crate::io::kept_unplaced_note("features", counted.unplaced, counted.placed == 0, *c));
             rep.messages.extend(crate::io::beyond_lonlat_note("features", counted.beyond, *c));
         }
+        ds.record_vertical(file_crs.and_then(crate::crs_block::CrsBlock::of_epsg));
         out.push((ds, rep));
     }
     if out.is_empty() {
