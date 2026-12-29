@@ -6907,9 +6907,7 @@ pub(super) fn read_gpkg_bytes(label: &str, bytes: &[u8], p: &Value) -> Result<Gp
     });
     for name in to_read {
         rustgis_data::progress::check().map_err(err)?;
-        read.held.next_table();
-        // Not `read_here`: a lone table read ahead is counted too while it waits to land.
-        let Some(result) = read.held.read(|| Some(upload.read_table(&name))) else { continue };
+        let result = read.held.read_ahead(|| upload.read_table(&name));
         // Here too, for the codes said as the table lands.
         super::missing_codes::look_through(result.as_ref().ok());
         read.tables.push((name, result));
@@ -7255,9 +7253,7 @@ fn add_source_prepared(
     // The tables read here share the allowance of those read ahead, or have one of their own.
     #[cfg(target_arch = "wasm32")]
     let mut held = HeldRows::default();
-    if held.allowance.is_none() {
-        held = HeldRows::sharing(tables.len());
-    }
+    held.share(tables.len());
     // Those left out for want of room beside the others, and whether they can all be read in place
     // instead: attribute tables and local engineering drawings are always copied.
     let mut past: Vec<String> = Vec::new();
@@ -8166,9 +8162,19 @@ fn past_allowance(error: &rustgis_data::DataError) -> bool {
 impl HeldRows {
     /// For an add of `tables` tables: together they hold what one allowance gives (#6242). A table
     /// added by itself has none, as adding it so is the way out for one left out.
+    #[cfg(not(target_arch = "wasm32"))]
     fn sharing(tables: usize) -> Self {
-        let allowance = (tables > 1).then(rustgis_data::source::read_budget::Allowance::now);
-        Self { allowance, ..Self::default() }
+        let mut held = Self::default();
+        held.share(tables);
+        held
+    }
+
+    /// Gives `tables` tables an allowance to share, unless there is one, keeping the count of what
+    /// was read before.
+    fn share(&mut self, tables: usize) {
+        if self.allowance.is_none() && tables > 1 {
+            self.allowance = Some(rustgis_data::source::read_budget::Allowance::now());
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -8209,6 +8215,12 @@ impl HeldRows {
         let Some(allowance) = &self.allowance else { return read() };
         let (rows, short) = allowance.read(self.held.bytes(), read);
         self.keep(rows, short)
+    }
+
+    /// [`HeldRows::read_here`] of a table that waits to land, so one added by itself is counted too.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_ahead(&mut self, read: impl FnOnce() -> MaterializedDataset) -> MaterializedDataset {
+        if self.allowance.is_some() { self.read_here(read) } else { self.keep(read(), Default::default()) }
     }
 
     /// Counts the rows read, or gives [`PAST_ALLOWANCE`] for those `short` of room.
@@ -19683,7 +19695,14 @@ mod geodatabase_tests {
         rustgis_data::io::write_path(&one, &lone).unwrap();
         let waiting = super::read_gpkg_bytes("lone.gpkg", &std::fs::read(&lone).unwrap(), &json!({})).unwrap();
         assert_eq!(waiting.tables.len(), 1);
-        assert!(waiting.held.held.bytes() > 0);
+        let mut held = waiting.held;
+        let counted = held.held.bytes();
+        assert!(counted > 0);
+        // As it lands beside no other, and beside others: still counted.
+        for tables in [1, 2] {
+            held.share(tables);
+            assert_eq!((held.held.bytes(), held.allowance.is_some()), (counted, tables > 1));
+        }
         // Two feature tables: the second is past what the first leaves, but can be read in place.
         {
             let conn = rusqlite::Connection::open(&path).unwrap();

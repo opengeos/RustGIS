@@ -55,7 +55,8 @@ pub struct GpkgSource {
     /// Native bounds for an index on a single integer key, with a usable table order.
     complete_bounds: Option<Extent>,
     reproject: Reproject,
-    /// A copy written for a file opened from memory, removed when the source is dropped.
+    /// A copy written for a file opened from memory, removed when the last source sharing it is
+    /// dropped.
     temp: Option<std::sync::Arc<tempfile::NamedTempFile>>,
     /// The database file and its identity when opened ([`file_identity`]), for a traversal on a
     /// connection of its own to check it reads the same file.
