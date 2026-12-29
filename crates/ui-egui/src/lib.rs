@@ -5985,7 +5985,7 @@ impl RustGisApp {
 
     /// `id` refused as it would change the project another replaces as it opens: said, as the
     /// controls that ask for it (the Format pane's) don't say what they're answered.
-    fn refused_while_opening(&mut self, id: &str) -> String {
+    pub(crate) fn refused_while_opening(&mut self, id: &str) -> String {
         let error = tl!("A project is opening: wait for it, or cancel it, then try again.").to_string();
         let mark = self.session.notice_mark();
         self.command_failed(id, &error, mark);

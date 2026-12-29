@@ -476,6 +476,13 @@ fn run_presented(
     if command == "layer.addData" && holds_after_open && presentation.is_none() && opening(app) {
         return hold_for_open_with(app, command, p, then);
     }
+    // Their buttons ask here rather than through `RustGisApp::run`, which refuses what would go
+    // into the project the open replaces.
+    if matches!(command, "layer.addZarr" | "stac.addCube" | "cube.open") && opening(app) {
+        let why = app.refused_while_opening(command);
+        not_run(app, then, why.clone());
+        return Err(why);
+    }
     #[cfg(test)]
     if let Some(answer) = app.probed_background_start(command) {
         return answer;
@@ -4334,6 +4341,27 @@ mod tests {
         assert_eq!(app.session.path.as_deref(), Some(dir.path().join("Towns.rgis").as_path()));
         assert!(app.session.notices.iter().any(|n| n.text == "Opened Towns"), "{:?}", app.session.notices);
         assert!(!app.session.dirty());
+    }
+
+    /// A cube or Zarr slice its pane asks for while a project opens is refused, as from anywhere
+    /// else, and the pane is told: it would land in the project that replaces this one (#2008).
+    #[test]
+    fn a_cube_asked_for_while_a_project_opens_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = saved_project(dir.path(), "Towns");
+        for command in ["layer.addZarr", "stac.addCube", "cube.open"] {
+            let mut app = RustGisApp::with_sample();
+            app.reads_off_frame = true;
+            app.run("project.open", params.clone()).unwrap();
+            run_and_tell(&mut app, command, json!({}), |app, landed| {
+                assert!(matches!(&landed, Landed::NotRun(why) if why.starts_with("A project is opening")));
+                app.session.notify("told", false);
+            });
+            assert!(app.session.notices.iter().any(|n| n.text == "told"), "{command}");
+            assert!(!app.reads.waiting.iter().any(|asked| asked.command == command), "{command}");
+            landed(&mut app, 60);
+            assert_eq!(app.session.project.name, "Towns");
+        }
     }
 
     /// A project changed while another is read to replace it isn't replaced: what was changed
