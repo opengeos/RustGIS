@@ -288,6 +288,7 @@ mod tests {
     #[test]
     fn copy_value_keeps_a_numbers_decimals() {
         assert_eq!(cell_text(ValueRef::Float(1.234_567_89)), "1.23456789");
+        assert_eq!(cell_text(ValueRef::Float(0.000_000_1)), "0.0000001");
         assert_eq!(cell_text(ValueRef::Float(-0.000_000_1)), "-0.0000001");
         assert_eq!(cell_text(ValueRef::Float(42.0)), "42");
         assert_eq!(cell_text(ValueRef::Int(-42)), "-42");
