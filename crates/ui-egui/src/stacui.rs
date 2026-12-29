@@ -137,9 +137,9 @@ pub struct State {
     /// Add as Time Series (#559): the band to follow the time slider with, and its range as typed.
     pub cube_asset: String,
     pub cube_range: String,
-    /// The time series asked for here and not landed yet.
-    #[cfg(not(target_arch = "wasm32"))]
-    adding_cubes: usize,
+    /// How often the dialog was set up anew for a service ([`open_preset`]), so what an earlier
+    /// one asked for isn't taken for this one's.
+    setup: u64,
     pub api: String,
     /// The saved connection this dialog was opened on, by id (see `connectionui::picked`).
     pub connection: Option<String>,
@@ -260,8 +260,7 @@ impl Default for State {
         State {
             cube_asset: String::new(),
             cube_range: String::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            adding_cubes: 0,
+            setup: 0,
             api: stac::EARTH_SEARCH.to_string(),
             connection: None,
             listed: String::new(),
@@ -898,7 +897,8 @@ pub fn open_preset(app: &mut RustGisApp, preset: Option<Preset>, p: &serde_json:
         // A fresh dialog, keeping the last footprints (removed when the next ones come).
         let footprints = app.ui.stac.footprints.take();
         let area_epoch = app.ui.stac.area_epoch.wrapping_add(1);
-        app.ui.stac = State { footprints, preset: Some(preset), api: preset.address().to_string(), area_epoch, ..State::default() };
+        let setup = app.ui.stac.setup.wrapping_add(1);
+        app.ui.stac = State { footprints, preset: Some(preset), api: preset.address().to_string(), area_epoch, setup, ..State::default() };
         let st = &mut app.ui.stac;
         match preset {
             Preset::Planet | Preset::Portolan | Preset::Vantor => {
@@ -1751,29 +1751,37 @@ fn cube_row(app: &mut RustGisApp, ui: &mut egui::Ui, busy: bool) {
     };
     // Not as it lands: something else may have failed meanwhile.
     st.error = None;
-    st.adding_cubes += 1;
-    crate::zarrui::tell_when_run(app, "stac.addCube", p, |app, landed| {
-        // None when the dialog has been set up anew for another service since: what was added isn't
-        // that one's, but why it couldn't be is still said there.
-        let own = app.ui.stac.adding_cubes > 0;
-        app.ui.stac.adding_cubes = app.ui.stac.adding_cubes.saturating_sub(1);
-        let result = match landed {
-            crate::Landed::Ran(result) => result,
-            crate::Landed::NotRun(why) => Err(why),
-        };
-        match result {
-            Ok(r) => {
-                if own {
-                    app.ui.stac.info = Some(i18n::fmt(
-                        "{layers} tiles, {dates} dates: the time slider steps through them",
-                        &[("layers", &r["layers"].to_string()), ("dates", &r["dates"].to_string())],
-                    ));
-                }
-                app.map.invalidate();
+    let setup = st.setup;
+    if app.reads_off_frame {
+        // An error starting it is told to the dialog too.
+        let _ = crate::readjob::run_stac_cube(app, p, setup);
+    } else {
+        let result = app.run("stac.addCube", p);
+        cube_landed(app, setup, crate::Landed::Ran(result));
+    }
+}
+
+/// A time series asked for in the dialog as it was set up then ([`State::setup`]) landed, or didn't.
+/// Set up anew for another service since, what was added isn't that one's to say; why it couldn't be
+/// still is, naming the file.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn cube_landed(app: &mut RustGisApp, setup: u64, landed: crate::Landed) {
+    let result = match landed {
+        crate::Landed::Ran(result) => result,
+        crate::Landed::NotRun(why) => Err(why),
+    };
+    match result {
+        Ok(r) => {
+            if app.ui.stac.setup == setup {
+                app.ui.stac.info = Some(i18n::fmt(
+                    "{layers} tiles, {dates} dates: the time slider steps through them",
+                    &[("layers", &r["layers"].to_string()), ("dates", &r["dates"].to_string())],
+                ));
             }
-            Err(e) => app.ui.stac.error = Some(e),
+            app.map.invalidate();
         }
-    });
+        Err(e) => app.ui.stac.error = Some(e),
+    }
 }
 
 /// The `stac.addCube` parameters for the dialog as it stands: its API, collection, band, dates,
@@ -5916,5 +5924,25 @@ pub(crate) mod tests {
         assert!(app.ui.stac.preparing.is_none(), "stale preparing search must be dropped");
         assert!(app.ui.stac.error.is_none(), "stale preparing error must not surface in new project");
         assert!(app.ui.stac.waiting.is_none(), "stale preparing must not launch a new search");
+    }
+
+    /// A time series asked for before the dialog was set up for another service says nothing of
+    /// what it added in that one, in whichever order the two land; a failure is still said.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cube_asked_for_in_an_earlier_setup_is_not_this_ones() {
+        let added = |n: u64| crate::Landed::Ran(Ok(serde_json::json!({"layers": n, "dates": 2})));
+        let mut app = RustGisApp::with_sample();
+        open_preset(&mut app, Some(Preset::Planet), &serde_json::json!({})).unwrap();
+        let earlier = app.ui.stac.setup;
+        open_preset(&mut app, Some(Preset::Vantor), &serde_json::json!({})).unwrap();
+        let now = app.ui.stac.setup;
+        app.ui.stac.info = None;
+        cube_landed(&mut app, earlier, added(7));
+        assert_eq!(app.ui.stac.info, None);
+        cube_landed(&mut app, now, added(3));
+        assert!(app.ui.stac.info.as_deref().is_some_and(|i| i.starts_with('3')), "{:?}", app.ui.stac.info);
+        cube_landed(&mut app, earlier, crate::Landed::Ran(Err("a.tif: no answer".into())));
+        assert_eq!(app.ui.stac.error.as_deref(), Some("a.tif: no answer"));
     }
 }

@@ -221,6 +221,8 @@ enum Completion {
     Designer(Then, Vec<(String, u64)>),
     Arrived(crate::Slot<Landed>),
     ShapeConversion(Option<u64>),
+    #[cfg(not(target_arch = "wasm32"))]
+    StacCube(u64),
     WorkflowSimilar(u64),
     WorkflowRoute(u64),
     WorkflowSimulation(u64),
@@ -249,6 +251,8 @@ impl Completion {
                 *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
             }
             Self::ShapeConversion(request) => crate::shapeconvert::landed(app, request, result),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::StacCube(setup) => crate::stacui::cube_landed(app, setup, result),
             Self::WorkflowSimilar(request) => crate::analysispane::similar_ran(app, request, result),
             Self::WorkflowRoute(request) => crate::analysispane::route_ran(app, request, result),
             Self::WorkflowSimulation(request) => crate::analysispane::simulation_ran(app, request, result),
@@ -341,6 +345,12 @@ pub(crate) fn run_with_reply(app: &mut RustGisApp, command: &'static str, p: Val
 pub(crate) fn run_shape_conversion(app: &mut RustGisApp, p: Value) -> Result<Value, String> {
     let request = p.get("request").and_then(Value::as_u64);
     run_presented(app, "edit.previewShapeConversion", p, Some(Completion::ShapeConversion(request)), None, None)
+}
+
+/// Tells the STAC dialog as it was set up when it asked for a time series.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_stac_cube(app: &mut RustGisApp, p: Value, setup: u64) -> Result<Value, String> {
+    run_presented(app, "stac.addCube", p, Some(Completion::StacCube(setup)), None, None)
 }
 
 /// Gives the final ranking to the pane request that asked for it, rather than its queue receipt.
