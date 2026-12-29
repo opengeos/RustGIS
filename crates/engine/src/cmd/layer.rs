@@ -11918,10 +11918,13 @@ fn add_remote(s: &mut Session, p: &Value, url: &str, src: Box<dyn rustgis_data::
     s.notify(format!("{unique}: {count} features, read in place by range from its address, a view at a time"), false);
     // Framed when it is the map's first layer, unless told to keep the view (a catalog's data for
     // the view, such as Overture's).
-    if b(p, "zoom").unwrap_or(empty_before) && !info.extent.is_empty() {
-        s.zoom_to(&info.extent);
+    let zoomed = b(p, "zoom").unwrap_or(empty_before) && !info.extent.is_empty() && s.zoom_to(&info.extent);
+    let mut out = json!({"layer": id, "layers": [id], "features": info.count, "streamed": true, "inPlace": true});
+    // Said when asked for: a file whose header has no extent goes on a new map without framing it.
+    if b(p, "zoom") == Some(true) {
+        out["zoomed"] = json!(zoomed);
     }
-    Ok(json!({"layer": id, "layers": [id], "features": info.count, "streamed": true, "inPlace": true}))
+    Ok(out)
 }
 
 /// The name of the layer the map's terrain takes its heights from, when it has one.

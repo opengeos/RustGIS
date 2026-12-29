@@ -33082,6 +33082,32 @@ fn s3_connections_listings_and_objects() {
     assert!(crate::cmd::plugins::user_only("s3.connect"));
 }
 
+/// A file added by its address and asked to be framed answers whether it was: one whose header has
+/// no extent isn't (#5183).
+#[test]
+fn a_streamed_file_says_whether_it_framed_the_map() {
+    use rustgis_data::{Dataset, Feature, Geometry, GeometryType};
+    let mut ds = Dataset::new("dots", GeometryType::Point, vec![]);
+    for i in 0..20u32 {
+        ds.features.push_row(Feature::new(u64::from(i) + 1, Some(Geometry::Point(rustgis_geom::Coord::new(f64::from(i), 45.0))), vec![]));
+    }
+    let whole = rustgis_data::source::fgb::write(&ds).unwrap();
+    // The header is a FlatBuffer after the 8 bytes of magic and its size: its table's list of
+    // fields has the extent second, and 0 there leaves it out.
+    let mut bare = whole.clone();
+    let int = |at: usize| i32::from_le_bytes(whole[at..at + 4].try_into().unwrap());
+    let table = 12 + int(12) as usize;
+    let fields = (table as i64 - i64::from(int(table))) as usize;
+    assert_ne!(whole[fields + 6..fields + 8], [0, 0]);
+    bare[fields + 6..fields + 8].fill(0);
+    for (file, framed) in [(whole.clone(), true), (bare, false)] {
+        let (base, _) = serve_ranges(file);
+        let mut s = Session::new(Project::default());
+        let r = s.run("layer.addUrl", &json!({"url": format!("{base}/dots.fgb"), "zoom": true})).unwrap();
+        assert_eq!((&r["streamed"], &r["zoomed"]), (&json!(true), &json!(framed)), "{r}");
+    }
+}
+
 /// A streamed layer outside its zoom range reads nothing for the view, as if hidden: it is not
 /// drawn there, so its features are not fetched (#412). Back in range, it reads again.
 #[test]
