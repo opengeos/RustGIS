@@ -1195,7 +1195,7 @@ fn a_picture_too_large_and_a_radius_out_of_range_are_repaired() {
         let ElementKind::Picture { image, .. } = &l.elements[0].kind else { panic!("a picture") };
         assert_eq!(image.len(), if dropped > 0 { 0 } else { most });
     }
-    for (radius, kept) in [(-5.0, 0.0), (f64::NAN, 0.0), (1e300, 1e300), (2.0, 2.0)] {
+    for (radius, kept) in [(-5.0, 0.0), (f64::NAN, 0.0), (1e300, 50.0), (50.0, 50.0), (2.0, 2.0)] {
         let mut l = Layout::new("x", 100.0, 80.0);
         l.add(
             "r",

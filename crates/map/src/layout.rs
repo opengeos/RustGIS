@@ -303,6 +303,8 @@ pub struct Background {
 
 /// The widest a background's outline may be (points), as a rectangle's.
 pub const MAX_BACKGROUND_WIDTH: f64 = 50.0;
+/// The most a rectangle's corners are rounded by (mm).
+pub const MAX_CORNER_RADIUS: f64 = 50.0;
 /// The largest corner radius a background takes (mm), as a rectangle's.
 pub const MAX_BACKGROUND_RADIUS: f64 = 50.0;
 /// The farthest a background reaches past its element's box on each side (mm).
@@ -1430,8 +1432,7 @@ impl Layout {
                 }
                 ElementKind::Rectangle { width, radius, .. } => {
                     *width = finite_or(*width, 1.0).clamp(0.0, 50.0);
-                    // As the command takes one; a corner past half a side is drawn as half.
-                    *radius = finite_or(*radius, 0.0).max(0.0);
+                    *radius = finite_or(*radius, 0.0).clamp(0.0, MAX_CORNER_RADIUS);
                 }
                 ElementKind::Ellipse { width, .. } => *width = finite_or(*width, 1.0).clamp(0.0, 50.0),
                 ElementKind::Line { width, points, .. } => {
