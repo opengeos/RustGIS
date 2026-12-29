@@ -429,7 +429,7 @@ impl Tally {
         };
         *rows += 1;
         if let Some(heights) = &row.heights {
-            zm.add(heights.counts);
+            zm.add_feature(heights.counts);
         }
         self.has_ids |= row.id.is_some();
         for (key, text) in &row.data {

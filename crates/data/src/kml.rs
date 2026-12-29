@@ -439,6 +439,7 @@ struct HeightCounts {
     relative: usize,
     clamped: usize,
     rejected: usize,
+    infinite: usize,
 }
 
 impl HeightCounts {
@@ -447,10 +448,16 @@ impl HeightCounts {
         self.relative += other.relative;
         self.clamped += other.clamped;
         self.rejected += other.rejected;
+        self.infinite += other.infinite;
+    }
+
+    fn add_feature(&mut self, mut feature: Self) {
+        feature.infinite = usize::from(feature.infinite > 0);
+        self.add(feature);
     }
 
     fn record(self, ds: &mut Dataset) -> Vec<crate::loss::Note> {
-        let mut notes = Vec::new();
+        let mut notes = crate::loss::Notes::new();
         if self.absolute + self.relative + self.clamped > 0 {
             let vertical = if self.clamped == 0 && self.relative == 0 {
                 crate::crs_block::CrsBlock::of_epsg(5773)
@@ -458,6 +465,13 @@ impl HeightCounts {
                 Some(crate::crs_block::CrsBlock::unknown())
             };
             ds.record_vertical(vertical);
+        }
+        if self.absolute > 0 && (self.clamped > 0 || self.relative > 0) {
+            let what = if self.absolute == 1 { "altitude lost its" } else { "altitudes lost their" };
+            notes.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedVerticalCrs,
+                format!("{}: {} absolute {what} EGM96 reference in a layer with mixed altitude modes", ds.name, self.absolute),
+            ));
         }
         if self.relative > 0 {
             let what = if self.relative == 1 { "altitude is" } else { "altitudes are" };
@@ -471,7 +485,9 @@ impl HeightCounts {
                 format!("{}: {} unreadable {what} dropped", ds.name, self.rejected),
             ));
         }
-        notes
+        ds.zm_dropped |= self.infinite > 0;
+        notes.count_infinite_zm(self.infinite as u64);
+        notes.into_vec()
     }
 }
 
@@ -484,10 +500,10 @@ struct Heights {
 
 impl Heights {
     /// Delay allocating until the first supplied altitude.
-    fn push(&mut self, value: f64) {
-        if value.is_infinite() {
-            self.counts.rejected += 1;
-        }
+    fn push(&mut self, value: Option<f64>) {
+        self.counts.infinite += usize::from(value.is_some_and(f64::is_infinite));
+        self.counts.rejected += usize::from(value.is_none());
+        let value = value.unwrap_or(f64::NAN);
         if self.values.is_empty() && value.is_finite() {
             self.values.resize(self.vertices, f64::NAN);
         }
@@ -533,12 +549,12 @@ impl Heights {
     }
 }
 
-fn altitude(text: Option<&str>) -> f64 {
-    text.filter(|s| !s.trim().is_empty()).map_or(f64::NAN, |s| s.trim().parse().unwrap_or(f64::INFINITY))
+fn altitude(text: Option<&str>) -> Option<f64> {
+    text.map(str::trim).filter(|s| !s.is_empty()).map_or(Some(f64::NAN), |s| s.parse().ok())
 }
 
 /// Coordinates: `lon,lat[,alt]` tuples separated by white space.
-fn coord(s: &str) -> Option<(Coord, f64)> {
+fn coord(s: &str) -> Option<(Coord, Option<f64>)> {
     let mut it = s.split(',');
     let x = it.next()?.trim().parse::<f64>().ok()?;
     let y = it.next()?.trim().parse::<f64>().ok()?;
@@ -1070,7 +1086,8 @@ impl Reader {
                 folder: folder.clone(),
                 style: style.clone(),
                 data: data.clone(),
-                heights: (!heights.values.is_empty() || heights.counts.rejected > 0).then(|| Box::new(heights)),
+                heights: (!heights.values.is_empty() || heights.counts.rejected > 0 || heights.counts.infinite > 0)
+                    .then(|| Box::new(heights)),
             });
         };
         let [point_z, line_z, polygon_z] = parts.heights;
@@ -1250,7 +1267,7 @@ impl Reader {
                     used.push(s.clone());
                 }
                 let shape = if let Some(z) = r.heights.take() {
-                    heights.add(z.counts);
+                    heights.add_feature(z.counts);
                     z.shape(r.geometry.clone())?
                 } else {
                     crate::Shape::flat(r.geometry.clone())

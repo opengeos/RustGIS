@@ -77,7 +77,7 @@ fn gml_records_the_system_of_retained_heights_and_counts_losses() {
             .filter(|note| note.loss == Some(rustgis_data::loss::LossCode::DroppedZm))
             .map(|note| note.as_str())
             .collect::<Vec<_>>(),
-        ["review: 2 Z or M values were left out"]
+        ["review: 1 Z or M value was left out", "1 feature had infinite Z or M values (heights or measures), which are read as missing",]
     );
     assert_eq!(
         report
@@ -180,4 +180,72 @@ fn kml_multitrack_inherits_altitude_mode_whole_and_streamed() {
             }
         }
     }
+}
+
+#[test]
+fn kml_counts_lost_absolute_references_and_overflow_in_both_paths() {
+    use rustgis_data::loss::LossCode;
+
+    let absolute =
+        "<Placemark><LineString><altitudeMode>absolute</altitudeMode><coordinates>1,2,0 1,2,-5</coordinates></LineString></Placemark>";
+    let cases = [
+        ("clean", "", false),
+        ("clamped", "<Placemark><LineString><coordinates>1,2,5 3,4,6</coordinates></LineString></Placemark>", true),
+        (
+            "relative",
+            "<Placemark><LineString><altitudeMode>relativeToGround</altitudeMode><coordinates>1,2,1e999 3,4,bad 5,6,6</coordinates></LineString></Placemark>",
+            true,
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (name, extra, mixed) in cases {
+        let xml = format!(r#"<kml xmlns="http://www.opengis.net/kml/2.2">{absolute}{extra}</kml>"#);
+        let path = dir.path().join(format!("{name}.kml"));
+        std::fs::write(&path, &xml).unwrap();
+        let whole = kml::read(&format!("{name}.kml"), xml.as_bytes()).unwrap();
+        let stream = kml::read_layers(&path).unwrap();
+        for layers in [whole, stream] {
+            let layer = &layers[0];
+            assert_eq!(layer.dataset.features.zm(0).unwrap().z().unwrap(), &[0.0, -5.0]);
+            assert_eq!(layer.dataset.crs_block, if mixed { Some(CrsBlock::unknown()) } else { CrsBlock::of_epsg(5773) });
+            let references: Vec<_> = layer.report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedVerticalCrs)).collect();
+            assert_eq!(references.len(), usize::from(mixed), "{name}");
+            if mixed {
+                assert!(references[0].contains("2 absolute altitudes"));
+            }
+            if name == "relative" {
+                let zm = layer.dataset.features.zm(1).unwrap();
+                let z = zm.z().unwrap();
+                assert!(z[0].is_nan() && z[1].is_nan());
+                assert_eq!(z[2], 6.0);
+                assert!(layer.report.messages.iter().any(|n| n.loss == Some(LossCode::DroppedZm) && n.contains("1 feature had infinite")));
+                assert!(layer.report.messages.iter().any(|n| n.loss == Some(LossCode::DroppedZm) && n.contains("1 unreadable altitude")));
+            }
+        }
+    }
+}
+
+#[test]
+fn gml_rejects_an_unsupported_declared_stride_and_reports_all_reference_losses_together() {
+    use rustgis_data::loss::LossCode;
+    let read = |shapes: &[&str]| {
+        let members: String =
+            shapes.iter().map(|s| format!("<wfs:member><app:survey><app:geometry>{s}</app:geometry></app:survey></wfs:member>")).collect();
+        let xml = format!(
+            r#"<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs/2.0"
+            xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:app="http://example.com/app">{members}</wfs:FeatureCollection>"#
+        );
+        gml::read("reference.gml", xml.as_bytes()).unwrap().remove(0)
+    };
+    let unsupported = r#"<gml:LineString><gml:posList srsDimension="5">10 48 0 7 8 11 49 1 6 9</gml:posList></gml:LineString>"#;
+    let one = r#"<gml:Point srsName="urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::5773"><gml:pos>48 10 3</gml:pos></gml:Point>"#;
+    let two = r#"<gml:Point srsName="urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::3855"><gml:pos>48 11 4</gml:pos></gml:Point>"#;
+    let unknown = r#"<gml:Point srsName="urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::999999"><gml:pos>48 12 5</gml:pos></gml:Point>"#;
+    let (layer, report) = read(&[one, two, unknown, unsupported]);
+    assert!(layer.features.geometry(3).is_none());
+    assert!(report.messages.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry)));
+    assert_eq!(layer.crs_block, Some(CrsBlock::unknown()));
+    let reasons: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedVerticalCrs)).map(|n| n.as_str()).collect();
+    assert_eq!(reasons.len(), 1);
+    assert!(reasons[0].contains("3 features") && reasons[0].contains("different") && reasons[0].contains("EPSG::999999"), "{reasons:?}");
 }

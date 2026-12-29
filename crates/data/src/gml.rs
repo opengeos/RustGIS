@@ -244,6 +244,7 @@ struct Heights {
     m: Vec<f64>,
     vertices: usize,
     dropped: usize,
+    infinite: bool,
     vertical: HeightAgreement,
     had_known_vertical: bool,
     unreadable_vertical: Option<String>,
@@ -251,7 +252,8 @@ struct Heights {
 
 impl Heights {
     fn push(&mut self, z: Option<f64>, m: Option<f64>, extra: usize) {
-        self.dropped += extra + usize::from(z.is_some_and(f64::is_infinite)) + usize::from(m.is_some_and(f64::is_infinite));
+        self.dropped += extra;
+        self.infinite |= z.is_some_and(f64::is_infinite) || m.is_some_and(f64::is_infinite);
         for (values, value) in [(&mut self.z, z), (&mut self.m, m)] {
             if values.is_empty() && value.is_some() {
                 values.resize(self.vertices, f64::NAN);
@@ -278,6 +280,7 @@ impl Heights {
         }
         self.vertices += other.vertices;
         self.dropped += other.dropped;
+        self.infinite |= other.infinite;
         agree(&mut self.vertical, other.vertical);
         self.had_known_vertical |= other.had_known_vertical;
         if self.unreadable_vertical.is_none() {
@@ -315,12 +318,11 @@ fn coords_with_heights<'a>(n: &Node<'a, '_>, mut systems: Option<&mut HeightSyst
                 }
                 // Without srsDimension, one position's dimension is its count (a 3D `pos`).
                 let one = local(&c) != "posList" && (2..=4).contains(&v.len());
-                let dim: usize = c
-                    .attribute("srsDimension")
-                    .or_else(|| c.ancestors().find_map(|a| a.attribute("srsDimension")))
-                    .and_then(|d| d.parse().ok())
-                    .filter(|d| (2..=4).contains(d))
-                    .unwrap_or(if one { v.len() } else { 2 });
+                let dim: usize = match c.ancestors().find_map(|a| a.attribute("srsDimension")) {
+                    Some(d) => d.parse().ok().filter(|d| (2..=4).contains(d))?,
+                    None if one => v.len(),
+                    None => 2,
+                };
                 if !v.len().is_multiple_of(dim) {
                     return None;
                 }
@@ -680,6 +682,7 @@ struct Kind {
     unreadable_vertical_count: usize,
     /// Z or M values left out of retained features.
     zm: usize,
+    infinite_zm: usize,
     /// Properties not read (a nested record, a time, a shape past the one kept): how many, and the
     /// first few names.
     unread: usize,
@@ -913,6 +916,7 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
                             unknown_srs = unknown;
                         }
                         zm = dims.dropped;
+                        kind.infinite_zm += usize::from(dims.infinite);
                         rings_lost += lost.get();
                         agree(&mut kind.vertical, dims.vertical);
                         kind.had_known_vertical |= dims.had_known_vertical;
@@ -1142,17 +1146,23 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
             };
             ds.record_vertical(vertical);
         }
+        let different_systems = kind.vertical == Some(None) && kind.had_known_vertical;
         if let Some(vertical) = kind.unreadable_vertical {
-            let what = if kind.unreadable_vertical_count == 1 { "feature" } else { "features" };
             let shown = crate::raster::wkt::clip(&vertical);
-            rep.messages.push(crate::loss::Note::loss(
-                crate::loss::LossCode::DroppedVerticalCrs,
+            let message = if different_systems {
+                format!(
+                    "{}: heights of {} features use different or mixed vertical systems, including {} with an unreadable system ('{shown}'); heights are read as they are",
+                    ds.name, kind.height_features, kind.unreadable_vertical_count
+                )
+            } else {
+                let what = if kind.unreadable_vertical_count == 1 { "feature" } else { "features" };
                 format!(
                     "{}: {} {what} named a vertical system for heights ('{shown}') that can't be read; heights are read as they are",
                     ds.name, kind.unreadable_vertical_count
-                ),
-            ));
-        } else if kind.vertical == Some(None) && kind.had_known_vertical {
+                )
+            };
+            rep.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedVerticalCrs, message));
+        } else if different_systems {
             let what = if kind.height_features == 1 { "feature" } else { "features" };
             rep.messages.push(crate::loss::Note::loss(
                 crate::loss::LossCode::DroppedVerticalCrs,
@@ -1168,6 +1178,8 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
             rep.messages
                 .push(crate::loss::Note::loss(crate::loss::LossCode::DroppedZm, format!("{}: {zm} Z or M {what} left out", ds.name)));
         }
+        ds.zm_dropped |= kind.infinite_zm > 0;
+        rep.messages.count_infinite_zm(kind.infinite_zm as u64);
         if let Some(n) = crate::source::null_text_note(&ds.fields, &null_text) {
             rep.messages.push(n.prefixed(&ds.name));
         }
