@@ -479,13 +479,16 @@ pub(crate) fn selected_layer(session: &Session, name: &str) -> Option<(u64, u64)
     matches.next().is_none().then(|| (map.instance_id(), layer.instance_id()))
 }
 
-/// The name of the standalone table `name` gives when no layer of the active map has either name,
-/// so that picking it can only mean the table: Run looks for a layer on that map alone.
+/// The name of the standalone table `name` gives when no layer of the active map has either name
+/// and picking that name reaches the same table: Run looks for a layer on that map alone, so
+/// picking it from the list can only mean that table.
 fn only_table<'a>(session: &'a Session, name: &str) -> Option<&'a str> {
     let tables = &session.project.tables;
-    let table = tables.get(rustgis_engine::project::find_table(tables, name)?)?;
+    let idx = rustgis_engine::project::find_table(tables, name)?;
+    let table = tables.get(idx)?;
     let layer = |name: &str| session.map().layer_by_name(name).is_some();
-    (!layer(name) && !layer(&table.name)).then_some(table.name.as_str())
+    (!layer(name) && !layer(&table.name) && rustgis_engine::project::find_table(tables, &table.name) == Some(idx))
+        .then_some(table.name.as_str())
 }
 
 /// The picker stores just a name, so clicking a namesake cannot distinguish
