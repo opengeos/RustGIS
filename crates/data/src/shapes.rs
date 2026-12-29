@@ -434,6 +434,24 @@ impl Shapes {
         }
     }
 
+    /// The most [`Shapes::try_reserve_laid`] of `to` allocates beside what the buffers hold now:
+    /// what each grows by, and the largest buffer it moves, held until its rows are in the new one.
+    pub(crate) fn reserve_laid_bytes(&self, to: &Laid) -> usize {
+        let sizes = [
+            (self.kinds.capacity(), to.rows, size_of::<u8>()),
+            (self.rows.capacity(), to.rows, size_of::<u32>()),
+            (self.polys.capacity(), to.polys, size_of::<u32>()),
+            (self.rings.capacity(), to.rings, size_of::<u32>()),
+            (self.coords.capacity(), to.coords, size_of::<Coord>()),
+            (self.z.capacity(), to.z, size_of::<f64>()),
+            (self.m.capacity(), to.m, size_of::<f64>()),
+            (self.spilled.capacity(), to.whole, size_of::<Shape>()),
+        ];
+        let growing = || sizes.into_iter().filter(|&(cap, len, _)| len > cap);
+        let moved = growing().map(|(cap, _, size)| cap.saturating_mul(size)).max().unwrap_or(0);
+        growing().fold(moved, |n, (cap, len, size)| n.saturating_add((len - cap).saturating_mul(size)))
+    }
+
     /// Reserves, fallibly, room for exactly the lengths `to` gives each buffer, so adding the rows
     /// they were worked out from allocates nothing more and leaves no spare room, beyond what a
     /// buffer already had. On an error the rows are as they were.

@@ -962,6 +962,57 @@ fn whole_read_budget_includes_the_packed_tail_a_chunk_decodes() {
     assert_eq!(read.to_rows(), [first, second].concat());
 }
 
+/// A chunk whose row brings the first heights to an unfinished part is refused when padding the
+/// vertices already there, and moving them to a larger buffer, would take the read past its budget.
+#[test]
+fn whole_read_budget_includes_the_heights_a_chunk_pads() {
+    struct Lines(SourceInfo);
+    fn flat(id: u64) -> Feature {
+        let line = Geometry::Line(vec![(0..500).map(|j| Coord::new(f64::from(j), id as f64)).collect()]);
+        Feature::new(id, Some(line), vec![])
+    }
+    fn tall() -> Feature {
+        let line = Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]]);
+        let zm = crate::Zm::new(Some(vec![1.0, 2.0]), None).unwrap();
+        Feature::with_shape(100, Some(crate::Shape::with_zm(line, zm).unwrap()), vec![])
+    }
+    impl FeatureSource for Lines {
+        fn info(&self) -> &SourceInfo {
+            &self.0
+        }
+        fn read(&self, _: &Request) -> Result<Batch> {
+            Err(DataError::Format("not read".into()))
+        }
+        fn visit_chunks(&self, _: Option<Extent>, _: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+            for from in (0..100).step_by(10) {
+                visit((from..from + 10).map(flat).collect())?;
+            }
+            visit(vec![tall()])?;
+            Ok(Batch { matched: 101, complete: true, ..Batch::default() })
+        }
+    }
+    let source = Lines(SourceInfo {
+        name: "lines".into(),
+        format: "Test",
+        geometry_type: GeometryType::Polyline,
+        fields: vec![],
+        extent: Extent::EMPTY,
+        count: Some(101),
+        crs: "EPSG:4326".into(),
+        indexed: false,
+        notes: Default::default(),
+        zm_dropped: false,
+        crs_block: None,
+    });
+    // The vertices read take 800,000 bytes. The last chunk makes 400,000 of heights for them while
+    // they are moved: 2,000,000 in all, where the chunks before never need more than 1,650,000.
+    let error = read_chunks(&source, 1_800_000, None).unwrap_err().to_string();
+    assert!(error.contains("Clip or filter it first"), "{error}");
+    let (_, read) = read_chunks(&source, 2_050_000, None).unwrap();
+    assert_eq!(read.len(), 101);
+    assert!(read.held_bytes() > 1_200_000 && read.held_bytes() <= 2_050_000, "{}", read.held_bytes());
+}
+
 /// A whole read of a source that can be read a chunk at a time holds what one read gives, and is
 /// refused once its features outgrow the memory budget (#1111).
 #[test]

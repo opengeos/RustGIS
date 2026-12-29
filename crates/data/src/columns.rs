@@ -1419,14 +1419,6 @@ fn laid_out(mut laid: Laid, rows: &[Feature]) -> Laid {
     laid
 }
 
-/// What the geometry buffers [`Table::try_extend_read`] reserves for `rows` hold, beside the rows
-/// themselves: their vertices are copied in (a row kept whole is moved, and adds only its slot).
-/// Laid out a part's worth at a time, which a batch that begins in an unfinished part can only
-/// overstate: a part's heights or measures padded for rows of another part.
-pub(crate) fn read_geometry_bytes(rows: &[Feature]) -> usize {
-    rows.chunks(PART).fold(0, |n, part| n.saturating_add(laid_out(Laid::default(), part).bytes()))
-}
-
 fn row_bytes(width: usize) -> usize {
     size_of::<u64>().saturating_add(Shapes::ROW_BYTES).saturating_add(width.saturating_mul(size_of::<Value>()))
 }
@@ -2005,6 +1997,18 @@ impl Table {
             .last()
             .filter(|p| p.len() < PART)
             .map_or(0, |p| p.cols.iter().filter(|c| c.is_encoded()).fold(0usize, |n, c| n.saturating_add(c.decoded_bytes())))
+    }
+
+    /// The most the geometry buffers [`Table::try_extend_read`] reserves for `rows` take beside
+    /// what the table holds: their vertices are copied in (a row kept whole is moved, and adds only
+    /// its slot). Laid out in the parts the rows go in, the first of them filling an unfinished
+    /// last part: heights or measures they bring there pad every vertex it has, and its buffers are
+    /// moved to larger ones.
+    pub(crate) fn read_geometry_bytes(&self, rows: &[Feature]) -> usize {
+        let last = self.parts.last().filter(|p| p.len() < PART);
+        let (tail, new) = rows.split_at(last.map_or(0, |p| PART - p.len()).min(rows.len()));
+        let grown = last.map_or(0, |p| p.geoms.reserve_laid_bytes(&laid_out(p.geoms.laid(), tail)));
+        new.chunks(PART).fold(grown, |n, part| n.saturating_add(laid_out(Laid::default(), part).bytes()))
     }
 
     /// The part row `row` is in and where in it, if there is a row `row`.
@@ -3435,6 +3439,31 @@ mod tests {
         whole.try_extend_read(all(), 1, Some(0)).unwrap();
         assert_eq!(table_rows(&t), table_rows(&whole));
         assert_eq!(table_rows(&t), all());
+    }
+
+    /// A batch is charged for what its rows do to the unfinished part they go in: the first
+    /// heights there pad every vertex it has, and the largest buffer that grows is moved.
+    #[test]
+    fn a_read_batch_is_charged_for_the_part_it_fills() {
+        let batch = |ids: std::ops::Range<usize>, n: usize, z: bool| {
+            ids.map(|i| Feature::with_shape(i as u64 + 1, line_with(n, i as f64, z, false), Vec::new())).collect::<Vec<_>>()
+        };
+        let geometry = |t: &Table| t.parts().iter().map(|p| p.geoms.heap_bytes(&|n| n)).sum::<usize>();
+        let vertices = 100 * 500;
+        for (rows, moved) in [
+            // The flat rows' vertices are moved to a larger buffer, and heights are made for them all.
+            (batch(100..101, 2, true), vertices * size_of::<Coord>()),
+            // Without heights, only the vertices are.
+            (batch(100..101, 2, false), vertices * size_of::<Coord>()),
+            // Past the end of the part, new parts begin again: no heights are padded there.
+            (batch(100..PART, 2, true).into_iter().chain(batch(PART..PART + 9, 3, false)).collect(), vertices * size_of::<Coord>()),
+        ] {
+            let mut t = Table::default();
+            t.try_extend_read(batch(0..100, 500, false), 0, Some(0)).unwrap();
+            let (before, charged) = (geometry(&t), t.read_geometry_bytes(&rows));
+            t.try_extend_read(rows, 0, Some(0)).unwrap();
+            assert_eq!(charged, geometry(&t) - before + moved);
+        }
     }
 
     /// The push that fills a part foretells the most fitting its vertices holds beside it.

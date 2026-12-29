@@ -1177,6 +1177,12 @@ impl Features {
         self.table.decoded_tail_bytes()
     }
 
+    /// The most appending a read batch of `rows` allocates for their geometry
+    /// ([`crate::columns::Table::read_geometry_bytes`]).
+    pub(crate) fn read_geometry_bytes(&self, rows: &[Feature]) -> usize {
+        self.table.read_geometry_bytes(rows)
+    }
+
     /// Appends rows to a fresh reader-owned table, propagating allocation failures, typing numbers
     /// within `scratch` bytes (if given). A reader discards the table if allocation fails.
     pub(crate) fn try_extend_read(
