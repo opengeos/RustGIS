@@ -142,6 +142,18 @@ fn a_patchs_width_keeps_a_dashed_lines_gaps() {
     assert!(hairline.0 == 144 && (48..120).contains(&hairline.1), "{hairline:?}");
 }
 
+/// Of a line next to no width too: its dashes and offsets grow as many times as it does.
+#[test]
+fn a_patchs_width_keeps_the_gaps_of_a_line_of_next_to_no_width() {
+    let line = |w: f32| dashed(&[1.5 * w, 2.0 * w], plain_stroke(RED, w));
+    let rails = |w: f32| [-1.5, 1.5].map(|by| offset(by * w, plain_stroke(RED, w)));
+    let row = |strokes: &[LineStroke], width| runs(&drawn(&blue_line(2.0, strokes), STRAIGHT, wide(width)), RED);
+    // Dashes of 4.5 points and gaps of 6, a round end 1.5 points past each; rails 6 points apart.
+    let gaps = (vec![(24, 35)], vec![(0, 23), (36, 65), (78, 107), (120, 149)]);
+    let thin = [2.0, 0.001, 1e-5].map(|w| (row(&[line(w)], 3.0), row(&rails(w), 2.0).0));
+    assert_eq!(thin, [(); 3].map(|()| (gaps.clone(), vec![(14, 21), (38, 45)])));
+}
+
 /// The strokes beside one another move apart as they grow, as far as the row's top and bottom:
 /// neither a tall stroke that isn't beside another nor one the map doesn't draw holds them.
 #[test]
@@ -208,6 +220,21 @@ fn a_line_drawn_as_a_box_has_its_lines_on_the_boxs_edge() {
     hollow.markers.as_mut().unwrap().outline = Some(RED);
     let pm = boxed(&[hollow]);
     assert_eq!((runs(&pm, RED), runs(&pm, BLUE).0), (edge, vec![]));
+}
+
+/// Of marks alone, a box is in the colour of the one the map draws last, by its level with symbol
+/// levels on, which is the one the Format pane's button shows.
+#[test]
+fn a_box_of_marks_alone_has_the_colour_of_the_top_level() {
+    let green = Rgba::rgb(0, 160, 0);
+    let mark = |c, level| LineStroke { level: Some(level), ..marked(LineMark::Hash, 6.0, plain_stroke(c, 1.0)) };
+    let mut map = blue_line(2.0, &[mark(RED, 5), mark(green, 0)]);
+    let shown = [true, false].map(|levels| {
+        map.layers[0].stroke_levels = levels;
+        let pm = drawn(&map, ZIGZAG, Some(BOX));
+        ([RED, green].map(|c| !runs(&pm, c).0.is_empty()), layer_row_symbol(&map.layers[0]).stroke)
+    });
+    assert_eq!(shown, [([true, false], RED), ([false, true], green)]);
 }
 
 /// A stroke of no width, which the map doesn't draw, isn't drawn in the legend either, even one like
