@@ -695,8 +695,9 @@ are recorded in the vertical system of the layer they came from. Heights are not
 a tool such as Merge reads heights in different ones, the result's vertical system is unknown, with
 a notice.
 
-**Raster to PMTiles** (`rasterToPmtiles`) writes Web Mercator PNG tiles using the raster's current
-bands, colors, mask and resampling. Set the minimum and maximum zoom from 0 to 16 and choose a
+**Raster to PMTiles** (`rasterToPmtiles`) writes Web Mercator tiles using the raster's current
+bands, colors, mask and resampling. Choose **Tile Format**: PNG (the default) or lossless WebP
+(`"format": "WebP"`). Both keep transparency. Set the minimum and maximum zoom from 0 to 16 and choose a
 `.pmtiles` output; without one it uses the last component of the layer name. Layer and group
 transparency are included. The raster must be georeferenced and fit
 within one world. Turn off dynamic range adjustment and display rotation first. The in-memory
@@ -3127,8 +3128,11 @@ commands described here aren't on the tab or part of the extension, and run whet
   becomes grey with alpha; alpha is 0–255 in every pixel type). An image warped into a geographic
   `crs` gets square cells in degrees, and one that would span more than 180° of longitude is
   refused: give a projected `crs`. The cell is about the source pixel's size on the ground unless
-  `cellSize` (output units) says otherwise. The result replaces the layer's raster, or becomes a new
-  layer with `name`; `path` also writes it as a cloud-optimised GeoTIFF, which then is the layer's
+  `cellSize` (output units) says otherwise. Without `cellSize`, a warped picture past this computer's
+  limit for one raster is made with wider cells, and says so (`approximated.warp-grid`); with one, it
+  is refused. The limit follows the free memory, counting a warp still under way, so a second warp may
+  come out coarser than it would alone, or be refused. The result replaces the layer's raster, or
+  becomes a new layer with `name`; `path` also writes it as a cloud-optimised GeoTIFF, which then is the layer's
   file. A raster opened from an overview is warped at that reduced resolution, and the result says
   so. Class names are kept with `nearest`; under `bilinear` or `cubic` they are removed with a
   notice naming the affected bands, because the values can be mixed. Palette images use `nearest`.

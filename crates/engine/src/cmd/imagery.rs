@@ -171,7 +171,8 @@ pub fn commands() -> Vec<C> {
         C::new("imagery.mosaic", "Build Mosaic", "Imagery › Ortho Mapping", mosaic).inputs(workspace_mosaic_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Build Mosaic", mosaic_work)
             .params(r#"{"name": workspace, "ran"?: (internal: a raster the app has worked out)}"#),
-        C::new("imagery.mesh", "Export Mesh", "Imagery › Reality Mapping", mesh).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("imagery.mesh", "Export Mesh", "Imagery › Reality Mapping", mesh)
+            .export("Export Mesh", mesh_work).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .params(r#"{"layer": elevation raster name|id, "path"?: "*.obj" (the text is returned without one), "step"?: pixels between vertices}"#),
     ]
@@ -851,6 +852,9 @@ struct Warped {
     /// A warp asked to write a file, made on a thread: the file staged beside its place (put there as the layer
     /// lands, so a Cancel leaves what was there), what its writer says, and what it answers of the file.
     written: Option<Staged>,
+    /// The warped pixels, counted in what RustGIS holds until the result lands or is dropped, so a
+    /// job that plans meanwhile plans around them (#6156).
+    held: rustgis_data::memory::Holding,
 }
 
 /// A file written beside its place, to be put there once the layer that reads it is added.
@@ -933,10 +937,10 @@ impl WarpPlan {
                 );
             }
         }
-        let mut out = warp::warp(&source, &fit, &self.options)?;
+        let (mut out, held) = warp::warp_holding(&source, &fit, &self.options)?;
         // What the file's read lost is the layer's too, as when the project opens it again.
         if self.keep || self.from_file.is_some() {
-            out.lost = source.lost.clone();
+            after_source_losses(&mut out, source.lost.clone());
         }
         let used = warp::Method::Sample(self.options.resampling).used_on(&source).id().to_string();
         // Resampled from values rounded when the file was read, some or all of them.
@@ -975,8 +979,14 @@ impl WarpPlan {
         } else {
             WarpOut::Raster(Box::new(out))
         };
-        Ok(Warped { out, used, info, crs_used: Vec::new(), crs_converted: Vec::new(), written: None })
+        Ok(Warped { out, used, info, crs_used: Vec::new(), crs_converted: Vec::new(), written: None, held })
     }
+}
+
+/// What reading the source lost, then what the warp says of its own output (#6156).
+fn after_source_losses(out: &mut Raster, mut lost: rustgis_data::loss::Notes) {
+    lost.extend(std::mem::take(&mut out.lost));
+    out.lost = lost;
 }
 
 /// `keepSource` asked: only a scan with no coordinates, from a file or held bytes it is read from
@@ -1130,7 +1140,7 @@ pub(crate) fn warp_fitted_scan(r: Raster, fit: &Value) -> Result<Raster, String>
     match plan.run_with_fit(fitted, false)?.out {
         WarpOut::Raster(out) => {
             let mut out = *out;
-            out.lost = lost;
+            after_source_losses(&mut out, lost);
             // What the Apply said of the systems it was given, said again as the project opens.
             for note in notes {
                 out.lost.push(note);
@@ -1333,7 +1343,8 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
         Some(_) => return Err(format!("{layer}: the layer changed while the warp ran; apply the control points again")),
         None => plan.run(path.is_none())?,
     };
-    let Warped { out, used, mut info, crs_used, crs_converted, written } = warped;
+    // Held until the command returns, when the session counts the layer itself.
+    let Warped { out, used, mut info, crs_used, crs_converted, written, held: _held } = warped;
     s.crs_used_elsewhere.extend(crs_used);
     s.crs_converted_elsewhere.extend(crs_converted);
     {
@@ -5502,10 +5513,25 @@ fn mosaic_crs(w: &Workspace, imgs: &[Arc<Raster>]) -> Result<(Crs, Option<String
 
 /// A surface model as a triangle mesh (Wavefront OBJ), in metres from its south-west corner.
 fn mesh(s: &mut Session, p: &Value) -> CmdResult {
-    let written = s.notice_mark();
-    if ps(p, "path").is_some_and(|path| !path.to_ascii_lowercase().ends_with(".obj")) {
-        return Err("the mesh is written to an .obj file".into());
+    if ps(p, "path").is_some() {
+        return super::exports::write_here(s, p, "imagery.mesh");
     }
+    let (r, step, overview_loss) = mesh_grid(s, p)?;
+    let mut obj = Vec::new();
+    let (v, faces) = write_surface(&mut obj, &r, step)?;
+    let text = String::from_utf8(obj).map_err(|e| e.to_string())?;
+    if let Some(message) = overview_loss {
+        s.notify_loss(LossCode::ApproximatedOverview, message);
+    }
+    Ok(json!({"text": text, "vertices": v, "faces": faces}))
+}
+
+/// A mesh's grid, the cells between two of its vertices, and what is lost when the grid is an
+/// overview.
+type MeshGrid = (Arc<Raster>, i64, Option<crate::notice_text::NoticeText>);
+
+/// What `imagery.mesh` builds its mesh from.
+fn mesh_grid(s: &Session, p: &Value) -> Result<MeshGrid, String> {
     let r = raster(s, p, "building a mesh from the held elevation grid")?;
     // The mesh is laid out in metres on the ground, which a scan has none of.
     r.require_coordinates_coded()?;
@@ -5515,39 +5541,26 @@ fn mesh(s: &mut Session, p: &Value) -> CmdResult {
         return Err("the mesh would be too large; use a larger step".into());
     }
     let overview_loss = super::raster::overview_inputs([((), raster_name(s.map(), p)?, r.as_ref())]);
-    match ps(p, "path") {
-        Some(_) if s.downloads_files() => super::exports::download_command(s, "imagery.mesh", p, |s, out| {
-            let mut counts = (0, 0);
-            let obj = out.file(|w| {
-                counts = write_surface(w, &r, step)?;
-                Ok(())
-            })?;
-            let answer = json!({"path": out.path, "vertices": counts.0, "faces": counts.1});
-            if let Some(message) = overview_loss {
-                s.notify_loss(LossCode::ApproximatedOverview, message);
-            }
-            Ok(super::exports::Made::new(obj, answer))
-        }),
-        Some(path) => {
-            let mut obj = Vec::new();
-            let (v, faces) = write_surface(&mut obj, &r, step)?;
-            rustgis_data::io::write_atomic(std::path::Path::new(path), &obj).map_err(|e| super::exports::io_error(&e, path))?;
-            if let Some(message) = overview_loss {
-                s.notify_loss(LossCode::ApproximatedOverview, message);
-            }
-            s.retain_written_notices(written);
-            Ok(json!({"path": path, "vertices": v, "faces": faces}))
-        }
-        None => {
-            let mut obj = Vec::new();
-            let (v, faces) = write_surface(&mut obj, &r, step)?;
-            let text = String::from_utf8(obj).map_err(|e| e.to_string())?;
-            if let Some(message) = overview_loss {
-                s.notify_loss(LossCode::ApproximatedOverview, message);
-            }
-            Ok(json!({"text": text, "vertices": v, "faces": faces}))
-        }
+    Ok((r, step, overview_loss))
+}
+
+/// `imagery.mesh` with a `path`: the mesh written there.
+fn mesh_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    if ps(p, "path").is_some_and(|path| !path.to_ascii_lowercase().ends_with(".obj")) {
+        return Err("the mesh is written to an .obj file".into());
     }
+    let (r, step, overview_loss) = mesh_grid(s, p)?;
+    super::exports::copied_export(s, p, &[], move |s, _, out| {
+        let mut counts = (0, 0);
+        let obj = out.file(|w| {
+            counts = write_surface(w, &r, step)?;
+            Ok(())
+        })?;
+        if let Some(message) = overview_loss {
+            s.notify_loss(LossCode::ApproximatedOverview, message);
+        }
+        Ok(super::exports::Made::new(obj, json!({"path": out.path, "vertices": counts.0, "faces": counts.1})))
+    })
 }
 
 /// Writes surface model `r`, every `step`th cell, to `w` as an OBJ mesh, a line at a time: how
@@ -5560,6 +5573,7 @@ fn write_surface(w: &mut dyn std::io::Write, r: &Raster, step: i64) -> Result<(u
     let mut ids = vec![0usize; (nc * nr) as usize];
     let mut v = 0usize;
     for j in 0..nr {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         for i in 0..nc {
             if let Some(z) = r.value(0, i * step, j * step) {
                 v += 1;
@@ -5573,6 +5587,7 @@ fn write_surface(w: &mut dyn std::io::Write, r: &Raster, step: i64) -> Result<(u
     let id = |i: i64, j: i64| ids.get((j * nc + i) as usize).copied().unwrap_or(0);
     let mut faces = 0;
     for j in 0..nr - 1 {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         for i in 0..nc - 1 {
             let (a, b2, c, d) = (id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1));
             if a > 0 && b2 > 0 && c > 0 {
@@ -5928,6 +5943,18 @@ mod held_by_a_refit_tests {
     }
 
     #[test]
+    fn the_warps_own_note_follows_the_sources_losses() {
+        use rustgis_data::loss::{LossCode, Note, Notes};
+        let mut out = raster(2, 2);
+        out.lost.push(Note::loss(LossCode::ApproximatedWarpGrid, "wider cells"));
+        let mut read = Notes::new();
+        read.push(Note::plain("the file's read"));
+        after_source_losses(&mut out, read);
+        let said: Vec<_> = out.lost.iter().map(|n| (n.loss, n.text.as_str())).collect();
+        assert_eq!(said, [(None, "the file's read"), (Some(LossCode::ApproximatedWarpGrid), "wider cells")]);
+    }
+
+    #[test]
     fn a_refit_counts_the_layers_own_pixels_on_the_warps_grid() {
         // On the file's own grid: the file, the layer's pixels and the output, three of the same size.
         assert_eq!(held_by_a_refit(10, 10, &raster(10, 10), None), 3 * 10 * 10 * 3 * 4);
@@ -6001,6 +6028,41 @@ mod kept_fit_tests {
                 assert!((c - col).abs() < 1e-6 && (r - row).abs() < 1e-6, "{click}: {c} {r}");
             }
         }
+    }
+
+    /// #6156: a fit made again as its project opens keeps what the warp says of its own output beside
+    /// what the file's read lost.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_fit_made_again_on_open_says_its_grid_was_made_coarser() {
+        use rustgis_data::loss::{LossCode, Note};
+        // A phone's lower floor, so a small warp passes the limit: it is the whole process's.
+        const CHILD: &str = "RUSTGIS_TEST_WARP_REOPEN";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cmd::imagery::kept_fit_tests::a_fit_made_again_on_open_says_its_grid_was_made_coarser"])
+                .env(CHILD, "1")
+                .env_remove(rustgis_data::memory::OVERRIDE)
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && out.contains("1 passed"), "{out}");
+            return;
+        }
+        assert!(rustgis_data::memory::set_phone(64 << 20, || None));
+        // 5 m × 0.00002 m pixels: cells of the pixel's size make one row of 5 million, past the limit.
+        let points =
+            json!([[0, 0, 500_000, 1000], [10_000, 0, 550_000, 1000], [0, 1, 500_000, 999.999_98], [10_000, 1, 550_000, 999.999_98]]);
+        let fit =
+            json!({"transform": "affine", "points": points, "pointsCrs": 32613, "sourceSize": [10_000, 1], "sourceFileSize": [10_000, 1]});
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let data = vec![vec![1.0; 10_000]];
+        let mut scan =
+            Raster::new("scan", 10_000, 1, data, gt, Crs::LonLat, None, rustgis_data::raster::ColorHint::Gray, "Float32").unwrap();
+        scan.lost.push(Note::plain("the file's read"));
+        let out = warp_fitted_scan(scan, &fit).unwrap();
+        let said: Vec<_> = out.lost.iter().map(|n| n.loss).collect();
+        assert_eq!(said, [None, Some(LossCode::ApproximatedWarpGrid)], "{:?}", out.lost);
     }
 
     #[test]
