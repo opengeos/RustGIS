@@ -615,7 +615,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `"highlight": null` removes it. The frame's section line isn't marked.
   The **Profile** pane's **Add to Layout** button puts the line it has profiled on a layout (the one
   open, or one picked), on a frame of the map being shown: a path section of the line's vertices and
-  its profile under the frame, or over the frame's lower part where the page has no room under it.
+  its profile under the frame, or over the frame's lower part where the page has no room under it (kept on the page, so it covers more of a short frame).
   Both are added in one undo step.
   The axes' numbers take the layout's decimal mark and have their thousands apart.
   `layout.update` changes them, the frame aside:

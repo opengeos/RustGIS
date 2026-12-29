@@ -126,13 +126,9 @@ pub(crate) fn add(app: &mut RustGisApp, li: usize, source: &ProfileSource, profi
         .and_then(|(script, layout, over)| app.run("script.run", json!({"script": script})).map(|_| (layout, over)));
     app.ws.message = Some(match done {
         Ok((layout, false)) => (crate::i18n::fmt("Added to layout {layout}", &[("layout", &layout)]), false),
-        Ok((layout, true)) => (
-            crate::i18n::fmt(
-                "Added to layout {layout}, over the lower part of its map frame: there is no room under it",
-                &[("layout", &layout)],
-            ),
-            false,
-        ),
+        Ok((layout, true)) => {
+            (crate::i18n::fmt("Added to layout {layout}, over its map frame: there is no room under it", &[("layout", &layout)]), false)
+        }
         Err(e) => (e, true),
     });
 }
@@ -151,7 +147,8 @@ fn script(app: &RustGisApp, li: usize, source: &ProfileSource, profile: &Value) 
     let high = HIGH_MM.min(layout.height * HIGH_SHARE);
     let under = frame.y + frame.h + PROFILE_GAP;
     let over = under + high > layout.height;
-    let y = if over { (frame.y + frame.h - high - PROFILE_GAP).max(frame.y) } else { under };
+    // Over a frame shorter than it, near the page's foot, it still ends on the page.
+    let y = if over { (frame.y + frame.h - high - PROFILE_GAP).max(frame.y).min(layout.height - high) } else { under };
     let points: Vec<[f64; 2]> = path.iter().map(|c| [c.x, c.y]).collect();
     let mut section = json!({"layout": li, "kind": "section", "frame": frame.id, "direction": "path", "points": points});
     if let Some(object) = section.as_object_mut().filter(|_| !name.is_empty()) {
@@ -303,11 +300,18 @@ mod tests {
         app.run("layout.update", json!({"element": frame, "y": 10, "h": height - 15.0})).unwrap();
         let (source, profile) = profiled(&mut app);
         add(&mut app, 0, &source, &profile);
-        assert!(!said(&app).1 && said(&app).0.contains("over the lower part"), "{:?}", said(&app));
+        assert!(!said(&app).1 && said(&app).0.contains("over its map frame"), "{:?}", said(&app));
         let l = &app.session.project.layouts[0];
         let (f, p) = (l.element(frame).unwrap(), l.elements.last().unwrap());
         assert!(p.kind.is_profile() && p.background.is_some());
         assert!(p.y >= f.y && p.y + p.h <= f.y + f.h, "{} {} in {} {}", p.y, p.h, f.y, f.h);
+        // A frame shorter than the profile, near the page's foot: the profile stays on the page.
+        app.run("edit.undo", Value::Null).unwrap();
+        app.run("layout.update", json!({"element": frame, "y": height - 30.0, "h": 5})).unwrap();
+        add(&mut app, 0, &source, &profile);
+        assert!(!said(&app).1, "{:?}", said(&app));
+        let p = app.session.project.layouts[0].elements.last().unwrap();
+        assert!(p.kind.is_profile() && p.y + p.h <= height, "{} {} on {height}", p.y, p.h);
     }
 
     #[test]
