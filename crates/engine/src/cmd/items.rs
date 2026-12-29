@@ -1344,8 +1344,6 @@ fn package_map(
     // polygon made invalid, #4520), over all the layers: said once the package is made, one notice
     // per kind (#1811).
     let mut notes = rustgis_analysis::SimplifyNotes::default();
-    // The features of the package's copy whose heights and measures simplifying dropped.
-    let mut drops = rustgis_data::ZmDrops::default();
     // Features with a place that can't be given in longitude/latitude, packaged without their
     // geometry: one notice for all the layers.
     let mut unplaced = (0usize, Vec::new());
@@ -1368,11 +1366,13 @@ fn package_map(
                 unplaced.1.push(l.name.clone());
             }
             for row in 0..l.dataset.features.len() {
-                if let Some(g) = l.dataset.features.geometry(row) {
-                    let (simple, said) = rustgis_analysis::simplify_geometry(g, tol * 111_320.0);
-                    notes.add(&said);
-                    l.dataset.features.set_geometry(row, Some(simple), &mut drops);
-                }
+                let features = &l.dataset.features;
+                let Some(g) = features.geometry(row) else { continue };
+                let zm = features.zm(row);
+                let (simple, said) = rustgis_analysis::simplify_shape(&g, zm.as_deref(), tol * 111_320.0, "Mobile map package")?;
+                notes.add(&said);
+                // It has its heights and measures, so there are none to drop.
+                l.dataset.features.set_shape(row, simple, &mut rustgis_data::ZmDrops::default());
             }
             l.touch_geometry();
         }
@@ -1391,9 +1391,6 @@ fn package_map(
     parts.push("README.txt".into(), readme.into_bytes())?;
     let archive = parts.zip()?;
     for said in notes.without_polar().notes("Mobile map package, simplifying") {
-        s.say(said);
-    }
-    if let Some(said) = drops.note("Mobile map package, simplifying") {
         s.say(said);
     }
     if mobile && themes > 0 {
@@ -1555,19 +1552,6 @@ pub(crate) struct PreparedTaskSql {
     pub(crate) task_name: String,
     pub(crate) selected_steps: Vec<(usize, TaskStep)>,
     pub(crate) steps: std::collections::VecDeque<(usize, super::layer::PreparedSql)>,
-}
-
-/// Whether `task.run` with `p` resolves to a task whose selected steps invoke `project.restore`
-/// (directly or via `script.run`).
-pub(crate) fn task_restores_checkpoint(s: &Session, p: &Value) -> bool {
-    let Ok((_, steps)) = selected_task_steps(s, p) else { return false };
-    steps.iter().any(|(_, st)| {
-        st.command == "project.restore"
-            || (st.command == "script.run"
-                && st.params.get("script").and_then(Value::as_str).is_some_and(|lines| {
-                    lines.lines().filter_map(crate::parameters::script_line).any(|l| l.is_ok_and(|(id, _)| id == "project.restore"))
-                }))
-    })
 }
 
 /// Resolves the task and selected steps (either one `"step"` or all steps) for `task.run` (#4846).
@@ -2124,7 +2108,7 @@ fn placed_extent(ds: &Dataset, to: &rustgis_data::raster::Reprojection) -> Resul
         if row.is_multiple_of(256) {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
-        match Dataset::geometry_to_lonlat_by(to, g) {
+        match Dataset::geometry_to_lonlat_by(to, &g) {
             Ok(g) => g.for_each_coord(|c| {
                 if c.is_finite() {
                     kept.expand(c);
@@ -2196,7 +2180,7 @@ fn layer_mesh(s: &Session, p: &Value, keep_lines: bool, out: Output<'_>) -> Resu
         let Some(g) = ft.geometry().filter(|_| rows.get(row) == Some(&true)) else { continue };
         // Placed from longitude/latitude, whatever system the layer holds its coordinates in.
         // One with a place that can't be given there is left out, and counted.
-        let Ok(g) = rustgis_data::Dataset::geometry_to_lonlat_by(&to, g) else {
+        let Ok(g) = rustgis_data::Dataset::geometry_to_lonlat_by(&to, &g) else {
             mesh.unplaced += 1;
             continue;
         };

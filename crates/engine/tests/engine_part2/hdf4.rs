@@ -133,6 +133,9 @@ fn an_hdf4_upload_is_read_ahead() {
     let ahead = reads::read_ahead(&mut s, "layer.addDataBytes", &given(&GRIDS[..200], json!({}))).unwrap();
     let e = ahead.run(&control).and_then(|read| reads::read_land(&mut s, read).map(|_| ())).unwrap_err();
     assert!(e.contains("HDF4") && s.map().layers.is_empty(), "{e}");
+    // Options of other files are refused with nothing read.
+    let ahead = reads::read_ahead(&mut s, "layer.addDataBytes", &given(GRIDS, json!({"fields": ["n"]}))).unwrap();
+    assert!(!ahead.reads());
     // A system that isn't text is refused, not set aside.
     let p = given(GRIDS, json!({"crs": 4326}));
     let ahead = reads::read_ahead(&mut s, "layer.addDataBytes", &p).and_then(|a| a.run(&control));

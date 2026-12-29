@@ -1,5 +1,6 @@
 #![expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 use crate::{Project, RunResult, Session, sample};
 
@@ -676,13 +677,13 @@ fn a_failed_step_counts_unless_its_savepoint_undid_it() {
 fn set_geometry_step_that_keeps_its_shape_says_the_numbers_left_out() {
     let mut s = world();
     s.run("data.attributeRule", &json!({"layer": "Rivers", "name": "short", "kind": "constraint", "expression": "$length < 1"})).unwrap();
-    let before = s.map().layer_by_name("Rivers").unwrap().dataset.features.geometry(0).cloned();
+    let before = s.map().layer_by_name("Rivers").unwrap().dataset.features.geometry(0).map(Cow::into_owned);
     let mut step = |geometry: Value| {
         let mark = s.notice_mark();
         let p = json!({"layer": "Rivers", "row": 0, "geometry": geometry});
         let op = s.authorize("edit.setGeometry", &p).unwrap();
         let err = s.invoke(op, crate::policy::Txn::Shared).unwrap_err();
-        let shape = s.map().layer_by_name("Rivers").unwrap().dataset.features.geometry(0).cloned();
+        let shape = s.map().layer_by_name("Rivers").unwrap().dataset.features.geometry(0).map(Cow::into_owned);
         let dropped = Some(rustgis_data::loss::LossCode::DroppedZm);
         (err, shape, s.notices_since(mark).iter().filter(|n| n.loss() == dropped).count())
     };
@@ -703,7 +704,7 @@ fn set_geometry_step_that_keeps_its_shape_says_the_numbers_left_out() {
     let line = json!({"type": "LineString", "coordinates": [[1, 2, 3, 4], [5, 6, 7, 8]]});
     let err = s.run("edit.setGeometry", &json!({"layer": "Rivers", "row": 0, "geometry": line})).unwrap_err();
     assert!(err.contains("short"), "{err}");
-    assert_eq!(s.map().layer_by_name("Rivers").unwrap().dataset.features.geometry(0).cloned(), after);
+    assert_eq!(s.map().layer_by_name("Rivers").unwrap().dataset.features.geometry(0).map(Cow::into_owned), after);
     assert!(s.notices_since(mark).iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::DroppedZm)));
 }
 
@@ -729,13 +730,13 @@ fn sketch_edit_step_that_keeps_its_shape_says_the_line_heights_dropped() {
         s.run("edit.setGeometry", &json!({"layer": layer, "row": 0, "geometry": shape})).unwrap();
         s.run("data.attributeRule", &json!({"layer": layer, "name": "small", "kind": "constraint", "expression": rule})).unwrap();
         let l = s.map().layer_by_name(layer).unwrap();
-        let (id, before) = (l.id, l.dataset.features.geometry(0).cloned());
+        let (id, before) = (l.id, l.dataset.features.geometry(0).map(Cow::into_owned));
         s.map_mut().layer_mut(id).unwrap().selection = vec![0];
         let mark = s.notice_mark();
         let op = s.authorize(command, &json!({"line": {"type": "LineString", "coordinates": line}})).unwrap();
         let err = s.invoke(op, crate::policy::Txn::Shared).unwrap_err();
         assert!(err.contains("small"), "{command}: {err}");
-        assert_ne!(s.map().layer_by_name(layer).unwrap().dataset.features.geometry(0).cloned(), before, "{command}");
+        assert_ne!(s.map().layer_by_name(layer).unwrap().dataset.features.geometry(0).map(Cow::into_owned), before, "{command}");
         let dropped = Some(rustgis_data::loss::LossCode::DroppedZm);
         assert_eq!(s.notices_since(mark).iter().filter(|n| n.loss() == dropped).count(), usize::from(heights), "{command}");
     }
@@ -7703,7 +7704,7 @@ fn geolibre_is_given_layers_held_in_one_projected_system_as_held() {
     }
     let points = |ds: &Dataset| -> Vec<Coord> {
         (0..ds.features.len())
-            .filter_map(|i| match ds.features.geometry(i) {
+            .filter_map(|i| match ds.features.geometry(i).as_deref() {
                 Some(Geometry::Point(c)) => Some(*c),
                 _ => None,
             })
@@ -19814,7 +19815,7 @@ fn cut_and_move_are_judged_by_the_layers_they_edit() {
     s.map_mut().layer_mut(other).unwrap().selection = vec![0];
     s.map_mut().layer_mut(streamed).unwrap().selection = vec![0];
     s.active_layer = Some(other);
-    let before = s.map().layer(other).unwrap().dataset.features.geometry(0).cloned();
+    let before = s.map().layer(other).unwrap().dataset.features.geometry(0).map(std::borrow::Cow::into_owned);
     let line = json!({"line": {"type": "LineString", "coordinates": [[0, -1], [0, 1]]}});
     for (id, p) in [
         ("edit.move", json!({"dx": 10, "dy": 0})),
@@ -19827,7 +19828,7 @@ fn cut_and_move_are_judged_by_the_layers_they_edit() {
         let e = s.run(id, &p).unwrap_err();
         assert!(e.contains("read in place"), "{id}: {e}");
     }
-    assert_eq!(s.map().layer(other).unwrap().dataset.features.geometry(0).cloned(), before);
+    assert_eq!(s.map().layer(other).unwrap().dataset.features.geometry(0).map(std::borrow::Cow::into_owned), before);
 
     // A script's Cut that names the layer is judged by it, as its step runs on it.
     s.active_layer = Some(streamed);
@@ -24390,6 +24391,81 @@ fn add_download_reads_copied_sources_ahead() {
     }
 }
 
+/// A GeoPackage upload's tables are read on the read thread, and land as the command reads them
+/// where it runs; one it refuses lands the same refusal.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_uploaded_geopackage_is_read_ahead() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = scaled_dir("upload-gpkg-ahead");
+    let path = dir.0.join("sites.gpkg");
+    write_mixed_collection_gpkg(&path);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        add_tiles_pyramid_table(&conn, "photo");
+    }
+    let good = STANDARD.encode(std::fs::read(&path).unwrap());
+    let outcome = |s: &Session, mark| {
+        let layers: Vec<_> = s
+            .map()
+            .layers
+            .iter()
+            .map(|l| {
+                let raster = l.raster.as_ref().map(|r| (r.subdataset.clone(), r.preview_ok("test").unwrap().width));
+                (l.name.clone(), l.dataset.geometry_type, l.dataset.features.clone(), raster)
+            })
+            .collect();
+        let notices: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+        (layers, notices)
+    };
+    for (data, extra, layers) in [
+        (&good, json!({}), Some(3)),
+        (&good, json!({"stream": true}), None),
+        (&good, json!({"layer": "photo"}), Some(1)),
+        (&good, json!({"layer": "C", "name": "Named", "encoding": "1252"}), Some(2)),
+        // A drawing's system: always copied, whatever `stream` says, and refused or added alike.
+        (&good, json!({"layer": "C", "stream": true, "crs": "ENGINEERING"}), None),
+        (&good, json!({"layer": "missing"}), Some(0)),
+        (&"!!!!".to_string(), json!({}), Some(0)),
+        (&STANDARD.encode(b"not a database"), json!({}), Some(0)),
+    ] {
+        let mut p = extra.clone();
+        p["fileName"] = json!("sites.gpkg");
+        p["data"] = json!(data);
+        assert!(crate::cmd::raster::reads_bytes_ahead(&p), "{extra}: enters the read queue");
+        let mut inline = Session::new(Project::default());
+        let mark = inline.notice_mark();
+        let expected = inline.run("layer.addDataBytes", &p);
+        if let Some(n) = layers {
+            assert_eq!(inline.map().layers.len(), n, "{extra}: {expected:?}");
+        }
+
+        let mut s = Session::new(Project::default());
+        let from = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addDataBytes", &p).unwrap();
+        assert!(ahead.reads(), "{extra}: read ahead");
+        let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+        assert_eq!(crate::cmd::reads::read_land(&mut s, read), expected, "{extra}");
+        assert!(s.read_ahead.is_none(), "{extra}: the read was taken");
+        assert_eq!(outcome(&s, from), outcome(&inline, mark), "{extra}");
+
+        // The command itself takes the read, rather than reading again: looked at before the
+        // landing lets go of what is left.
+        let ready = crate::cmd::raster::add_bytes_ahead(&p).unwrap().run_here().unwrap();
+        let mut s = Session::new(Project::default());
+        let _ = crate::cmd::reads::placing(&mut s, Some(ready), |s| {
+            assert!(s.read_ahead.is_some());
+            let result = crate::cmd::raster::add_bytes::<{ 1 << 29 }>(s, &p);
+            assert!(s.read_ahead.is_none(), "{extra}: the command left the read");
+            result
+        });
+    }
+    // What the command refuses at once isn't read.
+    let mut s = Session::new(Project::default());
+    let p = json!({"fileName": "sites.gpkg", "data": good, "fields": ["n"]});
+    assert!(!crate::cmd::reads::read_ahead(&mut s, "layer.addDataBytes", &p).unwrap().reads());
+}
+
 /// A saved project's GeoPackage raster layer (an upload kept in the project, its table as the
 /// subdataset) reopens through the GeoPackage reader.
 #[cfg(not(target_arch = "wasm32"))]
@@ -25696,6 +25772,149 @@ fn raster_export_paths_report_band_class_and_credit_changes() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A plain GeoTIFF keeps a raster's colour table where its samples are the table's indexes, and says
+/// so where they aren't (#2008).
+#[test]
+fn a_plain_geotiff_keeps_the_colour_table_or_says_so() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let mut s = Session::new(Project::default());
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 42.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let colors: Vec<[u8; 4]> = (0..256u32).map(|i| [i as u8, 9, 9, 255]).collect();
+    for (name, bands, band, data_type, kept) in [
+        ("one", vec![vec![1.0; 4]], 1, "UInt8", true),
+        ("two", vec![vec![1.0; 4]; 2], 2, "UInt8", false),
+        ("wide", vec![vec![1.0; 4]], 1, "UInt16", false),
+    ] {
+        let r = Raster::new(name, 2, 2, bands, gt, Crs::LonLat, None, ColorHint::Palette(colors.clone()), data_type).unwrap();
+        let bytes = geotiff::write_all(&r).unwrap();
+        crate::cmd::raster::add_raster(&mut s, name, rustgis_map::RasterLayer::from_bytes(r, "r.tif", bytes)).unwrap();
+        let mark = s.notice_mark();
+        let (_, bytes) = crate::cmd::raster::geotiff_bytes(&mut s, &json!({"layer": name, "band": band})).unwrap();
+        let written = rustgis_data::raster::read_bytes("written.tif", &bytes).unwrap();
+        assert_eq!(matches!(&written.color, ColorHint::Palette(t) if *t == colors), kept, "{name}");
+        let said = s.notices_since(mark).iter().filter(|n| n.loss == Some(LossCode::DroppedColorTable)).count();
+        assert_eq!(said, usize::from(!kept), "{name}");
+    }
+}
+
+/// A polygon of more points than pixel editing takes is refused, not cut to its first ones (#2008).
+#[test]
+fn pixel_editing_refuses_a_polygon_it_would_cut() {
+    let mut s = world();
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
+    let dem = s.map().layers.iter().find(|l| l.is_raster()).unwrap().name.clone();
+    let ring = vec![json!([10.01, 45.01]); 10_001];
+    let error = s.run("raster.editPixels", &json!({"layer": dem, "polygon": ring, "value": 1})).unwrap_err();
+    assert!(error.contains("10001 points"), "{error}");
+}
+
+/// What a report's limits leave out is said where it is and once by its export, with counts; a
+/// report within them says nothing (#2008).
+#[test]
+fn a_report_says_what_its_limits_leave_out() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_map::report::Block;
+    let dir = std::env::temp_dir().join(format!("rustgis-report-limits-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let point =
+        |properties: Value| json!({"type": "Feature", "properties": properties, "geometry": {"type": "Point", "coordinates": [0, 0]}});
+    let file = |features: Vec<Value>| json!({"type": "FeatureCollection", "features": features}).to_string();
+    for (n, attached, categories) in [(3, 2, 25), (203, 53, 30)] {
+        let mut s = Session::new(Project::default());
+        let files: Vec<String> = (0..attached).map(|i| format!("f{i}.txt")).collect();
+        let sites = (0..categories).map(|i| point(json!({"site": format!("s{i}"), "files": files.join(";")}))).collect();
+        s.run("layer.addDataText", &json!({"fileName": "sites.geojson", "text": file(sites)})).unwrap();
+        let visits = (0..n).map(|i| point(json!({"site": "s0", "visit": i}))).collect();
+        s.run("layer.addDataText", &json!({"fileName": "visits.geojson", "text": file(visits)})).unwrap();
+        s.run(
+            "data.relate",
+            &json!({"name": "Visits", "origin": "sites", "originKey": "site", "destination": "visits", "destinationKey": "site"}),
+        )
+        .unwrap();
+        s.run("report.new", &json!({"layer": "sites", "name": "Sites"})).unwrap();
+        s.run("report.subreport", &json!({"relationship": "Visits"})).unwrap();
+        s.run("report.chart", &json!({"category": "site"})).unwrap();
+        s.project.reports[0].attachments_field = Some("files".into());
+        let doc = crate::cmd::report::build(&s, 0).unwrap();
+        let texts: Vec<&String> = doc.blocks.iter().filter_map(|b| if let Block::Text(t) = b { Some(t) } else { None }).collect();
+        let title = doc.blocks.iter().find_map(|b| if let Block::Chart { title, .. } = b { Some(title.as_str()) } else { None }).unwrap();
+        let mark = s.notice_mark();
+        s.run("report.export", &json!({"path": dir.join("sites.pdf").to_str().unwrap(), "dpi": 72})).unwrap();
+        let said: Vec<_> =
+            s.notices_since(mark).iter().filter(|n| n.loss == Some(LossCode::DroppedOverLimit)).map(|n| n.text.clone()).collect();
+        if n == 3 {
+            assert!(said.is_empty() && title == "Records by site", "{said:?} {title}");
+            continue;
+        }
+        assert!(texts.iter().any(|t| *t == "and 3 more in Visits"), "{texts:?}");
+        assert_eq!(title, "Records by site (the 25 largest of 30)");
+        assert!(doc.blocks.iter().any(|b| matches!(b, Block::Attachments(names) if names.len() == 51 && names[50] == "and 3 more")));
+        assert_eq!(said.len(), 1, "{said:?}");
+        for part in ["3 related record(s)", "5 chart categories", "90 attachment(s)"] {
+            assert!(said[0].contains(part), "{part}: {said:?}");
+        }
+        // A short page draws fewer bars, and says so.
+        s.project.reports[0].height = 100.0;
+        let doc = crate::cmd::report::build(&s, 0).unwrap();
+        let short =
+            doc.blocks.iter().find_map(|b| if let Block::Chart { title, bars } = b { Some((title.as_str(), bars.len())) } else { None });
+        let (title, bars) = short.unwrap();
+        assert!(bars < 25 && title == format!("Records by site (the {bars} largest of 30)"), "{title} {bars}");
+        // Appended to a tall report, its chart is drawn on that one's pages, with room for 25; and a
+        // report that matches no record has no bars, and says nothing.
+        s.run("report.new", &json!({"layer": "sites", "name": "Whole"})).unwrap();
+        s.project.reports[1].where_clause = "site = 'nowhere'".into();
+        s.project.reports[1].sections.push(rustgis_map::report::Section::Related { report: "Sites".into() });
+        s.project.reports[1].chart = s.project.reports[0].chart.clone();
+        let doc = crate::cmd::report::build(&s, 1).unwrap();
+        let charts: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| if let Block::Chart { title, bars } = b { Some((title.as_str(), bars.len())) } else { None })
+            .collect();
+        assert_eq!(charts, [("Records by site", 0), ("Records by site (the 25 largest of 30)", 25)]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A report draws 500 pictures and says how many more its records name, on its page and in its
+/// export; one within the limit, and one with no picture field, say nothing.
+#[test]
+fn a_report_says_the_pictures_past_its_limit() {
+    use base64::Engine;
+    use rustgis_data::loss::LossCode;
+    use rustgis_map::report::Block;
+    let png = crate::render::Pixmap::new(1, 1).unwrap().encode_png().unwrap();
+    let png = base64::engine::general_purpose::STANDARD.encode(png);
+    let path = std::env::temp_dir().join(format!("rustgis-report-many-pictures-{}.pdf", std::process::id()));
+    for (n, field, more) in [(503, Some("photo"), 3), (2, Some("photo"), 0), (503, None, 0)] {
+        let mut s = Session::new(Project::default());
+        // The last record names no picture, so it isn't counted.
+        let sites: Vec<Value> = (0..=n)
+            .map(|i| json!({"type": "Feature", "properties": {"photo": if i < n { png.as_str() } else { "none taken" }}, "geometry": {"type": "Point", "coordinates": [0, 0]}}))
+            .collect();
+        let text = json!({"type": "FeatureCollection", "features": sites}).to_string();
+        s.run("layer.addDataText", &json!({"fileName": "sites.geojson", "text": text})).unwrap();
+        s.run("report.new", &json!({"layer": "sites", "name": "Sites"})).unwrap();
+        s.project.reports[0].picture_field = field.map(String::from);
+        let doc = crate::cmd::report::build(&s, 0).unwrap();
+        let on_page = doc.blocks.iter().filter(|b| matches!(b, Block::Text(t) if t.contains("picture(s)"))).count();
+        assert_eq!(on_page, usize::from(more > 0));
+        assert_eq!(doc.blocks.iter().filter(|b| matches!(b, Block::Picture { .. })).count(), if field.is_some() { n - more } else { 0 });
+        let mark = s.notice_mark();
+        s.run("report.export", &json!({"path": path, "dpi": 72})).unwrap();
+        let said: Vec<_> =
+            s.notices_since(mark).iter().filter(|n| n.loss == Some(LossCode::DroppedOverLimit)).map(|n| n.text.clone()).collect();
+        if more > 0 {
+            assert!(said.len() == 1 && said[0].contains("3 picture(s) past"), "{said:?}");
+        } else {
+            assert!(said.is_empty(), "{said:?}");
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
 /// Class labels describe source values; interpolating or averaging those values drops the labels
 /// with a notice, while nearest, mode and palette-safe sampling retain them.
 #[test]
@@ -25767,6 +25986,15 @@ fn raster_resampling_class_names_follow_the_values_and_report_losses() {
                 assert_eq!(written.bands[0].classes, out.bands[0].classes);
             }
         }
+    }
+    // A file that can't be written gives what the projection lost with its error, and nothing of a
+    // projection that lost nothing.
+    for (method, loses) in [("bilinear", true), ("nearest", false)] {
+        let mut p = params("raster.project", "Classes");
+        p["resampling"] = json!(method);
+        p["path"] = json!(dir.join("no such folder").join("out.tif"));
+        let e = s.run("raster.project", &p).unwrap_err();
+        assert_eq!(e.contains("class names of 1 band(s) (1) not kept under bilinear"), loses, "{e}");
     }
     // Palette requests use value-preserving methods, and report the effective method.
     for (cmd, requested, effective) in
@@ -39701,6 +39929,30 @@ fn postgis_edits_live() {
     assert_eq!(n, 1);
 }
 
+/// Load All fills the layer there is, so it leaves a mixed collection out, and says so once, where
+/// a copy splits it into layers (#4971).
+#[test]
+fn load_all_keeps_a_mixed_collection_out_where_a_copy_splits_it() {
+    let path = std::env::temp_dir().join(format!("rustgis-4971-{}.geojson", std::process::id()));
+    let point = json!({"type": "Point", "coordinates": [1.0, 2.0]});
+    let line = json!({"type": "LineString", "coordinates": [[0.0, 0.0], [1.0, 1.0]]});
+    let feature = |g: Value| json!({"type": "Feature", "properties": {"n": 1}, "geometry": g});
+    let mixed = json!({"type": "GeometryCollection", "geometries": [point.clone(), line]});
+    let file = json!({"type": "FeatureCollection", "features": [feature(point), feature(mixed)]});
+    std::fs::write(&path, file.to_string()).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path, "stream": true})).unwrap();
+    assert!(s.map().layers[0].source.is_some());
+    let mark = s.notice_mark();
+    s.run("layer.loadAll", &json!({"layer": s.map().layers[0].id})).unwrap();
+    assert_eq!((s.map().layers.len(), s.map().layers[0].dataset.features.len()), (1, 1));
+    let left_out = s.notices_since(mark).iter().filter(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedFeature)).count();
+    assert_eq!(left_out, 1, "{:?}", s.notices_since(mark));
+    s.run("layer.addData", &json!({"path": path, "stream": false})).unwrap();
+    assert_eq!(s.map().layers.len(), 3);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// Add Data and its upload command keep mixed collections, and clean files keep one layer.
 #[test]
 fn json_collection_imports_keep_each_geometry_type() {
@@ -39785,7 +40037,7 @@ fn json_collection_imports_keep_each_geometry_type() {
                     assert_eq!(row.id(), 1);
                     assert_eq!(row.value(0), &Value::Text("one".into()));
                     if layer.dataset.geometry_type == GeometryType::Point {
-                        assert_eq!(row.geometry(), Some(&point));
+                        assert_eq!(row.geometry().as_deref(), Some(&point));
                     }
                 }
                 assert_eq!(s.notices.iter().any(|n| n.text.contains("1 feature has more than one geometry type")), split);
@@ -47052,6 +47304,8 @@ fn raster_tools_run_on_another_thread() {
         ("raster.process", json!({"layer": dem, "operation": "clip", "extent": [10.005, 45.005, 10.02, 45.02]})),
         ("raster.process", json!({"layer": dem, "operation": "resample", "factor": 4})),
         ("imagery.mosaic", json!({"name": "Valley"})),
+        ("raster.project", json!({"layer": dem, "crs": 32632, "cellSize": 200, "resampling": "bilinear"})),
+        ("raster.project", json!({"layer": dem, "crs": 3857, "extent": "Training", "name": "part"})),
         ("raster.rasterize", json!({"layer": "Training", "value": 3, "cellSize": 0.0005})),
         ("raster.rasterize", json!({"layer": "Training", "field": "name", "cellSize": 0.0005})),
     ] {

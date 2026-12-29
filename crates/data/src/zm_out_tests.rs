@@ -56,7 +56,7 @@ fn geojson_writes_each_vertexs_height_as_its_third_number() {
         g.for_each_coord(|c| expected.push(vec![c.x, c.y, expected.len() as f64 * 0.5]));
         assert_eq!(positions(&written["features"][0]["geometry"]["coordinates"]), expected, "{text}");
         assert_eq!(crate::io::to_geojson(&ds), written);
-        assert_eq!(crate::io::geometry_to_geojson_with(&g, ds.features.zm(0)), written["features"][0]["geometry"]);
+        assert_eq!(crate::io::geometry_to_geojson_with(&g, ds.features.zm(0).as_deref()), written["features"][0]["geometry"]);
         // The kind and the nesting are those of the same geometry in x and y.
         assert_eq!(crate::io::geometry_to_geojson(&g)["type"], written["features"][0]["geometry"]["type"]);
     }
@@ -349,7 +349,7 @@ fn a_default_export_names_no_vertical_system_the_heights_are_not_known_to_be_in(
             let (crs, note) = crate::io::default_export_in(&ds, &format!("a.{ext}"), Crs::from_epsg(project));
             assert_eq!(Some(crs), Crs::from_epsg(written), "{case}, {ext}");
             let note = note.unwrap();
-            let part = note.contains(&format!("written in EPSG:{written}, the project's coordinate system (EPSG:{project}) without"));
+            let part = note.contains(&format!("x and y written in EPSG:{written}")) && note.contains(&format!("(EPSG:{project})"));
             assert_eq!(part, written != project, "{case}, {ext}: {note}");
         }
         assert_eq!(crate::io::default_export_in(&ds, "a.geojson", Crs::from_epsg(project)), (Crs::LonLat, None), "{case}");

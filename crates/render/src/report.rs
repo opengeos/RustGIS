@@ -233,6 +233,16 @@ fn picture_box(w: u32, h: u32, content_w: f64, content_h: f64) -> (f64, f64) {
     (w * s, h * s)
 }
 
+/// How many of a chart's `n` bars a page of `doc` draws: the rest are left off.
+pub fn bars_drawn(doc: &Doc, n: usize) -> usize {
+    chart_bars(n, content_height(doc)).min(n)
+}
+
+/// The height between a flowing page's margins, in millimetres.
+fn content_height(doc: &Doc) -> f64 {
+    ((flow_size(doc).1 - MARGIN - FOOTER).max(MARGIN + 20.0)) - MARGIN
+}
+
 /// How many bars of a chart fit on a page (the rest are left off).
 fn chart_bars(n: usize, content_h: f64) -> usize {
     n.clamp(1, MAX_BARS).min((((content_h - 11.0) / 5.0).floor().max(1.0)) as usize)
@@ -252,6 +262,8 @@ fn height(b: &Block, content_w: f64, content_h: f64) -> f64 {
 }
 
 /// Flows the blocks onto pages.
+///
+/// Stops early once its run is cancelled: a caller that can be cancelled checks for that after it.
 pub fn paginate(doc: &Doc) -> Vec<Page> {
     let content_w = (doc.width - 2.0 * MARGIN).max(10.0);
     let bottom = (doc.height - MARGIN - FOOTER).max(MARGIN + 20.0);
@@ -269,7 +281,10 @@ pub fn paginate(doc: &Doc) -> Vec<Page> {
         *y = MARGIN;
     };
     for (i, b) in doc.blocks.iter().enumerate() {
-        if pages.len() >= MAX_PAGES {
+        // Before each block that may be long (one text is at most 100,000 characters), and now and
+        // then among the short ones.
+        let look = i % 1024 == 0 || matches!(b, Block::Text(_) | Block::Stats(_) | Block::Attachments(_));
+        if pages.len() >= MAX_PAGES || (look && rustgis_data::progress::check().is_err()) {
             break;
         }
         match b {
@@ -567,7 +582,7 @@ fn flow_canvas(doc: &Doc, pages: &[Page], n: usize, dpi: f64, record: bool) -> O
             }
             Block::Picture { image, width, height } => {
                 let (w, h) = picture_box(*width, *height, content_w, content_h);
-                if let Some(img) = crate::picture::decode(image) {
+                if let Some(img) = crate::picture::decoded(image) {
                     let (bw, bh) = (at(w), at(h));
                     let t = Transform::from_row(
                         bw / img.width() as f32,
@@ -578,7 +593,7 @@ fn flow_canvas(doc: &Doc, pages: &[Page], n: usize, dpi: f64, record: bool) -> O
                         at(it.y + 1.0),
                     );
                     let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
-                    pm.draw_pixmap(0, 0, img.as_ref(), &paint, t, None);
+                    pm.draw_pixmap(0, 0, Pixmap::as_ref(&img), &paint, t, None);
                 }
             }
             Block::Chart { title, bars } => {
@@ -797,6 +812,23 @@ mod tests {
         assert_eq!(w, 215.9);
         assert!(pm.pixels().iter().any(|p| p.red() < 100), "the page has text");
         assert!(draw_page(&d, &pages, 10_000, 72.0, &[], &mut []).is_err());
+    }
+
+    #[test]
+    fn a_cancelled_run_stops_paginating() {
+        struct Stopped;
+        impl rustgis_data::progress::Probe for Stopped {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let d = doc(5000);
+        assert!(paginate(&d).len() > 10);
+        let _stopped = rustgis_data::progress::install(Some(std::sync::Arc::new(Stopped)));
+        // (A report always has a page.)
+        assert!(matches!(paginate(&d).as_slice(), [Page::Flow(placed)] if placed.is_empty()));
     }
 
     #[test]

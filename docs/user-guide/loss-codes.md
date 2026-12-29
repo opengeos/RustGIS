@@ -245,10 +245,11 @@ Part of a mask lies past the squares of a raster that have four valid cell centr
 
 ### `dropped.color-table` { #dropped.color-table }
 
-A raster's colour table was not kept: its colour indexes were resampled as grey values, so the result is drawn in greys, not in the table's colours.
+A raster's colour table was not kept: its colour indexes were resampled as grey values, or written to a plain GeoTIFF, which holds a table only when it is written from band 1 alone of an 8-bit raster whose values and no-data value are all whole numbers from 0 to 255, so the result is drawn in greys, not in the table's colours.
 
 **Where you see it:** a resample by a factor (`raster.process` with the `resample` operation) of a
-raster with a colour table, held or read in place from its file.
+raster with a colour table, held or read in place from its file, and an export of one to a plain
+GeoTIFF (`share.exportRaster`).
 
 **What to do:** Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.
 
@@ -409,13 +410,14 @@ the frame at another one.
 
 ### `dropped.section-line` { #dropped.section-line }
 
-A map frame's section line was left out of the layout because the frame can't draw it (its place is outside the frame, for one), or was drawn without the names at its ends because the frame has no room for them. The notice says which, and why.
+A map frame's section line was left out of the layout because the frame can't draw it (its place is outside the frame, for one), or was drawn without the names at its ends because the frame has no room for them, or with tick marks left out (past the first 100, or where the line runs off the ground). The notice says which, and why.
 
 **Where you see it:** adding or changing a section line, the Layout view, and exporting a layout, a
-map series or a report. The Format pane says it under the section too.
+map series or a report. The Format pane says it under the section too, except for ticks.
 
 **What to do:** Move the section line, or the frame's centre or scale, so that all of it is inside
-the frame, and make the frame larger or its shape wider where the names have no room.
+the frame, make the frame larger or its shape wider where the names have no room, and give the
+ticks more km between them.
 
 ### `dropped.anchor-unlinked` { #dropped.anchor-unlinked }
 
@@ -1060,6 +1062,14 @@ A reached-area polygon was drawn on a coarser grid than its trim distance asked 
 **Where you see it:** Service Area with Output set to Polygons when the reached extent is too large for a grid at a quarter of Trim Distance.
 
 **What to do:** Use smaller breaks or a larger Trim Distance, or run on a computer with more free memory, for a finer polygon outline.
+
+### `approximated.coincident-points` { #approximated.coincident-points }
+
+Several input points of an interpolation lie at one place, so they were averaged into one point there: it goes through their mean, not through each of them.
+
+**Where you see it:** Ordinary Kriging, whose equations can't hold two points at one place.
+
+**What to do:** Where the points differ for a reason (a depth, a date, a repeated reading), interpolate them apart with a filter; a duplicate can be deleted.
 
 ### `approximated.datum` { #approximated.datum }
 

@@ -326,8 +326,8 @@ loss_codes! {
     DroppedSectionLine => (
         "dropped.section-line",
         Dropped,
-        "A map frame's section line was left out of the layout because the frame can't draw it (its place is outside the frame, for one), or was drawn without the names at its ends because the frame has no room for them. The notice says which, and why.",
-        "Move the section line, or the frame's centre or scale, so that all of it is inside the frame, and make the frame larger or its shape wider where the names have no room.",
+        "A map frame's section line was left out of the layout because the frame can't draw it (its place is outside the frame, for one), or was drawn without the names at its ends because the frame has no room for them, or with tick marks left out (past the first 100, or where the line runs off the ground). The notice says which, and why.",
+        "Move the section line, or the frame's centre or scale, so that all of it is inside the frame, make the frame larger or its shape wider where the names have no room, and give the ticks more km between them.",
     ),
     DroppedAnchorUnlinked => (
         "dropped.anchor-unlinked",
@@ -476,7 +476,7 @@ loss_codes! {
     DroppedColorTable => (
         "dropped.color-table",
         Dropped,
-        "A raster's colour table was not kept: its colour indexes were resampled as grey values, so the result is drawn in greys, not in the table's colours.",
+        "A raster's colour table was not kept: its colour indexes were resampled as grey values, or written to a plain GeoTIFF, which holds a table only when it is written from band 1 alone of an 8-bit raster whose values and no-data value are all whole numbers from 0 to 255, so the result is drawn in greys, not in the table's colours.",
         "Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.",
     ),
     DroppedClassNames => (
@@ -724,6 +724,12 @@ loss_codes! {
         Approximated,
         "A reached-area polygon was drawn on a coarser grid than its trim distance asked for, to stay within memory, so its outline is rougher than the requested spacing.",
         "Use smaller breaks or a larger Trim Distance, or run on a computer with more free memory, for a finer polygon outline.",
+    ),
+    ApproximatedCoincidentPoints => (
+        "approximated.coincident-points",
+        Approximated,
+        "Several input points of an interpolation lie at one place, so they were averaged into one point there: it goes through their mean, not through each of them.",
+        "Where the points differ for a reason (a depth, a date, a repeated reading), interpolate them apart with a filter; a duplicate can be deleted.",
     ),
     ApproximatedDatum => (
         "approximated.datum",

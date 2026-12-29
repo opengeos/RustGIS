@@ -416,6 +416,9 @@ impl ShpSource {
         }
         let (names, not_utf8) = read_names(&dbf, table.columns.len(), &encoding)?;
         notes.extend(crate::dbf::not_utf8_names_note(&not_utf8, encoding.name()));
+        let unread = table.columns.iter().zip(&names);
+        let unread = unread.filter_map(|(c, name)| Some((name.clone(), crate::dbf::unread_kind(c.ty, c.len)?.to_string())));
+        notes.extend(crate::dbf::unread_columns_note(&unread.collect::<Vec<_>>()));
         let fields = table.columns.iter().zip(names).map(|(c, n)| Field::new(n, c.out)).collect();
         let info = SourceInfo {
             name: name.to_string(),
@@ -772,9 +775,9 @@ impl FeatureSource for ShpSource {
         let mut buf = Vec::new();
         let mut row = vec![0u8; self.table.row_len];
         let mut features = Vec::new();
-        let (mut skipped, mut unread_dates, mut null_text, mut boxed_off, mut not_utf8) = (0, Vec::new(), Vec::new(), 0u64, Vec::new());
-        let mut infinite_zm = 0u64;
-        let mut nonfinite = Vec::new();
+        let (mut skipped, mut boxed_off) = (0, 0u64);
+        // What the features lost: those of a sample once it is final, as it may leave some out again.
+        let mut lost = super::Lost::default();
         let mut deleted = 0usize;
         // Shapes whose coordinates aren't numbers given without geometry, and of them those under
         // a box the index takes.
@@ -851,6 +854,7 @@ impl FeatureSource for ShpSource {
                 },
                 None => None,
             };
+            let mut own = super::Lost::default();
             let attrs = if u64::from(i) < self.table.rows {
                 let at = self.table.header_len + u64::from(i) * self.table.row_len as u64;
                 if dbf.read_at(at, &mut row).is_err() {
@@ -865,19 +869,29 @@ impl FeatureSource for ShpSource {
                 if late && !sample.wants() {
                     return Ok(());
                 }
-                self.table.values(&row, None, &encoding, &self.encoding, &mut unread_dates, &mut null_text, &mut not_utf8, &mut nonfinite)
+                self.table.values(
+                    &row,
+                    None,
+                    &encoding,
+                    &self.encoding,
+                    &mut own.unread_dates,
+                    &mut own.null_text,
+                    &mut own.not_utf8,
+                    &mut own.nonfinite,
+                )
             } else {
                 if late && !sample.wants() {
                     return Ok(());
                 }
                 vec![Value::Null; self.table.columns.len()]
             };
-            infinite_zm += u64::from(has_infinite_zm);
+            own.geometry(super::GeometryLost { part: false, infinite: has_infinite_zm });
             let f = Feature::with_shape(u64::from(i) + 1, geometry, attrs);
             // A late read is one by area, which gives no feature without geometry.
             if late {
-                sample.keep(f)
+                sample.keep((f, own.of_feature()))
             } else {
+                lost.add(&own);
                 kept_no_number += usize::from(no_number.is_some());
                 kept_boxed += usize::from(no_number == Some(true));
                 features.push(f)
@@ -886,35 +900,33 @@ impl FeatureSource for ShpSource {
         };
         let (matched, complete) = if late {
             self.index.visit_complete(None, &mut each)?;
-            features = std::mem::take(&mut sample.items);
-            (sample.seen(), sample.complete())
+            let counts = (sample.seen(), sample.complete());
+            (features, lost) = sample.features();
+            counts
         } else {
             // A box over the whole plane narrows nothing: every record, those without a usable
             // box too, as `visit_with` reads them.
             self.index.visit(bounds.filter(|_| !everywhere), limit, &mut each)?
         };
-        Ok(Batch {
+        let mut out = Batch {
             features,
             matched,
             complete,
             skipped,
-            unread_dates,
-            rounded_dates: Vec::new(),
-            null_text,
             // A sampled read visits only some of the matches, so its count is of those; a late one
             // visits the whole layer, so its count is of the layer.
-            notes: infinite_zm_note(infinite_zm)
+            notes: boxed_off_note(boxed_off, !late && !complete, late)
                 .into_iter()
-                .chain(boxed_off_note(boxed_off, !late && !complete, late))
                 .chain(kept_no_number_note(kept_no_number, kept_boxed, !late && !complete))
                 .chain(deleted_note(deleted, !late && !complete).map(crate::loss::Note::from))
                 // The values a late read decodes are of the records its sample keeps (geometry checks
                 // aside), so its count is of a sample whenever the sample isn't the whole layer.
-                .chain(nonfinite_note(&self.info.fields, &nonfinite, !complete))
+                .chain(nonfinite_note(&self.info.fields, &lost.nonfinite, !complete))
                 .collect(),
-            not_utf8,
-            every_row: None,
-        })
+            ..Batch::default()
+        };
+        lost.say(&mut out);
+        Ok(out)
     }
     fn streams_chunks(&self) -> bool {
         true
@@ -1468,6 +1480,8 @@ fn read_table(path: &Path) -> Result<Table> {
             b'N' if decimals == 0 && len <= 18 => FieldType::Integer,
             b'I' => FieldType::Integer,
             b'N' | b'F' | b'O' | b'Y' => FieldType::Double,
+            b'B' if len == 8 => FieldType::Double,
+            b'T' | b'@' if len == 8 => FieldType::DateTime,
             b'L' => FieldType::Boolean,
             b'D' => FieldType::Date,
             _ => FieldType::Text,
@@ -1638,14 +1652,20 @@ fn value(c: &Column, b: &[u8], encoding: &dyn shapefile::dbase::Encoding, nonfin
             })
         }
         b'I' => b.get(..4).and_then(|v| v.try_into().ok()).map_or(Value::Null, |v| Value::Int(i64::from(i32::from_le_bytes(v)))),
-        // Currency as the `dbase` crate reads it (a Shapefile read whole): a little-endian f64.
-        b'O' | b'Y' => finite_value(b.get(..8).and_then(|v| v.try_into().ok()).map(f64::from_le_bytes), nonfinite, Value::Float),
+        b'Y' => b.get(..8).and_then(|v| v.try_into().ok()).and_then(crate::dbf::currency).map_or(Value::Null, Value::Float),
+        b'T' | b'@' if c.out == FieldType::DateTime => {
+            let moment = b.try_into().map_err(|_| ()).and_then(crate::dbf::moment);
+            *unread = moment.is_err();
+            moment.ok().flatten().map_or(Value::Null, Value::DateTime)
+        }
+        b'O' => finite_value(b.get(..8).and_then(|v| v.try_into().ok()).map(f64::from_le_bytes), nonfinite, Value::Float),
         b'L' => match trimmed(b).first() {
             Some(b'1' | b'T' | b't' | b'Y' | b'y') => Value::Bool(true),
             Some(b'0' | b'F' | b'f' | b'N' | b'n') => Value::Bool(false),
             _ => Value::Null,
         },
-        // Memos (in a `.dbt` beside the file), date-times and binary fields aren't read.
+        b'B' if c.out == FieldType::Double => finite_value(b.try_into().ok().map(f64::from_le_bytes), nonfinite, Value::Float),
+        // Memos (in a `.dbt` beside the file) and binary fields aren't read ([`crate::dbf::unread_kind`]).
         b'M' | b'T' | b'@' | b'B' | b'G' | b'P' => Value::Null,
         _ => {
             let b = trimmed(b);
