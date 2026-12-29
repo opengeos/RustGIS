@@ -166,6 +166,19 @@ fn start(ends: &[u32], i: usize) -> usize {
     i.checked_sub(1).and_then(|j| ends.get(j)).map_or(0, |&e| e as usize)
 }
 
+/// Each of `ends` moved by a row of `old` elements becoming one of `new`: they all lie past it.
+fn shift(ends: &mut [u32], old: usize, new: usize) {
+    if old != new {
+        ends.iter_mut().for_each(|e| *e = offset((*e as usize).saturating_add(new).saturating_sub(old)));
+    }
+}
+
+/// `r` within a buffer of `len`.
+fn clamped(r: Range<usize>, len: usize) -> Range<usize> {
+    let end = r.end.min(len);
+    r.start.min(end)..end
+}
+
 /// An offset [`Shapes::fits`] checked.
 fn offset(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
@@ -832,12 +845,96 @@ impl Shapes {
         }
         let old = self.shape(i);
         if !self.overwrite(i, shape.as_ref()) {
-            let tail = self.split_off(i.saturating_add(1));
-            self.truncate(i);
-            self.push(shape);
-            self.extend_from(&tail, 0..tail.len());
+            let Ok(()) = self.splice_in::<Grows>(i, shape);
         }
         Some(old)
+    }
+
+    /// Lays `shape` out in row `i`'s place, moving the rows after it along in their buffers: the
+    /// growth is reserved first, so an error leaves the rows as they were. Kept whole as a push
+    /// would keep it, with every offset within the limit once row `i`'s are gone.
+    fn splice_in<R: Room>(&mut self, i: usize, shape: Option<Shape>) -> Result<(), R::Err> {
+        let (polys, rings, coords) = self.ranges(i);
+        let was = (polys.len(), rings.len(), coords.len());
+        let n = shape.as_ref().map_or((0, 0, 0), |s| counts(s.geometry()));
+        let fits_here = |len: usize, old: usize, new: usize| len.saturating_sub(old).checked_add(new).is_some_and(|t| t <= limit());
+        let whole = shape.as_ref().is_some_and(|s| {
+            let zm = s.zm();
+            n.2 >= WHOLE_VERTICES
+                || !fits_here(self.polys.len(), was.0, n.0)
+                || !fits_here(self.rings.len(), was.1, n.1)
+                || !fits_here(self.coords.len(), was.2, n.2)
+                || !values_fit(zm.and_then(Zm::z), n.2)
+                || !values_fit(zm.and_then(Zm::m), n.2)
+        });
+        // The row on its own, its offsets from 0: what goes in row `i`'s place.
+        let mut one = Shapes::default();
+        let spilled = match shape {
+            Some(s) if whole => Some(s),
+            s => {
+                one.push_in::<R>(s)?;
+                one.spilled.pop()
+            }
+        };
+        let (np, nr, nc) = (one.polys.len(), one.rings.len(), one.coords.len());
+        let at = self.spilled_before(i);
+        let was_spilled = self.kind(i) == SPILLED;
+        let more = |new: usize, old: usize| new.saturating_sub(old);
+        room::<u32, R>(&mut self.polys, more(np, was.0))?;
+        room::<u32, R>(&mut self.rings, more(nr, was.1))?;
+        room::<Coord, R>(&mut self.coords, more(nc, was.2))?;
+        let total = self.coords.len().saturating_sub(was.2).saturating_add(nc);
+        for (list, given) in [(&mut self.z, &one.z), (&mut self.m, &one.m)] {
+            if !list.is_empty() {
+                room::<f64, R>(list, more(nc, was.2))?;
+            } else if !given.is_empty() {
+                room::<f64, R>(list, total)?;
+            }
+        }
+        if spilled.is_some() && !was_spilled {
+            room::<Shape, R>(&mut self.spilled, 1)?;
+        }
+        // Nothing is allocated from here on.
+        let kind = if spilled.is_some() { SPILLED } else { one.kinds.first().copied().unwrap_or(NONE) };
+        if let Some(k) = self.kinds.get_mut(i) {
+            *k = kind;
+        }
+        if let Some(end) = self.rows.get_mut(i) {
+            *end = offset(polys.start.saturating_add(np));
+        }
+        shift(self.rows.get_mut(i.saturating_add(1)..).unwrap_or(&mut []), was.0, np);
+        let after = polys.start.saturating_add(np);
+        self.polys
+            .splice(clamped(polys.clone(), self.polys.len()), one.polys.iter().map(|&e| offset((e as usize).saturating_add(rings.start))));
+        shift(self.polys.get_mut(after..).unwrap_or(&mut []), was.1, nr);
+        let after = rings.start.saturating_add(nr);
+        self.rings
+            .splice(clamped(rings.clone(), self.rings.len()), one.rings.iter().map(|&e| offset((e as usize).saturating_add(coords.start))));
+        shift(self.rings.get_mut(after..).unwrap_or(&mut []), was.2, nc);
+        self.coords.splice(clamped(coords.clone(), self.coords.len()), one.coords.iter().copied());
+        for (list, given) in [(&mut self.z, &one.z), (&mut self.m, &one.m)] {
+            if !list.is_empty() {
+                let nan = std::iter::repeat_n(f64::NAN, if given.is_empty() { nc } else { 0 });
+                list.splice(clamped(coords.clone(), list.len()), given.iter().copied().chain(nan));
+            } else if !given.is_empty() {
+                list.resize(coords.start, f64::NAN);
+                list.extend_from_slice(given);
+                list.resize(total, f64::NAN);
+            }
+        }
+        match (was_spilled, spilled) {
+            (true, Some(s)) => {
+                if let Some(slot) = self.spilled.get_mut(at) {
+                    *slot = s;
+                }
+            }
+            (true, None) if at < self.spilled.len() => {
+                self.spilled.remove(at);
+            }
+            (false, Some(s)) if at <= self.spilled.len() => self.spilled.insert(at, s),
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Writes `shape` over row `i` where it has as many polygons, rings and vertices in each as
@@ -900,12 +997,31 @@ impl Shapes {
         true
     }
 
-    /// Removes row `i`, moving those after it up.
+    /// Removes row `i`, moving those after it up in their buffers: nothing is allocated.
     pub(crate) fn remove(&mut self, i: usize) {
-        if i < self.len() {
-            let tail = self.split_off(i.saturating_add(1));
-            self.truncate(i);
-            self.extend_from(&tail, 0..tail.len());
+        if i >= self.len() {
+            return;
+        }
+        let (polys, rings, coords) = self.ranges(i);
+        if self.kind(i) == SPILLED {
+            let at = self.spilled_before(i);
+            if at < self.spilled.len() {
+                self.spilled.remove(at);
+            }
+        }
+        self.kinds.remove(i);
+        if i < self.rows.len() {
+            self.rows.remove(i);
+        }
+        shift(self.rows.get_mut(i..).unwrap_or(&mut []), polys.len(), 0);
+        let after = polys.start;
+        self.polys.drain(clamped(polys.clone(), self.polys.len()));
+        shift(self.polys.get_mut(after..).unwrap_or(&mut []), rings.len(), 0);
+        self.rings.drain(clamped(rings.clone(), self.rings.len()));
+        shift(self.rings.get_mut(rings.start..).unwrap_or(&mut []), coords.len(), 0);
+        self.coords.drain(clamped(coords.clone(), self.coords.len()));
+        for list in [&mut self.z, &mut self.m] {
+            list.drain(clamped(coords.clone(), list.len()));
         }
     }
 
@@ -935,6 +1051,35 @@ impl Shapes {
         }
         out.fit();
         out
+    }
+
+    /// What [`Shapes::kept`] of the same rows holds ([`Shapes::heap_bytes`]), worked out without
+    /// building it: for telling what a copy of them takes before it is made.
+    pub(crate) fn kept_bytes(&self, keep: &[bool], block: &impl Fn(usize) -> usize) -> usize {
+        let (mut rows, mut polys, mut rings, mut coords, mut spilled, mut whole) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        for i in (0..self.len()).filter(|&i| keep.get(i).copied().unwrap_or(true)) {
+            rows += 1;
+            if self.kind(i) == SPILLED {
+                spilled += 1;
+                whole = whole.saturating_add(self.spilled_at(i).map_or(0, |s| crate::columns::CellBytes::heap_bytes(s, block)));
+                continue;
+            }
+            let (p, r, c) = self.ranges(i);
+            (polys, rings, coords) = (polys + p.len(), rings + r.len(), coords + c.len());
+        }
+        let values = |list: &Vec<f64>| if list.is_empty() { 0 } else { coords };
+        [
+            rows,
+            rows.saturating_mul(4),
+            polys.saturating_mul(4),
+            rings.saturating_mul(4),
+            coords.saturating_mul(size_of::<Coord>()),
+            values(&self.z).saturating_mul(8),
+            values(&self.m).saturating_mul(8),
+            spilled.saturating_mul(size_of::<Shape>()),
+        ]
+        .into_iter()
+        .fold(whole, |n, bytes| n.saturating_add(block(bytes)))
     }
 
     /// Frees spare room: what a chunk built whole, or left at under half its rows, keeps.
@@ -1114,6 +1259,115 @@ mod tests {
         }
     }
 
+    /// The buffers hang together: a height and a measure list empty or one a vertex, offsets
+    /// within the limit and in order, and an entry kept whole for each row marked so.
+    fn consistent(s: &Shapes) {
+        for list in [&s.z, &s.m] {
+            assert!(list.is_empty() || list.len() == s.coords.len(), "{} values for {} vertices", list.len(), s.coords.len());
+        }
+        assert_eq!(s.rows.len(), s.kinds.len());
+        for (ends, of) in [(&s.rows, s.polys.len()), (&s.polys, s.rings.len()), (&s.rings, s.coords.len())] {
+            assert!(ends.windows(2).all(|w| w[0] <= w[1]) && ends.last().is_none_or(|&e| e as usize == of), "{ends:?} of {of}");
+        }
+        assert!(s.coords.len() <= limit() && s.rings.len() <= limit() && s.polys.len() <= limit());
+        assert_eq!(s.kinds.iter().filter(|&&k| k & KIND == SPILLED).count(), s.spilled.len());
+    }
+
+    /// Replacing, removing and adding rows at random, over every kind, with and without heights
+    /// and measures, rows kept whole and a tiny offset limit, keeps the rows a plain list of them
+    /// would.
+    #[test]
+    fn edits_in_place_keep_the_rows_a_list_would() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n.max(1) as u64) as usize
+        };
+        let mut pool = rows();
+        // Lines and polygons of a few parts, with heights, measures, both or neither; and a row
+        // whose heights are short of its vertices, which is kept whole.
+        for k in 0..12 {
+            let ring = |n: usize, at: f64| (0..n).map(|i| c(at + i as f64, at * 2.0 - i as f64)).collect::<Vec<_>>();
+            let g = if k % 2 == 0 {
+                Geometry::Line((0..1 + k % 3).map(|p| ring(2 + p + k, k as f64)).collect())
+            } else {
+                Geometry::Polygon((0..1 + k % 2).map(|p| (0..1 + k % 3).map(|r| ring(4 + r + p, -(k as f64))).collect()).collect())
+            };
+            let n = g.coord_count();
+            let values = |on: bool, base: f64| on.then(|| (0..n).map(|i| base + i as f64).collect::<Vec<_>>());
+            let (z, m) = (values(k % 4 < 2, 100.0), values(k % 4 == 1 || k % 4 == 3, -50.0));
+            pool.push(Some(if z.is_none() && m.is_none() { Shape::flat(g) } else { Shape::with_zm(g, Zm::new(z, m).unwrap()).unwrap() }));
+        }
+        pool.push(Some(Shape::stored(
+            Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, 1.0), c(2.0, 2.0)]]),
+            Zm::new(Some(vec![1.0]), None).unwrap(),
+        )));
+        for limit in [u32::MAX as usize, 6, 20] {
+            LIMIT.with(|l| l.set(limit));
+            for start in [0, 5, pool.len()] {
+                let mut want: Vec<Option<Shape>> = pool.iter().take(start).cloned().collect();
+                let mut s = Shapes::of(want.clone());
+                for step in 0..400 {
+                    let row = pool[next(pool.len())].clone();
+                    match next(4) {
+                        0 | 1 if !want.is_empty() => {
+                            let i = next(want.len());
+                            let row = if next(8) == 0 { None } else { row };
+                            assert!(same(&s.replace(i, row.clone()).unwrap(), &want[i]), "limit {limit}, step {step}: replaced");
+                            want[i] = row;
+                        }
+                        2 if !want.is_empty() => {
+                            let i = next(want.len());
+                            s.remove(i);
+                            want.remove(i);
+                        }
+                        _ if want.len() < 40 => {
+                            s.push(row.clone());
+                            want.push(row);
+                        }
+                        _ => {}
+                    }
+                    consistent(&s);
+                    all_same(&want, &s);
+                }
+            }
+        }
+        LIMIT.with(|l| l.set(u32::MAX as usize));
+    }
+
+    /// A row is removed in its buffers: none of them is allocated again or moved.
+    #[test]
+    fn removing_rows_allocates_nothing() {
+        for limit in [u32::MAX as usize, 6] {
+            LIMIT.with(|l| l.set(limit));
+            let mut want = rows();
+            let mut s = Shapes::of(want.clone());
+            let buffers = |s: &Shapes| {
+                [
+                    (s.kinds.as_ptr() as usize, s.kinds.capacity()),
+                    (s.rows.as_ptr() as usize, s.rows.capacity()),
+                    (s.polys.as_ptr() as usize, s.polys.capacity()),
+                    (s.rings.as_ptr() as usize, s.rings.capacity()),
+                    (s.coords.as_ptr() as usize, s.coords.capacity()),
+                    (s.z.as_ptr() as usize, s.z.capacity()),
+                    (s.m.as_ptr() as usize, s.m.capacity()),
+                    (s.spilled.as_ptr() as usize, s.spilled.capacity()),
+                ]
+            };
+            let before = buffers(&s);
+            for i in [3, 0, 7, 2, 2, 0] {
+                s.remove(i);
+                want.remove(i);
+                assert_eq!(buffers(&s), before, "limit {limit}: after removing row {i}");
+                consistent(&s);
+                all_same(&want, &s);
+            }
+        }
+        LIMIT.with(|l| l.set(u32::MAX as usize));
+    }
+
     #[test]
     fn every_row_comes_back_as_it_was_given() {
         let rows = rows();
@@ -1138,6 +1392,9 @@ mod tests {
         let keep: Vec<bool> = (0..rows.len()).map(|i| i % 3 != 1).collect();
         let kept: Vec<_> = rows.iter().zip(&keep).filter(|(_, k)| **k).map(|(r, _)| r.clone()).collect();
         all_same(&kept, &s.kept(&keep, kept.len()));
+        // What the copy holds, told before it is made.
+        let block = |n: usize| n;
+        assert_eq!(s.kept_bytes(&keep, &block), s.kept(&keep, kept.len()).heap_bytes(&block));
         let mut joined = s.clone();
         joined.extend_from(&s, 2..7);
         let mut both = rows.clone();
@@ -1179,6 +1436,8 @@ mod tests {
         let keep: Vec<bool> = (0..want.len()).map(|i| i % 2 == 0).collect();
         let kept: Vec<_> = want.iter().zip(&keep).filter(|(_, k)| **k).map(|(r, _)| r.clone()).collect();
         all_same(&kept, &s.kept(&keep, kept.len()));
+        let block = |n: usize| n.next_multiple_of(16);
+        assert_eq!(s.kept_bytes(&keep, &block), s.kept(&keep, kept.len()).heap_bytes(&block), "rows kept whole too");
         LIMIT.with(|l| l.set(u32::MAX as usize));
     }
 

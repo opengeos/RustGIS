@@ -1332,12 +1332,14 @@ impl Part {
         Some(Feature { id: *self.ids.get(i)?, geometry, attrs: self.cols.iter().map(|c| c.cloned(i).unwrap_or(Value::Null)).collect(), zm })
     }
 
-    /// Keeps the selected rows, moving them out of buffers with no other owner.
+    /// Keeps the selected rows, moving them out of buffers with no other owner. Their geometry is
+    /// copied out of its buffers: `copy` is told what the selected rows' copy takes, before it is
+    /// made, when another owner shares them.
     fn kept(self, keep: &[bool], count: usize, copy: &mut dyn FnMut(usize)) -> (Vec<u64>, Shapes, Vec<Vec<Value>>) {
-        let geoms = self.geoms.kept(keep, count);
         if Arc::strong_count(&self.geoms) > 1 {
-            copy(geoms.heap_bytes(&allocation_block));
+            copy(self.geoms.kept_bytes(keep, &allocation_block));
         }
+        let geoms = self.geoms.kept(keep, count);
         (kept_values(self.ids, keep, count, copy), geoms, self.cols.into_iter().map(|col| kept_col(col, keep, count, copy)).collect())
     }
 
@@ -2210,9 +2212,13 @@ impl Table {
         if table.parts.is_empty() && table.spare.is_empty() && Arc::strong_count(table) == 1 {
             let t = Arc::make_mut(table);
             let old_ncols = t.ncols;
+            let old_skip = t.skip_tail;
             t.ncols = attrs.len();
             if let Err(e) = t.reserve_rows(1).and_then(|()| t.try_reserve_geometry(shape.as_ref(), copy)) {
+                // The part reserved is of the row's width: not kept for a later row.
                 t.ncols = old_ncols;
+                t.spare = VecDeque::new();
+                t.skip_tail = old_skip;
                 return Err(e);
             }
             t.changing();
@@ -2279,6 +2285,10 @@ impl Table {
     /// `shape` to, after the rows are reserved ([`Table::reserve_rows`]), so the push allocates
     /// nothing for it; on an error the rows are as they were.
     fn try_reserve_geometry(&mut self, shape: Option<&Shape>, copy: &mut dyn FnMut(usize)) -> Result<(), TryReserveError> {
+        #[cfg(test)]
+        if REFUSE_GEOMETRY.with(std::cell::Cell::get) {
+            return Vec::<u8>::new().try_reserve(usize::MAX);
+        }
         let part = if self.appends_to_tail() { self.parts.last_mut() } else { self.spare.front_mut() };
         match part {
             Some(p) => make_shapes_mut(&mut p.geoms, copy).try_reserve_for(shape),
@@ -3036,6 +3046,13 @@ fn grow<T>(v: &mut Vec<T>) -> &mut Vec<T> {
 
 fn grown_capacity(len: usize) -> usize {
     len.saturating_mul(2).clamp(4, PART)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Refuses [`Table::try_reserve_geometry`] on this thread, as the system refusing the memory
+    /// would.
+    static REFUSE_GEOMETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `Arc::make_mut`, telling `copy` the size of what it copies first when another owner shares it.
@@ -3855,6 +3872,33 @@ mod tests {
         assert!(encode > big_last.encode_bound(0));
         big_last.push(PART as u64, None, last_attrs, cost + encode, too_large).unwrap();
         assert!(big_last.table.parts()[0].cols[0].is_encoded());
+    }
+
+    /// A row refused for want of memory leaves the table as it was: a row after it with fewer
+    /// values is stored at the table's width, in every path a push takes.
+    #[test]
+    fn a_refused_push_leaves_the_width_as_it_was() {
+        let point = || Some(Shape::flat(Geometry::Point(Coord::new(1.0, 2.0))));
+        let width = |t: &Table| t.parts().iter().map(|p| p.cols.len()).collect::<Vec<_>>();
+        // An empty table of no columns, a table with rows, and one an Undo step shares.
+        let mut filled = Table::default();
+        filled.push(Feature::new(1, None, vec![]), &mut |_| {});
+        for (what, base) in [("empty", Table::default()), ("with rows", filled)] {
+            for shared in [false, true] {
+                let mut table = Arc::new(base.clone());
+                let step = shared.then(|| table.clone());
+                REFUSE_GEOMETRY.with(|r| r.set(true));
+                let refused = Table::try_push_entry(&mut table, 7, point(), vec![Value::Int(1)], &mut |_| {});
+                REFUSE_GEOMETRY.with(|r| r.set(false));
+                assert!(refused.is_err(), "{what}, shared {shared}");
+                assert_eq!((table.ncols, table.len(), width(&table)), (base.ncols, base.len(), width(&base)), "{what}, shared {shared}");
+                Table::try_push_entry(&mut table, 8, point(), vec![], &mut |_| {}).unwrap();
+                assert_eq!(table.ncols, 0, "{what}, shared {shared}");
+                assert!(table.parts().iter().all(|p| p.cols.len() == table.ncols), "{what}, shared {shared}: {:?}", width(&table));
+                assert_eq!(table.len(), base.len() + 1);
+                drop(step);
+            }
+        }
     }
 
     /// A reader counts a row with a geometry at what its part grows by, its row slots once, and

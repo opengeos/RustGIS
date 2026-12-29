@@ -5379,8 +5379,9 @@ pub(crate) fn coerce(v: Value, ty: FieldType) -> Value {
 
 pub(crate) fn dominant_type(ds: &Dataset) -> GeometryType {
     let mut counts = [0usize; 3];
-    for g in ds.features.rows().filter_map(|f| f.geometry()) {
-        match g.kind() {
+    // Each row's kind, read without its geometry.
+    for kind in ds.features.rows().filter_map(crate::RowRef::kind) {
+        match kind {
             GeometryType::Point => counts[0] += 1,
             GeometryType::Polyline => counts[1] += 1,
             GeometryType::Polygon => counts[2] += 1,

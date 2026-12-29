@@ -548,12 +548,15 @@ pub(super) fn unsplit_parts(parts: &[Vec<Coord>], tool: &str, pace: &mut crate::
     Ok(out)
 }
 
-/// A line Unsplit Line may join to others: a part of a feature, and where its first vertex is
-/// among the feature's, for its heights and measures.
+/// The heights and the measures of a line's vertices, each when its feature has them.
+type Lists<'a> = (Option<&'a [f64]>, Option<&'a [f64]>);
+
+/// A line Unsplit Line may join to others: a part of a feature, and its vertices' heights and
+/// measures, read where the feature keeps them once for all its parts.
 struct Edge<'a> {
     part: &'a [Coord],
     row: rustgis_data::RowRef<'a>,
-    at: usize,
+    zm: Lists<'a>,
 }
 
 /// The heights and measures of the lines Unsplit Line makes, and what it couldn't keep of them.
@@ -570,16 +573,14 @@ impl Joined {
     /// every one of them has them, and likewise measures.
     fn shape(&mut self, line: Geometry, chain: &[(&Edge<'_>, bool)]) -> Result<rustgis_data::Shape, String> {
         const TOOL: &str = "Unsplit Line";
-        // Each line's heights and measures are read where its row keeps them, never copied: a
-        // row of many parts is read at each of them (#3903).
-        let all =
-            |has: fn((Option<&[f64]>, Option<&[f64]>)) -> bool| !chain.is_empty() && chain.iter().all(|(edge, _)| has(edge.row.zm_lists()));
+        // Each line's heights and measures, its feature's read once for all its parts (#3903).
+        let all = |has: fn(Lists<'_>) -> bool| !chain.is_empty() && chain.iter().all(|(edge, _)| has(edge.zm));
         let (z, m) = (all(|lists| lists.0.is_some()), all(|lists| lists.1.is_some()));
         let mut taken = Taken::new(z, m);
         // The vertex the line so far ends at, and the heights and measures of its line.
-        let mut end: Option<((Option<&[f64]>, Option<&[f64]>), usize)> = None;
+        let mut end: Option<(Lists<'_>, usize)> = None;
         for (edge, reverse) in chain {
-            let lists = edge.row.zm_lists();
+            let lists = edge.zm;
             if lists.0.is_none() && lists.1.is_none() {
                 continue;
             }
@@ -587,7 +588,7 @@ impl Joined {
             if !z && !m {
                 continue;
             }
-            let (first, past) = (edge.at, edge.at.saturating_add(edge.part.len()));
+            let (first, past) = (0, edge.part.len());
             let last = past.saturating_sub(1);
             // The end that meets the line so far is its vertex already.
             let own = match (end.is_some(), reverse) {
@@ -746,6 +747,8 @@ fn unsplit_collect_row<'a>(
     if parts.len() == 0 {
         *skipped += 1;
     }
+    // Read once for the feature: each part's are a slice of them.
+    let lists = f.zm_lists();
     let mut start = 0usize;
     for part in parts {
         if pace.stop(crate::control::PACE_WORK / 1024) {
@@ -764,7 +767,8 @@ fn unsplit_collect_row<'a>(
         let id = edges.len();
         nodes.entry(endpoint(first)).or_default().push((id, false));
         nodes.entry(endpoint(last)).or_default().push((id, true));
-        edges.push(Edge { part, row: f, at });
+        let own = |list: Option<&'a [f64]>| list.map(|v| v.get(at..at.saturating_add(part.len())).unwrap_or(&[]));
+        edges.push(Edge { part, row: f, zm: (own(lists.0), own(lists.1)) });
     }
     Ok(())
 }

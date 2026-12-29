@@ -198,8 +198,9 @@ impl<'a> RowRef<'a> {
     }
 
     /// The heights and the measures of the geometry's vertices, each when the row has it, as
-    /// [`RowRef::zm`] has them, read where they are kept with no copy: for a pass over a row's
-    /// parts or vertices that reads them at each.
+    /// [`RowRef::zm`] has them, read where they are kept with no copy. Each call looks through
+    /// both lists for a value [`Zm`] refuses: a pass over a row's parts or vertices reads them
+    /// once for the row, not at each.
     #[inline]
     pub fn zm_lists(self) -> (Option<&'a [f64]>, Option<&'a [f64]>) {
         match self.at {

@@ -2796,11 +2796,12 @@ fn web_mercator_note(layers: &[(&Dataset, rustgis_geom::Extent)], target: &str) 
                     moved += usize::from(c.x.is_finite() && c.y.abs() > MAX_LAT)
                 };
                 if !none_past {
-                    for g in ds.features.rows().filter_map(|f| f.geometry()) {
-                        if shapefile {
+                    for row in ds.features.rows() {
+                        if !shapefile {
+                            // Every vertex, read where it is kept.
+                            row.for_each_coord(&mut count);
+                        } else if let Some(g) = row.geometry() {
                             crate::io::shapefile_vertices(&g, ds.geometry_type, &mut count);
-                        } else {
-                            g.for_each_coord(&mut count);
                         }
                     }
                 }
@@ -3030,8 +3031,8 @@ impl ReadPlaces {
             return 1;
         }
         let mut places = 0usize;
-        for g in features.rows().filter_map(RowRef::geometry) {
-            places = places.saturating_add(g.coord_count());
+        for row in features.rows() {
+            places = places.saturating_add(row.coord_count());
             if places >= PLACES_PARALLEL {
                 return threads::for_items(features.len().div_ceil(PLACES_PIECE_LEAST));
             }
@@ -3213,7 +3214,8 @@ impl Dataset {
     /// longitude/latitude, for zooming and for what the map and the notices take. Looked for once
     /// for its geometry, as the Source pane asks on each frame.
     pub fn extent(&self) -> Extent {
-        let look = || self.features.rows().filter_map(RowRef::geometry).fold(Extent::EMPTY, |e, g| e.union(&g.extent()));
+        // Read where each row keeps its vertices: no geometry is built.
+        let look = || self.features.rows().fold(Extent::EMPTY, |e, r| e.union(&r.extent()));
         *self.features.whole.extent.get_or_init(look)
     }
 
