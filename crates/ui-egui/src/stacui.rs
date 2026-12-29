@@ -137,8 +137,8 @@ pub struct State {
     /// Add as Time Series (#559): the band to follow the time slider with, and its range as typed.
     pub cube_asset: String,
     pub cube_range: String,
-    /// How often the dialog was set up anew for a service ([`open_preset`]), so what an earlier
-    /// one asked for isn't taken for this one's.
+    /// How often the dialog was set up anew for a service ([`open_preset`]) or pointed at another
+    /// API ([`drop_listing`]), so what an earlier one asked for isn't taken for this one's.
     setup: u64,
     pub api: String,
     /// The saved connection this dialog was opened on, by id (see `connectionui::picked`).
@@ -1396,6 +1396,7 @@ fn set_items(st: &mut State, items: Vec<stac::Item>) -> usize {
 /// late answer would otherwise land under the new one. An asset being signed or a link being
 /// opened was asked for already and goes on.
 fn drop_listing(st: &mut State) {
+    st.setup = st.setup.wrapping_add(1);
     st.collections.clear();
     set_items(st, Vec::new());
     // The open inspector belongs to a card of the list, and so does a read still going for it.
@@ -5942,6 +5943,11 @@ pub(crate) mod tests {
         assert_eq!(app.ui.stac.info, None);
         cube_landed(&mut app, now, added(3));
         assert!(app.ui.stac.info.as_deref().is_some_and(|i| i.starts_with('3')), "{:?}", app.ui.stac.info);
+        // Another API picked or typed in the same dialog is another setup too.
+        switch_api(&mut app.ui.stac, "https://example.org/stac/v1");
+        assert_eq!(app.ui.stac.info, None);
+        cube_landed(&mut app, now, added(7));
+        assert_eq!(app.ui.stac.info, None);
         cube_landed(&mut app, earlier, crate::Landed::Ran(Err("a.tif: no answer".into())));
         assert_eq!(app.ui.stac.error.as_deref(), Some("a.tif: no answer"));
     }
