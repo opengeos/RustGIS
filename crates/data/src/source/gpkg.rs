@@ -3150,6 +3150,8 @@ mod tests {
             ))
             .unwrap();
         }
+        // SQLite allows a key that isn't the rowid to be empty: such a row has no id.
+        db.execute_batch("INSERT INTO apart SELECT NULL, geom, n FROM pts WHERE n = 2").unwrap();
         drop(db);
         let bytes = Shared(std::sync::Arc::new(std::fs::read(&path).unwrap()));
         for (table, ..) in tables {
@@ -3157,7 +3159,8 @@ mod tests {
             let memory = GpkgMemSource::open_shared(bytes.clone(), Some(table)).unwrap();
             for (kind, source) in [("desktop", &desktop as &dyn FeatureSource), ("memory", &memory as &dyn FeatureSource)] {
                 assert_eq!(source.info().fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["n"], "{table} ({kind})");
-                let (read, _) = materialize(source).unwrap();
+                let (read, report) = materialize(source).unwrap();
+                assert_eq!(report.skipped, usize::from(table == "apart"), "{table} ({kind})");
                 let rows: Vec<_> = read.features.iter().enumerate().map(|(r, f)| (f.id, read.value(r, 0).to_string())).collect();
                 assert_eq!(rows, [(7, "0".to_string()), (9, "1".to_string()), (11, "2".to_string())], "{table} ({kind})");
                 let ids = |extent| {

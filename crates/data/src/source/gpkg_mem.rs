@@ -309,7 +309,8 @@ impl GpkgMemSource {
         // Nor are the values the file computes rather than stores.
         let mut generated = Vec::new();
         for (i, c) in table.columns.iter().enumerate() {
-            // An attribute table's key, which others join to, is a field unless it is named `fid`.
+            // A feature table's key is its id, never a field. An attribute table's key, which others
+            // join to, is a field unless it is named `fid`.
             let id_alone = Some(i) == id_col && (geom_col.is_some() || c.name.eq_ignore_ascii_case("fid"));
             if Some(i) == geom_col || id_alone {
                 continue;
@@ -760,8 +761,8 @@ impl GpkgMemSource {
         Ok(out)
     }
 
-    /// Each row's id: the declared integer primary key when there is one, else the scan's rowid or sequential row number. `None` skips a row whose
-    /// key is NULL; a non-integer key is an error.
+    /// Each row's id: the declared integer primary key when there is one, else the scan's rowid or
+    /// sequential row number. `None` skips a row whose key is NULL; a non-integer key is an error.
     fn row_id(&self, rowid: i64, r: &[Val]) -> Result<Option<u64>> {
         let Some(col) = self.id_col else { return Ok(Some(rowid as u64)) };
         match r.get(col) {
