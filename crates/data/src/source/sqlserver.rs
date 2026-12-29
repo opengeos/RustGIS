@@ -596,6 +596,7 @@ async fn within<T>(
 
 /// Awaits `work`, looking at Cancel every 100 ms meanwhile, and fails once it has waited `idle`.
 async fn awaited<T>(work: impl std::future::Future<Output = T>, idle: Duration) -> Result<T> {
+    crate::progress::check()?;
     let mut work = std::pin::pin!(work);
     let started = tokio::time::Instant::now();
     loop {
@@ -689,7 +690,8 @@ fn connect_with(address: &str, ask: bool, given: Option<&str>) -> Result<Arc<Con
 /// The geodatabase the connection's database holds, read once per connection; None when it holds
 /// none or the catalog isn't readable (the reason is kept for [`geodatabase_problem`], not
 /// returned: the database then browses as plain SQL Server). A failure to tell whether there is
-/// one at all is kept as the problem but not cached, so the next call asks again.
+/// one at all is kept as the problem but not cached, so the next call asks again; Cancel is
+/// neither kept nor cached.
 pub fn geodatabase(conn: &Conn) -> Option<Arc<super::geodatabase::Catalog>> {
     if let Some(cached) = conn.geodatabase.get() {
         return cached.clone();
@@ -702,6 +704,7 @@ pub fn geodatabase(conn: &Conn) -> Option<Arc<super::geodatabase::Catalog>> {
     }
     // The error texts come from `Conn::query`, which redacts the password.
     let (catalog, problem) = match gdb::detect_owner(conn) {
+        Err(DataError::Cancelled) => return None,
         Err(e) => {
             *held = Some(e.to_string());
             return None;
@@ -709,6 +712,7 @@ pub fn geodatabase(conn: &Conn) -> Option<Arc<super::geodatabase::Catalog>> {
         Ok(None) => (None, None),
         Ok(Some(owner)) => match gdb::read_catalog(conn, &owner) {
             Ok(c) => (Some(Arc::new(c)), None),
+            Err(DataError::Cancelled) => return None,
             Err(e) => (None, Some(e.to_string())),
         },
     };
@@ -1261,6 +1265,7 @@ impl SqlServerSource {
             }
             src.check_zm();
         }
+        crate::progress::check()?;
         Ok(src)
     }
 
@@ -1880,6 +1885,65 @@ mod tests {
                 assert!(conn.client.lock().unwrap().is_none(), "the client is let go");
             });
         }
+    }
+
+    /// Cancelling while the enterprise geodatabase catalog is being read does not permanently cache
+    /// `None` or record `"cancelled"` as the geodatabase problem (#6214).
+    #[test]
+    fn cancel_during_geodatabase_catalog_is_not_cached() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conn = Conn {
+            config: config(&format!("mssql://sa@127.0.0.1:{port}/gis?encrypt=false&connect-timeout=30")).unwrap(),
+            password: Some("secret".into()),
+            major: 16,
+            schema: "dbo".into(),
+            compatibility: 160,
+            rt: tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().unwrap(),
+            client: Mutex::new(None),
+            geodatabase: OnceLock::new(),
+            geodatabase_problem: Mutex::new(None),
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let (conn, stop) = (&conn, cancel.clone());
+            let asked = std::thread::Builder::new()
+                .spawn_scoped(s, move || {
+                    let mut cfg = tiberius::Config::new();
+                    cfg.encryption(tiberius::EncryptionLevel::NotSupported);
+                    cfg.authentication(tiberius::AuthMethod::sql_server("sa", "secret"));
+                    let client = conn.rt.block_on(async {
+                        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                        Client::connect(cfg, tcp.compat_write()).await
+                    });
+                    *conn.client.lock().unwrap() = Some(client.unwrap());
+                    let _run = crate::progress::also_stop_when(stop);
+                    geodatabase(conn)
+                })
+                .unwrap();
+            let mut server = super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).unwrap();
+            server.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            read_message(&mut server);
+            send_response(&mut server, &[0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xff, 16, 0, 0, 0, 0, 0, 2]);
+            read_message(&mut server);
+            send_response(&mut server, &[0xad, 10, 0, 1, 0x74, 0, 0, 4, 0, 16, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            // Answer `detect_owner` with one NVARCHAR row: "sde".
+            read_message(&mut server);
+            send_response(
+                &mut server,
+                &[
+                    0x81, 1, 0, 0, 0, 0, 0, 1, 0, 0xe7, 6, 0, 0x09, 0x04, 0xd0, 0, 0x34, 0, // COLMETADATA
+                    0xd1, 6, 0, b's', 0, b'd', 0, b'e', 0, // ROW "sde"
+                    0xfd, 0, 0, 0xc1, 0, 1, 0, 0, 0, 0, 0, 0, 0, // DONE
+                ],
+            );
+            // `read_catalog`'s first query arrives, never answered; Cancel fires.
+            read_message(&mut server);
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(asked.join().unwrap().is_none());
+        });
+        assert!(conn.geodatabase.get().is_none(), "cancelled catalog read must not poison the OnceLock");
+        assert!(current_problem(&conn).is_none(), "cancelled catalog read must not record a problem");
     }
 
     /// Only an address that signs in as the Windows user is kept as one projects may sign in to,

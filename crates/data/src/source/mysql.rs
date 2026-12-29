@@ -415,6 +415,7 @@ fn open_client(config: &Config, password: Option<&str>) -> Result<((mysql::Conn,
 /// every 100 ms meanwhile. A sign-in given up ends by itself, at its read timeout at the latest,
 /// and its connection is closed then. Without a thread it is waited for here.
 fn connect_client(config: &Config, password: Option<&str>) -> Result<((mysql::Conn, Server), bool)> {
+    crate::progress::check()?;
     let (tx, rx) = std::sync::mpsc::channel();
     let (own, secret) = (config.clone(), password.map(str::to_string));
     let started = std::thread::Builder::new().name("mysql sign-in".into()).spawn(move || {
@@ -1054,6 +1055,7 @@ impl MysqlSource {
                 src.info.notes.push("the table's extent couldn't be measured in time: zooming to the layer does nothing");
             }
         }
+        crate::progress::check()?;
         Ok(src)
     }
 
@@ -1636,6 +1638,12 @@ mod tests {
             assert!(why.contains("cancelled"), "{why}");
             assert!(took < Duration::from_secs(20), "{took:?}");
         });
+        // Already cancelled: returns immediately without opening a connection.
+        let _run = crate::progress::also_stop_when(cancel);
+        let why = connect_client(&config, None).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(why.contains("cancelled"), "{why}");
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err(), "no connection should be opened after Cancel");
     }
 
     /// Sends `payload` as packet `seq` of the MySQL protocol.
