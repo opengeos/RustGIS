@@ -520,7 +520,11 @@ enum Dims {
     /// ([`MADE_PLAIN`]), or it couldn't tell. It writes 0 in a FlatGeobuf for one that has none, so
     /// it writes a GeoPackage, whose features each say their own, and RustGIS writes the FlatGeobuf
     /// from it ([`from_geopackage`]).
-    Own,
+    Own {
+        /// Some features have heights on only some of their vertices, for the rest of which GDAL
+        /// writes 0 ([`some_vertices_lack_heights`]): 0 is read as no height.
+        zero_is_none: bool,
+    },
 }
 
 impl Dims {
@@ -574,10 +578,11 @@ fn convert_command(
         }
         // A type named here would give every feature its dimensions, and promoting to multipart ones
         // writes 0 for the heights of triangles and curved polygons. The columns GDAL adds have names
-        // of their own, so a field called `fid` or `geom` stays a field.
-        Dims::Own => {
+        // no field has ([`own_column`]), so each field stays one.
+        Dims::Own { .. } => {
             c.args(["-f", "GPKG", "-nlt", "CONVERT_TO_LINEAR", "-lco", "SPATIAL_INDEX=NO"]);
-            c.args(["-lco", "FID=rustgis_conversion_fid", "-lco", "GEOMETRY_NAME=rustgis_conversion_geometry"]);
+            c.args(["-lco", &format!("FID={}", own_column(out, "fid"))]);
+            c.args(["-lco", &format!("GEOMETRY_NAME={}", own_column(out, "geometry"))]);
         }
     }
     c.args(["-mapFieldType", LIST_FIELDS_AS_JSON]);
@@ -598,11 +603,16 @@ fn convert_command(
         }
         (None, false) => {}
     }
-    if dims == Dims::Own {
+    if matches!(dims, Dims::Own { .. }) {
         // GDAL's own SQL keeps the fields' types.
         let of_family = family.map_or_else(String::new, |f| format!(" WHERE {}", f.filter()));
         let layer = layer.replace('\\', "\\\\").replace('"', "\\\"");
-        c.args(["-dialect", "OGRSQL", "-sql", &format!("SELECT *, OGR_GEOMETRY AS {KIND} FROM \"{layer}\"{of_family}")]);
+        c.args([
+            "-dialect",
+            "OGRSQL",
+            "-sql",
+            &format!("SELECT *, OGR_GEOMETRY AS {} FROM \"{layer}\"{of_family}", own_column(out, "kind")),
+        ]);
         c.arg(out).arg(src);
         return c;
     }
@@ -613,8 +623,13 @@ fn convert_command(
     c
 }
 
-/// The column [`from_geopackage`] reads each feature's own type from; never in a conversion.
-const KIND: &str = "rustgis_conversion_kind";
+/// A column GDAL adds to the GeoPackage at `out` for [`from_geopackage`], never in a conversion:
+/// `kind` is each feature's own type. It has the file's tag in its name, a hash of the source's path,
+/// size and time among others, so none of the source's own fields has it.
+fn own_column(out: &Path, what: &str) -> String {
+    let file = out.file_name().and_then(|f| f.to_str()).unwrap_or_default();
+    format!("rustgis_{}_{what}", file.split('.').next().unwrap_or_default())
+}
 
 /// The types GDAL converts to plain lines and polygons, and the collections that may hold them.
 const MADE_PLAIN: &str = "OGR_GEOMETRY IN ('GEOMETRYCOLLECTION', 'CIRCULARSTRING', 'COMPOUNDCURVE', 'MULTICURVE', 'CURVEPOLYGON', 'MULTISURFACE', 'TRIANGLE', 'TIN', 'POLYHEDRALSURFACE')";
@@ -624,47 +639,144 @@ const CURVED_COLLECTIONS: &str = "OGR_GEOMETRY = 'GEOMETRYCOLLECTION' AND (OGR_G
 
 /// Writes the features of the GeoPackage GDAL wrote at `from` ([`Dims::Own`]) as an indexed
 /// FlatGeobuf at `to`, a chunk at a time, in the system it says: NaN where a vertex has no height or
-/// measure and others do. What the features lost is returned.
-fn from_geopackage(from: &Path, to: &Path) -> Result<crate::loss::Notes> {
+/// measure and others do. Only those of `family`, when it is given: a collection of points is asked
+/// for with the polygons ([`Family::filter`]), and left out as GDAL leaves it out. What the features
+/// lost is returned.
+fn from_geopackage(from: &Path, to: &Path, family: Option<Family>, zero_is_none: bool) -> Result<crate::loss::Notes> {
     use super::FeatureSource;
+    use crate::loss::{Counted, Finder, LossCode, Note, Tally};
     crate::provenance::without(|| {
         let source = super::gpkg::GpkgSource::open(from, None)?;
         let info = source.info();
-        // The last field but for those of the same name.
-        let kind = info.fields.iter().rposition(|f| f.name.starts_with(KIND));
+        let kind_column = own_column(from, "kind");
+        let kind = info.fields.iter().position(|f| f.name == kind_column);
         let mut fields = info.fields.clone();
         if let Some(kind) = kind {
             fields.remove(kind);
         }
-        let mut layer = crate::Dataset::new(info.name.clone(), info.geometry_type, fields);
+        let of = family.map(|f| match f {
+            Family::Points => crate::GeometryType::Point,
+            Family::Lines => crate::GeometryType::Polyline,
+            Family::Polygons => crate::GeometryType::Polygon,
+        });
+        let mut layer = crate::Dataset::new(info.name.clone(), of.unwrap_or(info.geometry_type), fields);
         layer.crs_block = info.crs_block.clone();
         let crs = crate::file_crs::FileCrs::of(&layer, source.coord_crs());
-        let mut out = std::io::BufWriter::new(std::fs::File::create(to)?);
-        let (mut made_up, mut lost) = (0usize, crate::loss::Notes::new());
-        super::fgb::write_features(&layer.name, layer.geometry_type, &layer.fields, crs, &mut out, &mut |add| {
+        let mut out = std::io::BufWriter::new(Cancellable(std::fs::File::create(to)?));
+        let (mut made_up, mut zeros, mut lost) = (0u64, 0u64, crate::loss::Notes::new());
+        let written = super::fgb::write_features(&layer.name, layer.geometry_type, &layer.fields, crs, &mut out, &mut |add| {
             // The writer may ask for the features again.
-            made_up = 0;
+            (made_up, zeros) = (0, 0);
             let read = source.visit_chunks(None, CHUNK, &mut |mut rows| {
-                if let Some(kind) = kind {
-                    for row in &mut rows {
-                        made_up += usize::from(take_made_up(row, kind)?);
+                for row in &mut rows {
+                    if let Some(kind) = kind {
+                        made_up += u64::from(take_made_up(row, kind)?);
+                    }
+                    if zero_is_none {
+                        zeros += u64::from(take_zero_heights(row)?);
                     }
                 }
+                rows.retain(|row| row.geometry.as_ref().is_none_or(|g| of.is_none_or(|of| g.kind() == of)));
                 add(&rows)
             })?;
             lost = read.notes;
             Ok(())
-        })?;
+        });
+        // A Cancel the writer was stopped by, rather than the error it made of it.
+        crate::progress::check()?;
+        written?;
         std::io::Write::flush(&mut out)?;
-        if made_up > 0 {
-            let features = if made_up == 1 { "1 feature has curves".into() } else { format!("{made_up} features have curves") };
-            lost.push(crate::loss::Note::loss(
-                crate::loss::LossCode::DroppedZm,
-                format!("{features}, whose Z or M values (heights or measures) GDAL loses as it makes them straight"),
-            ));
+        for (counted, count) in [(Counted::CurveZm, made_up), (Counted::ZeroHeight, zeros)] {
+            if count > 0 {
+                lost.push(Note::tallied(Some(LossCode::DroppedZm), Tally::new(Finder::Gdal, counted, Some(count))));
+            }
         }
         Ok(lost)
     })
+}
+
+/// A file whose writes stop at Cancel: the FlatGeobuf writer copies every feature as it finishes,
+/// without a check of its own.
+struct Cancellable(std::fs::File);
+
+impl std::io::Write for Cancellable {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        crate::progress::check().map_err(std::io::Error::other)?;
+        self.0.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// Takes the heights of 0 off `row`, whether it had any.
+fn take_zero_heights(row: &mut crate::Feature) -> Result<bool> {
+    let Some(zm) = row.zm() else { return Ok(false) };
+    let Some(z) = zm.z().filter(|z| z.contains(&0.0)) else { return Ok(false) };
+    let no_memory = |_| crate::wkb::no_memory_for_zm();
+    let copy = |values: &[f64]| -> Result<Vec<f64>> {
+        let mut list = Vec::new();
+        list.try_reserve_exact(values.len()).map_err(no_memory)?;
+        list.extend_from_slice(values);
+        Ok(list)
+    };
+    let mut heights = copy(z)?;
+    heights.iter_mut().filter(|z| **z == 0.0).for_each(|z| *z = f64::NAN);
+    let heights = heights.iter().any(|z| !z.is_nan()).then_some(heights);
+    let measures = zm.m().map(copy).transpose()?;
+    let Some(geometry) = row.geometry.take() else { return Ok(false) };
+    let shape = match crate::Zm::new(heights, measures) {
+        Ok(zm) => crate::Shape::try_with_zm(geometry, zm).map_err(no_memory)?,
+        Err(_) => Some(crate::Shape::flat(geometry)),
+    };
+    row.set_shape(shape);
+    Ok(true)
+}
+
+/// Whether a shape in the GeoJSON text sequence at `src` has heights on some of its vertices and not
+/// on others: GDAL reads 0 for those. So is a file this can't read to its end, which GDAL might.
+fn some_vertices_lack_heights(src: &Path) -> Result<bool> {
+    /// RFC 8142 starts each record with a byte that is no JSON whitespace.
+    struct Records<R>(R);
+    impl<R: std::io::Read> std::io::Read for Records<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buffer)?;
+            buffer.iter_mut().take(n).filter(|b| **b == 0x1E).for_each(|b| *b = b' ');
+            Ok(n)
+        }
+    }
+    #[derive(serde::Deserialize)]
+    struct Record {
+        geometry: Option<serde_json::Value>,
+        coordinates: Option<serde_json::Value>,
+        geometries: Option<serde_json::Value>,
+    }
+    /// Whether any position under `value` has a height, and whether any lacks one. The parser bounds
+    /// how deep it goes.
+    fn heights(value: &serde_json::Value, found: &mut (bool, bool)) {
+        match value {
+            serde_json::Value::Array(list) => match list.first() {
+                Some(serde_json::Value::Number(_)) if list.len() > 2 => found.0 = true,
+                Some(serde_json::Value::Number(_)) => found.1 = true,
+                _ => list.iter().for_each(|v| heights(v, found)),
+            },
+            serde_json::Value::Object(map) => {
+                ["coordinates", "geometries"].iter().filter_map(|k| map.get(*k)).for_each(|v| heights(v, found));
+            }
+            _ => {}
+        }
+    }
+    let file = std::io::BufReader::new(std::fs::File::open(src)?);
+    for record in serde_json::Deserializer::from_reader(Records(file)).into_iter::<Record>() {
+        crate::progress::check()?;
+        let Ok(record) = record else { return Ok(true) };
+        let mut found = (false, false);
+        [&record.geometry, &record.coordinates, &record.geometries].into_iter().flatten().for_each(|v| heights(v, &mut found));
+        if found == (true, true) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Takes the type column `kind` off `row`, and the heights or measures GDAL made up straightening its
@@ -701,24 +813,41 @@ fn take_made_up(row: &mut crate::Feature, kind: usize) -> Result<bool> {
     Ok(true)
 }
 
-/// What a conversion lost, as the end of its key file: a line of JSON, its code and its words.
+/// What a conversion lost, as the end of its key file: a line of JSON, each note's code, its words and
+/// what it counts. It is there when nothing was lost too, so a file cut short isn't taken for that.
 fn lost_line(lost: &crate::loss::Notes) -> String {
-    if lost.is_empty() {
-        return String::new();
-    }
-    let notes: Vec<_> = lost.iter().map(|n| (n.loss.map(|code| code.spec().id), n.text.as_str())).collect();
+    let tally = |n: &crate::loss::Note| {
+        let t = n.tally.as_ref().filter(|t| t.by == crate::loss::Finder::Gdal)?;
+        KEPT_COUNTS.iter().position(|c| *c == t.counted).zip(t.count)
+    };
+    let notes: Vec<_> = lost.iter().map(|n| (n.loss.map(|code| code.spec().id), n.text.as_str(), tally(n))).collect();
     format!("{LOST}{}", serde_json::json!(notes))
 }
 
 /// Reads [`lost_line`]; `None` when it isn't one, so the layer is converted again.
 fn read_lost(line: &str) -> Option<crate::loss::Notes> {
-    let notes: Vec<(Option<String>, String)> = serde_json::from_str(line).ok()?;
-    let note = |(code, text): (Option<String>, String)| match code {
-        None => Some(crate::loss::Note::plain(text)),
-        Some(code) => Some(crate::loss::Note::loss(crate::loss::LossCode::from_id(&code)?, text)),
+    use crate::loss::{Finder, LossCode, Note, Tally};
+    type Kept = (Option<String>, String, Option<(usize, u64)>);
+    let notes: Vec<Kept> = serde_json::from_str(line).ok()?;
+    let note = |(code, text, tally): Kept| {
+        let code = match code {
+            Some(code) => Some(LossCode::from_id(&code)?),
+            None => None,
+        };
+        Some(match tally {
+            Some((at, count)) => Note::tallied(code, Tally::new(Finder::Gdal, KEPT_COUNTS.get(at)?.clone(), Some(count))),
+            None => match code {
+                Some(code) => Note::loss(code, text),
+                None => Note::plain(text),
+            },
+        })
     };
     notes.into_iter().map(note).collect()
 }
+
+/// What [`lost_line`] counts, by its place here: add to the end.
+const KEPT_COUNTS: [crate::loss::Counted; 3] =
+    [crate::loss::Counted::CurveZm, crate::loss::Counted::CollectionZm, crate::loss::Counted::ZeroHeight];
 
 const LOST: &str = "\nlost ";
 
@@ -768,7 +897,7 @@ fn convert_one_in(dir: &Path, src: &Path, info: &LayerInfo, request: ConversionR
     const IN_LONLAT: &str = "\nin longitude/latitude";
     let stored = std::fs::read_to_string(&keyfile).unwrap_or_default();
     let rest = stored.strip_prefix(&key).unwrap_or("\n");
-    let (flag, was_lost) = rest.split_once(LOST).map_or((rest, Some(crate::loss::Notes::new())), |(flag, line)| (flag, read_lost(line)));
+    let (flag, was_lost) = rest.split_once(LOST).map_or((rest, None), |(flag, line)| (flag, read_lost(line)));
     let same = was_lost.is_some() && ["", UNPROJECTED, IN_LONLAT].contains(&flag);
     let (was_unprojected, was_in_lonlat) = (flag == UNPROJECTED, flag == IN_LONLAT);
     // A hit is touched, so pruning removes what isn't used rather than what is old.
@@ -811,7 +940,7 @@ fn convert_one_in(dir: &Path, src: &Path, info: &LayerInfo, request: ConversionR
     // One feature is enough to see how RustGIS reads the system a FlatGeobuf says.
     let mut res = match dims {
         Dims::Every { .. } => run(dims, &tmp, false, false)?,
-        Dims::Own => run(Dims::FLAT, &tmp, false, true)?,
+        Dims::Own { .. } => run(Dims::FLAT, &tmp, false, true)?,
     };
     let (mut in_lonlat, mut to_lonlat) = (false, false);
     if res.status.success() && !unprojected && tmp.exists() {
@@ -825,7 +954,7 @@ fn convert_one_in(dir: &Path, src: &Path, info: &LayerInfo, request: ConversionR
         let own_system = placement == Placement::Own || (placement == Placement::LonLat && dims != Dims::FLAT);
         if !own_system {
             in_lonlat = placement == Placement::Unreadable;
-            if dims != Dims::Own {
+            if !matches!(dims, Dims::Own { .. }) {
                 crate::progress::check()?;
                 // GDAL can't write over a FlatGeobuf: the first conversion goes first.
                 std::fs::remove_file(&tmp)?;
@@ -834,13 +963,16 @@ fn convert_one_in(dir: &Path, src: &Path, info: &LayerInfo, request: ConversionR
         }
         to_lonlat = !own_system;
     }
-    if dims == Dims::Own && res.status.success() && tmp.exists() {
+    if let Dims::Own { zero_is_none } = dims
+        && res.status.success()
+        && tmp.exists()
+    {
         crate::progress::check()?;
         std::fs::remove_file(&tmp)?;
         res = run(dims, &own, to_lonlat, false)?;
         if res.status.success() {
             crate::progress::check()?;
-            lost = from_geopackage(&own, &tmp)?;
+            lost = from_geopackage(&own, &tmp, family.or(info.family), zero_is_none)?;
         }
     }
     if !res.status.success() {
@@ -1045,28 +1177,29 @@ fn dims(src: &Path, layer: &LayerInfo, family: Option<Family>) -> Result<(Dims, 
     crate::progress::check()?;
     if curved > 0 {
         let lost = !matches!(count_zm(src, layer, family), Ok(Some([_, 0, 0])));
-        let why = "collections with curves, which GDAL makes straight in x and y only";
-        let note = crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedZm,
-            format!("the Z or M values (heights or measures) of all its features were left out, as {curved} are {why}"),
-        );
+        let tally = crate::loss::Tally::new(crate::loss::Finder::Gdal, crate::loss::Counted::CollectionZm, Some(curved));
+        let note = crate::loss::Note::tallied(Some(crate::loss::LossCode::DroppedZm), tally);
         return Ok((Dims::FLAT, if lost { [note].into_iter().collect() } else { none }));
     }
+    if drivers(src)? == ["GeoJSONSeq"] && some_vertices_lack_heights(src)? {
+        return Ok((Dims::Own { zero_is_none: true }, none));
+    }
+    let own = Dims::Own { zero_is_none: false };
     // Only a named type can be given Z and M.
     if family.or(layer.family).is_none() {
-        return Ok((Dims::Own, none));
+        return Ok((own, none));
     }
     // SQLite sees those types as plain already, or as no geometry.
     let plain = count_geometry_filter(src, &layer.name, &of_family(MADE_PLAIN));
     crate::progress::check()?;
     if !matches!(plain, Ok(0)) {
-        return Ok((Dims::Own, none));
+        return Ok((own, none));
     }
     let count = count_zm(src, layer, family);
     crate::progress::check()?;
     let dims = match count {
         Ok(Some([n, z, m])) if [z, m].iter().all(|k| *k == 0 || *k == n) => Dims::Every { z: z > 0, m: m > 0 },
-        _ => Dims::Own,
+        _ => own,
     };
     Ok((dims, none))
 }
@@ -1664,13 +1797,13 @@ mod tests {
             (
                 vec!["POINT ZM (2 48 1 7)", "POINT (3 48)", "POINT Z (4 48 5)", "POINT M (5 48 6)"],
                 Family::Points,
-                Dims::Own,
+                Dims::Own { zero_is_none: false },
                 vec![(some(&[1.0]), some(&[7.0])), (None, None), (some(&[5.0]), None), (None, some(&[6.0]))],
             ),
             (
                 vec!["POLYGON Z ((2 48 1,3 48 2,3 49 3,2 48 1))", "POLYGON ((2 48,3 48,3 49,2 48))"],
                 Family::Polygons,
-                Dims::Own,
+                Dims::Own { zero_is_none: false },
                 vec![(some(&[1.0, 2.0, 3.0, 1.0]), None), (None, None)],
             ),
         ];
@@ -1734,18 +1867,89 @@ mod tests {
             assert_eq!(rows["h"].0.as_deref(), Some(&[1.0, 2.0, 3.0, 1.0, 4.0, 5.0, 6.0, 4.0][..]), "a collection of surfaces");
             assert_eq!(rows["c"].0.as_deref(), Some(&[5.0, 6.0, 7.0, 5.0][..]));
             assert_eq!(rows["d"].0.as_deref(), Some(&[0.0, 6.0, 7.0, 0.0][..]));
-            assert!(said.len() == 1 && said[0].0 == zm && said[0].1.starts_with("1 feature has curves"), "{said:?}");
+            assert!(said.len() == 1 && said[0].0 == zm && said[0].1.starts_with("GDAL: 1 feature with curves"), "{said:?}");
             let (rows, said) = of(Family::Lines);
             let arc = rows["e"].0.as_deref().unwrap();
             assert!(arc.len() > 3 && arc[0] == 1.0 && arc.last() == Some(&3.0) && rows["e"].1.is_none(), "{rows:?}");
             assert_eq!(rows["f"], (Some(vec![0.0, 2.0]), Some(vec![0.0, 6.0])));
             assert!(rows["i"].0.is_some() && rows["i"].1.is_none(), "{:?}", rows["i"]);
-            assert!(said.len() == 1 && said[0].0 == zm && said[0].1.starts_with("2 features have curves"), "{said:?}");
+            assert!(said.len() == 1 && said[0].0 == zm && said[0].1.starts_with("GDAL: 2 features with curves"), "{said:?}");
         }
         let fresh = convert_one_fresh_in(&cache, &path, "survey", Some(Family::Polygons), Some("EPSG:4326")).unwrap();
         assert_eq!(fresh.notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).count(), 1, "{:?}", fresh.notes);
         let source = crate::source::open_path(&fresh.path, None).unwrap();
         assert!(!source.info().fields.iter().any(|f| f.name.contains("rustgis")), "{:?}", source.info().fields);
+    }
+
+    /// GDAL reads 0 for the vertices of a GeoJSON sequence's shape that have no height where others do:
+    /// they have none, and other heights of 0 there are said to be lost. A file without such a shape
+    /// keeps its zeros.
+    #[test]
+    fn heights_on_some_vertices_are_not_made_up() {
+        if !test_runs().unwrap() {
+            return;
+        }
+        let feature = |name: &str, at: &str| {
+            format!(r#"{{"type":"Feature","properties":{{"name":"{name}"}},"geometry":{{"type":"LineString","coordinates":{at}}}}}"#)
+        };
+        let ground = feature("ground", "[[0,0,0],[1,1,4]]");
+        let some = feature("some", "[[0,0,5],[1,1],[2,2,9]]");
+        for (text, zeros) in [(format!("{ground}\n{some}\n"), 2), (format!("\u{1e}{ground}\n\u{1e}{ground}\n"), 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("survey.geojsonl");
+            std::fs::write(&path, text).unwrap();
+            // The second time from the kept conversion.
+            for _ in 0..2 {
+                let (parts, failed) = convert_in(&dir.path().join("cache"), &path, None, None).unwrap();
+                assert!(failed.is_empty() && parts.len() == 1, "{failed:?}");
+                let rows = zm_by_name(&parts[0].path);
+                let heights = |name: &str| format!("{:?}", rows[name].0.as_deref().unwrap());
+                let tallies: Vec<_> = parts[0].lost.iter().map(|n| n.tally.as_ref().unwrap().count).collect();
+                if zeros > 0 {
+                    assert_eq!((heights("ground"), heights("some")), ("[NaN, 4.0]".into(), "[5.0, NaN, 9.0]".into()));
+                    assert_eq!(tallies, [Some(zeros)]);
+                } else {
+                    assert_eq!((heights("ground"), tallies.len()), ("[0.0, 4.0]".into(), 0));
+                }
+            }
+        }
+    }
+
+    /// A collection of points before a polygon is left out, and the polygon is read; and a field named
+    /// as a column of the GeoPackage between is kept.
+    #[test]
+    fn a_collection_of_points_and_odd_field_names_leave_the_rest_alone() {
+        if !test_runs().unwrap() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("survey.geojsonl");
+        let properties = r#"{"name":"a","rustgis_conversion_fid":"f","rustgis_conversion_geometry":"g","fid":"i","geom":"j"}"#;
+        let feature = |g: &str| format!(r#"{{"type":"Feature","properties":{properties},"geometry":{g}}}"#);
+        let points = feature(r#"{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[2,2]}]}"#);
+        let polygon = feature(r#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}"#);
+        std::fs::write(&path, format!("{points}\n{polygon}\n")).unwrap();
+        let (parts, _) = convert_in(&dir.path().join("cache"), &path, None, None).unwrap();
+        let polygons = parts.iter().find(|p| p.family == Some(Family::Polygons)).unwrap();
+        let source = crate::source::open_path(&polygons.path, None).unwrap();
+        assert_eq!(source.info().count, Some(1));
+        let names: Vec<_> = source.info().fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["name", "rustgis_conversion_fid", "rustgis_conversion_geometry", "fid", "geom"]);
+        let (ds, _) = crate::source::materialize(source.as_ref()).unwrap();
+        assert_eq!([1, 2, 3, 4].map(|k| ds.value(0, k).to_string()), ["f", "g", "i", "j"]);
+    }
+
+    /// A key file cut short isn't taken for a conversion that lost nothing.
+    #[test]
+    fn what_a_conversion_lost_is_read_back_whole() {
+        use crate::loss::{Counted, Finder, LossCode, Note, Notes, Tally};
+        let tally = Tally::new(Finder::Gdal, Counted::CurveZm, Some(3));
+        let lost: Notes = [Note::tallied(Some(LossCode::DroppedZm), tally), Note::plain("other")].into_iter().collect();
+        let line = lost_line(&lost);
+        let kept = line.strip_prefix(LOST).unwrap();
+        assert_eq!(read_lost(kept), Some(lost));
+        assert!((0..kept.len()).all(|n| read_lost(&kept[..n]).is_none()));
+        assert_eq!(read_lost(lost_line(&Notes::new()).strip_prefix(LOST).unwrap()), Some(Notes::new()));
     }
 
     /// The polygons of a layer with a collection of curves, which GDAL makes straight only in x and y,

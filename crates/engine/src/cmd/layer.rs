@@ -7643,27 +7643,11 @@ fn add_gdal(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     add_converted(s, p, path, &original, parts)
 }
 
-/// What the features of `path` lost as GDAL converted its layers, once for each kind.
+/// What the features of `path` lost as GDAL converted its layers, once for each kind, with their total.
 #[cfg(not(target_arch = "wasm32"))]
 fn lost_notes(path: &str, converted: &[rustgis_data::source::gdal::Converted]) -> Vec<rustgis_data::loss::Note> {
-    let mut kinds: Vec<(rustgis_data::loss::Note, usize)> = Vec::new();
-    for c in converted {
-        for note in c.lost.iter() {
-            match kinds.iter_mut().find(|(first, _)| first.loss == note.loss) {
-                Some((_, more)) => *more += 1,
-                None => kinds.push((note.clone().prefixed(&c.name), 0)),
-            }
-        }
-    }
-    let said = |(note, more): (rustgis_data::loss::Note, usize)| {
-        let also = match more {
-            0 => String::new(),
-            1 => "; 1 more layer lost some too".to_string(),
-            n => format!("; {n} more layers lost some too"),
-        };
-        note.map_text(|text| format!("{path}: {text}{also}"))
-    };
-    kinds.into_iter().map(said).collect()
+    let lost = converted.iter().map(|c| (c.name.clone(), c.lost.clone())).collect();
+    crate::cmd::project::conversion_notices(lost).into_iter().map(|note| note.prefixed(path)).collect()
 }
 
 /// GDAL's conversions of the file `original` as the layers to add: the layers in the file's order,
@@ -16441,29 +16425,31 @@ mod tests {
     use crate::Session;
     use serde_json::json;
 
-    /// What GDAL's conversions lost is said once for each kind, with the layer it is first in and how
-    /// many others; layers that lost nothing say nothing.
+    /// What GDAL's conversions lost is said once for each kind, with its total; layers that lost
+    /// nothing say nothing.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn what_conversions_lost_is_said_once_for_each_kind() {
-        use rustgis_data::loss::{LossCode, Note};
-        let part = |name: &str, lost: &[(LossCode, &str)]| rustgis_data::source::gdal::Converted {
+        use rustgis_data::loss::{Counted, Finder, LossCode, Note, Tally};
+        let part = |name: &str, lost: &[(Counted, u64)]| rustgis_data::source::gdal::Converted {
             path: std::path::PathBuf::new(),
             name: name.into(),
             layer: "roads".into(),
             family: None,
             unprojected: false,
             in_lonlat: false,
-            lost: lost.iter().map(|(code, text)| Note::loss(*code, *text)).collect(),
+            lost: lost
+                .iter()
+                .map(|(counted, n)| Note::tallied(Some(LossCode::DroppedZm), Tally::new(Finder::Gdal, counted.clone(), Some(*n))))
+                .collect(),
         };
-        let (zm, geometry) = ((LossCode::DroppedZm, "1 feature has curves"), (LossCode::DroppedGeometry, "1 lost parts"));
-        let parts = [part("a", &[]), part("b", &[zm]), part("c", &[zm, geometry]), part("d", &[zm])];
-        let said: Vec<_> = super::lost_notes("f.dwg", &parts).into_iter().map(|n| (n.loss.unwrap(), n.text)).collect();
-        let expected = [
-            (LossCode::DroppedZm, "f.dwg: b: 1 feature has curves; 2 more layers lost some too".to_string()),
-            (LossCode::DroppedGeometry, "f.dwg: c: 1 lost parts".to_string()),
-        ];
-        assert_eq!(said, expected);
+        let curves = |n| (Counted::CurveZm, n);
+        let parts = [part("a", &[]), part("b", &[curves(1)]), part("c", &[curves(2), (Counted::ZeroHeight, 4)])];
+        let said = super::lost_notes("f.dwg", &parts);
+        assert!(said.iter().all(|n| n.loss == Some(LossCode::DroppedZm) && n.text.starts_with("f.dwg: ")), "{said:?}");
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].text.contains("2 layers: ") && said[0].text.contains("3 features with curves"), "{said:?}");
+        assert!(said[1].text.contains("c: ") && said[1].text.contains("4 features had a height of 0"), "{said:?}");
         assert!(super::lost_notes("f.dwg", &parts[..1]).is_empty());
     }
 
