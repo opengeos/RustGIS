@@ -117,9 +117,9 @@ fn map_pdf(s: &mut Session) -> Vec<u8> {
 }
 
 /// A map's PDF is drawn on a detached copy: where a front end draws the map its label lock is left
-/// alone, and elsewhere the first export keeps its own, as a PNG's does.
+/// alone, and elsewhere the first export takes its own, as a PNG's does.
 #[test]
-fn map_pdf_leaves_the_live_maps_lock_alone() {
+fn a_map_pdf_takes_the_first_lock_only_where_no_view_draws_the_map() {
     for live_view in [false, true] {
         let mut s = locked();
         s.live_view = live_view;

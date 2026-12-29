@@ -682,6 +682,9 @@ fn export_view(
 /// inch of screen, kept as vectors with what is pixels by nature drawn at the view's resolution.
 /// With what it couldn't keep so, to say of the file at `path`.
 fn pdf_of(map: &mut rustgis_map::Map, view: &View, path: &str, limit: &Limit) -> Result<(Vec<u8>, Option<Note>), String> {
+    // Snapshot the lock before recording so an overflowed fallback draws with the same lock state
+    // (preserving tile labels on a first headless locked export).
+    let had_lock = (map.label_lock.clone(), map.label_lock_line_anchors.clone());
     let drawing = rustgis_render::render_drawing(map, view)?;
     let mm = |pt: f64| pt * 25.4 / 96.0;
     let (w, h) = (mm(view.width), mm(view.height));
@@ -689,6 +692,7 @@ fn pdf_of(map: &mut rustgis_map::Map, view: &View, path: &str, limit: &Limit) ->
     let page = if drawing.overflowed() {
         // Too large for vectors: the map as one picture, as it is drawn on screen.
         drop(drawing);
+        (map.label_lock, map.label_lock_line_anchors) = had_lock;
         let pm = rustgis_render::render_pixmap(map, view)?;
         // Said once the picture is drawn. The budget counts the drawing's pictures (rasters,
         // tiles) as well as its shapes.
