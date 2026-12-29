@@ -9592,7 +9592,9 @@ impl RustGisApp {
     fn link_file_in_place(&mut self, link: Option<usize>, zoom: bool, before: (u64, rustgis_engine::map::Camera), added: &Value) {
         let now = self.view_now();
         if zoom && let Some(link) = link.and_then(|i| self.ui.data_links.get_mut(i)) {
-            if added.get("zoomed").and_then(Value::as_bool) == Some(true) || (now.0 == before.0 && now.1 != before.1) {
+            // An archive answers whether it zoomed; a raster was framed as it was added.
+            let zoomed = added.get("zoomed").and_then(Value::as_bool);
+            if zoomed.unwrap_or(now.0 != before.0) || (now.0 == before.0 && now.1 != before.1) {
                 link.zoomed = true;
             } else {
                 link.framing = Some(now);
