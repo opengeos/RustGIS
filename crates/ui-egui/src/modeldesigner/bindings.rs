@@ -479,20 +479,23 @@ pub(crate) fn selected_layer(session: &Session, name: &str) -> Option<(u64, u64)
     matches.next().is_none().then(|| (map.instance_id(), layer.instance_id()))
 }
 
-/// Whether `name` is a standalone table's and no layer's on the active map, so that picking it can
-/// only mean the table: Run looks for a layer on that map alone.
-fn only_table(session: &Session, name: &str) -> bool {
-    session.map().layer_by_name(name).is_none() && rustgis_engine::project::find_table(&session.project.tables, name).is_some()
+/// The name of the standalone table `name` gives when no layer of the active map has that name, so
+/// that picking it can only mean the table: Run looks for a layer on that map alone.
+fn only_table<'a>(session: &'a Session, name: &str) -> Option<&'a str> {
+    let tables = &session.project.tables;
+    let table = tables.get(rustgis_engine::project::find_table(tables, name)?)?;
+    session.map().layer_by_name(name).is_none().then_some(table.name.as_str())
 }
 
 /// The picker stores just a name, so clicking a namesake cannot distinguish
 /// the table from a layer, or two layers on the active map.
 fn input_recovery(session: &Session, name: &str, renamed: bool) -> String {
     let args = &[("name", name)];
-    if only_table(session, name) {
+    if let Some(table) = only_table(session, name) {
+        // The picker lists the table by its name, though the input may give its id.
         crate::i18n::fmt(
-            "No layer on the active map is named '{name}', but a standalone table is. Select '{name}' again to use the table.",
-            args,
+            "No layer on the active map is named '{name}', but a standalone table is. Select '{table}' again to use the table.",
+            &[("name", name), ("table", table)],
         )
     } else if rustgis_engine::project::find_table(&session.project.tables, name).is_some() {
         crate::i18n::fmt(
@@ -553,7 +556,7 @@ impl Bindings {
             return Err(input_recovery(session, &name, confirm));
         }
         // Picking the table settles an input whose layer is gone, whichever of them it named before.
-        if confirm && only_table(session, &name) {
+        if confirm && only_table(session, &name).is_some() {
             return Ok(Some(Pick { name, confirmation }));
         }
         if confirm || node.layer.as_ref() == Some(&name) {

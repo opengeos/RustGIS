@@ -2296,19 +2296,21 @@ mod tests {
     #[test]
     fn picking_a_table_settles_an_input_whose_layer_is_gone() {
         // The layer goes from another map while the Designer is hidden, or from the map Run uses.
-        for local in [false, true] {
+        // The input gives the table's name, or its id, which the picker doesn't list.
+        for (local, name) in [(false, "People"), (true, "People"), (true, "09001")] {
             let mut app = places_model();
             app.run("map.duplicate", json!({"name":"Second"})).unwrap();
             app.session.project.active_map = usize::from(!local);
-            app.run("layer.rename", json!({"layer":"Cities","name":"People"})).unwrap();
+            app.run("layer.rename", json!({"layer":"Cities","name":name})).unwrap();
             app.session.project.active_map = 0;
-            app.session.project.models.last_mut().unwrap().graph.as_mut().unwrap().nodes[0].layer = Some("People".into());
+            app.session.project.models.last_mut().unwrap().graph.as_mut().unwrap().nodes[0].layer = Some(name.into());
             open(&mut app, Some("Places")).unwrap();
             follow_layer_renames(&mut app);
             let table = rustgis_engine::data::Dataset::new("People", GeometryType::Point, vec![]);
             app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
             app.session.project.active_map = usize::from(!local);
-            app.run("layer.remove", json!({"layer":"People"})).unwrap();
+            let id = app.session.map().layer_by_name(name).unwrap().id;
+            app.run("layer.remove", json!({"layer":id})).unwrap();
             app.session.project.active_map = 0;
             follow_layer_renames(&mut app);
             // It may have meant the layer, so the table isn't taken without a pick.
