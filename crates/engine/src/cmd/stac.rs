@@ -928,7 +928,7 @@ fn probe_bucket(url: &str) -> Result<(), crate::render::rustgis_tiles::failure::
 /// Where a bucket's files are read on the desktop: AWS's global endpoint, or the bucket's region's
 /// when the global one doesn't reach it (Digital Earth Africa's af-south-1), found by reading one
 /// byte of the bucket's first file with `probe`, anonymously: a connection given the bucket doesn't
-/// sign it (#5897). A build with callbacks gives its `stop`: once it
+/// sign it (#5897). A build with callbacks gives its `stop`: once it, or the run this is in,
 /// is cancelled, no other bucket is probed, nor another probe of the same bucket (its retry or
 /// its region's, #3883); a probe under way ends first.
 #[cfg(not(target_arch = "wasm32"))]
@@ -936,7 +936,13 @@ fn region_finder<'a>(
     stop: Option<&'a Stop>,
     probe: impl Fn(&str) -> Result<(), crate::render::rustgis_tiles::failure::Failure> + 'a,
 ) -> impl Fn(&str) -> Result<Option<String>, String> + 'a {
-    move |href| s3::public_region(href, |url| probe(&s3::anonymous_once(url)), || stop.is_some_and(Stop::is_stopped))
+    move |href| {
+        s3::public_region(
+            href,
+            |url| probe(&s3::anonymous_once(url)),
+            || stop.is_some_and(Stop::is_stopped) || rustgis_data::progress::check().is_err(),
+        )
+    }
 }
 
 /// Where a bucket's files are read in the browser, which can't wait for a probe (#3883): the region
@@ -3273,6 +3279,38 @@ enum Sample {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use rustgis_data::raster::GeoTransform;
+
+    /// Once the run is cancelled, no header or window is asked for: a step may read several.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn no_read_is_asked_for_once_the_run_is_cancelled() {
+        use super::{Miss, SliceReads as _, Waiting, uncancelled};
+        let _cancelled = rustgis_data::progress::also_stop_when(std::sync::Arc::new(true.into()));
+        let said = rustgis_data::progress::check().unwrap_err().to_string();
+        let stop = uncancelled();
+        let Err(Miss::Failed(e)) = (Waiting { stop: &stop }).header("https://headers.invalid/a.tif", true) else { panic!("read") };
+        // Not a wait given up, which names the file it asked for.
+        assert_eq!(e, said);
+    }
+
+    /// Nor is a bucket probed again, or another one, for a run cancelled during a probe.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn no_bucket_is_probed_once_the_run_is_cancelled() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let _run = rustgis_data::progress::also_stop_when(cancel.clone());
+        let probes = AtomicUsize::new(0);
+        let region_of = super::region_finder(None, |_| {
+            probes.fetch_add(1, Ordering::Relaxed);
+            cancel.store(true, Ordering::Relaxed);
+            Err("no answer".into())
+        });
+        for bucket in ["one", "two"] {
+            assert!(region_of(&format!("s3://{bucket}/a.tif")).is_err());
+        }
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+    }
 
     /// Only the Planetary Computer's own Azure files are signed, so only its cubes and trends are refused for it (#3752).
     #[cfg(not(target_arch = "wasm32"))]

@@ -227,19 +227,50 @@ pub(crate) fn stopped(app: &mut RustGisApp) {
     }
 }
 
-/// Literal argument syntax for the shell named beside the copyable command.
-fn shell_arg(text: &str) -> String {
+/// PowerShell treats typographic single quotes as verbatim string delimiters and typographic
+/// double quotes as expandable string delimiters.
+#[cfg(any(windows, test))]
+const PS_SINGLE_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+#[cfg(any(windows, test))]
+const PS_DOUBLE_QUOTES: [char; 4] = ['"', '\u{201C}', '\u{201D}', '\u{201E}'];
+
+/// Literal argument syntax for Windows PowerShell (and Git Bash when safe double quotes apply).
+#[cfg(any(windows, test))]
+fn shell_arg_windows(text: &str) -> String {
     // An agent on Windows may run the line in Git Bash, where '' is lost: double quotes keep an
-    // apostrophe in both shells, unless something else in the path means more in them.
-    #[cfg(windows)]
-    if text.contains('\'') && !text.contains(['$', '`', '"']) && !text.contains("\\\\") {
+    // apostrophe (ASCII or typographic) in both shells, unless something else in the path means
+    // more in them.
+    if text.contains(PS_SINGLE_QUOTES)
+        && !text.contains(['$', '`'])
+        && !text.contains(PS_DOUBLE_QUOTES)
+        && !text.contains("\\\\")
+        && !text.ends_with('\\')
+    {
         return format!("\"{text}\"");
     }
+    let mut escaped = String::with_capacity(text.len() + 2);
+    escaped.push('\'');
+    for ch in text.chars() {
+        if PS_SINGLE_QUOTES.contains(&ch) {
+            escaped.push(ch);
+        }
+        escaped.push(ch);
+    }
+    escaped.push('\'');
+    escaped
+}
+
+/// Literal argument syntax for the shell named beside the copyable command.
+fn shell_arg(text: &str) -> String {
     #[cfg(windows)]
-    let escaped = text.replace('\'', "''");
+    {
+        shell_arg_windows(text)
+    }
     #[cfg(not(windows))]
-    let escaped = text.replace('\'', "'\\''");
-    format!("'{escaped}'")
+    {
+        let escaped = text.replace('\'', "'\\''");
+        format!("'{escaped}'")
+    }
 }
 
 /// A saved agent must launch the AppImage again, never a file from its temporary mount.
@@ -486,6 +517,59 @@ fn turn_on(app: &mut RustGisApp) {
         relay.set_connected_access(access(app));
     }
     start_http(app);
+}
+
+/// Lets programs with this app's token in until [`let_in_as`], unless they are already, and gives the
+/// MCP over HTTP port: for the notebooks of a JupyterLab the user starts here. The remembered
+/// choice stays as it is.
+pub(crate) fn let_in_for_now(app: &mut RustGisApp) -> Result<u16, String> {
+    if app.relay.is_none() {
+        app.run("ui.mcpRelay", json!({}))?;
+    }
+    if app.connect.on != Some(true) {
+        app.connect.on = Some(true);
+        if let Some(relay) = &app.relay {
+            relay.set_connected_access(access(app));
+        }
+    }
+    start_http(app);
+    app.relay.as_ref().and_then(|relay| relay.http_port()).ok_or_else(|| {
+        let why = app.connect.error.clone().unwrap_or_else(|| tl!("its port didn't open").to_string());
+        crate::i18n::fmt("JupyterLab's notebooks couldn't reach RustGIS: {error}", &[("error", &why)])
+    })
+}
+
+/// Whether agents were in, and whether the relay and MCP over HTTP ran, before [`let_in_for_now`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Before {
+    pub on: Option<bool>,
+    pub relay: bool,
+    pub http: bool,
+}
+
+pub(crate) fn who_is_in(app: &RustGisApp) -> Before {
+    Before { on: app.connect.on, relay: app.relay.is_some(), http: app.relay.as_ref().is_some_and(|r| r.http_port().is_some()) }
+}
+
+/// Puts back who was let in before [`let_in_for_now`], and stops what it started of the relay and
+/// MCP over HTTP, unless the user let agents in for good, or turned them off, since.
+pub(crate) fn let_in_as(app: &mut RustGisApp, before: Before) {
+    let kept = app.services.load_pref.as_ref().and_then(|load| load(PREF)).as_deref() == Some("on");
+    // (With agents on before, a relay is what they were let in for, started or not.)
+    if kept || app.connect.on != Some(true) || before.on == Some(true) {
+        return;
+    }
+    app.connect.on = before.on;
+    if let Some(relay) = &app.relay {
+        relay.set_connected_access(relay_access(app));
+        if !before.http {
+            relay.stop_http();
+        }
+    }
+    if !before.relay {
+        // An agent's window may have come to use it meanwhile.
+        crate::agentthreads::hand_relay_back(app);
+    }
 }
 
 /// Agents can't connect here: why, what usually helps, and the way to try again.
@@ -1883,6 +1967,20 @@ echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
             // The same in PowerShell and in Git Bash.
             assert_eq!(shell_arg("C:\\O'Brien\\a b.exe"), "\"C:\\O'Brien\\a b.exe\"");
             assert_eq!(shell_arg("\\\\server\\O'Brien\\a.exe"), "'\\\\server\\O''Brien\\a.exe'");
+        }
+        // PowerShell treats typographic single and double quotes as string delimiters too.
+        assert_eq!(shell_arg_windows("C:\\a'b\\$file.exe"), "'C:\\a''b\\$file.exe'");
+        assert_eq!(shell_arg_windows("C:\\O'Brien\\a b.exe"), "\"C:\\O'Brien\\a b.exe\"");
+        assert_eq!(shell_arg_windows("C:\\O\u{2019}Brien\\a b.exe"), "\"C:\\O\u{2019}Brien\\a b.exe\"");
+        assert_eq!(shell_arg_windows("\\\\server\\O'Brien\\a.exe"), "'\\\\server\\O''Brien\\a.exe'");
+        assert_eq!(shell_arg_windows("C:\\O'Brien\\"), "'C:\\O''Brien\\'");
+        for sq in PS_SINGLE_QUOTES {
+            let with_dollar = format!("C:\\a{sq}b\\$file.exe");
+            assert_eq!(shell_arg_windows(&with_dollar), format!("'C:\\a{sq}{sq}b\\$file.exe'"));
+            for dq in PS_DOUBLE_QUOTES {
+                let both = format!("C:\\a{sq}b\\{dq}c{dq}\\cli.exe");
+                assert_eq!(shell_arg_windows(&both), format!("'C:\\a{sq}{sq}b\\{dq}c{dq}\\cli.exe'"));
+            }
         }
     }
 }

@@ -90,6 +90,8 @@ mod services_own;
 mod unplaced_gp;
 #[path = "tests/unplaced_read_coded.rs"]
 mod unplaced_read_coded;
+#[path = "tests/unread_settings.rs"]
+mod unread_settings;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/wfs_cut_answers.rs"]
 mod wfs_cut_answers;
@@ -157,6 +159,9 @@ mod merged_features;
 mod point_clusters;
 #[path = "tests/point_displacement.rs"]
 mod point_displacement;
+
+#[path = "tests/georeference_save.rs"]
+mod georeference_save;
 
 #[path = "tests/move_scan.rs"]
 mod move_scan;
@@ -9292,7 +9297,7 @@ fn a_kept_class_order_requires_a_reader_that_keeps_it() {
         labels: s.map().layer_by_name("Countries").unwrap().labels.clone(),
         transparency: 0.0,
         stroke_repairs: Default::default(),
-        levels_unread: 0,
+        levels_unread: Default::default(),
     };
     s.run("layer.orderClasses", &json!({"layer": "Countries", "by": "name"})).unwrap();
     assert_eq!(requires(&mut s), None);
@@ -13434,19 +13439,21 @@ fn analysis_workflows_models_scripts_and_raster_functions() {
     assert!(r["layer"].as_u64().is_some());
     // Viewshed and line of sight: the wall at column 30 hides what's beyond it.
     // On the flat northern edge: everything west of the wall is in view.
+    // Bilinear heights are the default: on this hill and wall they see at least what the nearest
+    // cells do (a cell nearer the top no longer stands in for the ground), and little more. Any
+    // other name, or a value that isn't one, is refused, saying which there are.
+    let mark = s.notice_mark();
     let v = s.run("analysis.viewshed", &json!({"layer": dem, "lon": 10.0055, "lat": 45.0395, "height": 2})).unwrap();
     assert!(v["visibleCells"].as_u64().unwrap() > 100, "{v}");
-    // Bilinear heights read the ground between cells: on this hill and wall they see at least
-    // what the nearest cells do (a cell nearer the top no longer stands in for the ground), and
-    // little more. Any other name, or a value that isn't one, is refused, saying which there are.
-    let mark = s.notice_mark();
     let b = s.run("analysis.viewshed", &json!({"layer": dem, "lon": 10.0055, "lat": 45.0395, "height": 2, "heights": "Bilinear"})).unwrap();
-    let (near, bil) = (v["visibleCells"].as_u64().unwrap(), b["visibleCells"].as_u64().unwrap());
+    let n = s.run("analysis.viewshed", &json!({"layer": dem, "lon": 10.0055, "lat": 45.0395, "height": 2, "heights": "nearest"})).unwrap();
+    let (def, bil, near) = (v["visibleCells"].as_u64().unwrap(), b["visibleCells"].as_u64().unwrap(), n["visibleCells"].as_u64().unwrap());
+    assert_eq!(def, bil, "default viewshed should use bilinear heights");
     assert!(bil >= near && bil <= near + near / 10, "nearest {near}, bilinear {bil}");
     // A DEM with every cell holding data: nothing to say about ground with none, and the answer
     // says none.
     assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark).iter().map(|n| &n.text).collect::<Vec<_>>());
-    for a in [&v, &b] {
+    for a in [&v, &b, &n] {
         assert_eq!((&a["acrossNoData"], &a["readNearest"]), (&json!(0), &json!(0)), "{a}");
     }
     for bad in [json!("cubic"), json!(1)] {
@@ -52970,6 +52977,67 @@ fn lists_past_their_limit_are_refused_or_said() {
     assert_eq!(s.map().bookmarks.iter().find(|b| b.name == "B5").map(|b| b.description.as_str()), Some("Moved"));
     assert_eq!(s.map().bookmarks.len(), 10_000);
     assert_eq!(said(&s, mark, "Import Bookmarks"), ["Import Bookmarks: 1 bookmark(s) past the map's 10000 left out"]);
+}
+
+/// What a downloaded answer leaves out is said with its code, and a whole one says nothing (#2008).
+#[test]
+fn web_answers_say_what_they_leave_out() {
+    use rustgis_data::loss::LossCode;
+    let losses = |command: &str, p: Value| {
+        let mut s = world();
+        let from = s.notices.len();
+        s.run(command, &p).unwrap();
+        s.notices[from..].iter().filter_map(|n| n.loss()).collect::<Vec<_>>()
+    };
+    let shape = json!({"type": "Feature", "geometry": {"type": "Point", "coordinates": [0, 0]}, "properties": {}});
+    let bare = json!({"type": "Feature", "geometry": null, "properties": {}});
+    let sites = |features: Value| json!({"comid": 1, "source": "wqp", "answer": json!({"type": "FeatureCollection", "features": features}).to_string()});
+    assert_eq!(losses("nldi.navigate", sites(json!([shape, bare]))), [LossCode::DroppedFeature]);
+    assert_eq!(losses("nldi.navigate", sites(json!([shape]))), []);
+    let line = json!({"type": "Feature", "geometry": {"type": "LineString", "coordinates": [[0, 0], [1, 1]]}, "properties": {"comid": 1}});
+    let flow =
+        |features: Value| json!({"lon": 0, "lat": 0, "answer": json!({"type": "FeatureCollection", "features": features}).to_string()});
+    assert_eq!(losses("nldi.flowline", flow(json!([line, bare]))), [LossCode::DroppedFeature]);
+    assert_eq!(losses("nldi.flowline", flow(json!([line]))), []);
+    // A route whose second step's line doesn't read.
+    let step = |geometry: Value| json!({"geometry": geometry, "distance": 10, "duration": 2, "maneuver": {"type": "continue", "location": [13.378236, 52.51634]}});
+    let read = "g~idcBwjpoXl@InGo@";
+    let route = |second: Value| {
+        let answer =
+            json!({"code": "Ok", "routes": [{"distance": 20, "duration": 4, "legs": [{"steps": [step(json!(read)), step(second)]}]}]});
+        json!({"answer": answer.to_string(), "zoom": false})
+    };
+    assert_eq!(losses("map.route", route(json!(7))), [LossCode::DroppedGeometry]);
+    assert_eq!(losses("map.route", route(json!(read))), []);
+    // A failed command takes its notices back, so its error says what was lost.
+    let basin = |features: Value| {
+        let answer = json!({"type": "FeatureCollection", "features": features}).to_string();
+        world().run("nldi.basin", &json!({"comid": 1, "answer": answer})).unwrap_err()
+    };
+    assert_eq!(basin(json!([])), "the NLDI has no basin for COMID 1");
+    let lost = basin(json!([bare]));
+    assert!(lost.starts_with("the NLDI has no basin for COMID 1: ") && lost.contains("1 feature"), "{lost}");
+
+    let ring = |x: f64, closed: bool| {
+        let points = [[x, 0.0], [x + 1.0, 0.0], [x + 1.0, 1.0], [x, 0.0]];
+        let points: Vec<_> = points.iter().take(if closed { 4 } else { 3 }).map(|[x, y]| json!({"lon": x, "lat": y})).collect();
+        json!({"type": "way", "role": "outer", "geometry": points})
+    };
+    let area = |members: Value| {
+        let relation = json!({"type": "relation", "id": 1, "tags": {"type": "multipolygon", "landuse": "forest"}, "members": members});
+        json!({"bbox": [0, 0, 0.1, 0.1], "preset": "landuse", "answer": json!({"elements": [relation]}).to_string()})
+    };
+    assert_eq!(losses("osm.download", area(json!([ring(0.0, true), ring(5.0, false)]))), [LossCode::DroppedRing]);
+    assert_eq!(losses("osm.download", area(json!([ring(0.0, true)]))), []);
+    // Nor does one that adds no layer keep its notices: its error says what was left out.
+    let empty = |elements: Value| {
+        let p = json!({"bbox": [0, 0, 0.1, 0.1], "preset": "landuse", "answer": json!({"elements": elements}).to_string()});
+        world().run("osm.download", &p).unwrap_err()
+    };
+    assert!(empty(json!([])).ends_with("nothing found in the area"));
+    let open =
+        empty(json!([{"type": "relation", "id": 1, "tags": {"type": "multipolygon", "landuse": "forest"}, "members": [ring(5.0, false)]}]));
+    assert!(open.contains("nothing found in the area: 1 way(s) or relation(s) without a whole geometry"), "{open}");
 }
 
 /// An animation's frames say a layer drawn without its cast shadows once for the export, about
