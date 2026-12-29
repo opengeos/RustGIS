@@ -430,19 +430,41 @@ pub(crate) fn vertical_of_code(code: u32) -> Option<crate::crs_block::CrsBlock> 
     Some(vertical)
 }
 
-/// A layer has room for one vertical system. Count the lines that explicitly name one.
+fn same_vertical_code(a: u32, b: u32) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(va), Some(vb)) = (vertical_of_code(a), vertical_of_code(b)) else {
+        return false;
+    };
+    va.same_system(&vb)
+        && (!va.is_ellipsoidal() || Crs::from_epsg(a).and_then(Crs::geographic_code) == Crs::from_epsg(b).and_then(Crs::geographic_code))
+}
+
+/// A layer has room for one vertical system. Track both lines that name one and retained
+/// height-bearing lines whose vertical system is unknown, so a mixture resolves to unknown.
 #[derive(Default)]
 struct LineReferences {
     first: Option<u32>,
     count: usize,
+    unknown: usize,
     mixed: bool,
 }
 
 impl LineReferences {
+    fn known(code: u32) -> Self {
+        Self { first: Some(code), count: 1, unknown: 0, mixed: false }
+    }
+
+    fn unknown() -> Self {
+        Self { first: None, count: 0, unknown: 1, mixed: false }
+    }
+
     fn add(&mut self, other: Self) {
+        self.unknown += other.unknown;
         if let Some(code) = other.first {
             let first = *self.first.get_or_insert(code);
-            self.mixed |= other.mixed || first != code;
+            self.mixed |= other.mixed || !same_vertical_code(first, code);
             self.count += other.count;
         }
     }
@@ -450,8 +472,9 @@ impl LineReferences {
     fn block(self, crs: Crs, report: &mut ReadReport) -> Option<crate::crs_block::CrsBlock> {
         use crate::crs_block::CrsBlock;
         use crate::raster::wkt::vertical_dropped;
-        if self.mixed {
-            report.messages.push(vertical_dropped(&format!("{} retained lines name different vertical systems", self.count)));
+        if self.mixed || (self.first.is_some() && self.unknown > 0) {
+            let total = self.count + self.unknown;
+            report.messages.push(vertical_dropped(&format!("{total} retained lines name different vertical systems")));
             return Some(CrsBlock::unknown());
         }
         let code = self.first?;
@@ -858,11 +881,14 @@ impl Placement {
         placed.iter().all(|v| v.is_finite()).then_some(placed)
     }
 
-    /// Places a line's XY even when its Z is absent or unusable. Keep an infinite Z
-    /// until the output layer counts it and leaves its slot empty.
+    /// Places a line's XY even when its Z is absent or unusable, provided the matrix takes no Z
+    /// into X or Y. Keeps an infinite Z until the output layer counts it and leaves its slot empty.
     pub(crate) fn place_line_vertex(&self, &[x, y, z]: &P3) -> Option<P3> {
-        let [x, y, height] = self.placed([x, y, if z.is_finite() { z } else { 0.0 }]);
-        (x.is_finite() && y.is_finite()).then_some([x, y, if z.is_finite() { height } else { z }])
+        let [px, py, height] = self.placed([x, y, if z.is_finite() { z } else { 0.0 }]);
+        // Without a finite Z, X and Y are known only where the matrix takes no Z into them.
+        let px = if z.is_finite() || self.rows[0][2] == 0.0 { px } else { f64::NAN };
+        let py = if z.is_finite() || self.rows[1][2] == 0.0 { py } else { f64::NAN };
+        (px.is_finite() && py.is_finite()).then_some([px, py, if z.is_finite() { height } else { z }])
     }
 }
 
@@ -956,9 +982,13 @@ pub(crate) fn object_rows(parts: ObjectParts, object: usize, counts: &mut Counts
         let dropped = lines_usable && lines.iter().flat_map(|(line, _)| line).any(|p| p[2].is_infinite());
         let mut references = LineReferences::default();
         if z.is_some() {
-            for (_, code) in &lines {
-                if let Some(code) = code {
-                    references.add(LineReferences { first: Some(*code), count: 1, mixed: false });
+            for (line, code) in &lines {
+                if !line.iter().any(|p| p[2].is_finite()) {
+                    continue;
+                }
+                match code {
+                    Some(code) => references.add(LineReferences::known(*code)),
+                    None => references.add(LineReferences::unknown()),
                 }
             }
         }

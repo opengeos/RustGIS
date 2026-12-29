@@ -274,7 +274,10 @@ fn is_reversed(
         && s.0 == e.0
         && s.1 != e.1
     {
-        return first_entry.or(first_read).map(kept) == Some(e) && last_entry.or(last_read).map(kept) == Some(s);
+        let (first, last) = (first_entry.map(kept), last_entry.map(kept));
+        return (first == Some(e) && (last == Some(s) || (last.is_none() && last_read.map(kept) != Some(e))))
+            || (first.is_none() && first_read.map(kept) != Some(s) && last == Some(s))
+            || (first.is_none() && last.is_none() && first_read.map(kept) == Some(e) && last_read.map(kept) == Some(s));
     }
     let [first_entry, last_entry, first_read, last_read] = [first_entry, last_entry, first_read, last_read].map(|p| p.map(|p| p.0));
     match (start, end) {

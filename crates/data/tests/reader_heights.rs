@@ -136,6 +136,79 @@ fn citygml_records_vertical_systems_of_retained_lines() {
     let notices: Vec<_> = report.messages.iter().filter(|note| note.loss == Some(LossCode::DroppedVerticalCrs)).collect();
     assert_eq!(notices.len(), 1);
     assert!(notices[0].contains("2 retained lines name different vertical systems"));
+
+    // Equivalent vertical systems spelled differently (EPSG:7415 vs EPSG:28992+5709) agree.
+    let nap_pair = r#"<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0"
+        xmlns:bldg="http://www.opengis.net/citygml/building/2.0" xmlns:gml="http://www.opengis.net/gml">
+        <gml:boundedBy><gml:Envelope srsName="EPSG:28992">
+            <gml:lowerCorner>155000 463000</gml:lowerCorner><gml:upperCorner>155010 463010</gml:upperCorner>
+        </gml:Envelope></gml:boundedBy>
+        <core:cityObjectMember><bldg:Building gml:id="a"><bldg:lod1MultiCurve><gml:MultiCurve><gml:curveMember>
+            <gml:LineString srsName="EPSG:7415"><gml:posList srsDimension="3">155000 463000 1 155010 463010 2</gml:posList></gml:LineString>
+        </gml:curveMember></gml:MultiCurve></bldg:lod1MultiCurve></bldg:Building></core:cityObjectMember>
+        <core:cityObjectMember><bldg:Building gml:id="b"><bldg:lod1MultiCurve><gml:MultiCurve><gml:curveMember>
+            <gml:LineString srsName="urn:ogc:def:crs,crs:EPSG::28992,crs:EPSG::5709"><gml:posList srsDimension="3">155000 463000 3 155010 463010 4</gml:posList></gml:LineString>
+        </gml:curveMember></gml:MultiCurve></bldg:lod1MultiCurve></bldg:Building></core:cityObjectMember>
+    </core:CityModel>"#;
+    let (layer, report) = citygml::read("nap.gml", nap_pair.as_bytes(), None).unwrap().remove(0);
+    assert_eq!(layer.crs_block, CrsBlock::of_epsg(5709));
+    assert!(!report.messages.iter().any(|note| note.loss == Some(LossCode::DroppedVerticalCrs)));
+
+    // Mixing a height-bearing line with a known vertical system and another with none resolves to unknown.
+    let untagged_3d = r#"<core:cityObjectMember><bldg:Building gml:id="u">
+        <bldg:lod1MultiCurve><gml:MultiCurve><gml:curveMember>
+        <gml:LineString srsName="EPSG:32633"><gml:posList srsDimension="3">500000 4600000 1 500010 4600010 2</gml:posList></gml:LineString>
+        </gml:curveMember></gml:MultiCurve></bldg:lod1MultiCurve></bldg:Building></core:cityObjectMember>"#;
+    let (layer, report) = read(line("a", 5773) + untagged_3d);
+    assert_eq!(layer.crs_block, Some(CrsBlock::unknown()));
+    assert!(report.messages.iter().any(|note| note.loss == Some(LossCode::DroppedVerticalCrs)));
+
+    // An inline Point descendant naming a different vertical system does not override the enclosing MultiCurve's,
+    // and a cross-member xlink to a LineString inherits its enclosing MultiCurve's srsName.
+    let inherited_and_linked = r##"<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0"
+        xmlns:bldg="http://www.opengis.net/citygml/building/2.0"
+        xmlns:tran="http://www.opengis.net/citygml/transportation/2.0"
+        xmlns:gml="http://www.opengis.net/gml" xmlns:xlink="http://www.w3.org/1999/xlink">
+        <gml:boundedBy><gml:Envelope srsName="EPSG:32633">
+            <gml:lowerCorner>500000 4600000</gml:lowerCorner><gml:upperCorner>500010 4600010</gml:upperCorner>
+        </gml:Envelope></gml:boundedBy>
+        <core:cityObjectMember><bldg:Building gml:id="b1"><bldg:lod1MultiCurve>
+            <gml:MultiCurve srsName="urn:ogc:def:crs,crs:EPSG::32633,crs:EPSG::5773"><gml:curveMember>
+                <gml:LineString gml:id="shared-line">
+                    <gml:pointProperty><gml:Point srsName="urn:ogc:def:crs,crs:EPSG::32633,crs:EPSG::3855"><gml:pos srsDimension="3">500000 4600000 1</gml:pos></gml:Point></gml:pointProperty>
+                    <gml:pos srsDimension="3">500010 4600010 5</gml:pos>
+                </gml:LineString>
+            </gml:curveMember></gml:MultiCurve>
+        </bldg:lod1MultiCurve></bldg:Building></core:cityObjectMember>
+        <core:cityObjectMember><tran:Road gml:id="r1"><tran:lod1MultiCurve>
+            <gml:MultiCurve><gml:curveMember xlink:href="#shared-line"/></gml:MultiCurve>
+        </tran:lod1MultiCurve></tran:Road></core:cityObjectMember>
+    </core:CityModel>"##;
+    let out = citygml::read("linked.gml", inherited_and_linked.as_bytes(), None).unwrap();
+    let bldg = out.iter().find(|(ds, _)| ds.name.contains("Building")).unwrap();
+    let road = out.iter().find(|(ds, _)| ds.name.contains("Road")).unwrap();
+    assert_eq!(bldg.0.crs_block, CrsBlock::of_epsg(5773));
+    assert_eq!(road.0.crs_block, CrsBlock::of_epsg(5773));
+}
+
+#[test]
+fn landxml_same_xy_reversal_handles_unreadable_endpoint_copy() {
+    let reversed = br#"<LandXML><CoordinateSystem epsgCode="4326"/>
+      <Alignments><Alignment name="rev"><CoordGeom><IrregularLine>
+        <Start>0 0 1</Start><End>0 0 9</End>
+        <PntList3D>0 0 9 1 1 5 x x x</PntList3D>
+      </IrregularLine></CoordGeom></Alignment></Alignments>
+    </LandXML>"#;
+    let forward = br#"<LandXML><CoordinateSystem epsgCode="4326"/>
+      <Alignments><Alignment name="fwd"><CoordGeom><IrregularLine>
+        <Start>0 0 1</Start><End>0 0 9</End>
+        <PntList3D>0 0 1 1 1 5 x x x</PntList3D>
+      </IrregularLine></CoordGeom></Alignment></Alignments>
+    </LandXML>"#;
+    let rev = landxml::read("rev.xml", reversed, None).unwrap();
+    let fwd = landxml::read("fwd.xml", forward, None).unwrap();
+    assert_eq!(heights(&rev[0].0), Some(vec![1.0, 5.0, 9.0]));
+    assert_eq!(heights(&fwd[0].0), Some(vec![1.0, 5.0, 9.0]));
 }
 
 #[test]

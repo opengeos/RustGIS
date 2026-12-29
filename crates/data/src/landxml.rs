@@ -435,6 +435,7 @@ fn read_with_limits(
         Some(c) => Some((c.transformer().map_err(DataError::Format)?, c)),
         None => None,
     };
+    let mut datum_noted = false;
     for (mut ds, lost) in [(points, points_lost), (parcels, parcels_lost), (alignments, alignments_lost), (faces, surfaces_lost)] {
         if ds.features.is_empty() {
             continue;
@@ -455,7 +456,8 @@ fn read_with_limits(
             rep.messages.extend(crate::io::beyond_lonlat_note("features", counted.beyond, *c));
         }
         ds.record_vertical(vertical.clone());
-        if changed_datum && ds.crs_block.is_some() {
+        if changed_datum && !datum_noted && ds.crs_block.is_some() {
+            datum_noted = true;
             rep.messages
                 .push(crate::raster::wkt::vertical_dropped("the source ellipsoid cannot be matched to the chosen horizontal datum"));
         }

@@ -249,7 +249,7 @@ fn read_with(file_name: &str, bytes: &[u8], given: Option<Crs>, keep_named: bool
         swap,
         link_bytes,
         placing,
-        model_vertical: index.model_vertical.as_deref().and_then(line_vertical_code),
+        model_vertical: index.model_vertical.as_deref().and_then(line_vertical_code).filter(|&c| vertical_of_code(c).is_some()),
         ..Reading::default()
     };
     reading.said.appearances = index.appearances;
@@ -443,6 +443,8 @@ struct Spot {
     declarations: usize,
     /// The `srsDimension` its nearest ancestor in its member gives, written as an attribute.
     dim: Option<Box<str>>,
+    /// The `srsName` its nearest ancestor in its member gives, written as an attribute.
+    srs: Option<Box<str>>,
 }
 
 /// What a link finds at a `gml:id`.
@@ -467,6 +469,8 @@ struct Open {
     own: bool,
     /// The `srsDimension` its children stand in, written as an attribute.
     dim: Option<Box<str>>,
+    /// The `srsName` its children stand in, written as an attribute.
+    srs: Option<Box<str>>,
     /// It is in a prototype, or where this reader draws nothing (its own name included).
     prototype: bool,
     undrawn: bool,
@@ -578,6 +582,13 @@ fn written_dim(e: &BytesStart) -> Option<Box<str>> {
     Some(written_attribute("srsDimension", value).into())
 }
 
+/// An `srsName` as written, for the elements a copy wraps. Values past 256 bytes aren't repeated.
+fn written_srs(e: &BytesStart) -> Option<Box<str>> {
+    let a = e.attributes().flatten().find(|a| a.key.local_name().into_inner() == "srsName")?;
+    let value = a.value.trim();
+    (!value.is_empty() && value.len() <= 256).then(|| written_attribute("srsName", value).into())
+}
+
 /// Whether the `<!` markup error at `at` is the text ending at `<!` (a cut), not markup that `<!`
 /// starts and nothing knows, earlier in the text.
 fn bang_at_end(text: &str, at: u64) -> bool {
@@ -676,8 +687,8 @@ impl Index {
             return;
         }
         let name = e.local_name().into_inner();
-        let (around, dim, prototype, hidden) =
-            open.last().map_or((base, None, false, false), |o| (o.scope, o.dim.clone(), o.prototype, o.undrawn));
+        let (around, dim, srs, prototype, hidden) =
+            open.last().map_or((base, None, None, false, false), |o| (o.scope, o.dim.clone(), o.srs.clone(), o.prototype, o.undrawn));
         let kind = match () {
             _ if hidden || undrawn(name) || !linkable_name(name) => Kind::Other,
             _ if prototype => Kind::Prototype,
@@ -696,7 +707,7 @@ impl Index {
                     let context = scopes.context(around, &mut self.contexts);
                     first = (context.is_some() && !empty).then(|| v.key().clone());
                     let end = context.and(empty.then_some(end));
-                    v.insert(Spot { start, end, kind, declarations: context.unwrap_or_default(), dim: dim.clone() });
+                    v.insert(Spot { start, end, kind, declarations: context.unwrap_or_default(), dim: dim.clone(), srs: srs.clone() });
                 }
                 Entry::Occupied(_) => self.repeated += usize::from(kind != Kind::Other),
             }
@@ -708,13 +719,15 @@ impl Index {
         if let Some(scope) = mine {
             scopes.stack.push(scope);
         }
+        let in_prototype = prototype || prototype_name(name, self.three);
         open.push(Open {
             depth,
             id: first,
             scope: if own { scopes.stack.len() - 1 } else { around },
             own,
             dim: written_dim(e).or(dim),
-            prototype: prototype || prototype_name(name, self.three),
+            srs: if in_prototype { None } else { written_srs(e).or(srs) },
+            prototype: in_prototype,
             undrawn: hidden || undrawn(name),
         });
     }
@@ -1594,15 +1607,16 @@ fn copy_far(
         };
         let wrap = if spot.kind == Kind::Prototype { "relativeGMLGeometry" } else { "copied" };
         let dim = spot.dim.as_deref().unwrap_or_default();
+        let srs = if spot.kind == Kind::Prototype { "" } else { spot.srs.as_deref().unwrap_or_default() };
         let declarations = index.contexts.get(spot.declarations).map_or("", String::as_str);
-        let cost = written.len() + declarations.len() + dim.len() + 2 * wrap.len() + index.namespaces.len() + 10;
+        let cost = written.len() + declarations.len() + dim.len() + srs.len() + 2 * wrap.len() + index.namespaces.len() + 10;
         if cost > *left {
             copied.refused.insert(id);
             continue;
         }
         *left -= cost;
         queue.extend(hrefs_in(written));
-        out.push((spot.start, format!("<f{}><{wrap}{declarations}{dim}>{written}</{wrap}></f>", index.namespaces)));
+        out.push((spot.start, format!("<f{}><{wrap}{declarations}{dim}{srs}>{written}</{wrap}></f>", index.namespaces)));
     }
     copied
 }
@@ -1638,8 +1652,9 @@ struct Pending<'a, 'i> {
     at: At,
     /// It is a solid's exterior: the solid is lost with what it points to.
     solid: bool,
-    /// An implicit geometry's: where its prototype is placed.
-    place: Option<Placement>,
+    /// An implicit geometry's: where its prototype is placed, and any vertical code declared on its
+    /// reference point (used only when the model itself declares none).
+    place: Option<(Placement, Option<u32>)>,
 }
 
 /// A geometry of an object, by where it is written ([`place_in`]) and the level of detail it is read
@@ -2038,8 +2053,8 @@ impl Reading {
     /// Reads the geometry a link points to, in its member or another, as if written where the link
     /// stands. One an implicit geometry points to is its prototype, placed ([`Self::instance`]).
     fn follow<'a, 'i>(&mut self, link: Pending<'a, 'i>, targets: &mut Targets<'a, 'i>, parts: &mut ObjectParts, links: &mut Links<'a, 'i>) {
-        if let Some(place) = link.place {
-            self.instance(link, place, targets, parts, links);
+        if let Some((place, reference_vertical)) = link.place {
+            self.instance(link, place, reference_vertical, targets, parts, links);
             return;
         }
         let Pending { to: To::Href(href), wait, at, solid, .. } = link else { return };
@@ -2140,6 +2155,7 @@ impl Reading {
         &mut self,
         link: Pending<'a, 'i>,
         place: Placement,
+        reference_vertical: Option<u32>,
         targets: &mut Targets<'a, 'i>,
         parts: &mut ObjectParts,
         links: &mut Links<'a, 'i>,
@@ -2205,7 +2221,7 @@ impl Reading {
         match placed {
             Some(placed) => {
                 placed.reach(&mut self.reach);
-                self.add(parts, at, placed);
+                self.add_with_fallback(parts, at, placed, reference_vertical);
             }
             None => reference(parts),
         }
@@ -2327,6 +2343,10 @@ impl Reading {
 
     /// A geometry read into the object's parts at `at`.
     fn add(&mut self, parts: &mut ObjectParts, at: At, got: Got) {
+        self.add_with_fallback(parts, at, got, None);
+    }
+
+    fn add_with_fallback(&mut self, parts: &mut ObjectParts, at: At, got: Got, instance_vertical: Option<u32>) {
         let Got { faces, surface, mut lines, points, heights, solid } = got;
         parts.heights.add(&heights);
         parts.solid |= solid;
@@ -2337,7 +2357,7 @@ impl Reading {
         }
         lines.retain(|(line, _)| !line.is_empty());
         for (line, code) in &mut lines {
-            if let Some(n) = code.or(self.model_vertical).filter(|_| line.iter().any(|p| p[2].is_finite())) {
+            if let Some(n) = code.or(self.model_vertical).or(instance_vertical).filter(|_| line.iter().any(|p| p[2].is_finite())) {
                 let known = match self.last_line_system {
                     Some((last, known)) if last == n => known,
                     _ => vertical_of_code(n).is_some(),
@@ -2730,8 +2750,13 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
             Some(rel) => elements(rel).next().map(To::Node),
             None => None,
         };
+        let reference_vertical = point
+            .ancestors()
+            .find_map(|n| attribute(&n, "srsName").and_then(line_vertical_code).filter(|&c| vertical_of_code(c).is_some()));
         match (place, to) {
-            (Some(place), Some(to)) => self.links.push(Pending { to, wait: None, at: self.at, solid: false, place: Some(place) }),
+            (Some(place), Some(to)) => {
+                self.links.push(Pending { to, wait: None, at: self.at, solid: false, place: Some((place, reference_vertical)) });
+            }
             _ => self.got.points.push((reference, true)),
         }
         Some(())
@@ -2811,9 +2836,8 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
             None
         } else {
             geometry
-                .descendants()
-                .find_map(|n| attribute(&n, "srsName").and_then(line_vertical_code))
-                .or_else(|| geometry.ancestors().skip(1).find_map(|n| attribute(&n, "srsName").and_then(line_vertical_code)))
+                .ancestors()
+                .find_map(|n| attribute(&n, "srsName").and_then(line_vertical_code).filter(|&c| vertical_of_code(c).is_some()))
         };
         self.got.lines.push((line, code));
     }
