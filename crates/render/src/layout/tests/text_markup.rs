@@ -276,6 +276,9 @@ fn an_svg_spaces_sized_lines_as_the_page_does() {
     assert_eq!(last("{size=24}\n{/size}H"), last("{size=24}H\n{/size}H"));
     assert_eq!(last("{size=12}H{/size}"), last("H"));
     assert_eq!(last("A{size=48}{pageName}{/size}B"), last("AB"));
+    // A line past those a page draws moves none of them.
+    let many = |end: &str| svg(&page(&format!("{}{end}", "H\n".repeat(200)), true, |_| {}));
+    assert_eq!(many("{size=24}H{/size}"), many("H"));
     // One line much smaller than its text isn't over its box, nor off the page.
     let l = page("{size=8}H{/size}", true, |k| {
         if let ElementKind::Text { size, .. } = k {

@@ -177,7 +177,7 @@ fn elements(
                 let em = size.clamp(2.0, 400.0) * 1.33 / PT_PER_MM;
                 let ls = f64::from(style.line_spacing);
                 let under = em * f64::from(crate::text::styled_base(1.0, style.face));
-                let sized = words.lines().any(|(l, _)| l.resized());
+                let sized = words.lines().take(200).any(|(l, _)| l.resized());
                 let up = if sized { 0.0 } else { under };
                 let top = y + crate::layout::text_shift(style.valign, h, em, words, ls);
                 let (anchor, tx) = match style.align {
