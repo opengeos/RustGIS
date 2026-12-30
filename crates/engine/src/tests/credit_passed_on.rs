@@ -170,6 +170,11 @@ fn a_cubes_outputs_keep_the_credits_of_the_layers_read() {
     // Only the layers of the period asked for.
     let early = json!({"layers": names, "stat": "mean", "start": "2020", "end": "2021"});
     assert_eq!(made(&mut s, "cube.reduce", early), [Some("Agency A".to_string())]);
+    // Each year's names those of its own dates.
+    let yearly = [Some("Agency A".to_string()), None, Some("Agency B".to_string()), Some("Agency C".to_string())];
+    assert_eq!(made(&mut s, "cube.reduce", json!({"layers": names, "stat": "mean", "by": "year"})), yearly);
+    let backwards: Vec<&String> = names.iter().rev().collect();
+    assert_eq!(made(&mut s, "cube.reduce", json!({"layers": backwards, "stat": "mean", "by": "year"})), yearly);
     // One a TIFF tag can't hold whole is on the layer too, so the project opens again with it.
     let (mut s, names) = years(&[None, None]);
     credit(&mut s, &names[1], "© Fundação IBGE");
@@ -181,4 +186,36 @@ fn a_cubes_outputs_keep_the_credits_of_the_layers_read() {
     assert_eq!(again.map().layer(id).unwrap().credit_shown(), Some("© Fundação IBGE"));
     let (mut s, names) = years(&[None, None]);
     assert_eq!(made(&mut s, "cube.reduce", json!({"layers": names, "stat": "mean"})), [None]);
+}
+
+/// A Zarr layer's credit goes to what is made of its store's dates.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_zarr_layers_summary_keeps_its_credit() {
+    let _cache = zarr_cache_lock();
+    let (dir, path) = zarr_store_over_time("credit");
+    let mut s = Session::new(Project::default());
+    let layer = s.run("layer.addZarr", &json!({"path": path, "variable": "t", "index": {"time": 0}})).unwrap()["layer"].clone();
+    s.run("layer.credit", &json!({"layer": layer, "credit": "Reanalysis Centre"})).unwrap();
+    let out = s.run("cube.reduce", &json!({"layer": layer, "stat": "mean"})).unwrap();
+    let id = out["layers"][0].as_u64().unwrap() as u32;
+    assert_eq!(s.map().layer(id).unwrap().credit_shown(), Some("Reanalysis Centre"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A bar at a credit's end separates it from nothing, and a tile layer's credit that names several
+/// sources isn't repeated beside a layer's.
+#[test]
+fn credits_with_bars_are_told_apart() {
+    let mut s = vectors();
+    credit(&mut s, "Zones", "Survey |");
+    credit(&mut s, "Parcels", "Registry");
+    intersect(&mut s, "Zones", "Parcels", "Both");
+    assert_eq!(shown(&s, "Both").as_deref(), Some("Survey | Registry"));
+    let mut tiles = rustgis_map::tiles::TileLayer::new("Base", rustgis_map::tiles::TileKind::Raster, "https://example.com/{z}/{x}/{y}.png");
+    tiles.attribution = "Registry | Survey | Atlas".into();
+    s.map_mut().tiles.push(tiles);
+    let mut credits = crate::render::map_credits(s.map(), None).credits;
+    credits.sort();
+    assert_eq!(credits, ["Atlas", "Registry", "Survey"]);
 }

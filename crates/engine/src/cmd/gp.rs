@@ -1158,6 +1158,8 @@ pub(crate) struct ToolAhead {
     result: Result<rustgis_analysis::ToolResult, String>,
     full_ids: FullIds,
     millis: u64,
+    /// The credit of the layers it read, which its outputs keep ([`Ran::credit`]).
+    credit: Option<String>,
     /// Runtime identities of successfully installed outputs on the worker, in return order.
     grid_outputs: Vec<rustgis_map::Layer>,
     /// The coordinate systems the run converted through, for the loss of the run that takes it.
@@ -6274,6 +6276,11 @@ pub(crate) fn execute(
     }
     #[cfg(not(target_arch = "wasm32"))]
     let replayed_outputs = ran.as_mut().map(|tool| std::mem::take(&mut tool.grid_outputs));
+    // That of the layers a run made ahead read, though one was changed since.
+    #[cfg(not(target_arch = "wasm32"))]
+    let credit = ran.as_ref().map_or_else(|| continuation.credit.clone(), |tool| tool.credit.clone());
+    #[cfg(target_arch = "wasm32")]
+    let credit = continuation.credit.clone();
     #[cfg(not(target_arch = "wasm32"))]
     let ran = ran.map(|tool| {
         // Converted on the copy's thread, the run taking it says them as its own.
@@ -6369,6 +6376,7 @@ pub(crate) fn execute(
                     result: res.clone(),
                     full_ids: ids.clone(),
                     millis,
+                    credit: credit.clone(),
                     grid_outputs: Vec::new(),
                     crs_converted,
                     crs_used,
@@ -6381,7 +6389,7 @@ pub(crate) fn execute(
     continuation.check()?;
     let keeps = keeps_selection(spec.id, params);
     fit_to_windows(s, &mut res, &ids, keeps);
-    let ran = Ran { credit: continuation.credit.clone(), ..run_of(t0) };
+    let ran = Ran { credit, ..run_of(t0) };
     let applied = apply_with(s, ran, kept(), res, millis, opts);
     #[cfg(not(target_arch = "wasm32"))]
     if let Ok((out, _)) = &applied
@@ -11346,6 +11354,23 @@ mod replay_rollback_tests {
         assert_eq!(serde_json::to_value(&s.map().layers[0].dataset).unwrap(), before["maps"][0]["layers"][0]["dataset"]);
         assert!(s.project.gp_history.is_empty());
         assert_eq!(s.undo_depth(), history.0);
+    }
+
+    /// A run made ahead keeps the credit of the layer as it was read (#5081), not one set since.
+    #[test]
+    fn a_run_made_ahead_keeps_the_credit_it_read() {
+        let mut s = Session::new(crate::Project::default());
+        let mut points = Dataset::new("Wells", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+        points.push(Some(Geometry::Point(rustgis_geom::Coord::new(10.0, 40.0))), vec![Cell::Int(1)]);
+        super::super::layer::add_dataset(&mut s, points);
+        s.run("layer.credit", &json!({"layer": "Wells", "credit": "Agency A"})).unwrap();
+        let script = "gp.run {\"tool\": \"buffer\", \"params\": {\"input\": \"Wells\", \"distance\": 1, \"output\": \"Made\"}}";
+        let params = json!({"script": script});
+        let ran = prepare(&s, &params).unwrap();
+        s.run("layer.credit", &json!({"layer": "Wells", "credit": "Agency B"})).unwrap();
+        super::super::reads::taking(&mut s, "script.run", ran, |s| s.run("script.run", &params)).unwrap();
+        assert_eq!(s.tools_taken, 1);
+        assert_eq!(s.map().layer_by_name("Made").unwrap().credit_shown(), Some("Agency A"));
     }
 }
 

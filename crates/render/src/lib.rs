@@ -3684,7 +3684,8 @@ fn add_layer_credits(attribution: &mut Vec<String>, map: &Map, scales: Option<&[
     let shown = |l: &rustgis_map::Layer| scales.map_or_else(|| map.shows(l), |ss| ss.iter().any(|&s| map.draws_at(l, s)));
     let credits = map.layers.iter().filter(|l| which(l) && shown(l)).filter_map(rustgis_map::Layer::credit_shown);
     for credit in credits.flat_map(rustgis_map::credits_in) {
-        if !attribution.contains(&credit) {
+        // A tile layer's can name several too.
+        if !attribution.iter().any(|a| *a == credit || rustgis_map::credits_in(a).contains(&credit)) {
             attribution.push(credit);
         }
     }
@@ -3721,8 +3722,12 @@ pub fn map_credits(map: &Map, scales: Option<&[f64]>) -> MapCredits {
     let mut failed_tiles = Vec::new();
     let mut push_unique = |list: Vec<String>| {
         for credit in list {
-            if !credits.contains(&credit) {
-                credits.push(credit);
+            // One that names several sources gives those not named yet, as a layer's does.
+            let several = rustgis_map::credits_in(&credit);
+            for credit in if several.len() > 1 { several } else { vec![credit] } {
+                if !credits.contains(&credit) {
+                    credits.push(credit);
+                }
             }
         }
     };

@@ -418,7 +418,8 @@ pub struct Layer {
     pub anonymous: bool,
     /// Who the data is from, for the map's credit line and a publication's sources: `None` takes
     /// what the file says (a GeoTIFF's Copyright tag), `Some("")` shows none, and other text
-    /// replaces it. At most [`MAX_CREDIT`] characters (`layer.credit`).
+    /// replaces it. At most [`MAX_CREDIT`] characters when typed (`layer.credit`); a layer made from
+    /// others has all of theirs ([`joined_credits`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit: Option<String>,
     /// What the user said is fine in it for Needs attention, with why ([`exclusions`]): shared by
@@ -3800,18 +3801,17 @@ pub struct ServiceChild {
 /// The most characters a layer's credit holds, as a tile layer's (`TileLayer::repair`).
 pub const MAX_CREDIT: usize = 500;
 
-/// What separates the credits of data from several sources in one text.
-const CREDITS: &str = " | ";
-
-/// The credits `credit` holds, each on one line: one, or those [`joined_credits`] joined.
+/// The credits `credit` holds, each on one line: one, or those [`joined_credits`] joined. A bar by
+/// itself, at an end too, separates them.
 pub fn credits_in(credit: &str) -> Vec<String> {
-    let words = credit.split_whitespace().collect::<Vec<_>>().join(" ");
-    words.split(CREDITS).filter(|c| !c.is_empty()).map(str::to_string).collect()
+    let words: Vec<&str> = credit.split_whitespace().collect();
+    words.split(|word| *word == "|").filter(|c| !c.is_empty()).map(|c| c.join(" ")).collect()
 }
 
 /// The credit of data made from data of `credits`: each of them once, on one line. One that joins
 /// several already is taken as those, so data made in several steps doesn't repeat them. `None`
-/// when none has any.
+/// when none has any. It can pass [`MAX_CREDIT`], which bounds a credit typed: cut, it would leave
+/// a source out.
 pub fn joined_credits<'a>(credits: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let mut joined: Vec<String> = Vec::new();
     for credit in credits.into_iter().flat_map(credits_in) {
@@ -3819,7 +3819,7 @@ pub fn joined_credits<'a>(credits: impl IntoIterator<Item = &'a str>) -> Option<
             joined.push(credit);
         }
     }
-    (!joined.is_empty()).then(|| joined.join(CREDITS))
+    (!joined.is_empty()).then(|| joined.join(" | "))
 }
 
 /// Most layer groups a map keeps (files are hostile).

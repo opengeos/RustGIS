@@ -70,9 +70,9 @@ pub trait TimeCube: Send + Sync {
     fn slice(&self, i: usize) -> Result<Option<(Arc<Raster>, usize)>, String>;
     /// What the cube holds, for the outputs' names.
     fn label(&self) -> String;
-    /// The credit of the map's layers it is read from, which its outputs keep (#5081); none for one
-    /// read from an address.
-    fn credit(&self) -> Option<&str> {
+    /// The credit of the map's layers the slices `steps` are read from, which what is made of those
+    /// keeps (#5081); none for a cube read from an address.
+    fn credit(&self, _steps: &[usize]) -> Option<String> {
         None
     }
     /// The steps taken when no period is asked for (a following Zarr layer's), as a range.
@@ -438,15 +438,12 @@ fn many_bands(p: &Value, needs: Needs) -> Result<(), String> {
     Ok(())
 }
 
-/// `outputs` with the cube's credit ([`TimeCube::credit`]), and with what reading its slices said
-/// ([`TimeCube::lost`]) on the first of them: said once for the run, not once a layer.
+/// `outputs` with what reading the cube's slices said ([`TimeCube::lost`]) on the first of them:
+/// said once for the run, not once a layer.
 fn with_lost(outputs: Result<Vec<Raster>, String>, cube: &dyn TimeCube) -> Result<Vec<Raster>, String> {
     let mut outputs = outputs?;
     if let Some(first) = outputs.first_mut() {
         first.lost = cube.lost().into();
-    }
-    for output in &mut outputs {
-        output.copyright = cube.credit().map(str::to_string);
     }
     Ok(outputs)
 }
@@ -461,8 +458,8 @@ pub struct Stack {
     /// Each slice on another is resampled onto it (nearest neighbour, as Raster Functions ›
     /// Resample does) as it is read, so only one is held at a time.
     grid: Option<Arc<Raster>>,
-    /// The credit of its layers.
-    credit: Option<String>,
+    /// Each slice's layer's credit, in the slices' order.
+    credits: Vec<Option<String>>,
 }
 
 impl Stack {
@@ -470,7 +467,14 @@ impl Stack {
     fn new(mut items: Vec<(f64, Arc<Raster>, usize)>, label: String) -> Stack {
         items.sort_by(|a, b| a.0.total_cmp(&b.0));
         let dates = items.iter().map(|i| i.0).collect();
-        Stack { items, dates, label, grid: None, credit: None }
+        Stack { items, dates, label, grid: None, credits: Vec::new() }
+    }
+
+    /// With each slice's date and its layer's credit, put in the slices' order.
+    fn credited(mut self, mut credits: Vec<(f64, Option<String>)>) -> Stack {
+        credits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.credits = credits.into_iter().map(|c| c.1).collect();
+        self
     }
 }
 
@@ -491,8 +495,8 @@ impl TimeCube for Stack {
     fn label(&self) -> String {
         self.label.clone()
     }
-    fn credit(&self) -> Option<&str> {
-        self.credit.as_deref()
+    fn credit(&self, steps: &[usize]) -> Option<String> {
+        rustgis_map::joined_credits(steps.iter().filter_map(|&i| self.credits.get(i)?.as_deref()))
     }
     /// The grid the slices are put on, known before any is read (or resampled).
     fn size(&self) -> Option<(usize, usize)> {
@@ -538,8 +542,8 @@ impl TimeCube for ZarrCube {
     fn label(&self) -> String {
         self.0.zt.variable.clone()
     }
-    fn credit(&self) -> Option<&str> {
-        self.2.as_deref()
+    fn credit(&self, _steps: &[usize]) -> Option<String> {
+        self.2.clone()
     }
     fn period(&self) -> (usize, usize) {
         self.0.period
@@ -672,9 +676,8 @@ fn zarr_cube(asked: super::zarr::CubeAsked, needs: Needs, credit: Option<String>
 }
 
 /// The credit of the map's layer `id`, for what is made from it.
-#[cfg(not(target_arch = "wasm32"))]
 fn layer_credit(s: &Session, id: Option<u32>) -> Option<String> {
-    rustgis_map::joined_credits(s.map().layer(id?).and_then(rustgis_map::Layer::credit_shown))
+    s.map().layer(id?).and_then(rustgis_map::Layer::credit_shown).map(str::to_string)
 }
 
 /// The cube a command's parameters name: a stack of layers, a Zarr variable, or a raster's bands.
@@ -748,11 +751,8 @@ pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn Tim
         // In a stack with mixed grids, the first layer supplies the output grid even when
         // its date is excluded. Otherwise only the selected dates contribute pixels.
         let input_dates: Vec<_> = items.iter().map(|(date, _, _)| *date).collect();
-        // The credits too are those of the layers whose pixels are read.
-        let mut credit = None;
+        let credits = input_dates.iter().zip(&sources).map(|(date, &(id, _))| (*date, layer_credit(s, Some(id)))).collect();
         if let Ok(selected) = steps(&input_dates, (0, input_dates.len()), p) {
-            let read = sources.iter().enumerate().filter(|(i, _)| selected.contains(i)).filter_map(|(_, &(id, _))| s.map().layer(id));
-            credit = rustgis_map::joined_credits(read.filter_map(rustgis_map::Layer::credit_shown));
             let used = grids.then_some(0).into_iter().chain(selected).filter_map(|i| {
                 let &(id, name) = sources.get(i)?;
                 let (_, raster, _) = items.get(i)?;
@@ -762,9 +762,8 @@ pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn Tim
                 s.notify_loss(rustgis_data::loss::LossCode::ApproximatedOverview, message);
             }
         }
-        let mut stack = Stack::new(items, common_label(&label));
+        let mut stack = Stack::new(items, common_label(&label)).credited(credits);
         stack.grid = first.filter(|_| grids);
-        stack.credit = credit;
         return Ok(Box::new(stack));
     }
     // Branch choice was captured without opening a collection/store.
@@ -818,8 +817,8 @@ pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn Tim
         }
         items.push((date, r.clone(), b));
     }
-    let mut stack = Stack::new(items, l.name.clone());
-    stack.credit = rustgis_map::joined_credits(l.credit_shown());
+    let credits = items.iter().map(|(date, ..)| (*date, layer_credit(s, Some(id)))).collect();
+    let stack = Stack::new(items, l.name.clone()).credited(credits);
     if let Some(message) = super::raster::overview_inputs([((), l.name.as_str(), r.as_ref())]) {
         s.notify_loss(rustgis_data::loss::LossCode::ApproximatedOverview, message);
     }
@@ -1205,11 +1204,13 @@ impl TrendRun {
             format!("{} p-value ({})", self.name, self.test.code()),
             format!("{} significant slope per {unit} (p < {})", self.name, self.alpha),
         ];
+        let credit = self.cube.credit(&self.steps);
         let outputs = names
             .into_iter()
             .zip(bands)
             .map(|(name, band)| {
                 Raster::new(name, grid.width, height, vec![band], grid.transform, grid.crs, None, raster::ColorHint::Gray, "Float32")
+                    .map(|r| with_credit(r, credit.as_deref()))
                     .map_err(|e| e.to_string())
             })
             .collect();
@@ -1995,6 +1996,12 @@ pub(crate) fn add_output_layers(s: &mut Session, made: &[(String, rustgis_map::r
         layers.push(add_output(s, name, layer.clone())?);
     }
     Ok(json!({ "layers": layers, "dates": dates }))
+}
+
+/// An output with the credit of the layers it is made from, written in its GeoTIFF.
+fn with_credit(mut r: Raster, credit: Option<&str>) -> Raster {
+    r.copyright = credit.map(str::to_string);
+    r
 }
 
 /// Adds one of them and gives its id. A credit its GeoTIFF can't hold as it is (a TIFF tag is
@@ -3075,7 +3082,8 @@ impl ReduceRun {
             let outputs = self
                 .groups
                 .iter()
-                .map(|(name, _)| {
+                .enumerate()
+                .map(|(g, (name, _))| {
                     let columns: Vec<Vec<f32>> = slots
                         .by_ref()
                         .take(per)
@@ -3087,6 +3095,7 @@ impl ReduceRun {
                     for (band, asset) in r.bands.iter_mut().zip(self.cube.assets()) {
                         band.name.clone_from(asset);
                     }
+                    r.copyright = self.credit_of(g);
                     Ok(r)
                 })
                 .collect();
@@ -3096,13 +3105,16 @@ impl ReduceRun {
             .groups
             .iter()
             .zip(bands)
-            .flat_map(|((name, _), columns)| {
+            .enumerate()
+            .flat_map(|(g, ((name, _), columns))| {
+                let credit = self.credit_of(g);
                 columns.into_iter().map(move |(class, band)| {
                     let name = match class {
                         Some(class) => format!("{name} class {class}"),
                         None => name.clone(),
                     };
                     Raster::new(name, grid.width, height, vec![band], grid.transform, grid.crs, None, raster::ColorHint::Gray, "Float32")
+                        .map(|r| with_credit(r, credit.as_deref()))
                         .map_err(|e| e.to_string())
                 })
             })
@@ -3112,6 +3124,12 @@ impl ReduceRun {
             name_days(&mut outputs);
         }
         Ok(outputs)
+    }
+
+    /// The credit of the layers of group `g`'s dates.
+    fn credit_of(&self, g: usize) -> Option<String> {
+        let steps: Vec<usize> = self.steps.iter().zip(&self.group_of).filter(|(_, of)| **of == g).map(|(step, _)| *step).collect();
+        self.cube.credit(&steps)
     }
 
     /// Whether first (or firstDate) leaves out what can't change a cell: a date's piece where each

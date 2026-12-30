@@ -1364,7 +1364,7 @@ impl Session {
         let node = self.tool_node(tool, params)?;
         // Of the layers named now: an approved plan's own node knows one an earlier step made only
         // by that step.
-        let credit = self.inputs_credit(&node);
+        let credit = self.inputs_credit(&node, params);
         let node = self.admit(node)?;
         let Op::Tool(pin) = &node.op else { return Err("not a tool".into()) };
         Ok(Authorized { op: ToolOp { pin: pin.clone(), params: pin.resolved.resolve_params(params)?, credit }, node })
@@ -1675,13 +1675,27 @@ impl Session {
     }
     /// The credit of what a tool makes of the layers `node` reads (#5081): theirs, as the map shows
     /// them now. `None` when none has any.
-    fn inputs_credit(&self, node: &Node) -> Option<String> {
+    fn inputs_credit(&self, node: &Node, params: &Value) -> Option<String> {
         let layer = |target: &Target| match target {
             Target::Layer { key, .. } => key.get(self),
             Target::LayerInMap { map, id, instance, .. } => LayerKey { map: *map, id: *id, instance: *instance }.get(self),
             _ => None,
         };
-        rustgis_map::joined_credits(node.targets.iter().filter_map(layer).filter_map(rustgis_map::Layer::credit_shown))
+        let targets = node.targets.iter().filter_map(layer);
+        // An input a GeoLibre tool lists as a file is no target, but takes a layer by its name.
+        #[cfg(feature = "geolibre")]
+        let targets = {
+            let names = match &node.op {
+                Op::Tool(pin) if pin.resolved().source() == Some(rustgis_geolibre::SOURCE) => {
+                    rustgis_geolibre::staged_names(pin.spec(), params).unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            targets.chain(names.into_iter().filter_map(|name| self.map().layer_by_name(name)))
+        };
+        #[cfg(not(feature = "geolibre"))]
+        let _ = params;
+        rustgis_map::joined_credits(targets.filter_map(rustgis_map::Layer::credit_shown))
     }
     /// Own private identity snapshots cross workers; display copies never become authority.
     fn continuation_for(&self, node: Arc<Node>) -> Result<Continuation, String> {
