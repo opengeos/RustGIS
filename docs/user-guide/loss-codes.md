@@ -164,11 +164,11 @@ A calculation gave no result for some rows, or for some points along a line over
 
 Z (height) or M (measure) values were not kept.
 
-**Where you see it:** reading KML altitudes, infinite ordinates in CSV or workbook WKT columns, unreadable DXF heights, infinite heights in LandXML, DXF or city-model lines, GeoJSON or TopoJSON positions with more numbers than a height, infinite values in a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server table, the curves of a SQL Server table, and its geographies larger than a hemisphere, which its server makes straight without theirs, the measures of a File Geodatabase's multipatches or heights and measures there that can't be read, the measures of an ArcGIS layer read in GeoJSON (its server leaves them out), infinite values in sources read through GDAL or DuckDB, or shapes with curves read through GDAL (it leaves their measures and some heights out as it makes them straight); exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT holds both, GeoJSON and GeoParquet 1.1 heights only), or can't be told from no data there (below -1e38 in a Shapefile); a GeoJSON line with Z or M values given to Cut Polygon or Reshape (`edit.cutPolygon`, `edit.reshape`), or a geometry with numbers past the height given to Create Feature or Set Geometry (`edit.addFeature`, `edit.setGeometry`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, a Merge of polygons or with a feature that has none, or a shape brought back from an offline area; Cut Polygon or Reshape where vertices at one place had different values, of which one vertex's are kept.
+**Where you see it:** reading malformed or overflowing KML altitudes, unreadable, overflowing or excess GML ordinates, GML boxes and envelopes expanded into flat rings, infinite ordinates in CSV or workbook WKT columns, unreadable DXF heights, infinite heights in LandXML, DXF or city-model lines, GeoJSON or TopoJSON positions with more numbers than a height, infinite values in a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server table, the curves of a SQL Server table, and its geographies larger than a hemisphere, which its server makes straight without theirs, the measures of a File Geodatabase's multipatches or heights and measures there that can't be read, the measures of an ArcGIS layer read in GeoJSON (its server leaves them out), infinite values in sources read through GDAL or DuckDB, or shapes with curves read through GDAL (it leaves their measures and some heights out as it makes them straight); exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT holds both, GeoJSON and GeoParquet 1.1 heights only), or can't be told from no data there (below -1e38 in a Shapefile); a GeoJSON line with Z or M values given to Cut Polygon or Reshape (`edit.cutPolygon`, `edit.reshape`), or a geometry with numbers past the height given to Create Feature or Set Geometry (`edit.addFeature`, `edit.setGeometry`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, a Merge of polygons or with a feature that has none, or a shape brought back from an offline area; Cut Polygon or Reshape where vertices at one place had different values, of which one vertex's are kept.
 
 Overlay tools also report a new vertex where its source edges cannot supply a value, and a position where coincident source vertices with different values become one.
 
-**What to do:** Keep the source file where heights or measures matter. GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server tables, ArcGIS layers, CSV and workbook WKT columns, and sources read through GDAL or DuckDB keep both where the geometry supports them. Exceptions include File Geodatabase multipatches, SQL Server curves and geographies larger than a hemisphere, and the measures and some heights of layers with curves read through GDAL. GeoJSON and TopoJSON keep heights. LandXML, supported DXF entities and city-model lines also keep vertex heights. To export features with both, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT. GeoJSON and GeoParquet 1.1 keep heights on export.
+**What to do:** Keep the source file where heights or measures matter. GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server tables, ArcGIS layers, GML, CSV and workbook WKT columns, and sources read through GDAL or DuckDB keep both where the geometry supports them. Exceptions include File Geodatabase multipatches, SQL Server curves and geographies larger than a hemisphere, GML boxes and envelopes, and the measures and some heights of layers with curves read through GDAL. GeoJSON, TopoJSON and KML keep heights. LandXML, supported DXF entities and city-model lines also keep vertex heights. To export features with both, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT. GeoJSON and GeoParquet 1.1 keep heights on export.
 
 ### `dropped.unreadable-z` { #dropped.unreadable-z }
 
@@ -192,7 +192,7 @@ A **Reproject Vector** output kept in WGS 84 is not one with an unknown system: 
 
 A vertical system for heights is not kept: one a coordinate system gives, so heights are read as they are, without it, or a layer's own, which an exported file does not say.
 
-**Where you see it:** exporting a layer whose heights are in a known vertical system to GeoJSON, whose heights are above the WGS 84 ellipsoid, to a Shapefile or a PostGIS table, whose `.prj` or SRID gives the horizontal system alone, or to a GeoPackage, FlatGeobuf or GeoParquet in a coordinate system it can't be written beside, such as a local one (otherwise these three are written with it, and GeoParquet refuses a horizontal system with no EPSG code); exporting heights to a coordinate system that names another vertical system than theirs, such as `EPSG:7415`, since they are written as they are, not converted; reading a `.prj` or other coordinate system text that gives a vertical system after its horizontal one, `,VERTCS[...]`, or in a compound system (`COMPD_CS[...]`, `COMPOUNDCRS[...]`), into a layer that keeps no heights, a raster, or when it is not one EPSG has (not every reader says it yet: see [Coordinate Systems and Accuracy](coordinates.md)); publishing a layer in another system back to a Shapefile with such a `.prj`, which is replaced; adding an ArcGIS layer whose description names a vertical system that isn't one EPSG has, or names one when the layer is read in GeoJSON, which has no place for it. Reading heights above the ellipsoid, from a file or a plugin (`"ellipsoidal"`), gives it when they can't be recorded so: when they are in another unit than metres or on another datum than the coordinates, when RustGIS has no conversion from that datum to WGS 84, when the system is only read as longitude/latitude, such as another body's, and for an ArcGIS layer. They are recorded as in an unknown vertical system. An edit published in the file's own system keeps its `.prj` as it is. A tool that reads several layers, such as Merge, gives it when their heights are in different vertical systems, or one's isn't known: the heights are as they were in each layer, and the result's vertical system is recorded as unknown.
+**Where you see it:** exporting a layer whose heights are in a known vertical system to GeoJSON, whose heights are above the WGS 84 ellipsoid, to a Shapefile or a PostGIS table, whose `.prj` or SRID gives the horizontal system alone, or to a GeoPackage, FlatGeobuf or GeoParquet in a coordinate system it can't be written beside, such as a local one (otherwise these three are written with it, and GeoParquet refuses a horizontal system with no EPSG code); exporting heights to a coordinate system that names another vertical system than theirs, such as `EPSG:7415`, since they are written as they are, not converted; reading a `.prj` or other coordinate system text that gives a vertical system after its horizontal one, `,VERTCS[...]`, or in a compound system (`COMPD_CS[...]`, `COMPOUNDCRS[...]`), into a layer that keeps no heights, a raster, or when it is not one EPSG has (not every reader says it yet: see [Coordinate Systems and Accuracy](coordinates.md)); reading a GML feature whose compound `srsName` names a vertical system RustGIS can't read, or a GML layer whose heights use different vertical systems; publishing a layer in another system back to a Shapefile with such a `.prj`, which is replaced; adding an ArcGIS layer whose description names a vertical system that isn't one EPSG has, or names one when the layer is read in GeoJSON, which has no place for it. Reading heights above the ellipsoid, from a file or a plugin (`"ellipsoidal"`), gives it when they can't be recorded so: when they are in another unit than metres or on another datum than the coordinates, when RustGIS has no conversion from that datum to WGS 84, when the system is only read as longitude/latitude, such as another body's, and for an ArcGIS layer. They are recorded as in an unknown vertical system. An edit published in the file's own system keeps its `.prj` as it is. A tool that reads several layers, such as Merge, gives it when their heights are in different vertical systems, or one's isn't known: the heights are as they were in each layer, and the result's vertical system is recorded as unknown. Reading KML reports the absolute altitudes whose EGM96 reference is lost when the same layer holds relative or clamped altitudes.
 
 **What to do:** Nothing changes in x and y. Where heights matter, note the vertical system the message names, and compare heights only with data in the same one. A layer with heights is never published over a `.prj` that names their vertical system in this way: the publish is refused, so export a copy instead.
 
@@ -317,7 +317,8 @@ For Japanese, Chinese or Korean, try Noto Sans CJK.
 
 A layer's drop shadow or outer glow was left out of a drawing, in whole or in part, because there
 wasn't memory for it, because a tilted view's extrusions cast none of it, or because a shadow's
-offset moved it mostly outside the layer's legend rows.
+offset moved it mostly outside the layer's legend rows. Or a layer's extruded features were drawn
+over one another without its feature blend.
 
 **Where you see it:** drawing a map on screen, or anything that draws one (a map export, a layout,
 report or presentation, a preview, an animation or a shared item), with a layer that has a drop
@@ -334,9 +335,13 @@ shadow or an outer glow, when:
 - a layout's legend has rows of the layer, and the shadow's offset moves the swatch's shape more
   than half out of its row, so the row shows only part of the shadow or none.
 
+And with a layer whose extruded polygons have a [feature blend](cartography.md#layer-effects) other
+than Normal, in any view.
+
 **What to do:** Export a smaller map or page, or draw a smaller view, which may leave memory for
 it. In a tilted view, set the tilt to 0: a view with no tilt casts the effect under the extruded
-layer. In a legend, a taller legend patch or a smaller shadow offset may show it.
+layer. In a legend, a taller legend patch or a smaller shadow offset may show it. For extruded
+features, turn the extrusion off, or set the layer's feature blend to Normal.
 
 ### `dropped.legend-swatch` { #dropped.legend-swatch }
 
@@ -573,7 +578,7 @@ A layer's blend mode was left out of a web map, web scene, web layer, web style 
 
 **Where you see it:** sharing a map or layer as one of these (`share.webMap`, `share.webScene`,
 `share.webLayer`, `share.webStyle`, Hosted Imagery's tiles), when a layer in it has a [blend mode](cartography.md#layer-effects)
-other than Normal.
+or [feature blend](cartography.md#layer-effects) other than Normal.
 
 **What to do:** Set the blend again in the program that shows the item, if it has one, or share a picture of the map, which keeps it.
 
@@ -1445,13 +1450,14 @@ such pages are.
 
 ### `approximated.pdf-blend` { #approximated.pdf-blend }
 
-A PDF blends a layer set to the Additive blend with Screen, as PDF has no blend mode that sums colours: it looks the same over black, and can be darker elsewhere.
+A PDF blends a layer, or a layer's features, set to the Additive blend with Screen, as PDF has no blend mode that sums colours: it looks the same over black, and can be darker elsewhere.
 
 **Where you see it:** exporting the map, a layout, a report or a presentation to PDF, when a
-raster, feature or tile layer on it has the [Additive blend](cartography.md#layer-effects) and the
+raster, feature or tile layer on it has the [Additive blend](cartography.md#layer-effects), or a
+feature layer's features blend so with each other, and the
 page is kept as vectors. One notice names the layers, or the map frame that holds them.
 
-**What to do:** Export a PNG, or an SVG to open in a web browser, where the colours are summed; or set the layer's blend to Screen, so that the map and the PDF look alike.
+**What to do:** Export a PNG, or an SVG to open in a web browser, where the colours are summed; or set the blend that is Additive, the layer's or its features', to Screen, so that the map and the PDF look alike.
 
 ### `approximated.label-repel` { #approximated.label-repel }
 

@@ -471,6 +471,41 @@ fn several_threads_record_the_same_as_one() {
     assert!(several.data() == one.data() && several.data() == at_once.data());
 }
 
+/// Features that blend with each other hold gradients whole, each one picture or several, alone or
+/// with other strokes: as each feature drawn apart and laid down with the blend.
+#[test]
+fn blended_features_hold_their_gradients_whole() {
+    let blend = rustgis_map::effects::Blend::Multiply;
+    let mut together = crate::Canvas::new(500, 400).unwrap();
+    let mut apart = Pixmap::new(500, 400).unwrap();
+    for (n, ends) in
+        [[(20.0, 20.0), (480.0, 380.0)], [(20.0, 380.0), (480.0, 20.0)], [(100.0, 127.5), (130.0, 127.5)]].into_iter().enumerate()
+    {
+        let mut path = tiny_skia::PathBuilder::new();
+        path.move_to(ends[0].0, ends[0].1);
+        path.line_to(ends[1].0, ends[1].1);
+        let path = path.finish().unwrap();
+        let feature = |pm: &mut crate::Canvas| {
+            let wide = |width| tiny_skia::Stroke { width, ..Default::default() };
+            if n == 1 {
+                pm.stroke_path(&path, &crate::paint(Rgba::rgb(0, 120, 0), 1.0), &wide(24.0), tiny_skia::Transform::identity(), None);
+            }
+            super::draw(pm, &super::Along::of_path(&path), FADE, &wide(12.0), None, 0.0);
+        };
+        together.next_feature(blend);
+        feature(&mut together);
+        let mut own = crate::Canvas::new(500, 400).unwrap();
+        feature(&mut own);
+        let paint = tiny_skia::PixmapPaint { blend_mode: crate::blend_mode(blend), ..Default::default() };
+        apart.draw_pixmap(0, 0, own.pixmap().as_ref(), &paint, tiny_skia::Transform::identity(), None);
+    }
+    together.end_features();
+    together.end_bands();
+    // (A feature's plain stroke is cut at a band's edge.)
+    let most = together.pixmap().data().iter().zip(apart.data()).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(most <= Some(3), "{most:?}");
+}
+
 /// A masked layer's pictures drawn in bands say they are pictures in the file, once.
 #[test]
 fn a_banded_gradient_says_it_is_a_picture() {
@@ -493,7 +528,7 @@ fn a_picture_past_memory_fails_the_canvas() {
     path.line_to(9.0, 9.0);
     let path = path.finish().unwrap();
     for (waits, side) in [(false, 1000), (true, 1000), (false, 1100), (true, 1100)] {
-        // Recorded, at the shorter side.
+        // Recorded at 1000 pixels, drawn on a plain canvas at 1100.
         let recorded = side == 1000;
         let mut pm = if recorded { crate::Canvas::recording(side, side) } else { crate::Canvas::new(side, side) }.unwrap();
         if waits {

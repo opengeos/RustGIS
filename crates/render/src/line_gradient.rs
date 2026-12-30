@@ -286,7 +286,7 @@ pub(crate) struct Cell {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Made {
     /// Whether to look for colour in them: they end up in a recording, which says so.
-    pub(crate) look: bool,
+    pub(crate) check_colour: bool,
     /// One had some.
     pub(crate) drew: bool,
     /// Memory ran out for one.
@@ -294,8 +294,8 @@ pub(crate) struct Made {
 }
 
 impl Made {
-    pub(crate) fn looking(look: bool) -> Made {
-        Made { look, ..Made::default() }
+    pub(crate) fn looking(check_colour: bool) -> Made {
+        Made { check_colour, ..Made::default() }
     }
 }
 
@@ -339,7 +339,7 @@ impl Cell {
         let cut = PixmapPaint { blend_mode: BlendMode::DestinationIn, ..PixmapPaint::default() };
         let up = MARGIN as i32 + rows.start.saturating_sub(edges.start) as i32;
         colours.draw_pixmap(-(MARGIN as i32), -up, mask.as_ref(), &cut, Transform::identity(), None);
-        made.drew |= made.look && colours.pixels().iter().any(|p| p.alpha() > 0);
+        made.drew |= made.check_colour && colours.pixels().iter().any(|p| p.alpha() > 0);
         Some(colours)
     }
 }
