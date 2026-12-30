@@ -177,8 +177,6 @@ fn elements(
                 let em = size.clamp(2.0, 400.0) * 1.33 / PT_PER_MM;
                 let ls = f64::from(style.line_spacing);
                 let under = em * f64::from(crate::text::styled_base(1.0, style.face));
-                let sized = words.lines().take(200).any(|(l, _)| l.resized());
-                let up = if sized { 0.0 } else { under };
                 let top = y + crate::layout::text_shift(style.valign, h, em, words, ls);
                 let (anchor, tx) = match style.align {
                     TextAlign::Left => ("start", x),
@@ -187,16 +185,22 @@ fn elements(
                 };
                 // A spread line (#5198) a word at a time, each where the page draws it, so it stays
                 // text with its spaces: `None` for a line drawn whole.
-                let lines: Vec<(f64, Line, Option<Vec<(Line, f64)>>)> = words
+                let kept: Vec<_> = words
                     .lines()
                     .take(200)
                     .scan(0.0, |above, l| {
                         let tall = f64::from(l.0.scale());
                         let ly = top + em * (0.6 * tall + 1.25 * ls * *above);
                         *above += tall;
-                        (ly <= y + h + em * tall).then_some((ly + under * tall - up, l))
+                        (ly <= y + h + em * tall).then_some((ly + under * tall, l))
                     })
+                    .collect();
+                // Told from the lines drawn alone: one past the frame moves none of them.
+                let up = if kept.iter().any(|(_, (l, _))| l.resized()) { 0.0 } else { under };
+                let lines: Vec<(f64, Line, Option<Vec<(Line, f64)>>)> = kept
+                    .into_iter()
                     .map(|(ly, (l, spread))| {
+                        let ly = ly - up;
                         let pieces = spread.then(|| crate::layout::spread_pieces_mm(l, w, *size, style)).flatten();
                         (ly, l, pieces)
                     })
