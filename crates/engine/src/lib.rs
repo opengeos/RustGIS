@@ -1089,6 +1089,7 @@ struct ProjectWork {
     raster_results: Vec<(u64, cmd::workflows::Made)>,
     /// The ids of the Analysis workflows running on a thread (see
     /// [`cmd::workflows::raster_start`]), apart from the downloads'.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     raster_runs: Vec<(u64, policy::Continuation)>,
 }
 
