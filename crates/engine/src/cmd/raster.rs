@@ -4941,20 +4941,21 @@ pub(crate) fn every_band_bytes(r: &Raster, path: &str, most: usize) -> Result<Ve
     })
 }
 
-/// The plain file of band `bi` of `r` (every band when `every`), encoded in memory for `path` and held to `most` bytes (what the
-/// memory plans for: [`plain_room`]): a raster too large for it is refused with the way out, not left to run the computer out
-/// of memory.
-pub(crate) fn plain_bytes(r: &Raster, bi: usize, every: bool, path: &str, most: usize) -> Result<Vec<u8>, String> {
+/// Encode the warp under the plain file's memory limit. The writer reports its sample type when
+/// extra bands needed the all-band layout (including grey with alpha).
+pub(crate) fn plain_bytes(r: &Raster, path: &str, most: usize) -> Result<(Vec<u8>, Option<raster::PixelType>), String> {
     let limit = Limit::new(most);
-    let encoded = if every { raster::geotiff::write_all_within(r, &limit) } else { raster::geotiff::write_within(r, bi, &limit) };
-    encoded.map_err(|why| {
+    raster::geotiff::write_all_within_report(r, &limit).map_err(|why| {
         if limit.passed() {
-            let advice = if every && !raster::cogwrite::bands_written(r, bi).is_ok_and(|bands| bands.len() == r.band_count()) {
-                "Use a larger cellSize or write a smaller raster."
-            } else {
+            let advice = if raster::cogwrite::bands_written(r, 0).is_ok_and(|bands| bands.len() == r.band_count()) {
                 "For a cloud-optimised file written in pieces, leave cog out. You can also write a smaller raster."
+            } else {
+                "Use a larger cellSize or write a smaller raster."
             };
-            format!("{path}: a plain GeoTIFF would take more than the {} MiB there is memory for. {advice}", super::exports::mib(most))
+            rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
+                "{path}: a plain GeoTIFF would take more than the {} MiB there is memory for. {advice}",
+                super::exports::mib(most)
+            ))
         } else {
             why.code().map_or_else(|| why.to_string(), |code| code.message(&why))
         }
@@ -4968,17 +4969,6 @@ pub(crate) fn plain_room() -> usize {
         return room;
     }
     rustgis_data::memory::planned(256 << 20, usize::MAX, 1)
-}
-
-/// A warp's plain file needs the every-band writer when the usual one would omit a grey picture's alpha or any data bands.
-pub(super) fn warp_needs_all(r: &Raster) -> bool {
-    raster::geotiff::written_bands(r, 0).len() < r.band_count()
-}
-
-/// A warp's plain file under [`plain_room`], and whether it took the every-band writer.
-pub(crate) fn plain_file(r: &Raster, path: &str) -> Result<(Vec<u8>, bool), String> {
-    let every = warp_needs_all(r);
-    Ok((plain_bytes(r, 0, every, path, plain_room())?, every))
 }
 
 #[cfg(test)]
@@ -5295,20 +5285,20 @@ fn wrote_with_note(
     }
 }
 
-/// Writes a tool's raster file, a Cloud Optimized GeoTIFF (a plain one when `cog` is false), and reports the same export
-/// notes as `share.exportRaster`.
-pub(super) fn write_and_report(s: &mut Session, r: &Raster, bi: usize, path: &str, cog: bool) -> Result<Value, String> {
-    let wrote = if cog {
-        write_geotiff_with_guidance(r, bi, true, path, RESULT_BAND)?
+/// Writes the warp's file and reports the same export notes as `share.exportRaster`. Returns
+/// the COG details and the sample type when a plain file needed the all-band layout.
+pub(super) fn write_and_report(s: &mut Session, r: &Raster, path: &str, cog: bool) -> Result<(Value, Option<raster::PixelType>), String> {
+    let (wrote, all_band_type) = if cog {
+        (write_geotiff_with_guidance(r, 0, true, path, RESULT_BAND)?, None)
     } else {
-        let (bytes, every) = plain_file(r, path)?;
+        let (bytes, kind) = plain_bytes(r, path, plain_room())?;
         rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
-        wrote_geotiff(r, bi, every, path, None, RESULT_BAND, None)?
+        (wrote_geotiff(r, 0, kind.is_some(), path, None, RESULT_BAND, None)?, kind)
     };
     for note in wrote.notes {
         s.say_written(note);
     }
-    Ok(wrote.answer)
+    Ok((wrote.answer.get("cog").cloned().unwrap_or(Value::Null), all_band_type))
 }
 
 /// What the selected GeoTIFF writer keeps, changes or leaves out, shared by files and downloads.

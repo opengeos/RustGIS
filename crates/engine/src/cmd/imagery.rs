@@ -866,6 +866,7 @@ struct Staged {
     file: rustgis_data::io::StagedWrite,
     notes: rustgis_data::loss::Notes,
     cog: Value,
+    all_band_type: Option<raster::PixelType>,
 }
 
 impl WarpPlan {
@@ -883,10 +884,12 @@ impl WarpPlan {
         if cog && let (Some(path), WarpOut::Raster(out)) = (path, &warped.out) {
             let kept = raster::cogwrite::bands_written(out, 0).map_err(|e| super::exports::data_error(&e, path))?.len();
             if kept < out.band_count() {
-                return Err(format!(
-                    "{path}: a cloud-optimised GeoTIFF would keep only {kept} of the warped layer's {} bands. Set \"cog\" to false to write all of them in a plain GeoTIFF.",
-                    out.band_count()
-                ));
+                let code = rustgis_data::error::ErrorCode::CogBandLimit;
+                return Err(code.message(format!(
+                    "{path}: a cloud-optimised GeoTIFF would keep only {kept} of the warped layer's {} bands. {}",
+                    out.band_count(),
+                    code.spec().action
+                )));
             }
         }
         Ok(warped)
@@ -1306,17 +1309,19 @@ pub(crate) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
                 warped.crs_used = rustgis_data::raster::crs::take_used();
                 warped.crs_converted = rustgis_data::raster::crs::take_approximated();
                 if let (Some(path), WarpOut::Raster(out)) = (&path, &warped.out) {
+                    let mut all_band_type = None;
                     let written = if cog {
                         super::raster::write_cog_staged(out, 0, path, super::raster::RESULT_BAND)
                     } else {
-                        super::raster::plain_file(out, path).and_then(|(bytes, every)| {
-                            super::raster::write_plain_staged(out, 0, every, path, super::raster::RESULT_BAND, Some(&bytes))
+                        super::raster::plain_bytes(out, path, super::raster::plain_room()).and_then(|(bytes, kind)| {
+                            all_band_type = kind;
+                            super::raster::write_plain_staged(out, 0, kind.is_some(), path, super::raster::RESULT_BAND, Some(&bytes))
                         })
                     };
                     match written {
                         Ok((wrote, file)) => {
-                            warped.written =
-                                Some(Staged { file, notes: wrote.notes, cog: wrote.answer.get("cog").cloned().unwrap_or(Value::Null) });
+                            let cog = wrote.answer.get("cog").cloned().unwrap_or(Value::Null);
+                            warped.written = Some(Staged { file, notes: wrote.notes, cog, all_band_type });
                         }
                         Err(e) => done = Err(e),
                     }
@@ -1426,10 +1431,10 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
         // The plan makes no layer for a kept scan.
         (WarpOut::Layer(_), None) if keep => return Err("the warp was made for a layer; ask again".into()),
         (WarpOut::Raster(out), Some(path)) => {
-            match written {
+            let (details, all_band_type) = match written {
                 // A warp made ahead wrote its file beside its place: put there now, the source being the one it was made from.
                 // As the inline write does: the file renamed into place, with what its writer said joined to a failure.
-                Some(Staged { file, notes, cog }) => {
+                Some(Staged { file, notes, cog, all_band_type }) => {
                     let said: Vec<String> = notes.texts().map(str::to_string).collect();
                     file.commit().map_err(|e| {
                         let error = super::exports::io_error(&e, path);
@@ -1438,21 +1443,13 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
                     for note in notes {
                         s.say_written(note);
                     }
-                    info["cog"] = cog;
+                    (cog, all_band_type)
                 }
-                None => {
-                    let wrote = super::raster::write_and_report(s, &out, 0, path, cog)?;
-                    info["cog"] = wrote.get("cog").cloned().unwrap_or(Value::Null);
-                }
-            }
-            // The every-band writer stores non-byte rasters as Float32. Say so only once the file is in place.
-            if !cog && !matches!(out.data_type.as_str(), "UInt8" | "Float32") && super::raster::warp_needs_all(&out) {
-                let opaque = raster::alpha_max(&out.data_type);
-                let alpha = match alpha_band(&out) {
-                    Some(i) if opaque > 1.0 => format!(", with alpha in band {} divided by {opaque} to keep its opacity", i + 1),
-                    _ => String::new(),
-                };
-                s.notify_written(format!("{path}: {} pixels written as Float32{alpha}", out.data_type));
+                None => super::raster::write_and_report(s, &out, path, cog)?,
+            };
+            info["cog"] = details;
+            if all_band_type == Some(raster::PixelType::Float32) && out.data_type != "Float32" {
+                report_float_warp(s, path, &out);
             }
             info["path"] = json!(path);
             RasterLayer::from_path(*out, path.clone())
@@ -1578,6 +1575,28 @@ pub(crate) fn project_work(s: &Session, p: &Value) -> Result<super::workflows::W
         notes.extend(losses.into_iter().map(|(code, text)| (rustgis_data::loss::Note::loss(code, text.english()), false)));
         made.map_err(|e| with_notes(e, &notes))
     }))
+}
+
+/// The file has been committed. Its Float32 alpha has the same opacity but a different numeric
+/// scale on reopen. A type change alone (e.g. to keep empty corners) doesn't change the samples.
+fn report_float_warp(s: &mut Session, path: &str, out: &Raster) {
+    use crate::notice_text::NoticeText;
+    let mark = s.notice_mark();
+    let path = ("path", path.to_string().into());
+    let source = ("type", out.data_type.clone().into());
+    let opaque = raster::alpha_max(&out.data_type);
+    if let Some(i) = alpha_band(out).filter(|_| opaque > 1.0) {
+        s.notify_loss(
+            LossCode::ChangedAlphaScale,
+            NoticeText::format(
+                "{path}: {type} pixels written as Float32, with alpha in band {band} divided by {divisor} to keep its opacity",
+                [path, source, ("band", (i + 1).to_string().into()), ("divisor", opaque.to_string().into())],
+            ),
+        );
+    } else {
+        s.notify_text(NoticeText::format("{path}: {type} pixels written as Float32", [path, source]), false);
+    }
+    s.retain_written_notices(mark);
 }
 
 /// Report categorical labels removed by value-mixing resampling, with bounded band numbers.
@@ -3958,11 +3977,7 @@ fn block_means(read: &rustgis_data::raster::PartRead, k: u32, cols: (u32, u32), 
 /// The band of `r` that says which of its pixels have a value: an RGB raster's fourth when it
 /// says it is alpha, grey and alpha's second.
 fn alpha_band(r: &Raster) -> Option<usize> {
-    match r.color {
-        ColorHint::Rgb { alpha: true } if r.band_count() >= 4 => Some(3),
-        ColorHint::GrayAlpha if r.band_count() >= 2 => Some(1),
-        _ => None,
-    }
+    r.color.alpha(r.band_count()).map(|(band, _)| band)
 }
 
 /// One resampled pixel of band `b` of `r`, from its pixels at `cells` (indexes into a band's

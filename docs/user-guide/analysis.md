@@ -3147,7 +3147,10 @@ commands described here aren't on the tab or part of the extension, and run whet
   becomes a new layer with `name`; `path` also writes it as a cloud-optimised GeoTIFF, which then is the layer's
   file. If the cloud-optimised writer would leave out bands, the command stops before writing.
   Use `"cog": false` for a plain GeoTIFF with every band. A `UInt16` grey image with alpha is written
-  as `Float32` in that file, with alpha divided by 65535 to preserve opacity. On a fitted scan,
+  as `Float32` in that file, with alpha divided by 65535 to preserve opacity. A byte image can
+  need floats too, for example when a turn leaves empty corners with no no-data marker. The
+  all-band writer reports that type change and [any change of alpha scale](loss-codes.md#changed.alpha-scale).
+  On a fitted scan,
   `name` with `path` makes the layer from the scan's file and writes the result in one step,
   leaving the scan as it is. A `path` can't be the layer's own file, another layer's or table's
   source, or the open project.

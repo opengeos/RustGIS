@@ -351,9 +351,10 @@ fn a_plain_file_too_large_for_memory_is_refused_with_a_way_out() {
     let (s, dir) = fitted();
     clean_after(&dir, || {
         let raster = crate::cmd::imagery::raster(&s, &json!({"layer": "portrait"}), "test fixture").unwrap();
-        let said = crate::cmd::raster::plain_bytes(&raster, 0, false, "out.tif", 1).unwrap_err();
+        let said = crate::cmd::raster::plain_bytes(&raster, "out.tif", 1).unwrap_err();
+        assert!(said.starts_with("[error.memory-budget-exceeded]"), "{said}");
         assert!(said.contains("out.tif") && said.contains("memory") && said.contains("cog"), "{said}");
-        let bytes = crate::cmd::raster::plain_bytes(&raster, 0, false, "out.tif", 64 << 20).unwrap();
+        let (bytes, _) = crate::cmd::raster::plain_bytes(&raster, "out.tif", 64 << 20).unwrap();
         assert_eq!(bytes, rustgis_data::raster::geotiff::write(&raster, 0).unwrap());
         // The command holds to it, here and ahead: nothing is written or added, and a cloud-optimised file, written in pieces,
         // still is.
@@ -460,6 +461,7 @@ fn a_warp_refuses_a_cog_that_cant_hold_every_band_before_writing() {
                     crate::cmd::reads::read_land(&mut s, read)
                 }
                 .unwrap_err();
+                assert!(error.starts_with("[error.cog-band-limit]"), "{error}");
                 assert!(error.contains(&format!("{kept} of")) && error.contains(&format!("{} bands", values.len())), "{error}");
                 assert!(error.contains("cog") && error.contains("false"), "{error}");
                 assert_eq!(listing(&dir), ["saved.tif"]);
@@ -484,6 +486,7 @@ fn a_plain_warp_too_large_for_memory_does_not_suggest_a_cog_that_would_drop_band
         let result = ahead(&mut s, &p);
         crate::cmd::raster::PLAIN_ROOM.with(|room| room.set(None));
         let error = result.unwrap_err();
+        assert!(error.starts_with("[error.memory-budget-exceeded]"), "{error}");
         assert!(error.contains("memory") && error.contains("smaller") && !error.contains("cog"), "{error}");
         assert!(listing(&dir).is_empty());
         assert_eq!(s.map().layers.len(), 1);
@@ -526,7 +529,50 @@ fn a_warp_reports_scaled_alpha_only_for_the_plain_float_file() {
                 let notes = said.iter().filter(|n| n.text.contains("Float32") && n.text.contains("alpha")).collect::<Vec<_>>();
                 assert_eq!(notes.len(), usize::from(!cog));
                 if !cog {
-                    assert!(notes[0].text.contains("UInt16") && notes[0].text.contains("65535") && notes[0].loss().is_none());
+                    assert!(notes[0].text.contains("UInt16") && notes[0].text.contains("65535"));
+                    assert_eq!(notes[0].loss().map(|code| code.spec().id), Some("changed.alpha-scale"));
+                    assert!(notes[0].translated(|key, _| key.to_string()).unwrap().contains("{band}"));
+                }
+            }
+        }
+    });
+}
+
+/// A turn leaves NaN corners in a two-band grey image. A no-data value outside 0–255 also needs a float file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_plain_warp_reports_the_type_the_writer_chose_for_bytes() {
+    use rustgis_data::raster::ColorHint;
+    let dir = output_dir();
+    clean_after(&dir, || {
+        let file = dir.join("saved.tif");
+        for (color, marker, turn, floats) in [
+            (ColorHint::Gray, None, true, true),
+            (ColorHint::Gray, None, false, false),
+            (ColorHint::GrayAlpha, Some(-1.), false, true),
+            (ColorHint::GrayAlpha, Some(255.), false, false),
+        ] {
+            for inline in [true, false] {
+                let (mut s, mut p) = band_warp(&file, color.clone(), &[20., 128.], "UInt8", marker);
+                p["cog"] = json!(false);
+                if turn {
+                    p["points"] = json!([[0, 0, 10, 24], [4, 0, 14, 22], [0, 4, 8, 20], [4, 4, 12, 18]]);
+                }
+                let mark = s.notice_mark();
+                if inline { s.run("raster.georeference", &p) } else { ahead(&mut s, &p) }.unwrap();
+                let layer = s.map().layer_by_name("result").unwrap().raster.as_ref().unwrap();
+                let read = layer.read_source().unwrap();
+                assert_eq!(read.data_type, if floats { "Float32" } else { "UInt8" });
+                let values = &read.bands[1].data;
+                assert_eq!(values.iter().any(|v| v.is_nan()), turn);
+                let scaled = floats && color == ColorHint::GrayAlpha;
+                assert!(values.contains(&(if scaled { 128. / 255. } else { 128. })));
+                let said = s.notices_since(mark);
+                let notes: Vec<_> = said.iter().filter(|n| n.text.contains("UInt8") && n.text.contains("Float32")).collect();
+                assert_eq!(notes.len(), usize::from(floats));
+                if floats {
+                    assert_eq!(notes[0].text.contains("divided by 255"), scaled);
+                    assert_eq!(notes[0].loss().map(|code| code.spec().id), scaled.then_some("changed.alpha-scale"));
                 }
             }
         }
