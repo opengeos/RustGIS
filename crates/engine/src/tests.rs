@@ -26945,6 +26945,68 @@ fn serve_routes(routes: Vec<(&'static str, String)>, n: usize) -> String {
     base
 }
 
+/// What `stac.collections` and `stac.addAsset` ask of a STAC server is read on a thread, with Cancel, and
+/// not asked again as it lands (#6402): the answers, notices and layers are those of a command run at once.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stac_collections_and_items_are_read_on_their_thread() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    let served = |requests: usize| {
+        let item = r#"{"type": "Feature", "id": "S2_1", "geometry": null, "properties": {"datetime": "2024-06-02T10:30:00Z"}, "links": [],
+            "assets": {"places": {"href": "{base}/data/places.geojson", "type": "application/geo+json", "roles": ["data"]}}}"#;
+        let places = r#"{"type": "Feature", "properties": {"n": 1}, "geometry": {"type": "Point", "coordinates": [7.5, 46.5]}}"#;
+        let routes = vec![
+            ("/v1/collections/s2/items/", item.to_string()),
+            ("/v1/collections", r#"{"collections": [{"id": "s2", "title": "Sentinel-2"}]}"#.to_string()),
+            ("/c/catalog.json", r#"{"type": "Catalog", "id": "c", "links": [{"rel": "child", "href": "./a/catalog.json", "title": "A"}, {"rel": "child", "href": "ftp://x.example/b.json"}]}"#.to_string()),
+            ("/data/places.geojson", places.to_string()),
+        ];
+        serve_routes(routes, requests)
+    };
+    let said = |s: &Session| s.notices.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    // Run at once, an item's file is downloaded too (one request more, one layer); landing, it is left to the
+    // app, which downloads it off the frame.
+    for (command, path, requests, layers) in [
+        ("stac.collections", "/v1", 1, 0),
+        ("stac.collections", "/c/catalog.json", 1, 0),
+        ("stac.addAsset", "/v1/collections/s2/items/S2_1", 2, 1),
+    ] {
+        // A server for each, which answers no more than the command asks once.
+        let ask = || json!({"url": format!("{}{path}", served(requests)), "anonymous": "maybe"});
+        let (mut here, mut s) = (Session::new(Project::default()), Session::new(Project::default()));
+        let q = ask();
+        let without_port = |v: String, q: &Value| v.replace(q["url"].as_str().unwrap().trim_end_matches(path), "");
+        let answer = without_port(here.run(command, &q).unwrap_or_else(|e| panic!("{command} {path}: {e}")).to_string(), &q);
+        let q = ask();
+        let read = read_ahead(&mut s, command, &q).unwrap();
+        assert!(read.reads(), "{command} {path}");
+        let read = read.run(&Control::new()).unwrap();
+        assert!(s.map().layers.is_empty() && s.notices.is_empty(), "{command} {path}: nothing is said or added before it lands");
+        let landed = read_land(&mut s, read).unwrap_or_else(|e| panic!("{command} {path}: {e}"));
+        assert_eq!(here.map().layers.len(), layers, "{command} {path}");
+        if layers == 0 {
+            assert_eq!(without_port(landed.to_string(), &q), answer, "{command} {path}");
+        } else {
+            assert_eq!(landed["pending"], true, "{landed}");
+            assert_eq!(s.take_url_requests().pop().unwrap().params()["name"], "S2_1 places");
+        }
+        assert!(s.map().layers.is_empty(), "{command} {path}");
+        assert_eq!(said(&s), said(&here), "{command} {path}");
+        assert!(said(&s).iter().any(|n| n.contains("anonymous")), "{command} {path}: {:?}", said(&s));
+
+        // Cancelled before it asks, nothing is asked: the server still answers the command after.
+        let q = ask();
+        let mut s = Session::new(Project::default());
+        let why = read_ahead(&mut s, command, &q).unwrap().run(&Control::cancelled_at_look(1)).err().expect("a cancelled read finished");
+        assert!(why.contains("cancelled"), "{command} {path}: {why}");
+        s.run(command, &q).unwrap_or_else(|e| panic!("{command} {path}: asked though cancelled: {e}"));
+    }
+
+    // Without parameters, the default API's collections are listed.
+    assert!(read_ahead(&mut Session::new(Project::default()), "stac.collections", &Value::Null).unwrap().reads());
+}
+
 /// A STAC API (a local one): its collections, a search adding the footprints, and an item's
 /// asset added by its address; assets elsewhere than the web are refused by name.
 #[test]
