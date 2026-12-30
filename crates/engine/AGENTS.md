@@ -34,3 +34,14 @@ These rules add to the root [AGENTS.md](../../AGENTS.md).
   looks often.
 - In the browser, GeoLibre tools run asynchronously (`external_start` → `Services::geolibre_run` →
   `gp.finish`), never as a blocking call.
+
+## Tests
+- **New public-API tests go in `crates/engine/tests/`**, not `src/tests.rs` or `src/tests/`. Add a
+  child module to the matching consolidated target rather than a new top-level `tests/*.rs` binary,
+  and use `common::new_session` / `common::isolate()`:
+  `layout_suite` (layouts and publication), `engine_part1` (layers, selection, labels, styles),
+  `engine_part2` (import, rasters, providers), `integration` (cross-command workflows, persistence).
+- **Keep `src/tests/` for tests that need `pub(crate)` or private internals.** Add a submodule there
+  rather than appending to `src/tests.rs`.
+- `src/tests.rs` and `src/tests/` (~8.5 MB of source today) compile into the one `--lib` test binary,
+  which drives peak build memory and slows test iteration.
