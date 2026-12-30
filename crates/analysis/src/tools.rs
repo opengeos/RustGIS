@@ -4130,11 +4130,12 @@ fn clip_on_with_budget(
     crate::control::begin(mask_rows.len());
     let made = crate::parallel::try_map_on(
         &mask_rows,
-        threads_for(
-            mask_rows.len(),
-            rows_vertices(clip_ds, &mask_rows),
-            largest_mask.saturating_mul(2).saturating_add(edges_check_bytes(largest_mask)),
-        ),
+        threads.unwrap_or_else(|| {
+            let scratch = largest_mask.saturating_mul(2).saturating_add(edges_check_bytes(largest_mask));
+            crate::parallel::threads_for_features_scratch(mask_rows.len(), PARALLEL_FEATURES, scratch.saturating_mul(2), || {
+                rows_vertices(clip_ds, &mask_rows)
+            })
+        }),
         || (),
         |_, _, &r| {
             let Some(m) = clip_ds.features.geometry(r).and_then(|g| polygon_of(&g)) else {
@@ -4247,14 +4248,15 @@ fn clip_on_with_budget(
         let (mut largest_polygon, mut largest_line, mut largest_points) = (0usize, 0usize, 0usize);
         let mut input_vertices = 0usize;
         for row in input_rows.iter().filter_map(|&r| ds.features.row(r)) {
-            input_vertices = input_vertices.saturating_add(row.coord_count());
+            let count = row.coord_count();
+            input_vertices = input_vertices.saturating_add(count);
             let largest = match row.kind() {
                 Some(rustgis_data::GeometryType::Polygon) => &mut largest_polygon,
                 Some(rustgis_data::GeometryType::Polyline) => &mut largest_line,
                 Some(rustgis_data::GeometryType::Point) => &mut largest_points,
                 Some(rustgis_data::GeometryType::None) | None => continue,
             };
-            *largest = (*largest).max(row.coord_count().saturating_mul(std::mem::size_of::<geo::Coord<f64>>()));
+            *largest = (*largest).max(count.saturating_mul(std::mem::size_of::<geo::Coord<f64>>()));
         }
         let feature_work = clip_feature_work(largest(ds, input_rows), largest_polygon, largest_line, largest_points, candidates);
         // As many threads as there could be, if no feature met several masks: they size the batches.
@@ -5788,8 +5790,10 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
             if let Some(n) = needed.get_mut(li) {
                 *n = true;
             }
-            let vertices = located.get(li).and_then(|(r, _)| ds.features.row(*r)).map_or(0, |f| f.coord_count());
-            pair_vertices = pair_vertices.saturating_add(vertices);
+            if !cfg!(target_arch = "wasm32") && threads.is_none() && pairs < PARALLEL_FEATURES {
+                let vertices = located.get(li).and_then(|(r, _)| ds.features.row(*r)).map_or(0, |f| f.coord_count());
+                pair_vertices = pair_vertices.saturating_add(vertices);
+            }
         }
     }
     let needed: Vec<usize> = needed.iter().enumerate().filter_map(|(li, &n)| n.then_some(li)).collect();
@@ -5798,8 +5802,9 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     let (mut largest_feature, mut largest_polygon, mut largest_line) = (0usize, 0usize, 0usize);
     let mut needed_vertices = 0usize;
     for row in needed.iter().filter_map(|&li| ds.features.row(located.get(li)?.0)) {
-        needed_vertices = needed_vertices.saturating_add(row.coord_count());
-        let bytes = row.coord_count().saturating_mul(std::mem::size_of::<geo::Coord<f64>>());
+        let count = row.coord_count();
+        needed_vertices = needed_vertices.saturating_add(count);
+        let bytes = count.saturating_mul(std::mem::size_of::<geo::Coord<f64>>());
         if row.kind().is_some() {
             largest_feature = largest_feature.max(bytes);
         }
@@ -10808,9 +10813,9 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     let batch_len = (if kind == SummaryKind::Points { POINT_BATCH } else { SHAPE_BATCH }).min((max_bytes / 4 / worst).max(1));
     // The features of `pts`, or of a piece of it, at `rows` matched with the zones and counted.
     let mut fold = |pts: &Dataset, rows: &[usize]| -> Result<(), String> {
-        let threads = threads.unwrap_or_else(|| {
-            crate::parallel::threads_for_features_scratch(rows.len(), PARALLEL_FEATURES, cand_bytes, || rows_vertices(pts, rows))
-        });
+        // Candidate storage alone doesn't cover a detailed feature's overlay with a zone.
+        // Keep the feature threshold until the worker estimate includes that geometry.
+        let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_scratch(rows.len(), PARALLEL_FEATURES, cand_bytes));
         for batch in rows.chunks(batch_len) {
             let met_by: Vec<FeatureSummaryMatch> = crate::parallel::try_map_on(batch, threads, Vec::new, |cand_buf, _, &r| match kind {
                 SummaryKind::Points => {
@@ -32195,7 +32200,9 @@ mod tests {
         let m = Map(HashMap::from([("input".into(), input), ("mask".into(), mask)]));
         let p = serde_json::json!({"input": "input", "clip": "mask"});
         let one = layer(clip_on(&m, &p, Some(1), None).unwrap());
+        assert_eq!(crate::parallel::LAST_BATCH_THREADS.get(), 1);
         let several = layer(clip_on(&m, &p, None, None).unwrap());
+        assert_eq!(crate::parallel::LAST_BATCH_THREADS.get(), cores.min(2));
         assert_eq!(several.features.len(), 4);
         let shapes = |d: &Dataset| d.features.iter().map(|f| f.geometry.clone()).collect::<Vec<_>>();
         assert_eq!(shapes(&several), shapes(&one));
@@ -32222,5 +32229,12 @@ mod tests {
         let threads = |scratch| rustgis_data::threads::within_share(usize::MAX, scratch, || crate::geodesic::buffer_threads(&rows));
         assert_eq!(threads(one_more), rustgis_data::threads::max().min(2));
         assert_eq!(threads(one_more - 1), 1);
+
+        let mut points = Dataset::new("points", GeometryType::Point, vec![]);
+        for _ in 0..4 {
+            points.push(Some(Geometry::MultiPoint(vec![Coord::new(0.0, 0.0); n])), vec![]);
+        }
+        let rows: Vec<_> = (0..4).filter_map(|r| points.features.row(r)).collect();
+        assert_eq!(crate::geodesic::buffer_threads(&rows), 1);
     }
 }

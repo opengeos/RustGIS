@@ -249,6 +249,12 @@ pub(crate) fn try_map_features<T: Sync, S, R: Send, E: Send + From<Cancelled>>(
     try_map_on(items, threads, scratch, f)
 }
 
+#[cfg(test)]
+thread_local! {
+    // Observe the requested count even when the OS cannot start a worker.
+    pub(crate) static LAST_BATCH_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`try_map`] on `threads` threads, this one among them. Each takes the next [`shared_take`] of
 /// items until none are left or one has failed, so the work is shared however it is spread, and
 /// the results go back in their places. A thread that can't start (a limit on threads, say) leaves
@@ -259,6 +265,8 @@ pub(crate) fn try_map_on<T: Sync, S, R: Send, E: Send + From<Cancelled>>(
     scratch: impl Fn() -> S + Sync,
     f: impl Fn(&mut S, usize, &T) -> Result<R, E> + Sync,
 ) -> Result<Vec<R>, E> {
+    #[cfg(test)]
+    LAST_BATCH_THREADS.set(threads);
     try_map_by(items.len(), threads, shared_take(items.len(), threads), true, scratch, |state, i| f(state, i, &items[i]))
 }
 

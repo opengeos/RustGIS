@@ -226,23 +226,28 @@ pub(crate) fn geodesic_buffers_with_limit(
     metres: f64,
     limit: usize,
 ) -> Result<(Vec<Option<Geometry>>, usize), &'static str> {
-    let vertices = || crate::parallel::Vertices::of(geoms.iter().map(|g| g.coord_count()));
-    buffers_on(
-        geoms,
-        |g| Some(Cow::Borrowed(*g)),
-        metres,
-        crate::parallel::threads_for_features_held(geoms.len(), PARALLEL_FEATURES, vertices),
-        limit,
-    )
+    let threads = buffer_workers(geoms.len(), geoms.iter().map(|g| (matches!(g, Geometry::MultiPoint(_)), g.coord_count())));
+    buffers_on(geoms, |g| Some(Cow::Borrowed(*g)), metres, threads, limit)
 }
 
-/// The threads to buffer `rows` on: by their count, or below [`PARALLEL_FEATURES`] by their
-/// vertices, as many as the scratch memory holds of the largest one's buffer
-/// ([`crate::parallel::threads_for_features_held`]).
-pub(crate) fn buffer_threads(rows: &[rustgis_data::RowRef<'_>]) -> usize {
-    crate::parallel::threads_for_features_held(rows.len(), PARALLEL_FEATURES, || {
-        crate::parallel::Vertices::of(rows.iter().map(|r| r.coord_count()))
+// A multipoint keeps a disc per point and their union paths. Input vertices alone
+// cannot size that work, so retain the count threshold for any batch containing one.
+fn buffer_workers(len: usize, features: impl Iterator<Item = (bool, usize)>) -> usize {
+    crate::parallel::threads_for_features_held(len, PARALLEL_FEATURES, || {
+        let mut vertices = crate::parallel::Vertices::default();
+        for (multipoint, count) in features {
+            if multipoint {
+                return crate::parallel::Vertices::default();
+            }
+            vertices.total = vertices.total.saturating_add(count);
+            vertices.largest = vertices.largest.max(count);
+        }
+        vertices
     })
+}
+
+pub(crate) fn buffer_threads(rows: &[rustgis_data::RowRef<'_>]) -> usize {
+    buffer_workers(rows.len(), rows.iter().map(|r| (r.is_multi_point(), r.coord_count())))
 }
 
 /// [`geodesic_buffers_with_limit`] of rows, each built on the thread that buffers it rather than
