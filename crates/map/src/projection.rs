@@ -47,11 +47,70 @@ pub const PRESETS: &[(&str, &str, &str)] = &[
     ),
     ("vn2000Utm48", "VN-2000 / UTM zone 48N", concat!("+proj=utm +zone=48 +ellps=WGS84 ", vn2000_towgs84!(), " +units=m +no_defs")),
     ("vn2000Utm49", "VN-2000 / UTM zone 49N", concat!("+proj=utm +zone=49 +ellps=WGS84 ", vn2000_towgs84!(), " +units=m +no_defs")),
+    // Turkey: TUREF (ITRF96 2005.0) 3° TM zones (EPSG:5253–5259).
+    ("turefTm27", "TUREF (ITRF96) / TM27", "+proj=tmerc +lat_0=0 +lon_0=27 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs"),
+    ("turefTm30", "TUREF (ITRF96) / TM30", "+proj=tmerc +lat_0=0 +lon_0=30 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs"),
+    ("turefTm33", "TUREF (ITRF96) / TM33", "+proj=tmerc +lat_0=0 +lon_0=33 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs"),
+    ("turefTm36", "TUREF (ITRF96) / TM36", "+proj=tmerc +lat_0=0 +lon_0=36 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs"),
+    ("turefTm39", "TUREF (ITRF96) / TM39", "+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs"),
+    ("turefTm42", "TUREF (ITRF96) / TM42", "+proj=tmerc +lat_0=0 +lon_0=42 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs"),
+    ("turefTm45", "TUREF (ITRF96) / TM45", "+proj=tmerc +lat_0=0 +lon_0=45 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs"),
+    // Turkey: ED50 3° TM zones (EPSG:2319–2325). Lookup and Projector::new resolve through EPSG
+    // so terrio-crs supplies the authoritative ED50 datum shift.
+    ("ed50Tm27", "ED50 / TM27", "+proj=tmerc +lat_0=0 +lon_0=27 +k=1 +x_0=500000 +y_0=0 +ellps=intl +units=m +no_defs"),
+    ("ed50Tm30", "ED50 / TM30", "+proj=tmerc +lat_0=0 +lon_0=30 +k=1 +x_0=500000 +y_0=0 +ellps=intl +units=m +no_defs"),
+    ("ed50Tm33", "ED50 / TM33", "+proj=tmerc +lat_0=0 +lon_0=33 +k=1 +x_0=500000 +y_0=0 +ellps=intl +units=m +no_defs"),
+    ("ed50Tm36", "ED50 / TM36", "+proj=tmerc +lat_0=0 +lon_0=36 +k=1 +x_0=500000 +y_0=0 +ellps=intl +units=m +no_defs"),
+    ("ed50Tm39", "ED50 / TM39", "+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=500000 +y_0=0 +ellps=intl +units=m +no_defs"),
+    ("ed50Tm42", "ED50 / TM42", "+proj=tmerc +lat_0=0 +lon_0=42 +k=1 +x_0=500000 +y_0=0 +ellps=intl +units=m +no_defs"),
+    ("ed50Tm45", "ED50 / TM45", "+proj=tmerc +lat_0=0 +lon_0=45 +k=1 +x_0=500000 +y_0=0 +ellps=intl +units=m +no_defs"),
+    // Turkey: ED50 / UTM zones 35N–38N (EPSG:23035–23038).
+    ("ed50Utm35", "ED50 / UTM zone 35N", "+proj=utm +zone=35 +ellps=intl +units=m +no_defs"),
+    ("ed50Utm36", "ED50 / UTM zone 36N", "+proj=utm +zone=36 +ellps=intl +units=m +no_defs"),
+    ("ed50Utm37", "ED50 / UTM zone 37N", "+proj=utm +zone=37 +ellps=intl +units=m +no_defs"),
+    ("ed50Utm38", "ED50 / UTM zone 38N", "+proj=utm +zone=38 +ellps=intl +units=m +no_defs"),
+    // Turkey: WGS 84 / UTM zones 35N–38N (EPSG:32635–32638).
+    ("wgs84Utm35", "WGS 84 / UTM zone 35N", "+proj=utm +zone=35 +datum=WGS84 +units=m +no_defs"),
+    ("wgs84Utm36", "WGS 84 / UTM zone 36N", "+proj=utm +zone=36 +datum=WGS84 +units=m +no_defs"),
+    ("wgs84Utm37", "WGS 84 / UTM zone 37N", "+proj=utm +zone=37 +datum=WGS84 +units=m +no_defs"),
+    ("wgs84Utm38", "WGS 84 / UTM zone 38N", "+proj=utm +zone=38 +datum=WGS84 +units=m +no_defs"),
 ];
 
 /// The VN-2000 presets and the EPSG systems they are: a name `Crs::parse` reads as one of these
 /// (`VN-2000 / UTM zone 48N`, `vn2000_utm48`…) picks the preset too.
 const VN2000_PRESET_EPSG: &[(&str, u16)] = &[("vn2000tm3", 5897), ("vn2000Utm48", 3405), ("vn2000Utm49", 3406)];
+
+/// Turkey presets and their authoritative EPSG codes. Resolving through `epsg_proj4` /
+/// `Crs::Epsg` guarantees ED50 zones receive terrio-crs's PROJ 9.9.1 datum transformation and
+/// align exactly with layers opened by EPSG code.
+const TURKEY_PRESET_EPSG: &[(&str, u16)] = &[
+    ("turefTm27", 5253),
+    ("turefTm30", 5254),
+    ("turefTm33", 5255),
+    ("turefTm36", 5256),
+    ("turefTm39", 5257),
+    ("turefTm42", 5258),
+    ("turefTm45", 5259),
+    ("ed50Tm27", 2319),
+    ("ed50Tm30", 2320),
+    ("ed50Tm33", 2321),
+    ("ed50Tm36", 2322),
+    ("ed50Tm39", 2323),
+    ("ed50Tm42", 2324),
+    ("ed50Tm45", 2325),
+    ("ed50Utm35", 23035),
+    ("ed50Utm36", 23036),
+    ("ed50Utm37", 23037),
+    ("ed50Utm38", 23038),
+    ("wgs84Utm35", 32635),
+    ("wgs84Utm36", 32636),
+    ("wgs84Utm37", 32637),
+    ("wgs84Utm38", 32638),
+];
+
+fn turkey_preset_epsg(id: &str) -> Option<u16> {
+    TURKEY_PRESET_EPSG.iter().find(|&&(p, _)| p == id).map(|&(_, code)| code)
+}
 
 /// A province or regional hub in Vietnam and its VN-2000 3-degree central meridian
 /// (Circular 25/2014/TT-BTNMT Annex 02, inheriting QĐ 05/2007/QĐ-BTNMT).
@@ -364,6 +423,7 @@ pub fn lookup(code: &str) -> Result<(String, String), String> {
             ));
         }
         if params.is_empty() {
+            let def = turkey_preset_epsg(id).and_then(rustgis_data::raster::crs::epsg_proj4).unwrap_or(def);
             return Ok((def.to_string(), label.to_string()));
         }
         let shown: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -617,6 +677,7 @@ impl Projector {
         let epsg = label
             .strip_prefix("EPSG:")
             .and_then(|n| n.parse::<u16>().ok())
+            .or_else(|| preset.and_then(turkey_preset_epsg))
             .filter(|c| rustgis_data::raster::crs::epsg_proj4(*c) == Some(def.as_str()));
         // An ESRI code likewise, by the WKT terrio-crs's catalog gives it, as a layer in it is
         // (`esri_crs`, which takes no room from files' own systems). Built from the WKT directly: one
@@ -1195,7 +1256,8 @@ mod tests {
         assert!(lookup("epsg:+3035").unwrap_err().contains("unknown"));
         // Every preset is classified: the regional grids alone take nothing.
         for (id, _, _) in PRESETS {
-            assert_eq!(preset_params(id).is_empty(), ["europeEqualArea", "usaAlbers", "vn2000Utm48", "vn2000Utm49"].contains(id), "{id}");
+            let fixed = ["europeEqualArea", "usaAlbers", "vn2000Utm48", "vn2000Utm49"].contains(id) || turkey_preset_epsg(id).is_some();
+            assert_eq!(preset_params(id).is_empty(), fixed, "{id}");
         }
         for bad in [
             "robinson +lon_0=181",
@@ -1422,6 +1484,13 @@ mod tests {
             let p = Projector::new(id).unwrap_or_else(|e| panic!("{id}: {e}"));
             let c = match *id {
                 "vn2000tm3" | "vn2000Utm48" | "vn2000Utm49" => Coord::new(105.0, 21.0),
+                "turefTm27" | "ed50Tm27" | "ed50Utm35" | "wgs84Utm35" => Coord::new(27.0, 39.0),
+                "turefTm30" | "ed50Tm30" => Coord::new(30.0, 39.0),
+                "turefTm33" | "ed50Tm33" | "ed50Utm36" | "wgs84Utm36" => Coord::new(33.0, 39.0),
+                "turefTm36" | "ed50Tm36" => Coord::new(36.0, 39.0),
+                "turefTm39" | "ed50Tm39" | "ed50Utm37" | "wgs84Utm37" => Coord::new(39.0, 39.0),
+                "turefTm42" | "ed50Tm42" => Coord::new(42.0, 39.0),
+                "turefTm45" | "ed50Tm45" | "ed50Utm38" | "wgs84Utm38" => Coord::new(45.0, 39.0),
                 _ => Coord::new(10.0, if id.contains("south") { -75.0 } else { 50.0 }),
             };
             let m = p.forward(c).unwrap_or_else(|| panic!("{id}"));
@@ -1912,5 +1981,39 @@ mod tests {
             let back = p.inverse(m).unwrap();
             assert!((back.x - c.x).abs() < 1e-6 && (back.y - c.y).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn turkey_projections() {
+        assert_eq!(TURKEY_PRESET_EPSG.len(), 22);
+        for &(id, code) in TURKEY_PRESET_EPSG {
+            // Fixed national grid presets take no extra parameters.
+            assert!(preset_params(id).is_empty(), "{id}");
+            assert!(lookup(&format!("{id} +lon_0=30")).is_err(), "{id}");
+            // Preset lookup returns the exact EPSG PROJ string from terrio-crs (including ED50 shift).
+            let (preset_def, label) = lookup(id).unwrap_or_else(|e| panic!("{id}: {e}"));
+            let (epsg_def, _) = lookup(&format!("EPSG:{code}")).unwrap_or_else(|e| panic!("EPSG:{code}: {e}"));
+            assert_eq!(preset_def, epsg_def, "{id} vs EPSG:{code}");
+            assert!(PRESETS.iter().any(|&(p, l, _)| p == id && l == label), "{id}: {label}");
+
+            let p = Projector::new(id).unwrap_or_else(|e| panic!("{id}: {e}"));
+            let q = Projector::new(&format!("EPSG:{code}")).unwrap_or_else(|e| panic!("EPSG:{code}: {e}"));
+            assert_eq!(p.crs(), Some(Crs::Epsg(code)), "{id}");
+
+            // Sample point at Ankara (~32.85°E, 39.93°N) lies within every Turkey zone's 30° band.
+            let c = Coord::new(32.854, 39.925);
+            let mp = p.forward_checked(c).unwrap_or_else(|| panic!("{id}"));
+            let mq = q.forward_checked(c).unwrap_or_else(|| panic!("EPSG:{code}"));
+            assert!((mp.x - mq.x).abs() < 1e-6 && (mp.y - mq.y).abs() < 1e-6, "{id}: {mp:?} vs {mq:?}");
+            let back = p.inverse(mp).unwrap();
+            assert!((back.x - c.x).abs() < 1e-7 && (back.y - c.y).abs() < 1e-7, "{id}: {back:?}");
+        }
+
+        // ED50 and TUREF on the same meridian (TM33) must differ by the ED50→WGS84 datum shift (~100–200 m).
+        let ankara = Coord::new(32.854, 39.925);
+        let turef = Projector::new("turefTm33").unwrap().forward(ankara).unwrap();
+        let ed50 = Projector::new("ed50Tm33").unwrap().forward(ankara).unwrap();
+        let shift_m = (turef.x - ed50.x).hypot(turef.y - ed50.y);
+        assert!(shift_m > 50.0 && shift_m < 300.0, "ED50/TUREF TM33 shift at Ankara: {shift_m:.2} m");
     }
 }
