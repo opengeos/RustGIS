@@ -3752,7 +3752,7 @@ fn batches<T>(items: &[T], most: usize, limit: BatchLimit, size: impl Fn(&T) -> 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BatchLimit {
     /// The bytes past which a batch closes whatever it holds.
-    hard: Option<usize>,
+    hard: usize,
     /// The bytes past which a batch closes once it holds `floor` items.
     soft: usize,
     /// The items a batch takes in before `soft` closes it.
@@ -3762,22 +3762,22 @@ struct BatchLimit {
 impl BatchLimit {
     /// Whether a batch of `items` items takes in one more, coming to `after` bytes.
     fn takes(self, items: usize, after: usize) -> bool {
-        self.hard.is_none_or(|hard| after <= hard) && (after <= self.soft || items < self.floor)
+        after <= self.hard && (after <= self.soft || items < self.floor)
     }
 
     /// Whether a batch of `items` items holding `held` bytes takes in no more.
     fn full(self, items: usize, held: usize) -> bool {
-        self.hard.is_some_and(|hard| held >= hard) || (items >= self.floor && held >= self.soft)
+        held >= self.hard || (items >= self.floor && held >= self.soft)
     }
 }
 
 /// The limit of a batch made on `threads` threads. It closes past [`BATCH_BYTES`] once it holds
-/// [`BATCH_ITEMS_PER_THREAD`] items a thread, so large features still keep every thread busy.
-/// With heights and measures (`valued`), as many bytes again, it also closes at a quarter of the
-/// scratch memory whatever it holds (#6331).
+/// [`BATCH_ITEMS_PER_THREAD`] items a thread, so large features still keep every thread busy, and
+/// at a quarter of the scratch memory whatever it holds. With heights and measures (`valued`),
+/// as many bytes again, that is an eighth of it by the coordinates (#6331).
 fn batch_limit(valued: bool, threads: usize) -> BatchLimit {
     BatchLimit {
-        hard: valued.then(|| crate::parallel::scratch_budget() / 8),
+        hard: crate::parallel::scratch_budget() / if valued { 8 } else { 4 },
         soft: BATCH_BYTES,
         floor: threads.max(1).saturating_mul(BATCH_ITEMS_PER_THREAD),
     }
@@ -4246,7 +4246,7 @@ fn clip_on_with_budget(
         let coordinates = |&r: &usize| row_coord_bytes(ds, r);
         let limit = batch_limit(compatible || crate::source_values::has_values(ds), most_threads);
         for batch in batches(input_rows, most_threads.saturating_mul(CLIP_BATCH), limit, coordinates) {
-            let unions = crate::parallel::try_map_on(
+            let unions = crate::parallel::try_map_shared_on(
                 batch,
                 most_threads,
                 || (),
@@ -15825,25 +15825,30 @@ mod tests {
     fn a_batch_takes_in_a_bounded_share_of_coordinates_and_enough_items_for_its_threads() {
         let threads = 8;
         let flat = batch_limit(false, threads);
-        assert_eq!(flat, BatchLimit { hard: None, soft: BATCH_BYTES, floor: threads * BATCH_ITEMS_PER_THREAD });
-        assert_eq!(batch_limit(true, threads).hard, Some(crate::parallel::scratch_budget() / 8));
+        assert_eq!(
+            flat,
+            BatchLimit { hard: crate::parallel::scratch_budget() / 4, soft: BATCH_BYTES, floor: threads * BATCH_ITEMS_PER_THREAD }
+        );
+        assert_eq!(batch_limit(true, threads).hard, crate::parallel::scratch_budget() / 8);
         let lens = |sizes: &[usize], limit| batches(sizes, usize::MAX, limit, |&n| n).map(<[usize]>::len).collect::<Vec<_>>();
         // Features of 256 KiB: held to the bytes, as many as fit.
         assert_eq!(lens(&vec![256 << 10; 300], flat), [128, 128, 44]);
         // Features of 4 MiB: enough for the threads, not 8 of them in 32 MiB.
         let floor = threads * BATCH_ITEMS_PER_THREAD;
-        assert_eq!(lens(&vec![4 << 20; floor * 2 + 1], flat), [floor, floor, 1]);
+        let roomy = BatchLimit { hard: usize::MAX, ..flat };
+        assert_eq!(lens(&vec![4 << 20; floor * 2 + 1], roomy), [floor, floor, 1]);
         // Even features past the bytes on their own.
-        assert_eq!(lens(&vec![BATCH_BYTES * 2; floor + 1], flat), [floor, 1]);
-        // With values, the scratch memory's share closes a batch whatever it holds.
-        let valued = BatchLimit { hard: Some(10), ..flat };
-        assert_eq!(lens(&[6, 6, 6], valued), [1, 1, 1]);
+        assert_eq!(lens(&vec![BATCH_BYTES * 2; floor + 1], roomy), [floor, 1]);
+        // The scratch memory's share closes a batch whatever it holds, with values or without.
+        let scarce = BatchLimit { hard: 10, ..flat };
+        assert_eq!(lens(&[6, 6, 6], scarce), [1, 1, 1]);
+        assert_eq!(lens(&[flat.hard / 3; 7], flat), [3, 3, 1]);
     }
 
     #[test]
     fn batches_are_held_to_a_count_and_with_values_to_their_bytes() {
         let sizes = [3usize, 3, 3, 20, 1, 1, 1, 1, 1];
-        let limit = |hard: Option<usize>| BatchLimit { hard, soft: usize::MAX, floor: 0 };
+        let limit = |hard: Option<usize>| BatchLimit { hard: hard.unwrap_or(usize::MAX), soft: usize::MAX, floor: 0 };
         let made = |most, bytes: Option<usize>| batches(&sizes, most, limit(bytes), |&n| n).map(<[usize]>::to_vec).collect::<Vec<_>>();
         let streamed = |items: &[usize], most, bytes: Option<usize>| {
             let (mut buf, mut held, mut out) = (Vec::new(), 0usize, Vec::new());
@@ -15872,7 +15877,7 @@ mod tests {
         assert_eq!(streamed(&[48, 48], 4, Some(64)), [vec![48], vec![48]]);
         assert_eq!(streamed(&[], 4, Some(6)), Vec::<Vec<usize>>::new());
         // A floor of items before the soft limit closes a batch, streamed as sliced.
-        let floored = BatchLimit { hard: None, soft: 6, floor: 3 };
+        let floored = BatchLimit { hard: usize::MAX, soft: 6, floor: 3 };
         let sliced: Vec<Vec<usize>> = batches(&sizes, 8, floored, |&n| n).map(<[usize]>::to_vec).collect();
         assert_eq!(sliced, [vec![3, 3, 3], vec![20, 1, 1], vec![1, 1, 1]]);
         let (mut buf, mut held, mut out) = (Vec::new(), 0usize, Vec::new());

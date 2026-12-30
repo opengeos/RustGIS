@@ -121,10 +121,8 @@ pub const MAX_LIMIT: usize = if cfg!(target_arch = "wasm32") { 500_000 } else { 
 /// cap for a complete chunked feature read is [`read_budget::bytes`].
 pub const MAX_READ_BYTES: u64 = if cfg!(target_arch = "wasm32") { 1 << 30 } else { 4 << 30 };
 
-/// The chunk size a whole read asks for. Each chunk is copied into the dataset as it comes, its
-/// geometry into the flat buffers of the layer's parts, so the chunk's rows are held beside their
-/// copy until it is in: small, the chunk adds little to the read's peak and nothing to its time.
-const READ_CHUNK_BYTES: usize = 1 << 20;
+/// The chunk size a whole read asks for; each chunk is moved into the dataset as it comes.
+const READ_CHUNK_BYTES: usize = 8 << 20;
 
 /// Whether a file name is read through a provider.
 pub fn is_source_name(name: &str) -> bool {
