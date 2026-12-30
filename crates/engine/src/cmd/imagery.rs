@@ -59,7 +59,7 @@ pub fn commands() -> Vec<C> {
             // The Assistant and MCP ask for a warp on a thread too, as the pane does; a file it writes needs their approval first (#4735).
             .scoped_read(crate::ScopedRead::Native)
             .params(
-            r#"{"layer": raster name|id, "points"?: [[column, row, lon, lat], …] (column and row in the file's pixels, also for a raster read reduced; two or more; each may end with on?: false to leave that point out; with "transform": [column, row, x, y, on?]), "extent"?: [minX, minY, maxX, maxY] in degrees, or in crs when given, | "view" (the map view, in the map's own system on a flat map of the Earth, so the raster fills the view as drawn); not with transform, "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (fits the points and warps the raster onto a north-up grid covering the warped image; without it the points and extent only shift and scale the grid), "pointsCrs"?: EPSG code or "EPSG:n" of the points' x and y (default 4326; with transform only, not with an extent), "crs"?: the output's (default pointsCrs); with an extent of four numbers, their system and the result's, "resampling"?: "nearest"|"bilinear"|"cubic" (default bilinear), "cellSize"?: output units (default about the source pixel's size on the ground), "name"?: new layer for the result (default replaces the layer's raster; on a fitted scan, with transform and no keepSource, the new layer is made from its file and the scan stays as it is), "path"?: "*.tif" (also writes the warp as a cloud-optimised GeoTIFF; on a fitted scan with a name, the file is the new layer's), "cog"?: false for a plain GeoTIFF instead (default true; with path only), "keepSource"?: true (a scan with no coordinates, with transform: the layer keeps its file and the fit and is warped from them again, so a second fit starts from the file and the project saves the fit, not the warped pixels; not with name or path); resampling, cellSize, name, path, cog and keepSource with transform only; with keepSource, or a name on a fitted scan, the answer carries rmse and residuals as raster.gcpFit gives them}"#,
+            r#"{"layer": raster name|id, "points"?: [[column, row, lon, lat], …] (column and row in the file's pixels, also for a raster read reduced; two or more; each may end with on?: false to leave that point out; with "transform": [column, row, x, y, on?]), "extent"?: [minX, minY, maxX, maxY] in degrees, or in crs when given, | "view" (the map view, in the map's own system on a flat map of the Earth, so the raster fills the view as drawn); not with transform, "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (fits the points and warps the raster onto a north-up grid covering the warped image; without it the points and extent only shift and scale the grid), "pointsCrs"?: EPSG code or "EPSG:n" of the points' x and y (default 4326; with transform only, not with an extent), "crs"?: the output's (default pointsCrs); with an extent of four numbers, their system and the result's, "resampling"?: "nearest"|"bilinear"|"cubic" (default bilinear), "cellSize"?: output units (default about the source pixel's size on the ground), "name"?: new layer for the result (default replaces the layer's raster; on a fitted scan, with transform and no keepSource, the new layer is made from its file and the scan stays as it is), "path"?: "*.tif" (also writes the warp as a cloud-optimised GeoTIFF; on a fitted scan with a name, the file is the new layer's), "cog"?: false for a plain GeoTIFF instead (needed if the cloud-optimised file would leave out bands, default true, with path only), "keepSource"?: true (a scan with no coordinates, with transform: the layer keeps its file and the fit and is warped from them again, so a second fit starts from the file and the project saves the fit, not the warped pixels; not with name or path); resampling, cellSize, name, path, cog and keepSource with transform only; with keepSource, or a name on a fitted scan, the answer carries rmse and residuals as raster.gcpFit gives them}"#,
         ),
         // A scan laid over another box stays a scan: `raster.georeference` with an extent makes a raster with coordinates of its own.
         C::new("raster.moveScan", "Move Scan", "Imagery › Alignment", move_scan).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -869,16 +869,27 @@ struct Staged {
 }
 
 impl WarpPlan {
-    /// Warps the raster, looking at Cancel as it goes. `encode`: keep the result as a layer, its
+    /// Warps the raster, looking at Cancel as it goes. Without a `path`, keep the result as a layer, its
     /// GeoTIFF made here (the encode is one step with no look inside it: Cancel is looked at before).
     /// The fit of the points is one step too, with no look inside it: it is bounded by the 1000
     /// points a fit takes (a spline's is cubic in them), and Cancel is looked at from the warp on.
-    fn run(self, encode: bool) -> Result<Warped, String> {
+    fn run(self, path: Option<&str>, cog: bool) -> Result<Warped, String> {
         #[cfg(test)]
         made::note();
         // The fit grows with the points (a spline's is cubic): made here, off the window.
         let fit = georef::fit(self.kind, &self.points)?;
-        self.run_with_fit(fit, encode)
+        let warped = self.run_with_fit(fit, path.is_none())?;
+        // The file becomes the layer's source. Check the actual warp (which can add alpha) before either writer starts.
+        if cog && let (Some(path), WarpOut::Raster(out)) = (path, &warped.out) {
+            let kept = raster::cogwrite::bands_written(out, 0).map_err(|e| super::exports::data_error(&e, path))?.len();
+            if kept < out.band_count() {
+                return Err(format!(
+                    "{path}: a cloud-optimised GeoTIFF would keep only {kept} of the warped layer's {} bands. Set \"cog\" to false to write all of them in a plain GeoTIFF.",
+                    out.band_count()
+                ));
+            }
+        }
+        Ok(warped)
     }
 
     fn run_with_fit(self, fit: georef::Fit, encode: bool) -> Result<Warped, String> {
@@ -1290,7 +1301,7 @@ pub(crate) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
             let _ = rustgis_data::raster::crs::take_used();
             let _ = rustgis_data::raster::crs::take_approximated();
             // With a file to write the pixels are kept as they are warped, and written beside their place.
-            let mut done = rustgis_data::raster::crs::on_worker(|| plan.run(path.is_none()));
+            let mut done = rustgis_data::raster::crs::on_worker(|| plan.run(path.as_deref(), cog));
             if let Ok(warped) = &mut done {
                 warped.crs_used = rustgis_data::raster::crs::take_used();
                 warped.crs_converted = rustgis_data::raster::crs::take_approximated();
@@ -1363,6 +1374,7 @@ fn refuse_fitted(s: &Session, p: &Value, layer: &str) -> Result<(), String> {
 /// and what is done here is putting its layer in the session.
 fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdResult {
     let (plan, path, new_layer, notes) = warp_plan(s, p, r)?;
+    let cog = cog_of(p)?;
     for note in notes {
         s.say_warning(note);
     }
@@ -1372,7 +1384,7 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
     let warped = match super::reads::take::<(Arc<Raster>, Result<Warped, String>)>(s, &warp_key(p)) {
         Some((source, done)) if Arc::ptr_eq(&source, r) => done?,
         Some(_) => return Err(format!("{layer}: the layer changed while the warp ran; apply the control points again")),
-        None => plan.run(path.is_none())?,
+        None => plan.run(path.as_deref(), cog)?,
     };
     // Held until the command returns, when the session counts the layer itself.
     let Warped { out, used, mut info, crs_used, crs_converted, written, held: _held } = warped;
@@ -1429,9 +1441,18 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
                     info["cog"] = cog;
                 }
                 None => {
-                    let wrote = super::raster::write_and_report(s, &out, 0, path, cog_of(p)?)?;
+                    let wrote = super::raster::write_and_report(s, &out, 0, path, cog)?;
                     info["cog"] = wrote.get("cog").cloned().unwrap_or(Value::Null);
                 }
+            }
+            // The every-band writer stores non-byte rasters as Float32. Say so only once the file is in place.
+            if !cog && !matches!(out.data_type.as_str(), "UInt8" | "Float32") && super::raster::warp_needs_all(&out) {
+                let opaque = raster::alpha_max(&out.data_type);
+                let alpha = match alpha_band(&out) {
+                    Some(i) if opaque > 1.0 => format!(", with alpha in band {} divided by {opaque} to keep its opacity", i + 1),
+                    _ => String::new(),
+                };
+                s.notify_written(format!("{path}: {} pixels written as Float32{alpha}", out.data_type));
             }
             info["path"] = json!(path);
             RasterLayer::from_path(*out, path.clone())

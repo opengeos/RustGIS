@@ -4949,10 +4949,12 @@ pub(crate) fn plain_bytes(r: &Raster, bi: usize, every: bool, path: &str, most: 
     let encoded = if every { raster::geotiff::write_all_within(r, &limit) } else { raster::geotiff::write_within(r, bi, &limit) };
     encoded.map_err(|why| {
         if limit.passed() {
-            format!(
-                "{path}: a plain GeoTIFF would take more than the {} MiB there is memory for; leave cog out for a cloud-optimised file, which is written in pieces, or write a smaller raster",
-                super::exports::mib(most)
-            )
+            let advice = if every && !raster::cogwrite::bands_written(r, bi).is_ok_and(|bands| bands.len() == r.band_count()) {
+                "Use a larger cellSize or write a smaller raster."
+            } else {
+                "For a cloud-optimised file written in pieces, leave cog out. You can also write a smaller raster."
+            };
+            format!("{path}: a plain GeoTIFF would take more than the {} MiB there is memory for. {advice}", super::exports::mib(most))
         } else {
             why.code().map_or_else(|| why.to_string(), |code| code.message(&why))
         }
@@ -4968,11 +4970,14 @@ pub(crate) fn plain_room() -> usize {
     rustgis_data::memory::planned(256 << 20, usize::MAX, 1)
 }
 
-/// The plain file a warp's result is written as, encoded in memory under [`plain_room`], and whether it holds every band: a grey
-/// picture's alpha band is what hides the cells outside it, so it is written with it (a cloud-optimised file keeps both), and
-/// the other layouts are written as [`plain_bytes`] writes them.
+/// A warp's plain file needs the every-band writer when the usual one would omit a grey picture's alpha or any data bands.
+pub(super) fn warp_needs_all(r: &Raster) -> bool {
+    raster::geotiff::written_bands(r, 0).len() < r.band_count()
+}
+
+/// A warp's plain file under [`plain_room`], and whether it took the every-band writer.
 pub(crate) fn plain_file(r: &Raster, path: &str) -> Result<(Vec<u8>, bool), String> {
-    let every = matches!(r.color, rustgis_data::raster::ColorHint::GrayAlpha);
+    let every = warp_needs_all(r);
     Ok((plain_bytes(r, 0, every, path, plain_room())?, every))
 }
 
