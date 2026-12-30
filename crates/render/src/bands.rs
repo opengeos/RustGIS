@@ -5,7 +5,8 @@
 //! ([`PixelOp`]), wait in a list ([`Bands`]) instead of being drawn. The list is then drawn band by
 //! band, the bands shared among threads: each band draws, in order, everything that reaches its
 //! rows, moved up by the band's top. Strokes wider than a hairline are stroked once for all bands,
-//! as tiny-skia strokes them (`Path::stroke`, then a fill), on several threads too.
+//! as tiny-skia strokes them (`Path::stroke`, then a fill), on several threads too. The pictures of a
+//! stroke that fades along its line ([`Cell`]) are made by the band that draws them, its rows only.
 //!
 //! The bands are [`BAND_ROWS`] rows each, whatever the number of threads, so a frame comes out the
 //! same, byte for byte, on one thread or many. It isn't byte for byte what drawing the whole frame
@@ -19,8 +20,9 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::line_gradient::{Cell, Made};
 use rustgis_map::Rgba;
 use tiny_skia::{FillRule, Paint, Path, PathStroker, Pixmap, PixmapMut, PixmapPaint, Point, Rect, Shader, Stroke, Transform};
 
@@ -49,6 +51,9 @@ const THREADS_FROM_PIXELS: u64 = 1 << 20;
 
 /// What a kept thing's setup (its edges, its paint's pipeline) counts in pixels.
 const PER_OP_PIXELS: u64 = 256;
+
+/// How many times a pixel of any other kept thing one of a stroke that fades along its line costs.
+const FADE_GROWTH: u64 = 8;
 
 /// What a band drawing a path takes beside it, as a multiple of the path's size ([`path_bytes`],
 /// about 9 bytes a point): tiny-skia moves a copy of it to the band (any transform but none at all;
@@ -147,6 +152,12 @@ enum Op {
         ts: Transform,
     },
     Pixels(PixelOp),
+    /// A picture of a stroke that fades along its line, its top left at (`x`, `y`).
+    Fade {
+        x: i32,
+        y: i32,
+        cell: Cell,
+    },
     /// A stroke that draws nothing (one tiny-skia refuses to stroke or dash).
     Nothing,
 }
@@ -279,15 +290,34 @@ impl Bands {
         self.kept.push(Kept { op: Op::Pixels(op), rows, cols });
     }
 
+    /// Keeps `cell`, a picture to be made, moved right `dx` and down `dy` whole pixels; gives it back
+    /// (draw it straight away) when it is bigger than all that may wait.
+    pub(crate) fn fade(&mut self, cell: Cell, dx: u32, dy: u32) -> Option<Cell> {
+        let bytes = ENTRY_BYTES + cell.bytes();
+        if bytes > MAX_KEPT_BYTES {
+            return Some(cell);
+        }
+        let (x, y) = (cell.x.saturating_add_unsigned(dx), cell.y.saturating_add_unsigned(dy));
+        self.bytes += bytes;
+        let rows = (y as f32, y.saturating_add_unsigned(cell.height.saturating_sub(1)) as f32);
+        self.kept.push(Kept { rows, cols: cell.width as f32, op: Op::Fade { x, y, cell } });
+        None
+    }
+
     /// Draws everything kept on `pm`, in bands, on up to the user's thread count
     /// ([`rustgis_data::threads::max`]), and forgets it. A frame asked to stop ([`crate::cancel`])
     /// draws none of it, or stops part-way: it is no frame.
     pub(crate) fn draw(&mut self, pm: &mut Pixmap) {
-        self.draw_on(pm, rustgis_data::threads::max());
+        self.draw_faded(pm, &mut Made::default());
+    }
+
+    /// [`Bands::draw`], what came of the strokes that fade along their lines added to `faded`.
+    pub(crate) fn draw_faded(&mut self, pm: &mut Pixmap, faded: &mut Made) {
+        self.draw_on(pm, rustgis_data::threads::max(), faded);
     }
 
     /// [`Bands::draw`] on at most `most` threads.
-    fn draw_on(&mut self, pm: &mut Pixmap, most: usize) {
+    fn draw_on(&mut self, pm: &mut Pixmap, most: usize, faded: &mut Made) {
         if self.kept.is_empty() {
             return;
         }
@@ -332,20 +362,26 @@ impl Bands {
         let slots: Vec<std::sync::Mutex<Option<&mut [u8]>>> =
             pm.data_mut().chunks_mut(BAND_ROWS as usize * stride).map(|rows| std::sync::Mutex::new(Some(rows))).collect();
         let (kept, lists) = (&kept, &lists);
+        let (look, drew, failed) = (faded.look, AtomicBool::new(false), AtomicBool::new(false));
         on_threads(slots.len(), threads, |i| {
             let Some(data) = slots.get(i).and_then(|s| s.lock().ok().and_then(|mut s| s.take())) else { return };
             let rows = data.len() / stride.max(1);
             let Some(mut band) = PixmapMut::from_bytes(data, w, rows as u32) else { return };
             let top = i as u32 * BAND_ROWS;
+            let mut came = Made::looking(look);
             for (n, k) in lists.get(i).into_iter().flatten().enumerate() {
                 if n % LOOK_EVERY == LOOK_EVERY - 1 && stopped() {
                     return;
                 }
                 if let Some(k) = kept.get(*k as usize) {
-                    draw_op(&mut band, &k.op, top);
+                    draw_op(&mut band, &k.op, top, &mut came);
                 }
             }
+            drew.fetch_or(came.drew, Ordering::Relaxed);
+            failed.fetch_or(came.failed, Ordering::Relaxed);
         });
+        faded.drew |= drew.into_inner();
+        faded.failed |= failed.into_inner();
     }
 }
 
@@ -359,7 +395,7 @@ fn threads_for(kept: &[Kept], w: u32, h: u32, most: usize, scratch: usize) -> us
         let rows = (k.rows.1.min(h as f32) - k.rows.0.max(0.0)).max(0.0);
         let rows = if rows.is_finite() { rows as u64 } else { u64::from(h) };
         let cols = if k.cols.is_finite() { k.cols.clamp(0.0, w as f32) as u64 } else { u64::from(w) };
-        rows * cols + PER_OP_PIXELS
+        (rows * cols + PER_OP_PIXELS) * if matches!(k.op, Op::Fade { .. }) { FADE_GROWTH } else { 1 }
     };
     let work: u64 = kept.iter().map(reach).fold(0, u64::saturating_add);
     if work < THREADS_FROM_PIXELS {
@@ -370,6 +406,7 @@ fn threads_for(kept: &[Kept], w: u32, h: u32, most: usize, scratch: usize) -> us
         .map(|k| match &k.op {
             Op::Fill { path, .. } => path_bytes(path),
             Op::Stroke { path, paint, stroke, ts } => path_bytes(path) * if hairline(paint, stroke, *ts) { 1 } else { OUTLINE_GROWTH },
+            Op::Fade { cell, .. } => fade_bytes(cell, BAND_ROWS) / SCRATCH_GROWTH,
             _ => 0,
         })
         .max()
@@ -378,8 +415,49 @@ fn threads_for(kept: &[Kept], w: u32, h: u32, most: usize, scratch: usize) -> us
     most.min(affordable).clamp(1, h.div_ceil(BAND_ROWS).max(1) as usize)
 }
 
-/// Draws `op` on `band`, whose first row is the frame's row `top`.
-fn draw_op(band: &mut PixmapMut, op: &Op, top: u32) {
+/// What a thread takes to make `cell`'s picture, at most `rows` at a time: its colours, its edge
+/// and its line as a path, stroked and filled.
+fn fade_bytes(cell: &Cell, rows: u32) -> usize {
+    let pixels = (cell.width as usize + 4).saturating_mul(cell.height.min(rows) as usize + 4).saturating_mul(8);
+    pixels.saturating_add(cell.bytes().saturating_mul(OUTLINE_GROWTH * SCRATCH_GROWTH))
+}
+
+/// Makes the pictures of `cells` for a recording, on several threads, compressed as it keeps them:
+/// one for each cell, in order, `None` for an empty one, or with the frame stopped
+/// ([`crate::cancel`]) or memory run out ([`Made::failed`]).
+pub(crate) fn compressed<'c>(cells: impl ExactSizeIterator<Item = &'c Cell>, faded: &mut Made) -> Vec<Option<crate::vector::Pixels>> {
+    let cells: Vec<&Cell> = cells.collect();
+    let work = cells.iter().map(|c| u64::from(c.width) * u64::from(c.height) * FADE_GROWTH).fold(0, u64::saturating_add);
+    // Its pixels are split into two lists, too, as they are compressed.
+    let biggest = cells.iter().map(|c| fade_bytes(c, c.height).saturating_mul(2)).max().unwrap_or(0);
+    let affordable = (rustgis_data::memory::thread_scratch() / biggest.max(1)).saturating_add(1);
+    let threads = if work < THREADS_FROM_PIXELS { 1 } else { rustgis_data::threads::max().min(affordable) };
+    let stop = crate::cancel::current();
+    let (look, drew, failed) = (faded.look, AtomicBool::new(false), AtomicBool::new(false));
+    let made: Vec<std::sync::OnceLock<crate::vector::Pixels>> = cells.iter().map(|_| std::sync::OnceLock::new()).collect();
+    // A few at a time: they share the memory they are made in.
+    let run = cells.len().div_ceil(threads.max(1) * 8).max(1);
+    on_threads(cells.len().div_ceil(run), threads, |i| {
+        let mut came = Made::looking(look);
+        for (cell, made) in cells.iter().zip(&made).skip(i * run).take(run) {
+            if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+                return;
+            }
+            if let Some(pixels) = cell.picture(0..cell.height, &mut came).and_then(|p| crate::vector::Pixels::new(p.as_ref())) {
+                let _ = made.set(pixels);
+            }
+        }
+        drew.fetch_or(came.drew, Ordering::Relaxed);
+        failed.fetch_or(came.failed, Ordering::Relaxed);
+    });
+    faded.drew |= drew.into_inner();
+    faded.failed |= failed.into_inner();
+    made.into_iter().map(std::sync::OnceLock::into_inner).collect()
+}
+
+/// Draws `op` on `band`, whose first row is the frame's row `top`; what comes of a picture to be
+/// made goes in `came`.
+fn draw_op(band: &mut PixmapMut, op: &Op, top: u32, came: &mut Made) {
     let up = -(top as f32);
     match op {
         Op::Fill { path, paint, rule, ts } => band.fill_path(path, paint, *rule, ts.post_translate(0.0, up), None),
@@ -397,6 +475,15 @@ fn draw_op(band: &mut PixmapMut, op: &Op, top: u32) {
         }
         Op::Pixmap { x, y, pixmap, paint, ts } => band.draw_pixmap(*x, *y, Pixmap::as_ref(pixmap), paint, ts.post_translate(0.0, up), None),
         Op::Pixels(p) => p.apply(band, top),
+        Op::Fade { x, y, cell } => {
+            // Only the band's rows of it.
+            let row = |of: u32| u32::try_from(i64::from(of) - i64::from(*y)).unwrap_or(0);
+            let first = row(top);
+            if let Some(picture) = cell.picture(first..row(top + band.height()), came) {
+                let y = y.saturating_add_unsigned(first).saturating_sub_unsigned(top);
+                band.draw_pixmap(*x, y, picture.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            }
+        }
         Op::Nothing => {}
     }
 }
@@ -634,7 +721,7 @@ mod tests {
         let (w, h) = (1031, 1093);
         let mut pm = Pixmap::new(w, h).unwrap();
         pm.fill(Color::from_rgba8(235, 232, 220, 255));
-        a_layers_drawing(w as f32, h as f32, true).draw_on(&mut pm, threads);
+        a_layers_drawing(w as f32, h as f32, true).draw_on(&mut pm, threads, &mut Made::default());
         pm
     }
 
@@ -651,9 +738,9 @@ mod tests {
         let mut all = a_layers_drawing(w as f32, h as f32, false);
         stroke_wide(&mut all.kept, 1, &|| false);
         for k in &all.kept {
-            draw_op(&mut whole.as_mut(), &k.op, 0);
+            draw_op(&mut whole.as_mut(), &k.op, 0, &mut Made::default());
         }
-        a_layers_drawing(w as f32, h as f32, false).draw_on(&mut banded, 4);
+        a_layers_drawing(w as f32, h as f32, false).draw_on(&mut banded, 4, &mut Made::default());
         let (mut differ, mut most) = (0usize, 0u8);
         for (a, b) in whole.pixels().iter().zip(banded.pixels()) {
             let d = [a.red().abs_diff(b.red()), a.green().abs_diff(b.green()), a.blue().abs_diff(b.blue())].into_iter().max().unwrap_or(0);
@@ -721,7 +808,7 @@ mod tests {
         }
         let mut bands = Bands::default();
         ops().into_iter().for_each(|op| bands.pixels(op));
-        bands.draw_on(&mut banded, 3);
+        bands.draw_on(&mut banded, 3, &mut Made::default());
         assert!(whole.data() == banded.data());
     }
 
@@ -747,7 +834,7 @@ mod tests {
             let mut banded = Pixmap::new(300, BAND_ROWS).unwrap();
             let mut bands = Bands::default();
             assert!(bands.stroke(&path, &paint, &stroke, Transform::identity()));
-            bands.draw_on(&mut banded, 1);
+            bands.draw_on(&mut banded, 1, &mut Made::default());
             assert!(own.data() == banded.data(), "width {}", stroke.width);
         }
         // Scaled and skewed: the stroke's resolution and the hairline test follow the transform.
@@ -761,7 +848,7 @@ mod tests {
             let mut banded = Pixmap::new(300, BAND_ROWS).unwrap();
             let mut bands = Bands::default();
             assert!(bands.stroke(&path, &paint, &stroke, ts));
-            bands.draw_on(&mut banded, 1);
+            bands.draw_on(&mut banded, 1, &mut Made::default());
             assert!(own.pixels().iter().any(|p| p.alpha() > 0));
             assert!(own.data() == banded.data(), "width {} under {ts:?}", stroke.width);
         }
@@ -875,7 +962,7 @@ mod tests {
             bands.pixels(PixelOp::Sprite { pixmap: picture.clone(), x: 5, y: 5 });
         }
         assert_eq!(bands.bytes(), 100 * 100 * 4 + 6 * ENTRY_BYTES);
-        bands.draw_on(&mut Pixmap::new(300, 300).unwrap(), 1);
+        bands.draw_on(&mut Pixmap::new(300, 300).unwrap(), 1, &mut Made::default());
         assert_eq!(bands.bytes(), 0);
         bands.shared_pixmap(&picture, &PixmapPaint::default(), Transform::identity());
         assert_eq!(bands.bytes(), 100 * 100 * 4 + ENTRY_BYTES);
@@ -970,7 +1057,7 @@ mod tests {
             FillRule::Winding,
             Transform::identity()
         ));
-        bands.draw_on(&mut pm, 4);
+        bands.draw_on(&mut pm, 4, &mut Made::default());
         assert!(pm.pixels().iter().all(|p| p.alpha() == 0));
     }
 }
