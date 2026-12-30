@@ -188,6 +188,27 @@ impl<'a> RowRef<'a> {
         }
     }
 
+    /// Calls `f` with each part of the row's geometry, a run of its vertices read where they are
+    /// kept, with no copy: a line's parts, a polygon's rings one polygon after another, and a point
+    /// or points as one. Stops at the first error.
+    #[inline]
+    pub fn try_for_each_part<E>(self, f: impl FnMut(&'a [crate::Coord]) -> Result<(), E>) -> Result<(), E> {
+        match self.at {
+            At::Row(row) => row.geometry.as_ref().map_or(Ok(()), |g| crate::shapes::each_part(g, f)),
+            At::Part(p, i) => p.geoms.try_for_each_part(i, f),
+        }
+    }
+
+    /// What tells this row from every other while it is borrowed: where it is kept. For what a
+    /// run keeps of a row it reads again, as the row's geometry may be built anew at each read.
+    #[inline]
+    pub fn place(self) -> (usize, usize) {
+        match self.at {
+            At::Row(f) => (std::ptr::from_ref(f).addr(), 0),
+            At::Part(p, i) => (std::ptr::from_ref(p).addr(), i),
+        }
+    }
+
     /// The heights and measures of the geometry's vertices, when the row has them.
     #[inline]
     pub fn zm(self) -> Option<Cow<'a, Zm>> {

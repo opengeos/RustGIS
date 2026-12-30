@@ -1,10 +1,13 @@
 //! Recover the ordinates of an output from the source paths that pass through it.
 
+use crate::convert::projected_row_extent;
 use crate::extent_index::ExtentIndex;
 use crate::heights::{self, Taken};
 use rustgis_data::loss::{LossCode, LossMessage};
-use rustgis_data::{Coord, Dataset, Geometry, HowMany, RowRef, Zm};
+use rustgis_data::{Coord, Dataset, Geometry, GeometryType, HowMany, RowRef, Zm};
 use rustgis_geom::Extent;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::{borrow::Cow, cmp::Ordering};
 
 pub(crate) fn same_vertical(a: &Dataset, b: &Dataset) -> bool {
@@ -45,7 +48,17 @@ fn parts(geometry: &Geometry, mut visit: impl FnMut(&[Coord], bool) -> Result<()
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// [`parts`] of a row's geometry, read where the layer keeps it: a source is looked up for each
+/// piece it cuts, and building it each time would cost its every vertex.
+fn row_parts(row: RowRef<'_>, mut visit: impl FnMut(&[Coord], bool) -> Result<(), String>) -> Result<(), String> {
+    if row.is_multi_point() {
+        return row.try_for_each_part(|points| points.chunks(1).try_for_each(|point| visit(point, false)));
+    }
+    let ring = row.kind() == Some(GeometryType::Polygon);
+    row.try_for_each_part(|part| visit(part, ring))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RingEnd {
     Start,
     Close,
@@ -110,8 +123,108 @@ struct Window {
 
 impl Window {
     fn too_many(tool: &str) -> String {
-        format!("{tool}: source edges need too much scratch memory to restore heights and measures; work on fewer features at once")
+        format!(
+            "{tool}: source edges need too much scratch memory to restore heights and measures; work on fewer features at once, or split a large one"
+        )
     }
+}
+
+/// The vertices of a large source that share one box ([`Large::runs`]).
+const RUN: usize = 256;
+
+/// The vertices from which a source is worth keeping what was measured of it: a smaller one is
+/// measured again as fast.
+const LARGE: usize = if cfg!(test) { 8 } else { 4 * RUN };
+
+/// The large geometries whose values one step of a tool restores from. A geometry that cuts many
+/// features, or is cut into many pieces, is looked up for each, and a piece needs only the edges
+/// near it (#6331): the box around each [`RUN`] of its vertices says which of them to pass over.
+/// They take a 128th of the coordinates' memory.
+///
+/// One `Sources` belongs to one projection (the run's working plane, [`crate::convert::to_plane`]):
+/// its cached extents and run boxes are stored in that plane without recording the projection.
+#[derive(Default)]
+pub(crate) struct Sources<'a> {
+    /// By where the row is kept ([`RowRef::place`]), which its reference here keeps in place.
+    large: RwLock<HashMap<(usize, usize), Arc<Large<'a>>>>,
+}
+
+struct Large<'a> {
+    row: RowRef<'a>,
+    /// Its heights and measures: finding them looks through every one.
+    lists: OnceLock<[Option<&'a [f64]>; 2]>,
+    extent: OnceLock<Extent>,
+    /// Set by the first lookup: most geometries have only the one, and need no boxes.
+    seen: OnceLock<()>,
+    runs: OnceLock<Box<[Extent]>>,
+}
+
+impl<'a> Sources<'a> {
+    fn large(&self, row: RowRef<'a>) -> Option<Arc<Large<'a>>> {
+        if row.coord_count() < LARGE {
+            return None;
+        }
+        let key = row.place();
+        if let Some(known) = self.large.read().unwrap_or_else(PoisonError::into_inner).get(&key) {
+            return Some(known.clone());
+        }
+        let new = || {
+            let (lists, extent, seen, runs) = Default::default();
+            Arc::new(Large { row, lists, extent, seen, runs })
+        };
+        Some(self.large.write().unwrap_or_else(PoisonError::into_inner).entry(key).or_insert_with(new).clone())
+    }
+
+    /// The extent of a row's geometry in the working plane.
+    pub(crate) fn extent(&self, row: RowRef<'a>) -> Extent {
+        match self.large(row) {
+            Some(large) => *large.extent.get_or_init(|| projected_row_extent(row)),
+            None => projected_row_extent(row),
+        }
+    }
+}
+
+impl<'a> Large<'a> {
+    /// The heights and the measures of the row's vertices ([`RowRef::zm_lists`]).
+    fn lists(&self) -> [Option<&'a [f64]>; 2] {
+        *self.lists.get_or_init(|| self.row.zm_lists().into())
+    }
+
+    /// The box around the edges that start at each [`RUN`] of the geometry's vertices, over all its
+    /// parts, from the second lookup on. Every lookup on a [`Sources`] must use the same `project`.
+    fn runs(&self, project: impl Fn(Coord) -> Coord) -> Result<Option<&[Extent]>, String> {
+        if self.seen.set(()).is_ok() {
+            return Ok(None);
+        }
+        if let Some(known) = self.runs.get() {
+            return Ok(Some(known));
+        }
+        // Threads that need it at the same time each make it: none waits for one that is cancelled.
+        let mut runs = vec![Extent::EMPTY; self.row.coord_count().div_ceil(RUN)];
+        let mut offset = 0;
+        row_parts(self.row, |part, ring| {
+            for i in 0..part.len() {
+                if (offset + i).is_multiple_of(4096) {
+                    crate::control::check()?;
+                }
+                if let (Some(run), Some(edge)) = (runs.get_mut((offset + i) / RUN), edge_extent(part, i, ring, &project)) {
+                    *run = run.union(&edge);
+                }
+            }
+            offset += part.len();
+            Ok(())
+        })?;
+        Ok(Some(self.runs.get_or_init(|| runs.into_boxed_slice())))
+    }
+}
+
+/// The extent of the edge from vertex `i` of a part to the next, or of the vertex alone when no edge
+/// starts there; `None` for a vertex that is nowhere.
+fn edge_extent(part: &[Coord], i: usize, ring: bool, project: impl Fn(Coord) -> Coord) -> Option<Extent> {
+    let at = part.get(i).map(|&c| project(c)).filter(|at| at.is_finite())?;
+    let ([_, next], end) = adjacent(part, i, ring);
+    let next = next.filter(|_| end != Some(RingEnd::Close)).and_then(|n| part.get(n)).map(|&p| project(p)).filter(|p| p.is_finite());
+    Some(Extent::from_points(at, next.unwrap_or(at)))
 }
 
 struct Source {
@@ -122,14 +235,14 @@ struct Source {
 impl Source {
     fn add(
         vertices: &mut Vec<Vertex>,
-        geometry: &Geometry,
+        row: RowRef<'_>,
         ordinates: [Option<&[f64]>; 2],
         project: impl Fn(Coord) -> Coord,
-        tool: &str,
-        window: Window,
+        (tool, window): (&str, Window),
+        runs: Option<&[Extent]>,
     ) -> Result<(), String> {
         if window.extent.is_none() {
-            let count = geometry.coord_count();
+            let count = row.coord_count();
             if vertices.len().saturating_add(count) > window.limit {
                 return Err(Window::too_many(tool));
             }
@@ -137,16 +250,25 @@ impl Source {
         }
         let source = vertices.len();
         let mut offset = 0;
-        parts(geometry, |part, ring| {
-            let result = Self::add_part(vertices, part, ring, ordinates, (source, offset), &project, (tool, window));
+        row_parts(row, |part, ring| {
+            let mut from = 0;
+            while from < part.len() {
+                let run = (offset + from) / RUN;
+                let to = if runs.is_some() { part.len().min((run + 1) * RUN - offset) } else { part.len() };
+                let near = |query: Extent| runs.and_then(|runs| runs.get(run)).is_none_or(|bounds| bounds.intersects(&query));
+                if window.extent.is_none_or(near) {
+                    Self::add_part(vertices, (part, from..to), ring, ordinates, (source, offset), &project, (tool, window))?;
+                }
+                from = to;
+            }
             offset += part.len();
-            result
+            Ok(())
         })
     }
 
     fn add_part(
         vertices: &mut Vec<Vertex>,
-        part: &[Coord],
+        (part, range): (&[Coord], std::ops::Range<usize>),
         ring: bool,
         ordinates: [Option<&[f64]>; 2],
         (source, offset): (usize, usize),
@@ -155,7 +277,7 @@ impl Source {
     ) -> Result<(), String> {
         let dimensions = ordinates.map(|list| list.is_some());
         let values_at = |i| ordinates.map(|list| list.and_then(|v| v.get(offset + i)).copied().unwrap_or(f64::NAN));
-        for (i, &coord) in part.iter().enumerate() {
+        for (i, &coord) in part.iter().enumerate().take(range.end).skip(range.start) {
             if i.is_multiple_of(4096) {
                 crate::control::check()?;
             }
@@ -389,10 +511,19 @@ fn overlay_tolerance(domain: Extent) -> f64 {
     })
 }
 
+/// Whether `made` can be the row's geometry whole, or some of its points
+/// ([`heights::retained_vertices`]), by its vertices' count: only then is the row's geometry built
+/// to compare them. A ring left open may be closed, for one vertex more.
+fn may_be_whole(row: RowRef<'_>, made: &Geometry) -> bool {
+    let (_, rings, count) = row.counts();
+    row.is_multi_point() || (count..=count.saturating_add(rings)).contains(&made.coord_count())
+}
+
 #[derive(Default)]
-struct RestoreWindow<'a> {
+struct RestoreWindow<'r, 'a> {
     extent: Option<Extent>,
-    blocked: Option<&'a Zm>,
+    blocked: Option<&'r Zm>,
+    sources: Option<&'r Sources<'a>>,
 }
 
 fn has_blocked_value(blocked: &Zm, kept: [f64; 2], vertex: usize) -> bool {
@@ -410,7 +541,69 @@ pub(crate) struct Notices {
     incompatible: usize,
 }
 
+/// Restores values on the threads that make the pieces, so no piece waits with a list of its
+/// sources (#6331). The threads together plan for a quarter of the scratch memory. A piece that
+/// needs more than its thread's share is returned as [`Restored::Deferred`] and restored under the
+/// whole limit by the single-threaded writer once the cutting workers are idle.
+pub(crate) struct Restorer<'r, 'a> {
+    pub(crate) sources: &'r Sources<'a>,
+    share: Option<usize>,
+}
+
+/// A piece's restored values and notices, or a deferral to the writer once workers are idle.
+pub(crate) enum Restored {
+    Done(Option<Zm>, Notices),
+    Deferred,
+}
+
+impl<'r, 'a> Restorer<'r, 'a> {
+    pub(crate) fn new(threads: usize, sources: &'r Sources<'a>) -> Self {
+        let share = (threads > 1).then(|| crate::parallel::scratch_budget() / 4 / threads);
+        Self { sources, share }
+    }
+
+    /// `restore`, a piece's lookup: under the thread's share on several threads, returning
+    /// [`Restored::Deferred`] if it does not fit so the writer runs it under the whole limit once
+    /// the other workers of the batch have finished.
+    pub(crate) fn run(&self, restore: impl FnOnce(&mut Notices) -> Result<Option<Zm>, String>) -> Result<Restored, String> {
+        let attempt = || {
+            let mut said = Notices::default();
+            restore(&mut said).map(|zm| Restored::Done(zm, said))
+        };
+        let Some(share) = self.share else { return attempt() };
+        if let Ok(done) = rustgis_data::threads::within_share(1, share, attempt) {
+            return Ok(done);
+        }
+        crate::control::check()?;
+        Ok(Restored::Deferred)
+    }
+}
+
 impl Notices {
+    /// A piece's values, with what restoring them had to say added to these; if the worker
+    /// deferred it for exceeding its thread's share, runs `fallback` now under the whole limit.
+    pub(crate) fn take_or(
+        &mut self,
+        restored: Option<Restored>,
+        fallback: impl FnOnce(&mut Self) -> Result<Option<Zm>, String>,
+    ) -> Result<Option<Zm>, String> {
+        match restored {
+            None => Ok(None),
+            Some(Restored::Done(zm, said)) => {
+                self.add(&said);
+                Ok(zm)
+            }
+            Some(Restored::Deferred) => fallback(self),
+        }
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.interpolated += other.interpolated;
+        self.missing += other.missing;
+        self.coincident += other.coincident;
+        self.incompatible += other.incompatible;
+    }
+
     pub(crate) fn losses(&self, tool: &str) -> impl Iterator<Item = LossMessage> {
         [
             (self.interpolated > 0).then(|| LossMessage {
@@ -438,54 +631,35 @@ impl Notices {
         (!text.is_empty()).then(|| LossMessage { code: LossCode::DroppedZm, text: format!("{tool}: {}", text.join("; ")) })
     }
 
-    /// Sources are in precedence order. The first candidate providing an ordinate wins.
-    /// `domain` is the bounds of the overlay in its working plane.
-    pub(crate) fn restore<'a>(
-        &mut self,
-        made: &Geometry,
-        rows: impl Iterator<Item = RowRef<'a>>,
-        domain: Extent,
-        tool: &str,
-    ) -> Result<Option<Zm>, String> {
-        self.restore_in(made, rows, domain, crate::convert::to_plane, tool)
-    }
-
     /// Union keeps the input's ordinates when the overlay has a different vertical system.
     /// Look up the blocked source only to report the output vertices where it could fill a gap.
-    pub(crate) fn restore_with_blocked_overlay(
+    pub(crate) fn restore_with_blocked_overlay<'a>(
         &mut self,
+        sources: &Sources<'a>,
         made: &Geometry,
-        input: RowRef<'_>,
-        mask: RowRef<'_>,
+        (input, mask): (RowRef<'a>, RowRef<'a>),
         (domain, scope): (Extent, Extent),
         tool: &str,
     ) -> Result<Option<Zm>, String> {
-        let blocked = Self::default().restore_near(made, std::iter::once(mask), domain, scope, tool)?;
-        let window = RestoreWindow { extent: Some(scope), blocked: blocked.as_ref() };
+        let blocked = Self::default().restore_near(sources, made, std::iter::once(mask), domain, scope, tool)?;
+        let window = RestoreWindow { extent: Some(scope), blocked: blocked.as_ref(), sources: Some(sources) };
         self.restore_rows(made, std::iter::once(input), domain, window, crate::convert::to_plane, tool)
     }
 
+    /// Sources are in precedence order. The first candidate providing an ordinate wins.
+    /// `domain` is the bounds of the overlay in its working plane, and `scope` the piece's own
+    /// ([`search_extent`]): only source edges that can reach it are looked up.
     pub(crate) fn restore_near<'a>(
         &mut self,
+        sources: &Sources<'a>,
         made: &Geometry,
         rows: impl Iterator<Item = RowRef<'a>>,
         domain: Extent,
         scope: Extent,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
-        let window = RestoreWindow { extent: Some(scope), ..RestoreWindow::default() };
+        let window = RestoreWindow { extent: Some(scope), blocked: None, sources: Some(sources) };
         self.restore_rows(made, rows, domain, window, crate::convert::to_plane, tool)
-    }
-
-    pub(crate) fn restore_in<'a>(
-        &mut self,
-        made: &Geometry,
-        rows: impl Iterator<Item = RowRef<'a>>,
-        domain: Extent,
-        project: impl Fn(Coord) -> Coord,
-        tool: &str,
-    ) -> Result<Option<Zm>, String> {
-        self.restore_rows(made, rows, domain, RestoreWindow::default(), project, tool)
     }
 
     fn restore_rows<'a>(
@@ -493,7 +667,7 @@ impl Notices {
         made: &Geometry,
         rows: impl Iterator<Item = RowRef<'a>>,
         domain: Extent,
-        RestoreWindow { extent: scope, blocked }: RestoreWindow<'_>,
+        RestoreWindow { extent: scope, blocked, sources }: RestoreWindow<'_, 'a>,
         project: impl Fn(Coord) -> Coord,
         tool: &str,
     ) -> Result<Option<Zm>, String> {
@@ -505,8 +679,19 @@ impl Notices {
         let mut rows = rows.peekable();
         while let Some(row) = rows.next() {
             crate::control::check()?;
-            let (Some(zm), Some(g)) = (row.zm(), row.geometry()) else { continue };
-            if whole.is_none() && vertices.is_empty() {
+            if !row.has_zm() {
+                continue;
+            }
+            let large = scope.and(sources).and_then(|sources| sources.large(row));
+            let [own_z, own_m] = large.as_ref().map_or_else(|| row.zm_lists().into(), |large| large.lists());
+            if own_z.is_none() && own_m.is_none() {
+                continue;
+            }
+            if whole.is_none()
+                && vertices.is_empty()
+                && may_be_whole(row, made)
+                && let (Some(zm), Some(g)) = (row.zm(), row.geometry())
+            {
                 let place = heights::retained_vertices(&g, made, tool)?;
                 if let Some(place) = place {
                     let values = match place {
@@ -528,7 +713,7 @@ impl Notices {
             // Whole-feature arrays already follow stored vertex order. Index later sources
             // only for dimensions with gaps or without an array.
             let [z, m] = kept;
-            let ordinates = [(!z).then_some(zm.z()).flatten(), (!m).then_some(zm.m()).flatten()];
+            let ordinates = [own_z.filter(|_| !z), own_m.filter(|_| !m)];
             if ordinates.iter().all(Option::is_none) {
                 continue;
             }
@@ -537,7 +722,11 @@ impl Notices {
             }
             // Vertex records, packed tree construction and a worst-case candidate list.
             let limit = *limit.get_or_insert_with(rustgis_data::memory::thread_scratch) / (2 * size_of::<Vertex>() + 72);
-            Source::add(&mut vertices, &g, ordinates, &project, tool, Window { extent: scope, limit })?;
+            let runs = match &large {
+                Some(large) => large.runs(&project)?,
+                None => None,
+            };
+            Source::add(&mut vertices, row, ordinates, &project, (tool, Window { extent: scope, limit }), runs)?;
         }
         let whole_dimensions = whole.as_deref().map_or([false; 2], |zm| [zm.z().is_some(), zm.m().is_some()]);
         if vertices.is_empty() && dimensions == whole_dimensions {
@@ -622,6 +811,20 @@ impl Notices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Notices {
+        /// [`Notices::restore_near`] looking up every source edge.
+        pub(crate) fn restore_in<'a>(
+            &mut self,
+            made: &Geometry,
+            rows: impl Iterator<Item = RowRef<'a>>,
+            domain: Extent,
+            project: impl Fn(Coord) -> Coord,
+            tool: &str,
+        ) -> Result<Option<Zm>, String> {
+            self.restore_rows(made, rows, domain, RestoreWindow::default(), project, tool)
+        }
+    }
 
     fn overlay_fixture(own: Geometry, z: Vec<f64>, m: Vec<f64>, made: &Geometry) -> (Zm, Notices) {
         use rustgis_data::{GeometryType, Shape};
@@ -758,9 +961,9 @@ mod tests {
             let mut notices = Notices::default();
             let zm = notices
                 .restore_with_blocked_overlay(
+                    &Sources::default(),
                     &inner,
-                    source.features.row(0).unwrap(),
-                    mask.features.row(0).unwrap(),
+                    (source.features.row(0).unwrap(), mask.features.row(0).unwrap()),
                     (domain, scope),
                     "Union",
                 )
@@ -880,14 +1083,116 @@ mod tests {
         let made = Geometry::Line(vec![vec![c(23.25, 23.25), c(24.75, 24.75)]]);
         let scope = search_extent(made.extent(), own.extent());
         let mut records = Vec::new();
-        Source::add(&mut records, &own, [Some(&z), Some(&m)], std::convert::identity, "Clip", Window { extent: Some(scope), limit: 4 })
-            .unwrap();
+        Source::add(
+            &mut records,
+            rustgis_data::Feature::new(1, Some(own), vec![]).as_row(),
+            [Some(&z), Some(&m)],
+            std::convert::identity,
+            ("Clip", Window { extent: Some(scope), limit: 4 }),
+            None,
+        )
+        .unwrap();
         let positions = records.iter().map(|v| v.at).collect::<Vec<_>>();
         assert_eq!(positions, [c(23.0, 23.0), c(24.0, 24.0)]);
         let source = Source::indexed(records, "Clip").unwrap();
         let matched = source.locate(c(24.75, 24.75), [None; 2], (false, None), 0.0, &mut Vec::new()).unwrap();
         assert!((matched.values[0] - 24.75).abs() < 1e-10);
         assert!((matched.values[1] - 9975.25).abs() < 1e-10);
+    }
+
+    /// A large source looked up again passes over the runs of vertices away from the piece, and gives
+    /// the same edges as looking at each (#6331).
+    #[test]
+    fn a_large_source_looks_only_at_the_vertices_near_a_piece() {
+        let c = Coord::new;
+        let ring = |n: u32, x: f64, r: f64| -> Vec<Coord> {
+            let at = |i| f64::from(i % n) / f64::from(n) * std::f64::consts::TAU;
+            (0..=n).map(|i| c(x + r * at(i).cos(), r * at(i).sin())).collect()
+        };
+        // Parts shorter than a run, over several, and a vertex that is nowhere.
+        let mut long = ring(5000, 0.0, 10.0);
+        long[2500] = c(f64::NAN, 0.0);
+        let own = Geometry::Polygon(vec![vec![ring(100, 40.0, 1.0)], vec![long, ring(700, 0.0, 5.0)], vec![ring(3, 60.0, 1.0)]]);
+        let values: Vec<f64> = (0..own.coord_count()).map(|i| i as f64).collect();
+        // A row on its own, and one whose layer keeps its geometry flat.
+        let feature = rustgis_data::Feature::new(1, Some(own.clone()), vec![]);
+        let mut ds = Dataset::new("mask", GeometryType::Polygon, vec![]);
+        ds.push_next_shape(Some(rustgis_data::Shape::flat(own.clone())), vec![]);
+        let stored = || ds.features.row(0).unwrap();
+        assert!(matches!(stored().geometry(), Some(Cow::Owned(_))), "built at each read");
+        let sources = Sources::default();
+        assert!(Arc::ptr_eq(&sources.large(stored()).unwrap(), &sources.large(stored()).unwrap()), "found again");
+        assert!(!Arc::ptr_eq(&sources.large(stored()).unwrap(), &sources.large(feature.as_row()).unwrap()));
+        for row in [feature.as_row(), stored()] {
+            let large = sources.large(row).unwrap();
+            assert!(large.runs(|c| c).unwrap().is_none(), "the only lookup of a source makes no boxes");
+            let runs = large.runs(|c| c).unwrap().unwrap();
+            for _ in 0..2 {
+                assert_eq!(sources.extent(row), crate::convert::projected_extent(&own));
+            }
+            let found = |query: Extent, runs| {
+                let projected = std::cell::Cell::new(0);
+                let project = |c| {
+                    projected.set(projected.get() + 1);
+                    c
+                };
+                let mut records = Vec::new();
+                let window = Window { extent: Some(query), limit: usize::MAX };
+                Source::add(&mut records, row, [Some(&values), None], project, ("Clip", window), runs).unwrap();
+                let edges: Vec<_> =
+                    records.iter().map(|v| (v.at, v.adjacent, v.values[0], v.next_values.map(|v| v[0]), v.source, v.end)).collect();
+                (edges, projected.get())
+            };
+            let mut met = 0;
+            for i in 0..200 {
+                let at = f64::from(i) / 200.0 * std::f64::consts::TAU;
+                for (x, r) in [(0.0, 10.0), (0.0, 5.0), (40.0, 1.0), (60.0, 1.0), (0.0, 0.0)] {
+                    let at = c(x + r * at.cos(), r * at.sin());
+                    let query = Extent::new(at.x - 0.05, at.y - 0.05, at.x + 0.05, at.y + 0.05);
+                    let ((every, all), (near, looked_at)) = (found(query, None), found(query, Some(runs)));
+                    assert_eq!(near, every, "{at:?}");
+                    assert!(looked_at < all / 4, "{looked_at} of {all} vertices looked at");
+                    met += near.len();
+                }
+            }
+            assert!(met > 1000);
+        }
+    }
+
+    /// A piece that needs more than its thread's share of the scratch memory is deferred by the
+    /// worker and restored under the whole limit once workers are idle, with its notices counted
+    /// once (#6331).
+    #[test]
+    fn a_piece_past_its_threads_share_is_restored_under_the_whole_limit() {
+        let c = Coord::new;
+        let own = Geometry::Line(vec![(0..100).map(|i| c(f64::from(i), 0.0)).collect()]);
+        let zm = Zm::new(Some((0..100).map(f64::from).collect()), None).unwrap();
+        let mut ds = Dataset::new("line", rustgis_data::GeometryType::Polyline, vec![]);
+        ds.push_next_shape(Some(rustgis_data::Shape::with_zm(own.clone(), zm).unwrap()), vec![]);
+        let made = Geometry::Line(vec![vec![c(0.5, 0.0), c(90.5, 0.0)]]);
+        let sources = Sources::default();
+        let runs = std::cell::Cell::new(0);
+        let lookup = |said: &mut Notices| {
+            runs.set(runs.get() + 1);
+            said.restore_in(&made, ds.features.rows(), own.extent(), std::convert::identity, "Clip")
+        };
+        let restore = |share| {
+            let restorer = Restorer { sources: &sources, share };
+            let restored = restorer.run(lookup)?;
+            let deferred = matches!(restored, Restored::Deferred);
+            let mut said = Notices::default();
+            let zm = said.take_or(Some(restored), lookup)?;
+            Ok::<_, String>((zm, said, deferred))
+        };
+        for (share, times, deferred) in [(None, 1, false), (Some(1), 2, true), (Some(1 << 20), 1, false)] {
+            runs.set(0);
+            let (zm, said, was_deferred) = restore(share).unwrap();
+            assert_eq!(zm.unwrap().z().unwrap(), [0.5, 90.5], "{share:?}");
+            assert_eq!((said.interpolated, said.missing, runs.get(), was_deferred), (2, 0, times, deferred), "{share:?}");
+        }
+        // What the whole limit doesn't allow either is still refused.
+        let refused = rustgis_data::threads::within_share(1, 1, || restore(Some(1))).err().unwrap();
+        assert!(refused.contains("too much scratch memory"), "{refused}");
     }
 
     #[test]

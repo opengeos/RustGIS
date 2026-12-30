@@ -170,6 +170,17 @@ impl<'a> Iterator for LineParts<'a> {
 
 impl ExactSizeIterator for LineParts<'_> {}
 
+/// Calls `f` with each run of a geometry's vertices: a line's parts, a polygon's rings, and a point
+/// or points as one.
+pub(crate) fn each_part<'a, E>(geometry: &'a Geometry, mut f: impl FnMut(&'a [Coord]) -> Result<(), E>) -> Result<(), E> {
+    match geometry {
+        Geometry::Point(c) => f(std::slice::from_ref(c)),
+        Geometry::MultiPoint(points) => f(points),
+        Geometry::Line(parts) => parts.iter().try_for_each(|part| f(part)),
+        Geometry::Polygon(polygons) => polygons.iter().flatten().try_for_each(|ring| f(ring)),
+    }
+}
+
 /// Room in `v` for `n` more, doubling when it grows as a vector does.
 fn room<T, R: Room>(v: &mut Vec<T>, n: usize) -> Result<(), R::Err> {
     let need = v.len().saturating_add(n);
@@ -839,6 +850,15 @@ impl Shapes {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// Calls `f` with each run of row `i`'s vertices, read in place ([`crate::RowRef::try_for_each_part`]).
+    pub(crate) fn try_for_each_part<'a, E>(&'a self, i: usize, mut f: impl FnMut(&'a [Coord]) -> Result<(), E>) -> Result<(), E> {
+        match self.kind(i) {
+            SPILLED => self.spilled_at(i).map_or(Ok(()), |s| each_part(s.geometry(), f)),
+            NONE => Ok(()),
+            _ => self.ranges(i).1.try_for_each(|r| f(self.ring(r))),
         }
     }
 
