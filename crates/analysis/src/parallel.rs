@@ -64,8 +64,10 @@ impl Vertices {
 }
 
 /// The working memory a thread may hold for each vertex of the feature it is making, where the
-/// tool has no estimate of its own: Buffer, the heaviest, measured about 350 bytes (#4678).
-pub(crate) const VERTEX_SCRATCH: usize = 512;
+/// tool has no estimate of its own. Buffer, the heaviest, needs more a vertex the larger the
+/// feature and the distance: on one thread about 500 bytes for a polygon of 150,000 vertices at
+/// 2 km, 700 for 500,000, and some 2,000 for 2 million, or for 150,000 at 50 km (#4678).
+pub(crate) const VERTEX_SCRATCH: usize = 2 << 10;
 
 /// [`threads_for_features`] for tools without an estimate of their own scratch: below `min_items`,
 /// beyond one thread's, no more threads than [`scratch_budget`] holds of the largest feature at
