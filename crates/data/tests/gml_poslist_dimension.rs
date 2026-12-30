@@ -93,3 +93,23 @@ fn poslist_uses_all_three_geocentric_axes() {
     assert_eq!(line(&dataset), [Coord::new(6378137.0, 0.0), Coord::new(6378137.0, 100.0)]);
     assert_eq!(dataset.features.zm(0).unwrap().z().unwrap(), &[0.0, 50.0]);
 }
+
+#[test]
+fn split_linear_ring_does_not_use_whole_ring_xy_heuristic() {
+    for (children, expected_len, has_zm) in [
+        (r#"<gml:description>ring</gml:description><gml:posList>10 48 14 48 14 52 12 52 10 52 10 48</gml:posList>"#, 6, false),
+        (r#"<gml:posList>10 48 14 48 14 52 12 52 10 52 10 48</gml:posList><gml:pos>10 48 0</gml:pos>"#, 5, true),
+        (r#"<gml:pos>10 48 0</gml:pos><gml:posList>10 48 14 48 14 52 12 52 10 52 10 48</gml:posList>"#, 6, true),
+    ] {
+        let (dataset, report) = read(&format!(
+            r#"<gml:Polygon srsName="EPSG:4979"><gml:exterior><gml:LinearRing>{children}</gml:LinearRing></gml:exterior></gml:Polygon>"#
+        ));
+        let geometry = dataset.features.geometry(0).unwrap();
+        let Geometry::Polygon(polygons) = geometry.as_ref() else {
+            panic!("expected a polygon, found {geometry:?}");
+        };
+        assert_eq!(polygons[0][0].len(), expected_len, "{children}");
+        assert_eq!(dataset.features.zm(0).is_some(), has_zm, "{children}");
+        assert!(report.messages.is_empty(), "{children}: {:?}", report.messages);
+    }
+}
