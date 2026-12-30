@@ -1741,6 +1741,9 @@ pub struct UiState {
     pub(crate) pdf_georeference: bool,
     /// The resolution picked in Export Layout's menu, or the platform default before a choice.
     pub(crate) layout_export_dpi: Option<u32>,
+    /// The resolution picked in Export Map's menu, and its image size in pixels (none: the view's).
+    pub(crate) map_export_dpi: u32,
+    pub(crate) map_export_size: Option<[u32; 2]>,
     /// The native title bar the header is drawn into; set by the desktop app on macOS.
     pub titlebar: Option<TitlebarMetrics>,
     /// Saved pane arrangements: (name, left pane, right pane in view, ribbon tab, right panes open).
@@ -2215,6 +2218,8 @@ impl Default for UiState {
             history_jump: None,
             pdf_georeference: true,
             layout_export_dpi: None,
+            map_export_dpi: MAP_EXPORT_DPI,
+            map_export_size: None,
             titlebar: None,
             pane_sets: Vec::new(),
             layer_filter: String::new(),
@@ -2317,6 +2322,26 @@ fn export_target_alive(app: &RustGisApp, table: bool, id: u32, instance: Option<
     } else {
         owner.holds(&app.session) && app.session.map().layer(id).map(|l| l.instance_id()) == instance
     }
+}
+
+/// The resolution Export Map draws at when none is given.
+const MAP_EXPORT_DPI: u32 = 192;
+
+/// What `ui.exportMap` hands `share.exportMap`, and the format asked for (none: the save dialog
+/// offers them all). `width`, `height` and `dpi` are passed on as given; a view too large for the
+/// resolution is drawn at the most that fits, and the export says so.
+fn map_export_params(p: &Value) -> Result<(Option<&'static str>, Value), String> {
+    let format = match p.get("format").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(["png", "tif", "pdf"].into_iter().find(|f| v == f).ok_or_else(|| tl!("format is png, tif or pdf").to_string())?),
+    };
+    let mut args = json!({"dpi": MAP_EXPORT_DPI, "fit": true});
+    for key in ["width", "height", "dpi"] {
+        if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+            args[key] = v.clone();
+        }
+    }
+    Ok((format, args))
 }
 
 impl RustGisApp {
@@ -9193,8 +9218,9 @@ impl RustGisApp {
                 };
             }
             "ui.exportMap" if self.services.download.is_some() => {
-                let name = format!("{}.png", self.session.map().name);
-                return self.run_offering("share.exportMap", &name, json!({"dpi": 192, "fit": true}), None);
+                let (format, args) = map_export_params(p)?;
+                let name = format!("{}.{}", self.session.map().name, format.unwrap_or("png"));
+                return self.run_offering("share.exportMap", &name, args, None);
             }
             // Without a format, the Export Features dialog asks for one.
             "ui.exportLayer" if p.get("format").and_then(Value::as_str).is_none() => {
@@ -9325,17 +9351,23 @@ impl RustGisApp {
                 });
             }
             "ui.exportMap" => {
-                let name = format!("{}.png", self.session.map().name);
+                let (format, mut args) = map_export_params(p)?;
                 let owner = dialogs::MapOwner::of(&self.session);
                 // A .tif is the view placed on the ground (a GeoTIFF), without the scale bar.
-                return self.ask_save(&name, &["png", "tif", "tiff", "pdf"], tl!("PNG image, GeoTIFF or PDF"), move |app, picked| {
+                let (exts, kinds): (&[&str], _) = match format {
+                    Some("png") => (&["png"], tl!("PNG")),
+                    Some("tif") => (&["tif", "tiff"], tl!("GeoTIFF")),
+                    Some(_) => (&["pdf"], tl!("PDF")),
+                    None => (&["png", "tif", "tiff", "pdf"], tl!("PNG image, GeoTIFF or PDF")),
+                };
+                let name = format!("{}.{}", self.session.map().name, exts[0]);
+                return self.ask_save(&name, exts, kinds, move |app, picked| {
                     if let Some(path) = picked {
                         if !owner.holds(&app.session) {
                             stale_pick(app, tl!("the project or map"));
                             return Ok(Value::Null);
                         }
-                        // 192 DPI, or the most a view too large for it holds (the export says so).
-                        let args = json!({"path": path, "dpi": 192, "fit": true});
+                        args["path"] = json!(path);
                         // Drawn on a thread of its own, with progress and Cancel in the status bar;
                         // here while a style added with its own view loads, as the command waits for
                         // it to move the map there first.
@@ -16428,6 +16460,8 @@ mod download_service_tests {
             ("ui.exportTable", json!({"table": totals, "format": "csv"}), "Totals.csv".into()),
             ("ui.exportRaster", json!({}), "Dem.tif".into()),
             ("ui.exportMap", json!({}), format!("{map}.png")),
+            ("ui.exportMap", json!({"format": "tif", "dpi": 96}), format!("{map}.tif")),
+            ("ui.exportMap", json!({"format": "pdf"}), format!("{map}.pdf")),
             ("ui.exportLayout", json!({}), "Page.pdf".into()),
             ("ui.exportLayout", json!({"format": "png"}), "Page.png".into()),
             ("ui.printLayout", json!({}), "Page.pdf".into()),
@@ -16452,6 +16486,8 @@ mod download_service_tests {
                 assert!(!app.session.notices_since(mark).iter().any(|n| n.text.starts_with("Exported ")), "{id}");
             }
         }
+        let e = app.run("ui.exportMap", json!({"format": "svg"})).unwrap_err();
+        assert!(e.contains("format is png, tif or pdf"), "{e}");
         // A script on the same session writes to its path again.
         let path = dir.path().join("after.geojson");
         app.run("share.exportLayer", json!({"layer": "Cities/Towns", "path": path})).unwrap();
