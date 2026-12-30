@@ -100,23 +100,26 @@ impl<'a> Line<'a> {
         look.size.map_or(1.0, |own| within(own) / within(self.size))
     }
 
-    /// Whether a mark sets a part of the whole line, empty or not, in another size than the text's.
+    /// How many times the text's size each part of the whole line is that gives it its height: those
+    /// with a letter it draws, or, in an empty line, all.
+    fn scales(self) -> impl Iterator<Item = f32> {
+        let mut start = 0;
+        let counted = self.looks.iter().filter(move |&&(end, _)| {
+            let from = std::mem::replace(&mut start, end);
+            self.drawn == 0 || (from < end && from < self.drawn)
+        });
+        counted.map(move |&(_, look)| self.scale_of(look))
+    }
+
+    /// Whether a part of the whole line ([`Line::scales`]) is in another size than the text's.
     pub(crate) fn resized(self) -> bool {
-        self.looks.iter().any(|&(_, look)| self.scale_of(look) != 1.0)
+        self.scales().any(|scale| scale != 1.0)
     }
 
     /// How many times as tall as a line in the text's size the whole line is: by its largest part
     /// with a letter it draws, or, in an empty line, by its largest.
     pub(crate) fn scale(self) -> f32 {
-        let largest = |empty: bool| {
-            let mut start = 0;
-            let parts = self.looks.iter().filter(move |&&(end, _)| {
-                let from = std::mem::replace(&mut start, end);
-                empty || (from < end && from < self.drawn)
-            });
-            parts.map(|&(_, look)| self.scale_of(look)).reduce(f32::max)
-        };
-        largest(false).or_else(|| largest(true)).unwrap_or(1.0)
+        self.scales().reduce(f32::max).unwrap_or(1.0)
     }
 
     /// The part of this line at `range`, in bytes.
