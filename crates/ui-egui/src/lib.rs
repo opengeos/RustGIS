@@ -1801,8 +1801,7 @@ pub struct UiState {
     /// Recording owner (`Option<u64>`) of the tracked `window_reads`/`table_reads` entry currently
     /// landing via `add_download`, checked by `record_step` (#5114).
     pub(crate) landing_download_recording: Option<Option<u64>>,
-    /// The project (`Session::opened`) the off-frame reads above are for: another one opened by
-    /// an agent or a script, which skips [`RustGisApp::reset_replaced_project`], retires them too.
+    /// Last project (`Session::opened`) for which the UI retired the previous project's work.
     pub reads_opened: u64,
     /// Windows of cloud-optimised GeoTIFFs (`"bbox"`), and the rows of a box of GRIB records
     /// (`"bytes"` with `"bbox"`, #3055, on the desktop), being read off the frame, on threads on
@@ -5417,7 +5416,7 @@ impl RustGisApp {
     pub fn open_peer_text(&mut self, text: &str) -> Result<(), String> {
         let report = self.session.open_peer_text(rustgis_engine::Peer::Embedder, text)?;
         assistant::peer_replaced(self);
-        self.reset_replaced_project();
+        self.follow_project_replacement();
         self.sync_after_session_change();
         layoutview::follow_project(self);
         for notice in report.notices() {
@@ -5444,8 +5443,13 @@ impl RustGisApp {
         table::prune_views(self);
     }
 
-    /// Clears UI state bound to the previous project after either ordinary or peer replacement.
-    fn reset_replaced_project(&mut self) {
+    /// Follow the project the engine committed, including opens inside scripts and commands
+    /// that bypass app dispatch. A failed replacement restores the previous opened counter.
+    fn follow_project_replacement(&mut self) {
+        if self.ui.reads_opened == self.session.opened {
+            return;
+        }
+        self.ui.reads_opened = self.session.opened;
         self.ui.web_file = None;
         self.class_color_drag = None;
         self.label_color_drag = None;
@@ -5472,30 +5476,6 @@ impl RustGisApp {
                 crate::i18n::fmt("Recording stopped: another project opened, and its {n} steps were for the previous one.", &[("n", &n)]);
             self.session.notify(text, true);
         }
-        // A probe still under way is for an address added to the old project: dropped, so
-        // its layer never lands in the new one, and said, as a download landing late is. A plugin
-        // command waiting for it went with the old project's waits.
-        self.retire_reads_of_replaced_project();
-    }
-
-    /// Retires the off-frame reads ([`Self::retire_cog_probes`]) of a project an agent or a script
-    /// replaced (the MCP relay, the file bridge, a plugin's session), which skips
-    /// [`Self::reset_replaced_project`].
-    fn follow_project_reads(&mut self) {
-        if self.ui.reads_opened != self.session.opened {
-            // A profile or an exploration, shown or under way, is of the old project's layer: one under
-            // way whatever section is shown now.
-            analysispane::forget_rows(&mut self.workflow);
-            if matches!(self.workflow.section, "profile" | "explore") {
-                (self.workflow.result, self.workflow.error) = (None, None);
-            }
-            self.retire_reads_of_replaced_project();
-        }
-    }
-
-    /// Retires the off-frame reads of the project just replaced, noting the one now open.
-    fn retire_reads_of_replaced_project(&mut self) {
-        self.ui.reads_opened = self.session.opened;
         // The Profile pane's chart, and a read of one under way, are of the old project's layers
         // (#5194). One asked of the new project is kept.
         if self.ws.profile_source.as_ref().is_some_and(|s| !s.of_project(self.session.opened)) {
@@ -5509,6 +5489,9 @@ impl RustGisApp {
         }
         self.ui.recorded_downloads.clear();
         self.ui.recorded_url_requests.clear();
+        // A probe still under way is for an address added to the old project: dropped, so
+        // its layer never lands in the new one, and said, as a download landing late is. A plugin
+        // command waiting for it went with the old project's waits.
         self.retire_cog_probes();
         // A window being read stops at once, its header or tiles not yet asked for never asked
         // for: a window no download claims has no `Still` of its own to say its project is gone,
@@ -6299,13 +6282,9 @@ impl RustGisApp {
         }
         // A project replacing this one hasn't been saved in the browser yet (opening a file
         // names it again, including when deferred through the save prompt).
-        if r.is_ok() && matches!(id, "project.new" | "project.sample" | "project.open" | "project.openText" | "project.fromTemplate") {
-            self.reset_replaced_project();
-            // Only a file the user opened names the browser file, not project text a script,
-            // Command Search or the Assistant opened.
-            if id == "project.openText" && self.ui.opening_file {
-                self.ui.web_file = Some(format!("{}.rgis", self.session.project.name));
-            }
+        self.follow_project_replacement();
+        if r.is_ok() && id == "project.openText" && self.ui.opening_file {
+            self.ui.web_file = Some(format!("{}.rgis", self.session.project.name));
         }
         self.sync_after_session_change();
         // Undo and redo can move vertices: an index chosen before may now name another vertex.
@@ -9684,7 +9663,7 @@ impl RustGisApp {
 
     /// Starts one web link's data files. A map position supplied by the link takes precedence.
     pub fn add_link_data(&mut self, urls: Vec<String>, zoom: bool) {
-        self.follow_project_reads();
+        self.follow_project_replacement();
         if zoom && !urls.is_empty() {
             self.ui.starting_link = Some(self.ui.data_links.len());
             self.ui.data_links.push(DataLink::default());
@@ -9741,7 +9720,7 @@ impl RustGisApp {
     fn add_url(&mut self, p: &Value, request: Option<&rustgis_engine::UrlRequest>, existing: Option<u64>) -> Result<Value, String> {
         // A project replaced past the app since the last frame retires its reads first: the lists
         // hold only the open project's reads, so the next frame keeps what this one starts.
-        self.follow_project_reads();
+        self.follow_project_replacement();
         let paged = rustgis_engine::cmd::layer::paged_params(p);
         let p = paged.as_ref();
         let claim = match request {
@@ -11377,13 +11356,12 @@ impl RustGisApp {
                 }
             }
             if self.session.opened != opened {
-                self.reset_replaced_project();
                 self.sync_after_session_change();
             }
         }
         // A project an agent or a script opened, before the frame draws the old one's fields.
         layoutview::follow_project(self);
-        self.follow_project_reads();
+        self.follow_project_replacement();
         // A project's S3 sources waiting for a choice of saved connection: asked once.
         connectionui::follow_project(self);
         // Fonts installed last frame are active now.
@@ -15497,15 +15475,15 @@ mod record_tests {
     #[test]
     fn table_reads_of_a_project_replaced_past_the_app_are_retired() {
         let mut app = RustGisApp::with_sample();
-        app.follow_project_reads();
+        app.follow_project_replacement();
         let url = "https://example.com/old.parquet".to_string();
         let params = json!({"url": url});
         let id = app.session.download_started();
         app.ui.table_reads.push(crate::TableRead { id, url, probe: params.clone(), params, slot: Default::default(), rows: None });
-        app.follow_project_reads();
+        app.follow_project_replacement();
         assert_eq!(app.ui.table_reads.len(), 1, "kept while its project is open");
         app.session.run("project.new", &json!({})).unwrap();
-        app.follow_project_reads();
+        app.follow_project_replacement();
         assert!(app.ui.table_reads.is_empty());
         let said = "https://example.com/old.parquet: its project was closed while it was read, so it wasn't added";
         assert!(app.session.notices.iter().any(|n| n.text == said), "{said:?} in {:?}", app.session.notices);
@@ -15571,7 +15549,7 @@ mod record_tests {
     #[test]
     fn window_reads_of_a_replaced_project_stop_at_once() {
         let mut app = RustGisApp::with_sample();
-        app.follow_project_reads();
+        app.follow_project_replacement();
         let left = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         app.ui.window_reads.push((
             0,
@@ -15581,10 +15559,10 @@ mod record_tests {
             left.clone(),
             None,
         ));
-        app.follow_project_reads();
+        app.follow_project_replacement();
         assert!(!left.load(std::sync::atomic::Ordering::Relaxed), "read on while its project is open");
         app.session.run("project.new", &json!({})).unwrap();
-        app.follow_project_reads();
+        app.follow_project_replacement();
         assert!(left.load(std::sync::atomic::Ordering::Relaxed), "stopped as its project is replaced");
     }
 
@@ -15600,7 +15578,7 @@ mod record_tests {
         let params = json!({"url": url});
         let id = app.session.download_started();
         app.ui.table_reads.push(crate::TableRead { id, url, probe: params.clone(), params, slot: Default::default(), rows: None });
-        app.follow_project_reads();
+        app.follow_project_replacement();
         assert_eq!(app.ui.table_reads.len(), 1, "{:?}", app.session.notices);
     }
 
@@ -15620,7 +15598,7 @@ mod record_tests {
         app.ui.table_reads.push(crate::TableRead { id, url, probe: params.clone(), params, slot: Default::default(), rows: None });
         app.session.run("project.new", &json!({})).unwrap();
         app.run("ui.addUrl", json!({"url": "https://example.com/new.tif"})).unwrap();
-        app.follow_project_reads();
+        app.follow_project_replacement();
         assert!(app.ui.table_reads.is_empty(), "the old project's read is retired");
         let probes: Vec<&serde_json::Value> = app.ui.cog_probes.iter().map(|(p, ..)| &p["url"]).collect();
         assert_eq!(probes, [&json!("https://example.com/new.tif")], "{:?}", app.session.notices);
@@ -16972,6 +16950,39 @@ mod peer_output_tests {
             assert!(app.ws.task_edit.is_none(), "peer={peer}: task_edit must be cleared on project replace");
             assert_eq!(app.ws.task_step, 0, "peer={peer}: task_step must reset to 0 on project replace");
         }
+    }
+
+    #[test]
+    fn project_replacement_inside_a_script_stops_the_old_recording_once() {
+        let mut app = RustGisApp::with_sample();
+        app.ws.recording = Some(Vec::new());
+        app.ui.web_file = Some("old.rgis".into());
+        app.run("script.run", json!({"script":"project.new {}"})).unwrap();
+        assert!(app.ws.recording.is_none());
+        assert!(app.ui.web_file.is_none());
+        app.ws.recording = Some(Vec::new());
+        egui::Context::default().run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx())).textures_delta.clear();
+        assert!(app.ws.recording.is_some());
+        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("Recording stopped")).count(), 1);
+    }
+
+    #[test]
+    fn project_replacement_outside_dispatch_clears_the_previous_task_on_the_next_frame() {
+        let mut app = RustGisApp::with_sample();
+        let ctx = egui::Context::default();
+        app.ws.task_edit = Some((1, "Old title".into(), "Old instructions".into()));
+        app.ws.task_step = 3;
+        app.ws.recording = Some(Vec::new());
+        let opened = app.session.opened;
+        assert!(app.run("script.run", json!({"script":"project.new {}\nno.suchCommand"})).is_err());
+        ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx())).textures_delta.clear();
+        assert_eq!(app.session.opened, opened);
+        assert!(app.ws.recording.is_some());
+        assert!(app.ws.task_edit.is_some());
+        app.session.run("project.new", &json!({})).unwrap();
+        ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx())).textures_delta.clear();
+        assert!(app.ws.task_edit.is_none());
+        assert_eq!(app.ws.task_step, 0);
     }
 
     /// Opening a project, package, or template via `open_bytes` when unsaved edits exist and
