@@ -12927,6 +12927,43 @@ pub(crate) mod tests {
         plugins::unload("pick-paths");
     }
 
+    /// A folder can't come back as a layer. Only XYZ tiles have the single-archive alternative (#6347).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_form_refuses_a_geolibre_output_folder_before_starting_a_job() {
+        use rustgis_engine::cmd::gp;
+        // The tool list is global. Give this process its own manifests, without installing a runner.
+        if crate::isolate_account_test("panes::tests::the_form_refuses_a_geolibre_output_folder_before_starting_a_job") {
+            return;
+        }
+        let mut app = RustGisApp::with_sample();
+        if gp::geolibre_status()["supported"] == false {
+            return; // The UI crate can also be built without GeoLibre.
+        }
+        let tools = json!([
+            {"id": "raster_to_tiles", "params": [{"name": "output_dir", "io_role": "output", "required": true}]},
+            {"id": "lidar_tile", "params": [{"name": "output_directory", "io_role": "output", "required": false}]}
+        ]);
+        gp::external_load_manifests(&tools.to_string()).unwrap();
+        let ctx = egui::Context::default();
+        #[cfg(target_os = "linux")]
+        crate::i18n::pseudo::set(true);
+        for (tool, flag, tiles) in [("raster_to_tiles", "output_dir", true), ("lidar_tile", "output_directory", false)] {
+            let spec = rustgis_engine::analysis::tool(&format!("geolibre:{tool}")).unwrap();
+            launch_tool_form(&mut app, spec, &ctx);
+            assert!(app.gp.tool_run.is_none() && app.gp.web_run.is_none(), "{tool} started a job");
+            let (ok, lines) = app.gp.last.take().unwrap();
+            assert!(!ok);
+            assert_eq!(lines[0], tl!("RustGIS can't keep output folders."));
+            assert_eq!(lines.len(), if tiles { 3 } else { 2 });
+            if tiles {
+                assert!(lines[1].contains(tl_raw!("Raster to PMTiles")), "{lines:?}");
+            }
+            let hint = lines.last().unwrap();
+            assert!(hint.contains(&format!("geolibre {tool}")) && hint.contains(&format!("--{flag}")), "{lines:?}");
+        }
+    }
+
     /// Run starts a built-in tool on a thread of its own: the pane shows it running, with Cancel,
     /// and its result lands as gp.run's would, with its layer and history.
     #[cfg(not(target_arch = "wasm32"))]
