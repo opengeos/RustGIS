@@ -1682,7 +1682,7 @@ pub(crate) fn pdf_page(path: &str, p: &Value) -> Result<Option<String>, String> 
 
 /// Whether a whole file downloaded from `url` is read off the frame before it is added
 /// (`layer.addDownload` with `p`): a PDF page, GRIB or HDF4 raster, ASCII grid, Parquet, FlatGeobuf,
-/// GeoPackage or point cloud.
+/// GeoPackage, point cloud or ArcGIS package ([`read_download_package`]).
 /// Returns its file name, page (or HDF4 raster), whether it is placed by its coordinates, and whether to read
 /// a PDF page as its layers (#3442).
 /// `None` for anything else, or a page that can't be read here, which `layer.addDownload` reads
@@ -1694,6 +1694,9 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
         .all(|k| p.get(k).is_none_or(|v| v.is_null() || v.as_bool() == Some(false)));
     if !plain {
         return None;
+    }
+    if let Some(name) = super::layer::package_name(url) {
+        return Some((name, None, true, false));
     }
     // A GrADS data file with its descriptor given as text (#3888), read by [`read_download_given`].
     // A failing `"ctl"` or an HTML error page returns `None` instead of scheduling an unused read.
@@ -1728,6 +1731,9 @@ pub enum DownloadRead {
     Rows(Box<super::layer::OpenedRead>),
     #[cfg(not(target_arch = "wasm32"))]
     Gpkg(Box<super::layer::GpkgBytesRead>),
+    /// An ArcGIS package unpacked, with its datasets' reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    Package(Box<super::packages::PackageRead>),
 }
 
 /// Options used by download admission and by the worker to decode a whole file. The resolved
@@ -1747,6 +1753,15 @@ const DOWNLOAD_READ_OPTIONS: &[&str] = &[
     "coverage",
     "geolibreProject",
     "geolibreLayer",
+    // What the datasets of an ArcGIS package are read with too.
+    "x",
+    "y",
+    "wkt",
+    "encoding",
+    "delimiter",
+    "paperSpace",
+    "blocks",
+    "scaled",
 ];
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1765,7 +1780,9 @@ impl PreparedDownload {
 
     /// Use the prepared data only for the file name and read options it was opened with.
     pub(super) fn for_request(self, name: &str, p: &Value) -> Option<DownloadRead> {
-        (self.name == name && DOWNLOAD_READ_OPTIONS.iter().all(|&key| self.options.get(key) == p.get(key))).then_some(self.read)
+        // A null is an option not given: the app leaves it out of what it reads with.
+        let same = |key: &str| self.options.get(key).filter(|v| !v.is_null()) == p.get(key).filter(|v| !v.is_null());
+        (self.name == name && DOWNLOAD_READ_OPTIONS.iter().all(|key| same(key))).then_some(self.read)
     }
 }
 
@@ -1790,6 +1807,20 @@ pub fn read_download_rows(name: &str, bytes: Arc<Vec<u8>>, p: &Value) -> Result<
         super::layer::open_read(name, bytes, fields.as_deref(), params.as_ref())
     };
     opened.map(|read| DownloadRead::Rows(Box::new(read))).map_err(|e| e.with_context(name))
+}
+
+/// Unpacks a downloaded ArcGIS package named `name` in the folder `packages`
+/// ([`crate::Session::packages_folder_for`] its address) and reads its datasets, off the frame
+/// ([`download_page`]). `None` for any other file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_download_package(name: &str, bytes: &[u8], packages: Option<&Path>, p: &Value) -> Option<Result<DownloadRead, String>> {
+    if !super::packages::has_package_name(name) {
+        return None;
+    }
+    let read = super::layer::package_options(p, name)
+        .and_then(|()| packages.ok_or_else(|| super::packages::no_folder(name)))
+        .and_then(|packages| super::packages::fetched(name, bytes, packages, p, true));
+    Some(read.map(|read| DownloadRead::Package(Box::new(read))))
 }
 
 /// Draws a downloaded PDF's page (as its PDF layers when `layers`), or reads a downloaded GRIB
@@ -3038,7 +3069,7 @@ pub(crate) fn add_named_bytes_read(
             }
             Some(DownloadRead::Page(r)) => Some(r),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(DownloadRead::Rows(_) | DownloadRead::Gpkg(_)) => None,
+            Some(DownloadRead::Rows(_) | DownloadRead::Gpkg(_) | DownloadRead::Package(_)) => None,
             Some(DownloadRead::Written(..)) | None => None,
         };
         let mut r = match drawn {

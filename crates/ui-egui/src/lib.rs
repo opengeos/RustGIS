@@ -905,7 +905,7 @@ fn window_turn(left: &std::sync::atomic::AtomicBool) -> Option<std::sync::MutexG
 /// `left` as its Cancel: the reader's progress checks look at it there, between messages and
 /// before each band is laid out, so a GRIB file's read stops once the message or band under way
 /// is done (one message's decode, of at most `max_samples` values, isn't stopped) and gives up
-/// its turn. A bug is said, not left to end the
+/// its turn. An ArcGIS package is unpacked in `packages`. A bug is said, not left to end the
 /// thread (no command's catch reaches it).
 ///
 /// [`read_download_shared_page`]: rustgis_engine::cmd::raster::read_download_shared_page
@@ -916,6 +916,7 @@ fn read_download(
     bytes: &std::sync::Arc<Vec<u8>>,
     (page, place, layers): (Option<&str>, bool, bool),
     p: &Value,
+    packages: Option<&std::path::Path>,
     left: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<rustgis_engine::cmd::raster::DownloadRead, String> {
     use rustgis_engine::cmd::raster;
@@ -925,6 +926,9 @@ fn read_download(
     // A GrADS descriptor's `UNDEF` cells kept as values when `"undef"` is false (#3888).
     let undef = raster::grads_undef(p)?;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(read) = raster::read_download_package(name, bytes, packages, p) {
+            return read;
+        }
         // A GrADS data file with its descriptor given as text (`"ctl"`, #3888).
         if let Some(read) = raster::read_download_given(name, bytes, p) {
             return read;
@@ -1855,6 +1859,10 @@ pub struct UiState {
     /// ([`rustgis_engine::cmd::raster::download_page`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) page_queue: Vec<(serviceui::Landed, Vec<u8>, (String, Option<String>, bool, bool))>,
+    /// The folder chosen to unpack each ArcGIS package on its way in, by its download's id (Ask
+    /// Where to Unpack Packages, #5086).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) package_folders: Vec<(u64, std::path::PathBuf)>,
     /// Service layers whose features are being read page by page (an ArcGIS layer's description
     /// first).
     pub service_pages: Vec<serviceui::PageRead>,
@@ -2156,6 +2164,8 @@ impl Default for UiState {
             window_turns: WindowTurns::default(),
             #[cfg(not(target_arch = "wasm32"))]
             page_queue: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            package_folders: Vec::new(),
             service_pages: Vec::new(),
             data_links: Vec::new(),
             starting_link: None,
@@ -9846,6 +9856,31 @@ impl RustGisApp {
                 return self.run("ui.dialog", json!({"name": "addUrl"}));
             };
             let url = raw_url.trim();
+            // A package's folder is asked for first, when each one's is (#5086).
+            #[cfg(not(target_arch = "wasm32"))]
+            if claim.is_none()
+                && let Some(name) = rustgis_engine::cmd::layer::package_name(url)
+                && layerchooser::asks_package_folder(self)
+                && self.session.package_folder_chosen(url).is_none()
+            {
+                let p = p.clone();
+                // The form it was asked for from waits with the question, to come back if the
+                // download fails: another download started meanwhile isn't its own.
+                let retry = self.dialogs.url_retry.take();
+                return layerchooser::ask_package_folder(self, url, &name, move |app, _| {
+                    if app.dialogs.url_retry.is_none() && app.dialogs.open.is_none_or(|open| open == "addUrl") {
+                        app.dialogs.url_retry = retry;
+                    }
+                    let added = connectiontree::with_origin(app, origin.as_deref(), |app| app.add_url(&p, None, None));
+                    // Answered later, the form has closed and nothing else would bring it back.
+                    if let Err(e) = &added
+                        && app.dialogs.open.is_none()
+                    {
+                        move_token::finished(app, None, Some(e));
+                    }
+                    added
+                });
+            }
             let (check_origin, public) = rustgis_engine::cmd::layer::request_origin_for(&self.session, p)?;
             if check_origin.is_some() || public {
                 rustgis_engine::render::rustgis_tiles::address::check_reach(
@@ -10190,6 +10225,11 @@ impl RustGisApp {
                     )
                 })
             });
+            #[cfg(not(target_arch = "wasm32"))]
+            // Chosen for the address as it was given: a login binds another to it.
+            if let Some(folder) = self.session.package_folder_chosen(raw_url.trim()) {
+                self.ui.package_folders.push((id, folder));
+            }
             self.ui.downloads.push(Download { id, url, params: q, slot, progress, reach });
 
             Ok(Value::Null)
@@ -10381,6 +10421,8 @@ impl RustGisApp {
                 let why = tl!("given up before it was read: its project was closed, or more than 64 downloads started after it");
                 self.landed_failed(landed.id, &landed.url, &landed.params, why.to_string());
             }
+            let session = &self.session;
+            self.ui.package_folders.retain(|(id, _)| session.download_under_way(*id));
             // Those waiting take the places freed in their share, oldest first (#4965).
             while !self.ui.page_queue.is_empty() && self.page_place_free() {
                 let (landed, bytes, page) = self.ui.page_queue.remove(0);
@@ -10939,6 +10981,9 @@ impl RustGisApp {
         let leaving = left.clone();
         // The worker reads the source as the add requests it.
         let params = landed.params.clone();
+        // A package's folder is the one chosen as its download was asked for, else every package's.
+        let chosen = self.ui.package_folders.iter().find(|(id, _)| *id == landed.id).map(|(_, folder)| folder.clone());
+        let packages = chosen.or_else(|| self.session.packages_folder_for(&landed.url));
         // Kept here too, so a thread the OS refuses doesn't take the download with it.
         let bytes = std::sync::Arc::new(bytes);
         let mine = bytes.clone();
@@ -10946,7 +10991,7 @@ impl RustGisApp {
             let turn = window_turn(&leaving);
             let read = match turn {
                 // On a thread no command's catch reaches: a bug must not leave it running forever.
-                Some(_) => read_download(&name, &bytes, (page.as_deref(), place, layers), &params, &leaving),
+                Some(_) => read_download(&name, &bytes, (page.as_deref(), place, layers), &params, packages.as_deref(), &leaving),
                 None => Err(tl!("given up before it was read: it was cancelled, or its project was closed").to_string()),
             };
             *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(read.map(|r| (bytes, name, r)));
@@ -14729,10 +14774,10 @@ mod record_tests {
         bytes.resize(64, 0);
         let bytes = std::sync::Arc::new(bytes);
         let left = std::sync::Arc::new(AtomicBool::new(false));
-        let read = crate::read_download("t.grb", &bytes, (None, true, false), &serde_json::Value::Null, &left).err().unwrap();
+        let read = crate::read_download("t.grb", &bytes, (None, true, false), &serde_json::Value::Null, None, &left).err().unwrap();
         assert!(!read.contains("cancel"), "{read}");
         left.store(true, Ordering::Relaxed);
-        let cancelled = crate::read_download("t.grb", &bytes, (None, true, false), &serde_json::Value::Null, &left).err().unwrap();
+        let cancelled = crate::read_download("t.grb", &bytes, (None, true, false), &serde_json::Value::Null, None, &left).err().unwrap();
         assert!(cancelled.to_lowercase().contains("cancel"), "{cancelled}");
     }
 

@@ -1,5 +1,5 @@
-//! ArcGIS Pro and ArcMap packages, recognised by name and refused with how to get at their data
-//! (#4159), wherever a file is opened: Add Data by path or by its bytes, and Open Project.
+//! ArcGIS Pro and ArcMap packages (#4159): added by path or by address, and refused by name with how
+//! to get at their data where they aren't opened (Add Data by its bytes, and Open Project).
 use super::*;
 use rustgis_data::loss::LossCode;
 
@@ -294,34 +294,116 @@ fn what_isn_t_a_package_or_a_project_says_so() {
     assert!(s.map().layers.is_empty());
 }
 
-/// A package by its address is refused by the address's file name, its query and fragment left
-/// out, before anything is asked of the server: on the command line, in the app (no request left
-/// for it to fetch), and a download that landed all the same, whose bytes are let go.
+/// A package by its address (#5086): downloaded, unpacked to the packages folder under the
+/// address's file name (its query left out) and its data added, as one on this computer is. The
+/// same package again, from a file too, reuses the folder.
 #[test]
-fn esri_packages_by_address_are_refused_before_anything_is_fetched() {
-    let (base, asked) = serve_files(vec![("/d/Chile.ppkx?token=1".into(), SEVEN_ZIP.to_vec())]);
-    let mut s = Session::new(Project::default());
-    for (ext, what) in PACKAGES {
-        for url in [format!("{base}/d/Chile.{ext}?token=1"), format!("{base}/d/Chile.{}#x", ext.to_ascii_uppercase())] {
-            let error = s.run("layer.addUrl", &json!({"url": url})).unwrap_err();
-            assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), Some(rustgis_data::error::ErrorCode::UnsupportedPackage));
-            assert!(error.ends_with(&format!(": unsupported file type: {what}{HOW}")) && error.contains("Chile."), "{error}");
-        }
+fn a_package_by_address_is_unpacked_and_its_data_added() {
+    let dir = dir("package-url");
+    let (base, asked) =
+        serve_files(vec![("/d/Chile.ppkx?token=1".into(), chile()), ("/d/page.ppkx".into(), b"<!DOCTYPE html><html>".to_vec())]);
+    let url = format!("{base}/d/Chile.ppkx?token=1");
+    let mut s = session(&dir);
+    let camera = s.map().camera;
+    let result = s.run("layer.addUrl", &json!({"url": url, "layer": "p30/chile/towns.geojson", "name": "Ports", "zoom": false})).unwrap();
+    assert_eq!(names(&s), ["Ports"]);
+    assert_eq!(s.map().camera, camera, "the view is kept");
+    let folder = dir.0.join("Packages").join("Chile");
+    assert_eq!(result["package"]["folder"], json!(folder.display().to_string()));
+    assert_eq!(result["package"]["reused"], false);
+    // The layer's data is the folder's, whatever becomes of the address.
+    let saved = serde_json::to_string(&s.project).unwrap();
+    assert!(!saved.contains("token=1") && !saved.contains(&base), "{saved}");
+    let result = s.run("layer.addUrl", &json!({"url": url})).unwrap();
+    assert_eq!(result["package"]["reused"], true);
+    assert_eq!(names(&s).len(), 6);
+    let path = dir.0.join("Chile.ppkx");
+    std::fs::write(&path, chile()).unwrap();
+    let result = s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert_eq!(result["package"]["reused"], true);
+    // A page in its place is said to be one.
+    let error = s.run("layer.addUrl", &json!({"url": format!("{base}/d/page.ppkx")})).unwrap_err();
+    assert!(error.contains("a web page answered, not a data file"), "{error}");
+    // What a package doesn't take is refused before anything is fetched.
+    let before = asked.lock().unwrap().len();
+    for (key, value) in [
+        ("bbox", json!([0, 0, 1, 1])),
+        ("as", json!("scan")),
+        ("bytes", json!([0, 9])),
+        ("where", json!("a > 1")),
+        ("service", json!(true)),
+    ] {
+        let error = s.run("layer.addUrl", &json!({"url": url, key: value})).unwrap_err();
+        assert!(error.contains(&format!("leave out \"{key}\"")) && !error.contains("token=1"), "{error}");
     }
-    assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock().unwrap());
-    // The app's route leaves no request to fetch.
+    // Nor for a GeoLibre project's layer, or by a command that says it reaches the network alone.
+    let error = crate::cmd::layer::package_options(&json!({"geolibreLayer": 7}), "Chile.ppkx").unwrap_err();
+    assert!(error.contains("isn't read as a GeoLibre project's layer"), "{error}");
+    let error = s.run("portal.add", &json!({"url": url})).unwrap_err();
+    assert!(error.contains("add it by its address with Add Data From URL") && !error.contains("token=1"), "{error}");
+    assert_eq!(asked.lock().unwrap().len(), before);
+}
+
+/// The name an address gives a package is a file's: its escapes read, and nothing in it another
+/// folder.
+#[test]
+fn a_package_s_name_is_read_from_its_address() {
+    use crate::cmd::layer::package_name;
+    for (url, name) in [
+        ("https://e.org/My%20Map.ppkx?x=1#a", Some("My Map.ppkx")),
+        ("https://e.org/d/%C3%81guas.LPKX", Some("Águas.LPKX")),
+        ("https://e.org/a%2F..%5Cb%3A%3F.mpk", Some("a_.._b__.mpk")),
+        ("https://e.org/x.ppkx/data", None),
+        ("https://e.org/data?f=x.ppkx", None),
+    ] {
+        assert_eq!(package_name(url).as_deref(), name, "{url}");
+    }
+}
+
+/// The app's route: the address is left to it, and what landed is added as it was unpacked and
+/// read off the window, or unpacked as it is added.
+#[test]
+fn a_package_the_app_downloaded_is_added_as_it_was_read() {
+    use crate::cmd::raster::{download_page, read_download_package};
+    let dir = dir("package-landed");
+    let mut s = session(&dir);
     s.leave_downloads = true;
-    assert!(s.run("layer.addUrl", &json!({"url": format!("{base}/d/Chile.ppkx?token=1")})).is_err());
-    assert!(s.url_requests.is_empty());
-    // A package downloaded all the same is refused by its address, and its bytes aren't kept.
+    let url = "https://example.org/d/Chile.PPKX?k=1";
+    s.run("layer.addUrl", &json!({"url": url})).unwrap();
+    assert_eq!(s.url_requests.len(), 1);
+    let p = json!({"layer": "p30/chile/towns.geojson"});
+    let (name, ..) = download_page(url, &p, &chile()).expect("read off the window");
+    assert_eq!(name, "Chile.PPKX");
+    let chosen = dir.0.join("Chosen");
+    let read = read_download_package(&name, &chile(), Some(&chosen), &p).unwrap().unwrap();
+    assert!(chosen.join("Chile").is_dir() && s.map().layers.is_empty());
     let id = s.download_started();
-    assert!(s.download_landed(id, SEVEN_ZIP.to_vec()));
-    let error = s.run("layer.addDownload", &json!({"id": id, "url": "https://x.org/Chile.lpk?k=1"})).unwrap_err();
-    assert!(error.ends_with(&format!(": unsupported file type: an ArcMap layer package (an archive that 7-Zip opens){HOW}")), "{error}");
-    assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), Some(rustgis_data::error::ErrorCode::UnsupportedPackage));
-    assert!(s.work.downloaded.is_empty());
-    assert!(s.map().layers.is_empty());
-    assert!(asked.lock().unwrap().is_empty());
+    assert!(s.download_landed_page(id, chile(), name.clone(), &p, read));
+    // An option given as null is one left out.
+    let result = s.run("layer.addDownload", &json!({"id": id, "url": url, "layer": p["layer"], "x": null})).unwrap();
+    assert_eq!(names(&s), ["towns"]);
+    assert_eq!(result["package"]["folder"], json!(chosen.join("Chile").display().to_string()));
+    let id = s.download_started();
+    assert!(s.download_landed(id, chile()));
+    s.run("layer.addDownload", &json!({"id": id, "url": url})).unwrap();
+    assert_eq!(names(&s).len(), 6);
+    assert!(dir.0.join("Packages").join("Chile").is_dir());
+    assert!(s.work.downloaded.is_empty() && s.work.landed_pages.is_empty());
+    // Any other file isn't one, and with no folder to unpack to a package says so.
+    assert!(read_download_package("a.zip", &chile(), None, &p).is_none());
+    let error = read_download_package(&name, &chile(), None, &p).unwrap().err().unwrap();
+    assert!(error.contains("there is no folder to unpack packages to"), "{error}");
+}
+
+/// Unpacking writes to a folder on this computer: asked of a package's address, `layer.addUrl`
+/// reaches files too.
+#[test]
+fn a_package_s_address_reaches_files_as_well_as_the_network() {
+    use crate::policy::Effect;
+    let spec = crate::cmd::spec("layer.addUrl").unwrap();
+    let reach = |url: &str| spec.param_effects.map(|extra| extra(&json!({"url": url}))).unwrap();
+    assert!(reach(" https://example.org/d/Chile.ppkx?k=1").contains(Effect::Files));
+    assert!(!reach("https://example.org/d/towns.geojson?like=Chile.ppkx").contains(Effect::Files));
 }
 
 #[test]

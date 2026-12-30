@@ -71,8 +71,8 @@ pub fn commands() -> Vec<C> {
         C::new("layer.loadAll", "Load All Features", "Layers", load_all).inputs(super::whole::read_inputs).roles(&[]).effects(crate::policy::Effects::NONE).when(need_streamed)
             .read_ahead("Load All Features", false, prepare_load_all)
             .params(r#"{"layer"?: name|id}"#),
-        C::new("layer.addUrl", "Add Data From URL", "Home › Add › Add Data", add_url).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.las|.laz|.zip|.dbf|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.asc (ESRI ASCII grid: crs supplies its coordinate system)|.grb|.grib|.grb2|.grib2 (GRIB)|.ctl (GrADS descriptor: the data file its DSET ^name names fetched beside it, whole, or with \"bbox\" in degrees only its rows that hold the box, by range; the first variable, level and time are read)|.hdf (HDF4, such as MODIS: layer names one of its rasters, else the first; crs is used when it names no system)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the headers (a bitmap with them) and the rows of the box are downloaded from a record of simple packing, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX; for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (the member read whole, its .aux.xml applied; with \"bbox\", a window of one stored uncompressed, its tiles read by range); of a zip whose server answers byte ranges, only the members the layer comes from are fetched, and in other cases (among them a server without ranges) the archive is downloaded whole", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive is framed on its bounds unless it covers the whole world or zoom is false)", "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?: "scan" (a TIFF, PNG, JPEG or PDF as a picture with no coordinates; without it a JPEG address with a GPS position is read as a photo), "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData: a GeoParquet, read in place or whole; with bbox on a GeoParquet, read as fields of the features in the box), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place, and a zip whole instead of only the members its layer comes from (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[min x, min y, max x, max y] for a FlatGeobuf or GeoParquet address, in the file's coordinate system (for a GeoParquet given \"crs\", in that one, whatever the file declares): an ordinary vector layer with whole features whose bounds meet the box, read by range through the file's spatial index or bbox covering, else downloaded whole within a size cap and cut to the box; otherwise [west, south, east, north] in degrees | 'view': a cloud-optimised GeoTIFF's window as a raster layer (or of a GeoTIFF stored uncompressed in a zip, named by \"layer\") (in the web app read off the page's frame and answered pending, as a download), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches, also across the antimeridian (west greater than east)", "where"?: sql (with a vector bbox: definition query applied before the feature limit), "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "allPages"?: "bool: a web service's features (an ArcGIS query, WFS GetFeature, OGC API Features items): read every page, up to the limit, as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says; without it the first answer only is added, and a cut one is said", "service"?: "bool: the older name of allPages", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)", "scaled"?: "bool (as layer.addData; with bbox, the window's values)", "undef"?: "bool (as layer.addData; with false, the GeoTIFF the project keeps of a .ctl's grid with UNDEF cells has no no-data value)", "ctl"?: "a GrADS descriptor's text (as layer.addData) for a data file's address (.bin…), downloaded whole and read with it; refused for a .ctl address or another format's, and with the same parameters as there (\"as\", \"bbox\", \"bytes\", \"cog\", \"cube\", \"dates\", \"service\", \"allPages\", \"coverage\", \"layers\", \"stream\")"}"#,
+        C::new("layer.addUrl", "Add Data From URL", "Home › Add › Add Data", add_url_command).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).param_effects(url_reach).params(
+            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.las|.laz|.zip|.dbf|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.asc (ESRI ASCII grid: crs supplies its coordinate system)|.grb|.grib|.grb2|.grib2 (GRIB)|.ctl (GrADS descriptor: the data file its DSET ^name names fetched beside it, whole, or with \"bbox\" in degrees only its rows that hold the box, by range; the first variable, level and time are read)|.hdf (HDF4, such as MODIS: layer names one of its rasters, else the first; crs is used when it names no system)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive | an ArcGIS package (.ppkx, .mpkx, .lpkx, .mpk, .lpk; desktop and command line), downloaded whole and unpacked to the packages folder as layer.addData unpacks one (the project names the data in that folder; not with bbox, where, cellSize, bytes, as, cube, service, allPages or coverage)", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the headers (a bitmap with them) and the rows of the box are downloaded from a record of simple packing, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX, or one dataset or layer of an ArcGIS package (as layer.addData); for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (the member read whole, its .aux.xml applied; with \"bbox\", a window of one stored uncompressed, its tiles read by range); of a zip whose server answers byte ranges, only the members the layer comes from are fetched, and in other cases (among them a server without ranges) the archive is downloaded whole", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive is framed on its bounds unless it covers the whole world or zoom is false)", "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?: "scan" (a TIFF, PNG, JPEG or PDF as a picture with no coordinates; without it a JPEG address with a GPS position is read as a photo), "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData: a GeoParquet, read in place or whole; with bbox on a GeoParquet, read as fields of the features in the box), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place, and a zip whole instead of only the members its layer comes from (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[min x, min y, max x, max y] for a FlatGeobuf or GeoParquet address, in the file's coordinate system (for a GeoParquet given \"crs\", in that one, whatever the file declares): an ordinary vector layer with whole features whose bounds meet the box, read by range through the file's spatial index or bbox covering, else downloaded whole within a size cap and cut to the box; otherwise [west, south, east, north] in degrees | 'view': a cloud-optimised GeoTIFF's window as a raster layer (or of a GeoTIFF stored uncompressed in a zip, named by \"layer\") (in the web app read off the page's frame and answered pending, as a download), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches, also across the antimeridian (west greater than east)", "where"?: sql (with a vector bbox: definition query applied before the feature limit), "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "allPages"?: "bool: a web service's features (an ArcGIS query, WFS GetFeature, OGC API Features items): read every page, up to the limit, as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says; without it the first answer only is added, and a cut one is said", "service"?: "bool: the older name of allPages", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)", "scaled"?: "bool (as layer.addData; with bbox, the window's values)", "undef"?: "bool (as layer.addData; with false, the GeoTIFF the project keeps of a .ctl's grid with UNDEF cells has no no-data value)", "ctl"?: "a GrADS descriptor's text (as layer.addData) for a data file's address (.bin…), downloaded whole and read with it; refused for a .ctl address or another format's, and with the same parameters as there (\"as\", \"bbox\", \"bytes\", \"cog\", \"cube\", \"dates\", \"service\", \"allPages\", \"coverage\", \"layers\", \"stream\")"}"#,
         ),
         C::new("layer.addDownload", "Add Downloaded Data", "Home › Add", add_download).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files))
             .params(r#"{"id": a download the app finished (Home › Add › Add Data › From URL), "url": its address, "name"?: text, "layer"?: "as layer.addUrl", "zoom"?: bool, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData; kept for a vector area the app has read), "service"?: bool (a service's features: their axes (when they came as GeoJSON) and paging are checked, and the address is kept as the layer's source), "bounds"?: [west, south, east, north] (with service: the layer's longitude/latitude bounds from its capabilities, which its axes are checked against; without bounds they are left as they come; ignored without service), "coverage"?: bool (a WCS coverage: a GeoTIFF, else the service's error, and its request kept as the layer's source), "coverageCrs"?: "EPSG:<code>" (internal, with coverage: the system service.coverage's request asks it in (its coverageCrs), for an answer that doesn't say its own, when the address doesn't say it), "drawingInfo"?: object (internal, with service: an ArcGIS layer's drawingInfo from its description, which the layer is drawn with), "geolibreProject"?: bool (internal: downloaded project JSON), "geolibreLayer"?: {"token", "record"} (internal: reserved imported layer and its saved style), "geolibreZarr"?: bool (internal: an imported Zarr slice as GeoTIFF), "connection"?: "as layer.addUrl", "anonymous"?: bool (internal: preserves a plugin-origin download's anonymous reads), "request"?: number (internal: the download a plugin command left to the app, #1202), "bbox"?: "[min x, min y, max x, max y] (internal: requires a vector area the app has already read; use layer.addUrl to start the read)", "where"?: sql (internal: the filter applied to that finished vector area), "window"?: {"bbox", "cellSize"?, "cog"?} (internal: what a cloud-optimised GeoTIFF's window the app read off the frame asked for, for a task to read it again, #1330), "scaled"?: bool (as layer.addData), "undef"?: "bool (as layer.addUrl)", "ctl"?: "text (as layer.addUrl)", "cellSize"?, "start"?, "end"?, "unit"?, "interval"?, "format"? (internal, with ctl: forwarded from ui.addUrl so the GrADS notice names them)}"#),
@@ -10685,8 +10685,46 @@ fn url_last_segment(url: &str) -> String {
 
 /// The refusal of an Esri package by the file name of its address `url`, its query and fragment
 /// left out ([`rustgis_data::formats::package_refusal`]); `None` for any other address.
+#[cfg(target_arch = "wasm32")]
 fn package_address(url: &str) -> Option<rustgis_data::DataError> {
     rustgis_data::formats::package_refusal(Path::new(&url_last_segment(url)))
+}
+
+/// The file name of the Esri package at the address `url` (its query and fragment left out, its
+/// escapes read: `My%20Map.ppkx`), which names the folder it unpacks to: what a file name can't
+/// hold on Windows is `_`. `None` for any other address.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn package_name(url: &str) -> Option<String> {
+    let full = rustgis_data::address::percent_decode(&url_last_segment(url));
+    let held = |c: char| !c.is_control() && !matches!(c, '<' | '>' | '"' | '|' | '*' | '?' | ':' | '/' | '\\');
+    let (name, ext) = bounded_name_parts(&full.chars().map(|c| if held(c) { c } else { '_' }).collect::<String>());
+    rustgis_data::formats::esri_package(&ext)?;
+    Some(name)
+}
+
+/// Refuses, before anything is fetched, what `p` asks of the package `name` at an address that a
+/// package doesn't take: it is downloaded whole, and the data in it added.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn package_options(p: &Value, name: &str) -> Result<(), String> {
+    const NOT_WITH: &[&str] = &["bbox", "where", "cellSize", "bytes", "as", "cube", "service", "allPages", "coverage"];
+    // Its datasets would come beside the layer the project reserved, which would stay empty.
+    if ["geolibreProject", "geolibreLayer"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))) {
+        return Err(format!("{name}: an ArcGIS package isn't read as a GeoLibre project's layer: add it by itself"));
+    }
+    match NOT_WITH.iter().find(|k| p.get(**k).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))) {
+        Some(k) => Err(format!("{name}: an ArcGIS package is downloaded whole and the data in it added: leave out \"{k}\"")),
+        None => Ok(()),
+    }
+}
+
+/// What `layer.addUrl` reaches past the network: a package is unpacked to a folder on this computer.
+fn url_reach(p: &Value) -> crate::policy::Effects {
+    #[cfg(not(target_arch = "wasm32"))]
+    if ps(p, "url").is_some_and(|url| package_name(url.trim()).is_some()) {
+        return crate::policy::Effects::NONE.with(crate::policy::Effect::Files);
+    }
+    let _ = p;
+    crate::policy::Effects::NONE
 }
 
 /// The longest file name [`url_file_name`] keeps.
@@ -10720,8 +10758,12 @@ pub(crate) fn url_name_cut(command: &str, url: &str, p: &Value, bytes: &[u8]) ->
 
 /// The bounded name and original lowercase extension, shared by the reader and capability checks.
 fn url_file_name_parts(url: &str) -> (String, String) {
-    let full = url_last_segment(url);
-    let raw_ext = Path::new(&full).extension().and_then(|e| e.to_str());
+    bounded_name_parts(&url_last_segment(url))
+}
+
+/// The file name `full` cut to [`MAX_URL_FILE_NAME`], and its lowercase extension.
+fn bounded_name_parts(full: &str) -> (String, String) {
+    let raw_ext = Path::new(full).extension().and_then(|e| e.to_str());
     let ext = raw_ext.map(str::to_ascii_lowercase).unwrap_or_default();
     // At most 120 characters, keeping an extension shorter than 60 (a long `.shp` name is still one).
     let last: String = match raw_ext {
@@ -10900,20 +10942,37 @@ pub(crate) fn fixed_download_urls(p: &Value) -> Option<Vec<String>> {
 /// Home › Add › Add Data › From URL does, so a plugin, a script or the assistant can add data by address too.
 /// Its errors quote addresses without their keys: the assistant's and MCP's tools return them as
 /// they are.
+/// Adds the file at an address for another command (a portal's resource, a STAC asset). An Esri
+/// package is refused: it is unpacked to a folder on this computer, and those commands say they
+/// reach the network alone ([`url_reach`]).
 pub(crate) fn add_url(s: &mut Session, p: &Value) -> CmdResult {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(name) = ps(p, "url").and_then(|url| package_name(url.trim())) {
+        return Err(format!(
+            "{name}: an ArcGIS package is unpacked to a folder on this computer: add it by its address with Add Data From URL (layer.addUrl)"
+        ));
+    }
+    add_url_command(s, p)
+}
+
+fn add_url_command(s: &mut Session, p: &Value) -> CmdResult {
     let owner = s.continuation()?;
     let p = paged_params(p);
     let p = p.as_ref();
     let url = ps(p, "url").map(str::trim).unwrap_or("");
     let out = add_url_as_given(s, p).map_err(|e| {
         // Only the package guard below is a classified cause here; fetched text cannot supply a code.
-        let failure = rustgis_data::error::Fail::from_legacy(e.as_str());
-        match failure.code() {
-            Some(code) if code == rustgis_data::error::ErrorCode::UnsupportedPackage && package_address(url).is_some() => {
-                code.message(crate::sources::message_with_address(url, failure.body()))
+        #[cfg(target_arch = "wasm32")]
+        {
+            let failure = rustgis_data::error::Fail::from_legacy(e.as_str());
+            if let Some(code) = failure.code()
+                && code == rustgis_data::error::ErrorCode::UnsupportedPackage
+                && package_address(url).is_some()
+            {
+                return code.message(crate::sources::message_with_address(url, failure.body()));
             }
-            _ => crate::sources::message_with_address(url, &e),
         }
+        crate::sources::message_with_address(url, &e)
     })?;
     // Not the map: the add itself may go on another than the one in view, as beside a drawing.
     s.check_continuation_origin(&owner)?;
@@ -11092,9 +11151,19 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         return Err("\"document\" is internal to service.add: leave it out".into());
     }
     let url = ps(p, "url").map(str::trim).filter(|u| !u.is_empty()).ok_or("url is required")?;
-    // An Esri package is refused by its address's file name, before anything is fetched (#4159).
+    // An Esri package is refused in the browser, which has no folder to unpack it to, by its
+    // address's file name, before anything is fetched (#4159).
+    #[cfg(target_arch = "wasm32")]
     if let Some(refused) = package_address(url) {
         return Err(rustgis_data::error::ErrorCode::UnsupportedPackage.message(refused.to_string()));
+    }
+    // Elsewhere it is downloaded whole and unpacked (#5086).
+    #[cfg(not(target_arch = "wasm32"))]
+    let package = package_name(url);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(name) = &package {
+        package_options(p, name)?;
+        super::packages::folder(s, url)?;
     }
     let encoding = dbf_encoding(p)?;
     url_fields_heard(p, url)?;
@@ -11446,6 +11515,14 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         } else {
             crate::render::rustgis_tiles::cache::download_blocking(&fetch_url).map_err(named)?
         };
+        if let Some(name) = &package {
+            let packages = super::packages::folder(s, url)?;
+            let read = super::packages::fetched(name, &bytes, &packages, p, false)?;
+            // Unpacked: not held while its data is read.
+            drop(bytes);
+            let r = super::packages::add_fetched(s, p, name, read)?;
+            return added_download(s, p, r, false, url);
+        }
         let name = match &given {
             Some((name, _)) => name.clone(),
             None => url_file_name(url, &bytes).map_err(named)?,
@@ -14358,13 +14435,17 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     let p = bound.as_ref();
     let id = f(p, "id").filter(|v| *v >= 0.0 && v.fract() == 0.0).map(|v| v as u64).ok_or("id is required")?;
     let url = ps(p, "url").unwrap_or("data").to_string();
-    // An Esri package downloaded all the same (by a plugin, or an app of another version): refused
-    // by its address's file name, its bytes let go (#4159).
+    // An Esri package downloaded (#5086), unpacked already off the app's window.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(name) = package_name(&url) {
+        return add_downloaded_package(s, p, id, &url, &name);
+    }
+    // One downloaded all the same in the browser (by a plugin, or an app of another version):
+    // refused by its address's file name, its bytes let go (#4159).
+    #[cfg(target_arch = "wasm32")]
     if let Some(refused) = package_address(&url) {
         s.work.downloaded.retain(|(d, _)| *d != id);
         s.work.downloaded_reach.retain(|(d, _)| *d != id);
-        #[cfg(not(target_arch = "wasm32"))]
-        s.work.landed_pages.retain(|(d, _)| *d != id);
         return Err(
             rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!("{}: {refused}", crate::sources::address_in_message(&url)))
         );
@@ -14377,6 +14458,27 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
         download_ctl_only_ignored(s, p, &url);
     }
     result
+}
+
+/// Adds the Esri package `name` downloaded from `url` as `id`: as it was unpacked and read off the
+/// window ([`super::raster::read_download_package`]), or unpacked here.
+#[cfg(not(target_arch = "wasm32"))]
+fn add_downloaded_package(s: &mut Session, p: &Value, id: u64, url: &str, name: &str) -> CmdResult {
+    let i = s.work.downloaded.iter().position(|(d, _)| *d == id).ok_or("no such download (it was dropped when another project opened)")?;
+    let (_, bytes) = s.work.downloaded.remove(i);
+    s.work.downloaded_reach.retain(|(d, _)| *d != id);
+    let prepared = s.work.landed_pages.iter().position(|(d, _)| *d == id).map(|i| s.work.landed_pages.remove(i).1);
+    // Refused, its bytes aren't kept.
+    package_options(p, name)?;
+    let read = match prepared.and_then(|read| read.for_request(name, p)) {
+        Some(super::raster::DownloadRead::Package(read)) => *read,
+        _ => {
+            super::packages::fetched(name, &bytes, &s.packages_folder_for(url).ok_or_else(|| super::packages::no_folder(name))?, p, false)?
+        }
+    };
+    drop(bytes);
+    let r = super::packages::add_fetched(s, p, name, read)?;
+    added_download(s, p, r, false, url)
 }
 
 fn add_download_ready(s: &mut Session, p: &Value, id: u64, url: &str, encoding: Option<&str>, given: Option<(String, &str)>) -> CmdResult {
