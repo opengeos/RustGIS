@@ -171,10 +171,14 @@ fn elements(
                 // of the box (from the top when taller than it), lines 1.25 em times the line
                 // spacing apart, the first baseline 0.6 of the size below the block's top, lines
                 // past the frame left out. A line's size is its largest part's, and its baseline is
-                // as far from the others' as on the page, where it is further under a larger line's middle.
+                // as far from the others' as on the page, where it is further under a larger line's
+                // middle. With a part in a size of its own, each is where the page has it, so a
+                // line much smaller than its text isn't drawn over its box.
                 let em = size.clamp(2.0, 400.0) * 1.33 / PT_PER_MM;
                 let ls = f64::from(style.line_spacing);
                 let under = em * f64::from(crate::text::styled_base(1.0, style.face));
+                let sized = words.lines().any(|(l, _)| l.parts().any(|(_, look)| look.size.is_some()));
+                let up = if sized { 0.0 } else { under };
                 let top = y + crate::layout::text_shift(style.valign, h, em, words, ls);
                 let (anchor, tx) = match style.align {
                     TextAlign::Left => ("start", x),
@@ -190,7 +194,7 @@ fn elements(
                         let tall = f64::from(l.0.scale());
                         let ly = top + em * (0.6 * tall + 1.25 * ls * *above);
                         *above += tall;
-                        (ly <= y + h + em * tall).then_some((ly + under * (tall - 1.0), l))
+                        (ly <= y + h + em * tall).then_some((ly + under * tall - up, l))
                     })
                     .map(|(ly, (l, spread))| {
                         let pieces = spread.then(|| crate::layout::spread_pieces_mm(l, w, *size, style)).flatten();

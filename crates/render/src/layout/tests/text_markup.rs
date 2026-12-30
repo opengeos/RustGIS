@@ -254,8 +254,8 @@ fn a_sized_part_is_measured_as_it_is_drawn() {
     assert_eq!((inked_rows(&l).len(), told(&l)), (4, 1));
 }
 
-/// Lines of several sizes are as far apart in an SVG as on the page: a letter's foot is on its
-/// line's baseline.
+/// Lines of several sizes are where the page has them in an SVG, as far apart: a letter's foot is
+/// on its line's baseline.
 #[test]
 fn an_svg_spaces_sized_lines_as_the_page_does() {
     for text in ["{size=24}H{/size}\n{size=8}H{/size}", "{size=8}H{/size}\n{size=24}H{/size}", "H\nH"] {
@@ -267,7 +267,29 @@ fn an_svg_spaces_sized_lines_as_the_page_does() {
         let ys: Vec<f64> = s.split("<tspan x=").skip(1).map(|t| t.split('"').nth(3).unwrap().parse().unwrap()).collect();
         assert_eq!(ys.len(), 2, "{s}");
         assert!((ys[1] - ys[0] - page).abs() < 0.2, "{text}: {ys:?}, {page} on the page");
+        let foot = f64::from(rows[0].1 + 1) * 25.4 / DPI;
+        assert!(!text.contains("size") || (ys[0] - foot).abs() < 0.2, "{text}: {ys:?}, {foot} on the page");
     }
+    // One line much smaller than its text isn't over its box, nor off the page.
+    let l = page("{size=8}H{/size}", true, |k| {
+        if let ElementKind::Text { size, .. } = k {
+            *size = 100.0;
+        }
+    });
+    let foot = f64::from(inked_rows(&l)[0].1 + 1) * 25.4 / DPI;
+    let s = svg(&l);
+    let y: f64 = s.split("<text ").nth(1).unwrap().split('"').nth(3).unwrap().parse().unwrap();
+    assert!((y - foot).abs() < 0.2, "{y}, {foot} on the page");
+}
+
+/// A letter past those a line draws doesn't make its line taller.
+#[test]
+fn a_letter_not_drawn_leaves_its_lines_height_alone() {
+    let scale = |n: usize| {
+        let d = marked(&format!("{}{{size=24}}H{{/size}}", "é".repeat(n)), false, TextCase::None, plain());
+        d.words().lines().next().unwrap().0.scale()
+    };
+    assert_eq!((scale(text::MAX_LINE_CHARS - 1), scale(text::MAX_LINE_CHARS)), (2.0, 1.0));
 }
 
 /// A part with nothing in it, as an empty value's, leaves its line's height alone; an empty line
@@ -357,7 +379,7 @@ fn an_svg_writes_each_part_as_text() {
     let em = 12.0 * 1.33 / rustgis_map::layout::PT_PER_MM;
     let under = em * f64::from(text::styled_base(1.0, text::Face::default()));
     assert!(s.contains(&format!(r#"<tspan font-size="{}">b</tspan>c</tspan>"#, crate::svg::num(em * 2.0))), "{s}");
-    let second = 10.0 + em * (0.6 * 2.0 + 1.25) + under;
+    let second = 10.0 + em * (0.6 * 2.0 + 1.25) + 2.0 * under;
     assert!(s.contains(&format!(r#" y="{}">"#, crate::svg::num(second))), "{second}: {s}");
     // An opaque part of a see-through text is opaque, and a halo keeps its one colour.
     let s = svg(&page("a{color=#ff0000}b{/color}", true, |k| {

@@ -69,6 +69,8 @@ pub(crate) struct Line<'a> {
     from: usize,
     /// The text's size in points.
     size: f32,
+    /// Where the letters the whole line draws ([`text::MAX_LINE_CHARS`]) end in it.
+    drawn: usize,
 }
 
 /// A part of a line in one look, where [`Line::pieces`] draws it.
@@ -88,7 +90,8 @@ pub(crate) struct Piece<'a> {
 impl<'a> Line<'a> {
     /// A line of a text of `size` points.
     pub(crate) fn new(text: &'a str, looks: Option<&'a Vec<PartLook>>, size: f32) -> Line<'a> {
-        Line { text, looks: looks.map_or(&[], Vec::as_slice), from: 0, size }
+        let drawn = looks.and_then(|_| text.char_indices().nth(text::MAX_LINE_CHARS)).map_or(text.len(), |(at, _)| at);
+        Line { text, looks: looks.map_or(&[], Vec::as_slice), from: 0, size, drawn }
     }
 
     /// How many times the text's size the part of `look` is.
@@ -98,11 +101,14 @@ impl<'a> Line<'a> {
     }
 
     /// How many times as tall as a line in the text's size the whole line is: by its largest part
-    /// with a letter, or, in an empty line, by its largest.
+    /// with a letter it draws, or, in an empty line, by its largest.
     pub(crate) fn scale(self) -> f32 {
         let largest = |empty: bool| {
             let mut start = 0;
-            let parts = self.looks.iter().filter(move |&&(end, _)| end > std::mem::replace(&mut start, end) || empty);
+            let parts = self.looks.iter().filter(move |&&(end, _)| {
+                let from = std::mem::replace(&mut start, end);
+                empty || (from < end && from < self.drawn)
+            });
             parts.map(|&(_, look)| self.scale_of(look)).reduce(f32::max)
         };
         largest(false).or_else(|| largest(true)).unwrap_or(1.0)

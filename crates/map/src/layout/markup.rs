@@ -101,18 +101,21 @@ pub fn read_markup(text: &str) -> Marked {
     // The stars open: where each is in `out`, the run it was written in, and how many marks in
     // braces are open round it.
     let mut open: Vec<(usize, usize, usize)> = Vec::new();
-    let mut braces = 0_usize;
+    // The marks in braces open: where each starts, and whether it is a colour.
+    let mut braces: Vec<(usize, bool)> = Vec::new();
     for (at, item) in items.iter().enumerate() {
         match *item {
             Item::Text(t) => out.push(Built::Text(t)),
             Item::Unread(raw) | Item::Braced { raw, read: false, .. } => out.push(Built::Unread(raw)),
             Item::Braced { brace, .. } => {
+                let color = matches!(brace, Brace::Color(_));
                 if brace.starts() {
-                    braces += 1;
-                } else {
-                    // The stars opened in it have no end outside it.
-                    open.retain(|o| o.2 < braces);
-                    braces = braces.saturating_sub(1);
+                    braces.push((at, color));
+                } else if let Some(k) = braces.iter().rposition(|b| b.1 == color) {
+                    // The last of its kind, which one of the other can still be open in: the stars
+                    // opened since it started have no end outside it.
+                    let (started, _) = braces.remove(k);
+                    open.retain(|o| o.1 < started);
                 }
                 out.push(Built::Brace(brace));
             }
@@ -121,7 +124,7 @@ pub fn read_markup(text: &str) -> Marked {
                 while ends && left > 0 {
                     // The nearest one these stars can end, within the innermost braces.
                     let bold_at = |&(i, ..): &(usize, usize, usize)| matches!(out.get(i), Some(Built::Star { bold: true, .. }));
-                    let found = open.iter().rposition(|o| o.2 == braces && (left == 3 || bold_at(o) == (left == 2)));
+                    let found = open.iter().rposition(|o| o.2 == braces.len() && (left == 3 || bold_at(o) == (left == 2)));
                     let Some(mut k) = found else { break };
                     let bold = bold_at(&open[k]);
                     // `***a** b*`: the stars of one run start in the order they are ended.
@@ -150,7 +153,7 @@ pub fn read_markup(text: &str) -> Marked {
                     if open.len() >= MAX_OPEN_MARKS {
                         open.remove(0);
                     }
-                    open.push((out.len(), at, braces));
+                    open.push((out.len(), at, braces.len()));
                     out.push(Built::Star { bold, on: None });
                 }
             }
@@ -349,6 +352,10 @@ mod tests {
         is("{size=8}a{color=#000000}b{/size}c{/color}", &[("a", "8"), ("b", "#0000008"), ("c", "#000000")]);
         // Stars don't reach across its ends.
         is("**a {size=8}b** c{/size}", &[("**a ", ""), ("b** c", "8")]);
+        // Nor those of one that has ended, with as many open round them once two have crossed.
+        is("{size=8}*a{color=#000000}b{/size}c*{/color}", &[("*a", "8"), ("b", "#0000008"), ("c*", "#000000")]);
+        is("{color=#000000}*a{size=8}b{/color}c*{/size}", &[("*a", "#000000"), ("b", "#0000008"), ("c*", "8")]);
+        is("*a{size=8}b{color=#000000}c{/size}d{/color}e*", &[("a", "i"), ("b", "i8"), ("c", "i#0000008"), ("d", "i#000000"), ("e", "i")]);
         for (text, sized) in [("{size=2}a{/size}", true), ("{size=400}a{/size}", true), ("{size=8}a", false), ("a", false)] {
             assert_eq!(marks_size(text), sized, "{text}");
         }
