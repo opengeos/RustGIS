@@ -177,7 +177,7 @@ fn a_geodata_service_counts_the_measures_of_its_tables() {
     let (path, said) = share(&mut s, "table.zip");
     let expected =
         "2 feature(s) of 2 layers (Boreholes, Shafts) have M values (measures), which are left out: it holds x, y and heights only";
-    assert_eq!(said, [format!("{path}: {HEIGHTS}")]);
+    assert_eq!(said, [format!("{path}: {expected}")]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
