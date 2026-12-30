@@ -47,10 +47,12 @@ fn prepare(s: &Session, p: &Value) -> Result<(String, Job), String> {
             }
             super::refuse_own_source(s, file)?;
             // Now, not once the tiles have been downloaded.
-            if let Some(folder) = file.parent()
-                && let Err(e) = std::fs::metadata(folder)
-            {
-                return Err(exports::io_error(&e, path));
+            if let Some(folder) = file.parent() {
+                match std::fs::metadata(folder) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => return Err(format!("{}: isn't a folder for the .pmtiles output", folder.display())),
+                    Err(e) => return Err(exports::io_error(&e, path)),
+                }
             }
         }
     }

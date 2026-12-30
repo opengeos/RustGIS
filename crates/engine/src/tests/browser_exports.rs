@@ -162,11 +162,21 @@ fn pmtiles_extract_refuses_file_urls_before_requesting_the_archive() {
 /// does anything (#6330).
 #[test]
 fn commands_that_write_a_file_refuse_a_file_url() {
+    use crate::policy::{AgentAccess, Call, Effect, Effects, Outcome, Revocation, Scope};
+    struct Live;
+    impl Revocation for Live {
+        fn allows(&self, _: Effects) -> bool {
+            true
+        }
+    }
     let files = Files::new();
     let good = files.path().join("saved.rgis");
     let mut s = Session::new(crate::sample::world_project());
     let layer = s.map().layers[0].name.clone();
     let said = "give a plain filesystem path for the output, not a file: URL";
+    let urls = ["file:///maps/a.gpkg", "FiLe:/maps/a.gpkg", " file://maps/a.gpkg"];
+    let extra_path_commands =
+        ["project.save", "project.saveAs", "project.sessionScript", "gp.historyCode", "gp.historyScript", "stac.exportScript"];
     for command in [
         "share.exportLayer",
         "share.exportMap",
@@ -187,11 +197,41 @@ fn commands_that_write_a_file_refuse_a_file_url() {
         "data.convert",
         "raster.mosaic",
     ] {
-        for url in ["file:///maps/a.gpkg", "FiLe:/maps/a.gpkg", " file://maps/a.gpkg"] {
+        for url in urls {
             let error = s.run(command, &json!({"layer": layer, "path": url})).unwrap_err();
             assert_eq!(error, said, "{command} {url}");
         }
     }
+    for (command, key) in [("layout.publication", "coverage"), ("stac.download", "folder")] {
+        for url in urls {
+            let error = s.run(command, &json!({key: url})).unwrap_err();
+            assert_eq!(error, said, "{command} {url}");
+        }
+    }
+    // Every writer in the shared destination list, plus the separate path writers and `snapshot`,
+    // is refused at admission before command execution.
+    let scope = Scope::agent(AgentAccess::CliYes, false, "cli", None, std::sync::Arc::new(Live));
+    for command in crate::cmd::exports::AT_PATH.iter().copied().chain(extra_path_commands) {
+        for url in urls {
+            let call = Call::command(command, json!({"path": url}));
+            match s.review(&scope, &call) {
+                Outcome::Refused(error) => assert_eq!(error, said, "{command} {url}"),
+                Outcome::Allowed | Outcome::NeedsApproval(_) => panic!("{command} {url} was not refused"),
+            }
+        }
+    }
+    for url in urls {
+        let call = Call::adapter("snapshot", Effects::NONE.with(Effect::Files), json!({"save_path": url}));
+        match s.review(&scope, &call) {
+            Outcome::Refused(error) => assert_eq!(error, said, "snapshot {url}"),
+            Outcome::Allowed | Outcome::NeedsApproval(_) => panic!("snapshot {url} was not refused"),
+        }
+    }
+    assert!(matches!(
+        s.review(&scope, &Call::adapter("snapshot", Effects::NONE.with(Effect::Files), json!({"save_path": files.path().join("map.png")}))),
+        Outcome::Allowed
+    ));
+    assert!(matches!(s.review(&scope, &Call::adapter("snapshot", Effects::NONE, json!({}))), Outcome::Allowed));
     let tool =
         json!({"tool": "vectorToPmtiles", "params": {"input": layer, "minZoom": 0, "maxZoom": 0, "output": "file:///maps/a.pmtiles"}});
     assert_eq!(s.run("gp.run", &tool).unwrap_err(), said);
@@ -217,6 +257,11 @@ fn pmtiles_extract_looks_at_the_output_folder_first() {
     };
     let missing = files.path().join("no such folder").join("t.pmtiles");
     let error = run(missing.to_str().unwrap());
+    assert!(error.contains("folder"), "{error}");
+    let regular_file = files.path().join("notes.txt");
+    std::fs::write(&regular_file, "text").unwrap();
+    let under_file = regular_file.join("t.pmtiles");
+    let error = run(under_file.to_str().unwrap());
     assert!(error.contains("folder"), "{error}");
     let elsewhere = if cfg!(windows) { ["/maps/t.pmtiles", "\\maps\\t.pmtiles"] } else { ["C:\\maps\\t.pmtiles", "C:/maps/t.pmtiles"] };
     for path in elsewhere {
