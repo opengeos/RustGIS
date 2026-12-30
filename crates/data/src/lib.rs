@@ -2096,6 +2096,7 @@ impl ZmHeld {
     }
 
     /// Whether writing `zm` leaves out some of it: a value, not the lack of one (NaN).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn leaves_out(self, zm: &Zm) -> bool {
         self.leaves_out_lists((zm.z(), zm.m()))
     }
@@ -2111,6 +2112,7 @@ impl ZmHeld {
 
     /// Whether `zm` mixes a height with missing heights in a format that writes two- and
     /// three-number tuples together.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn is_height_in_part(self, zm: &Zm) -> bool {
         matches!(self, ZmHeld::Heights | ZmHeld::Kml) && mixed_heights(zm.z())
     }
