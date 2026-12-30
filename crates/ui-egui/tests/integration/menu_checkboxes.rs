@@ -284,6 +284,22 @@ fn every_group_a_tab_draws_can_be_hidden() {
     }
 }
 
+/// On a phone that left its touch interface, View keeps the way back with every group hidden, and
+/// doesn't say that nothing is left.
+#[test]
+fn a_phones_way_back_to_touch_stays_with_every_view_group_hidden() {
+    let mut app = empty_app();
+    app.touch = Some(|_, _| {});
+    let names = app.run("ui.customizeRibbon", json!({"tab": "View", "group": "?"})).unwrap_err();
+    for group in names.split_once("it has ").unwrap().1.split(", ") {
+        app.run("ui.customizeRibbon", json!({"tab": "View", "group": group})).unwrap();
+    }
+    app.ui.tab = "View".into();
+    let h = harness(app);
+    assert!(h.query_by_label("Touch Interface").is_some());
+    assert!(h.query_by_label("This tab's groups are hidden. Show them in Settings › Customize › Ribbon.").is_none());
+}
+
 /// A group is hidden by its id, on a tab that can hide it; a wrong name changes nothing.
 #[test]
 fn hiding_a_ribbon_group_refuses_unknown_names() {

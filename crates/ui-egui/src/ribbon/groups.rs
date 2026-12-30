@@ -120,10 +120,12 @@ pub(crate) fn of_tab(app: &RustGisApp, tab: &str) -> Vec<(String, String)> {
 /// groups always show. A group that isn't there now is kept: its plugin may be back later.
 pub fn current_hidden_groups(saved: Vec<(String, String)>) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
+    // A set beside the list, so a long saved list isn't searched once per entry.
+    let mut seen = std::collections::HashSet::new();
     for (tab, group) in saved {
         let Some(tab) = super::hideable_tab(&tab) else { continue };
         let entry = (tab.to_string(), group);
-        if !out.contains(&entry) {
+        if seen.insert(entry.clone()) {
             out.push(entry);
         }
     }
@@ -161,7 +163,7 @@ pub(super) fn draw_tab(app: &mut RustGisApp, ui: &mut Ui, tab: &str, add: impl F
 }
 
 /// Notes that the tab being drawn shows something, for [`draw_tab`].
-pub(super) fn note_drawn(ui: &Ui) {
+pub(crate) fn note_drawn(ui: &Ui) {
     ui.data_mut(|d| {
         if let Some(now) = d.get_temp::<Drawing>(drawing_id()) {
             d.insert_temp(drawing_id(), Drawing { drawn: true, ..now });
@@ -169,13 +171,12 @@ pub(super) fn note_drawn(ui: &Ui) {
     });
 }
 
-/// Whether group `id` of the tab being drawn is hidden. Notes the answer for [`draw_tab`].
+/// Whether group `id` of the tab being drawn is hidden. Notes a hidden one for [`draw_tab`].
 pub(crate) fn skip(ui: &Ui, id: &str) -> bool {
     ui.data_mut(|d| {
         let Some(mut now) = d.get_temp::<Drawing>(drawing_id()) else { return false };
         let skip = now.hidden.iter().any(|h| h == id);
         now.skipped |= skip;
-        now.drawn |= !skip;
         d.insert_temp(drawing_id(), now);
         skip
     })

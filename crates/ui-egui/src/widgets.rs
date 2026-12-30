@@ -1439,8 +1439,9 @@ pub fn group_as(ui: &mut Ui, id: &str, title: &str, add: impl FnOnce(&mut Ui)) {
     }
 }
 
-/// [`group`], always drawn.
+/// [`group`], always drawn. Whatever goes through here counts as something the tab shows.
 pub(crate) fn framed_group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    crate::ribbon::groups::note_drawn(ui);
     let title = tl!(title);
     let t = Tokens::get(ui.ctx());
     let start = ui.cursor().min;

@@ -3057,7 +3057,6 @@ fn labeling_tab(app: &mut RustGisApp, ui: &mut Ui) {
 /// What a layer-dependent tab shows in place of its layer's groups: why there are none.
 fn layer_hint(ui: &mut Ui, text: &str) {
     // Not a group of the tab's: hiding Style's Layer group leaves it. It says why the tab is bare.
-    groups::note_drawn(ui);
     hint(ui, "Layer", text);
 }
 
