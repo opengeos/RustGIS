@@ -88,6 +88,7 @@ fn an_unreadable_first_wkt_value_does_not_hide_the_column() {
         "CIRCULARSTRING (0 0, 1 1, 2 0)",
         "SRID=4326;CURVEPOLYGON ZM ((0 0 1 2, 1 1 1 2, 0 0 1 2))",
         "pointz(1 2",
+        "COMPOUNDCURVE (CIRCULARSTRING (0 0, 1 1, 2 0))",
     ] {
         let csv = format!("wkt,id\n\"{first}\",1\n\"POINT Z (5 6 -7)\",2\n");
         assert_eq!(rustgis_data::io::csv_columns(&csv, None, None).unwrap().wkt.as_deref(), Some("wkt"), "{first}");
@@ -98,12 +99,18 @@ fn an_unreadable_first_wkt_value_does_not_hide_the_column() {
         let lost: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedGeometry)).map(|n| n.as_str()).collect();
         assert_eq!(lost, ["1 rows had geometry that isn't readable WKT"], "{first}");
     }
+    // A column whose values all read loses nothing and says nothing.
+    let (ds, report) = rustgis_data::io::read_csv("wkt,id\nPOINT (1 2),1\nPOINT (3 4),2\n", "clean").unwrap();
+    assert!(ds.features.geometry(0).is_some() && ds.features.geometry(1).is_some());
+    assert!(report.messages.iter().all(|n| n.loss.is_none()));
     // Other text first, or no value that reads, leaves the column an attribute with its text.
     for (first, second) in [
         ("CIRCULARSTRING (0 0, 1 1, 2 0)", "<Null>"),
         ("Main Street", "POINT (1 2)"),
         ("Point Pleasant (north)", "POINT (1 2)"),
         ("point", "POINT (1 2)"),
+        ("Point (north)", "POINT (1 2)"),
+        ("Tin (old mine)", "POINT (1 2)"),
     ] {
         let csv = format!("geometry,id\n\"{first}\",1\n\"{second}\",2\n");
         assert_eq!(rustgis_data::io::csv_columns(&csv, None, None).unwrap().wkt, None, "{first}");
