@@ -3186,12 +3186,14 @@ impl<T> Sampler<T> {
 }
 
 /// What reading a feature's geometry lost.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GeometryLost {
     /// Whether it kept only some of its parts ([`crate::wkb::drops_members`]).
     pub(crate) part: bool,
     /// Whether it had an infinite height or measure, read as missing.
     pub(crate) infinite: bool,
+    /// Whether it had an arc, read as straight segments ([`crate::wkb::straight`]).
+    pub(crate) curved: bool,
 }
 
 /// What reading one feature lost, or several: how many of each, those of a field counted as
@@ -3200,6 +3202,7 @@ pub(crate) struct GeometryLost {
 pub(crate) struct Lost {
     part_kept: usize,
     infinite_zm: u64,
+    curves: u64,
     pub(crate) unread_dates: Vec<usize>,
     pub(crate) rounded_dates: Vec<usize>,
     pub(crate) null_text: Vec<usize>,
@@ -3214,6 +3217,7 @@ pub(crate) struct Lost {
 pub(crate) enum OneLoss {
     PartKept,
     InfiniteZm,
+    Curves,
     /// A value of the field at `field`, counted in one of [`Lost`]'s lists, by its place there.
     Value {
         list: u8,
@@ -3225,6 +3229,7 @@ impl Lost {
     pub(crate) fn geometry(&mut self, lost: GeometryLost) {
         self.part_kept += usize::from(lost.part);
         self.infinite_zm += u64::from(lost.infinite);
+        self.curves += u64::from(lost.curved);
     }
 
     /// For a [`Sampler`] to keep with the feature: nothing, and no memory, when it lost nothing.
@@ -3235,6 +3240,7 @@ impl Lost {
     pub(crate) fn add(&mut self, more: &Lost) {
         self.part_kept = self.part_kept.saturating_add(more.part_kept);
         self.infinite_zm = self.infinite_zm.saturating_add(more.infinite_zm);
+        self.curves = self.curves.saturating_add(more.curves);
         for (counts, more) in [
             (&mut self.unread_dates, &more.unread_dates),
             (&mut self.rounded_dates, &more.rounded_dates),
@@ -3250,11 +3256,12 @@ impl Lost {
     pub(crate) fn each(&self) -> impl Iterator<Item = OneLoss> + '_ {
         let parts = std::iter::repeat_n(OneLoss::PartKept, self.part_kept);
         let infinite = (0..self.infinite_zm).map(|_| OneLoss::InfiniteZm);
+        let curves = (0..self.curves).map(|_| OneLoss::Curves);
         let by_field = [&self.unread_dates, &self.rounded_dates, &self.null_text, &self.not_utf8, &self.nonfinite];
         let fields = (0u8..).zip(by_field).flat_map(|(list, counts)| {
             counts.iter().enumerate().flat_map(move |(field, &n)| std::iter::repeat_n(OneLoss::Value { list, field }, n))
         });
-        parts.chain(infinite).chain(fields)
+        parts.chain(infinite).chain(curves).chain(fields)
     }
 
     /// Adds back a loss [`Lost::each`] gave.
@@ -3262,6 +3269,7 @@ impl Lost {
         let (list, field) = match loss {
             OneLoss::PartKept => return self.part_kept += 1,
             OneLoss::InfiniteZm => return self.infinite_zm += 1,
+            OneLoss::Curves => return self.curves += 1,
             OneLoss::Value { list, field } => (list, field),
         };
         let by_field = [&mut self.unread_dates, &mut self.rounded_dates, &mut self.null_text, &mut self.not_utf8, &mut self.nonfinite];
@@ -3274,6 +3282,7 @@ impl Lost {
     pub(crate) fn say(&self, out: &mut Batch) {
         out.notes.extend(part_kept_note(self.part_kept));
         out.notes.count_infinite_zm(self.infinite_zm);
+        out.notes.count_curves(self.curves);
         add_unread_dates(&mut out.unread_dates, &self.unread_dates);
         add_unread_dates(&mut out.rounded_dates, &self.rounded_dates);
         add_unread_dates(&mut out.null_text, &self.null_text);

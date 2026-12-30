@@ -817,7 +817,8 @@ can't. The browser doesn't connect to databases, so there is no export there.
 On the desktop, **Home › Add › Add Data › Edit GeoPackage Table…** (`gpkg.addLayer`) loads one
 feature table of an existing local `.gpkg` for editing. Choose its table with **List Tables**
 when the file has several. The table needs one `INTEGER PRIMARY KEY`. At most 100,000 rows
-are loaded; **Most rows** can lower that limit. Whole numbers may use comma-grouped thousands
+are loaded; **Most rows** can lower that limit, which helps when a table is refused because its
+curves take too much memory. Whole numbers may use comma-grouped thousands
 (for example, `1,000`); fractional values are rejected. The layer keeps the table's own
 coordinates (its `srs_id`), and edits are written back in them. RustGIS does not
 directly edit rows outside that load, including rows with unreadable geometry. File-owned
@@ -875,7 +876,8 @@ Single-part columns reject multipart features; collection, curve and surface col
 receive geometry writes. Geometry writes that would lose existing Z/M dimensions, or insert
 geometry into a table requiring them, are refused, as are those to a row loaded with only some of
 its geometry's parts (a collection of a point and a polygon loads with the parts of its first type,
-with a notice); attribute-only edits can still be saved.
+with a notice) or stored with curves, which load as straight segments; attribute-only edits and
+deletes can still be saved.
 Read-only files cannot be saved. These editing commands are desktop-only; normal GeoPackage
 reading remains available in the browser.
 

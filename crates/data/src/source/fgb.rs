@@ -287,8 +287,10 @@ impl FgbSource {
             use flatgeobuf::GeometryType as G;
             match h.geometry_type() {
                 G::Point | G::MultiPoint => GeometryType::Point,
-                G::LineString | G::MultiLineString => GeometryType::Polyline,
-                G::Polygon | G::MultiPolygon => GeometryType::Polygon,
+                G::LineString | G::MultiLineString | G::CircularString | G::CompoundCurve | G::Curve | G::MultiCurve => {
+                    GeometryType::Polyline
+                }
+                G::Polygon | G::MultiPolygon | G::CurvePolygon | G::Surface | G::MultiSurface => GeometryType::Polygon,
                 _ => GeometryType::None,
             }
         };
@@ -434,6 +436,8 @@ impl FgbSource {
         while let Some(f) = iter.next().map_err(err)? {
             if late {
                 crate::progress::step(1)?;
+            } else {
+                crate::progress::check()?;
             }
             n += 1;
             let id = numbers.as_ref().and_then(|v| v.get(usize::try_from(n - 1).unwrap_or(usize::MAX)).copied()).unwrap_or(n);
@@ -510,7 +514,7 @@ impl FgbSource {
             crate::progress::step(1)?;
             n += 1;
             let id = numbers.as_ref().and_then(|v| v.get(usize::try_from(n - 1).unwrap_or(usize::MAX)).copied()).unwrap_or(n);
-            let Some((geometry, zm, GeometryLost { part, infinite })) =
+            let Some((geometry, zm, GeometryLost { part, infinite, curved })) =
                 self.place_feature(f, kind, req, area, &mut out.skipped, &mut unlocated)?
             else {
                 continue;
@@ -537,6 +541,7 @@ impl FgbSource {
             super::add_unread_dates(&mut out.unread_dates, &props.unread_dates);
             super::add_unread_dates(&mut out.rounded_dates, &props.rounded_dates);
             out.notes.count_infinite_zm(infinite.into());
+            out.notes.count_curves(curved.into());
             out.matched += 1;
             let body = match f.fbs_feature().geometry() {
                 Some(g) if part && rows.split().is_some() => {
@@ -544,13 +549,22 @@ impl FgbSource {
                     // before it is made.
                     // It is written into a buffer that may grow to twice its length.
                     let encoding = wkb_bound(&g, self.dims, 0).saturating_mul(2);
-                    rows.check_workspace(encoding.saturating_add(super::split::feature_bytes(&feature)))?;
-                    encoded(f, self.dims)
+                    let beside = encoding.saturating_add(super::split::feature_bytes(&feature));
+                    rows.check_workspace(beside)?;
+                    let body = encoded(f, self.dims);
+                    // The copy with its curves as segments can take many times the memory of the encoding.
+                    if curved && let Some(body) = &body {
+                        rows.check_workspace(beside.saturating_add(wkb::decode_workspace(body)))?;
+                    }
+                    body
                 }
                 _ => None,
             };
-            let held = body.as_ref().map_or(0, Vec::capacity);
-            part_kept += usize::from(super::split::push(rows, feature, part, body.as_deref(), held, true)?);
+            let plain = body.as_deref().map(wkb::straight).transpose()?.flatten();
+            let copy = plain.as_ref().map_or(0, wkb::Straight::held);
+            let held = body.as_ref().map_or(0, Vec::capacity).saturating_add(copy);
+            let body = plain.as_ref().map(|plain| &*plain.bytes);
+            part_kept += usize::from(super::split::push(rows, feature, part, body, held, true)?);
         }
         rows.finish()?;
         out.notes.extend(super::unlocated_area_note(unlocated));
@@ -937,6 +951,7 @@ impl FgbSource {
                 super::add_unread_dates(&mut out.rounded_dates, &props.rounded_dates);
                 part_kept += usize::from(geometry_lost.part);
                 out.notes.count_infinite_zm(geometry_lost.infinite.into());
+                out.notes.count_curves(geometry_lost.curved.into());
                 out.features.push(feature);
                 if !complete && out.features.len() >= limit {
                     break;
@@ -1246,15 +1261,13 @@ fn take_sample(sample: Sampler<(Feature, Option<Box<Lost>>)>, out: &mut Batch) {
 /// `None` when it can't be read: also when it doesn't hold what the reader indexes
 /// ([`geometry_fits`]). `kind` is the file's geometry type and `dims` what its geometries have, from
 /// its header. Reads and the date pass all convert through this, so they skip the same features.
-/// No memory for the heights is an error, not a feature to skip.
+/// No memory for the heights or a curve's segments is an error, not a feature to skip.
 fn geometry_of(feature: &flatgeobuf::FgbFeature, kind: GeometryKind, dims: Dims) -> Result<Option<(Shape, GeometryLost)>> {
     if !geometry_fits(feature, kind) {
         return Ok(None);
     }
     let Some(bytes) = encoded(feature, dims) else { return Ok(None) };
-    let Some((geometry, part)) = wkb::decode_parts(&bytes) else { return Ok(None) };
-    let (shape, infinite) = wkb::shape(geometry, &bytes)?;
-    Ok(Some((shape, GeometryLost { part, infinite })))
+    wkb::read(&bytes)
 }
 
 /// Decodes area geometry as [`geometry_of`], distinguishing null and empty shapes from malformed geometry.
@@ -1264,19 +1277,22 @@ fn area_geometry(feature: &flatgeobuf::FgbFeature, kind: GeometryKind, dims: Dim
     let kind = if kind == K::Unknown { g.type_() } else { kind };
     if geometry_part_fits(&g, kind, 0)
         && let Some(bytes) = encoded(feature, dims)
-        && let Some(decoded) = wkb::decode_with_empty(&bytes)
+        && let Some(plain) = wkb::straight(&bytes)?
+        && let Some(decoded) = wkb::decode_with_empty(&plain.bytes)
     {
         let Some(geometry) = decoded else { return Ok(Some(None)) };
-        let part = wkb::drops_members(&bytes, &geometry);
-        let (shape, infinite) = wkb::shape(geometry, &bytes)?;
-        return Ok(Some(Some((shape, GeometryLost { part, infinite }))));
+        let part = wkb::drops_members(&plain.bytes, &geometry);
+        let (shape, infinite) = wkb::shape(geometry, &plain.bytes)?;
+        return Ok(Some(Some((shape, GeometryLost { part, infinite, curved: plain.curved }))));
     }
     // The geometry converter requires coordinate or part vectors even for these empty shapes.
     let empty = match kind {
-        K::Point | K::MultiPoint | K::LineString | K::MultiLineString | K::Polygon => {
+        K::Point | K::MultiPoint | K::LineString | K::CircularString | K::MultiLineString | K::Polygon => {
             g.xy().is_none_or(|xy| xy.is_empty()) && g.ends().is_none_or(|ends| ends.is_empty())
         }
-        K::MultiPolygon | K::GeometryCollection => g.parts().is_none_or(|parts| parts.is_empty()),
+        K::MultiPolygon | K::GeometryCollection | K::CompoundCurve | K::CurvePolygon | K::MultiCurve | K::MultiSurface => {
+            g.parts().is_none_or(|parts| parts.is_empty())
+        }
         _ => false,
     };
     Ok(empty.then_some(None))
@@ -1904,6 +1920,110 @@ mod geometry_fits_tests {
             // test-wait: a range reader that fails to deliver its result should fail the test.
             lost(&receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap().1.messages);
         }
+    }
+
+    /// A geometry to store: its kind, its coordinates, and its parts.
+    #[derive(Clone)]
+    struct Stored(GeometryKind, Vec<f64>, Vec<Stored>);
+
+    impl Stored {
+        /// Writes it with each vertex's index as its height.
+        fn put<'a>(&self, fbb: &mut FlatBufferBuilder<'a>) -> flatbuffers::WIPOffset<Geometry<'a>> {
+            let parts: Vec<_> = self.2.iter().map(|part| part.put(fbb)).collect();
+            let parts = (!parts.is_empty()).then(|| fbb.create_vector(&parts));
+            let heights: Vec<f64> = (0..self.1.len() / 2).map(|i| i as f64).collect();
+            let [xy, z] = [&self.1, &heights].map(|v| (!v.is_empty()).then(|| fbb.create_vector(v)));
+            Geometry::create(fbb, &GeometryArgs { xy, z, parts, type_: self.0, ..Default::default() })
+        }
+    }
+
+    /// A FlatGeobuf named `c`, written by hand: the crate's writer refuses compound curves.
+    fn stored_file(kind: GeometryKind, rows: &[Stored]) -> Vec<u8> {
+        use flatgeobuf::{Feature, FeatureArgs, Header, HeaderArgs};
+        let mut fbb = FlatBufferBuilder::new();
+        let name = Some(fbb.create_string("c"));
+        let features_count = rows.len() as u64;
+        let args = HeaderArgs { name, geometry_type: kind, has_z: true, features_count, index_node_size: 0, ..Default::default() };
+        let header = Header::create(&mut fbb, &args);
+        fbb.finish_size_prefixed(header, None);
+        let mut bytes = [&[b'f', b'g', b'b', flatgeobuf::VERSION, b'f', b'g', b'b', 0][..], fbb.finished_data()].concat();
+        for row in rows {
+            fbb.reset();
+            let geometry = Some(row.put(&mut fbb));
+            let row = Feature::create(&mut fbb, &FeatureArgs { geometry, ..Default::default() });
+            fbb.finish_size_prefixed(row, None);
+            bytes.extend_from_slice(fbb.finished_data());
+        }
+        bytes
+    }
+
+    /// A half circle, and a curve polygon of it.
+    fn curves() -> [Stored; 2] {
+        use GeometryKind as K;
+        let arc = Stored(K::CircularString, vec![0.0, 0.0, 5.0, 5.0, 10.0, 0.0], vec![]);
+        let ring = Stored(K::CompoundCurve, vec![], vec![arc.clone(), Stored(K::LineString, vec![10.0, 0.0, 0.0, 0.0], vec![])]);
+        [arc, Stored(K::CurvePolygon, vec![], vec![ring])]
+    }
+
+    /// Every curve type is read as segments, which every read says with the count.
+    #[test]
+    fn a_curve_is_read_as_segments_and_said() {
+        use super::super::{Request, materialize, open_bytes};
+        use crate::GeometryType::{Polygon, Polyline};
+        use GeometryKind as K;
+        let [arc, surface] = curves();
+        for (kind, curve, ty, size) in [
+            (K::CircularString, arc.clone(), Polyline, 65),
+            (K::CompoundCurve, surface.2[0].clone(), Polyline, 67),
+            (K::CurvePolygon, surface.clone(), Polygon, 67),
+            (K::MultiCurve, Stored(K::MultiCurve, vec![], vec![arc.clone(), arc]), Polyline, 130),
+            (K::MultiSurface, Stored(K::MultiSurface, vec![], vec![surface]), Polygon, 67),
+        ] {
+            let source = open_bytes("c.fgb", stored_file(kind, &[curve.clone(), curve]), None).unwrap();
+            assert_eq!(source.info().geometry_type, ty, "{kind:?}");
+            let read = |extent| source.read(&Request { extent, limit: 10, own: None }).unwrap();
+            let (all, near) = (read(None), read(Some(crate::Extent::new(0.0, 0.0, 10.0, 5.0))));
+            let (ds, report) = materialize(source.as_ref()).unwrap();
+            for (features, notes) in [(all.features, &all.notes), (near.features, &near.notes), (ds.features.to_vec(), &report.messages)] {
+                let sizes: Vec<_> = features.iter().map(|f| f.geometry.as_ref().map_or(0, crate::Geometry::coord_count)).collect();
+                assert_eq!(sizes, [size, size], "{kind:?}");
+                let said: Vec<_> = notes.iter().filter(|n| n.contains("2 features had curves")).collect();
+                assert_eq!(said.len(), 1, "{kind:?}: {notes:?}");
+            }
+        }
+    }
+
+    /// An area read of a file says its curves and leaves out a malformed one. A curve without
+    /// vertices or parts has no location, as a line without any has none.
+    #[test]
+    fn flatgeobuf_area_says_curves_and_that_empty_ones_have_no_location() {
+        use GeometryKind as K;
+        let [arc, _] = curves();
+        let even = Stored(K::CircularString, vec![0.0, 0.0, 5.0, 5.0], vec![]);
+        let empty = [K::CircularString, K::CompoundCurve, K::CurvePolygon, K::MultiCurve, K::MultiSurface];
+        let rows: Vec<_> = [arc, even].into_iter().chain(empty.map(|kind| Stored(kind, vec![], vec![]))).collect();
+        let extent = crate::Extent::new(0.0, 0.0, 4.0, 4.0);
+        let bytes = stored_file(K::Unknown, &rows);
+        let (ds, report) = super::super::read_downloaded_extent("https://example.com/c.fgb", bytes, extent, None, &[], None).unwrap();
+        let z = ds.features.to_vec()[0].zm().and_then(crate::Zm::z).map(|z| (z.len(), z[16]));
+        assert_eq!((ds.features.len(), z, report.skipped), (1, Some((65, 0.5)), 1));
+        for said in ["5 features without a location and 1 unreadable row were left out of the area", "1 feature had curves"] {
+            assert!(report.messages.iter().any(|n| n.contains(said)), "{:?}", report.messages);
+        }
+    }
+
+    /// A collection of a point and a curve polygon, split, gives the polygon a layer of its own.
+    #[test]
+    fn a_curve_beside_a_point_is_split_from_it() {
+        use GeometryKind as K;
+        let [_, surface] = curves();
+        let point = Stored(K::Point, vec![1.0, 2.0], vec![]);
+        // A feature of a point alone, stored first, makes the points the layer.
+        let rows = [point.clone(), Stored(K::GeometryCollection, vec![], vec![point, surface])];
+        let source = super::super::open_bytes("c.fgb", stored_file(K::Unknown, &rows), None).unwrap();
+        let (_, report) = super::super::split::materialize(source.as_ref()).unwrap();
+        let polygon = &report.split[0].features[0].geometry;
+        assert!(matches!(polygon, Some(crate::Geometry::Polygon(p)) if p[0][0].len() == 67), "{polygon:?}");
     }
 
     /// This writer gives a row without a location the box of the row before it in the index, or

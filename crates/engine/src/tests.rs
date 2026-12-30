@@ -41609,6 +41609,20 @@ fn geopackage_edits_save_back() {
     let e = s.run("gpkg.saveEdits", &p).unwrap_err();
     assert!(e.contains("row 1 has an edited shape"), "{e}");
     assert_eq!(db.query_row("SELECT geom FROM roads WHERE fid = 1", [], |r| r.get::<_, Vec<u8>>(0)).unwrap(), collection);
+
+    // However the table is loaded, the notice on curves says what saving does with them.
+    let arc = [1_000_000.0, 2_000_000.0, 1_000_005.0, 2_000_005.0, 1_000_010.0, 2_000_000.0_f64].map(f64::to_le_bytes).concat();
+    db.execute("UPDATE roads SET geom = ?1 WHERE fid = 1", [[&blob[..40], &[1, 8, 0, 0, 0, 3, 0, 0, 0], &arc].concat()]).unwrap();
+    for (command, params) in [("gpkg.discardEdits", p.clone()), ("gpkg.addLayer", json!({"path": path, "table": "roads", "name": "R3"}))] {
+        let mark = s.notice_mark();
+        s.run(command, &params).unwrap();
+        let said = |n: &crate::Notice| {
+            n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedCurve)
+                && n.text.contains("1 feature had curves")
+                && n.text.ends_with("refuses an edited shape")
+        };
+        assert_eq!(s.notices_since(mark).iter().filter(|n| said(n)).count(), 1, "{command}: {:?}", s.notices_since(mark));
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

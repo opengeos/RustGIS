@@ -72,6 +72,23 @@ pub(crate) fn parts_refused(what: &str) -> String {
     )
 }
 
+/// Why a save refuses to write the edited shapes of `rows`: the stored ones have curves, which the
+/// edited ones, read as segments ([`crate::wkb::straight`]), would replace.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn curves_refused(rows: &[u64]) -> String {
+    let n = rows.len();
+    let mut named = rows.iter().take(20).map(|k| k.cast_signed().to_string()).collect::<Vec<_>>().join(", ");
+    if n > 20 {
+        named.push_str(&format!(" and {} more", n - 20));
+    }
+    let (shapes, them, of) = if n == 1 { ("shape is", "it", "row") } else { ("shapes are", "them", "rows") };
+    format!(
+        "{n} edited {shapes} stored with curves, which RustGIS reads as straight segments, so saving {them} \
+         would lose the curves. Nothing was saved. Undo the shape edits of {of} {named} to save the other changes, \
+         or export the layer to a new table or file"
+    )
+}
+
 /// A row a save wrote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SavedRow {

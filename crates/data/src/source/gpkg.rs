@@ -519,8 +519,8 @@ impl GpkgSource {
             .and_then(|n| u64::try_from(n).ok());
         let geometry_type = match geom_type.to_ascii_uppercase().as_str() {
             "POINT" | "MULTIPOINT" => GeometryType::Point,
-            "LINESTRING" | "MULTILINESTRING" | "CURVE" | "MULTICURVE" => GeometryType::Polyline,
-            "POLYGON" | "MULTIPOLYGON" | "SURFACE" | "MULTISURFACE" => GeometryType::Polygon,
+            "LINESTRING" | "MULTILINESTRING" | "CIRCULARSTRING" | "COMPOUNDCURVE" | "CURVE" | "MULTICURVE" => GeometryType::Polyline,
+            "POLYGON" | "MULTIPOLYGON" | "CURVEPOLYGON" | "SURFACE" | "MULTISURFACE" => GeometryType::Polygon,
             _ => GeometryType::None,
         };
         let mut info = SourceInfo {
@@ -638,7 +638,8 @@ impl GpkgSource {
         while let Ok(Some(r)) = rows.next() {
             if let Ok(ValueRef::Blob(b)) = r.get_ref(0)
                 && let Some((_, body)) = split_blob(b)
-                && let Some(g) = wkb::decode(body)
+                && let Ok(Some(plain)) = wkb::straight(body)
+                && let Some(g) = wkb::decode(&plain.bytes)
             {
                 return g.kind();
             }
@@ -887,7 +888,7 @@ impl GpkgSource {
                     return Err(area_too_large());
                 }
                 match self.feature(r, fields, true, true, Some(&e), req, &mut out)? {
-                    Row::Feature(f, GeometryLost { part, infinite }) => {
+                    Row::Feature(f, GeometryLost { part, infinite, curved }) => {
                         if out.features.len() == limit {
                             return Err(too_many(limit));
                         }
@@ -904,6 +905,7 @@ impl GpkgSource {
                         kept += 1;
                         part_kept += usize::from(part);
                         out.notes.count_infinite_zm(infinite.into());
+                        out.notes.count_curves(curved.into());
                     }
                     Row::Skip => {}
                     Row::Bad => out.skipped += 1,
@@ -1088,6 +1090,8 @@ impl GpkgSource {
         {
             return Ok(Row::Skip);
         }
+        let Some(plain) = wkb::straight(body).map_err(|e| super::gpkg_blob::at_row(id.cast_signed(), e))? else { return Ok(Row::Bad) };
+        let body = &*plain.bytes;
         let Some(placed) = wkb::decode(body).and_then(|g| self.reproject.place(g, req)) else { return Ok(Row::Bad) };
         if !(placed.inside || keep_unlocated && placed.geometry.coord_count() == 0) {
             return Ok(Row::Skip);
@@ -1100,7 +1104,8 @@ impl GpkgSource {
         } else {
             (None, false)
         };
-        Ok(Row::Feature(Feature::with_shape(id, shape, attrs()?), GeometryLost { part, infinite }))
+        let curved = keep_geometry && plain.curved;
+        Ok(Row::Feature(Feature::with_shape(id, shape, attrs()?), GeometryLost { part, infinite, curved }))
     }
 }
 
@@ -1244,10 +1249,12 @@ impl FeatureSource for GpkgSource {
                     while out.features.len() < limit
                         && let Some(r) = rows.next().map_err(err)?
                     {
+                        crate::progress::check()?;
                         match self.feature(r, &self.info.fields, true, false, native.as_ref(), req, &mut out)? {
-                            Row::Feature(f, GeometryLost { part, infinite }) => {
+                            Row::Feature(f, GeometryLost { part, infinite, curved }) => {
                                 part_kept += usize::from(part);
                                 out.notes.count_infinite_zm(infinite.into());
+                                out.notes.count_curves(curved.into());
                                 out.features.push(f);
                             }
                             Row::Skip => {}
@@ -1674,14 +1681,19 @@ impl GpkgSource {
                 0
             };
             match self.feature(r, fields, keep_geometry, false, native.as_ref(), &req, &mut out)? {
-                Row::Feature(f, GeometryLost { part, infinite }) => {
+                Row::Feature(f, GeometryLost { part, infinite, curved }) => {
                     out.matched += 1;
                     out.notes.count_infinite_zm(infinite.into());
-                    let body = match r.get_ref(1) {
-                        Ok(ValueRef::Blob(blob)) if part => split_blob(blob).map(|(_, body)| body),
+                    out.notes.count_curves(curved.into());
+                    let plain = match r.get_ref(1) {
+                        Ok(ValueRef::Blob(blob)) if part && sink.split().is_some() => {
+                            split_blob(blob).map(|(_, body)| wkb::straight(body)).transpose()?.flatten()
+                        }
                         _ => None,
                     };
-                    part_kept += usize::from(super::split::push(sink, f, part, body, decoder, true)?);
+                    let held = decoder.saturating_add(plain.as_ref().map_or(0, wkb::Straight::held));
+                    let body = plain.as_ref().map(|plain| &*plain.bytes);
+                    part_kept += usize::from(super::split::push(sink, f, part, body, held, true)?);
                 }
                 Row::Skip => {}
                 Row::Bad => out.skipped += 1,
@@ -3599,6 +3611,9 @@ mod tests {
              UPDATE points SET geom = x'475000' WHERE fid = 6;",
         )
         .unwrap();
+        let points = [0.5, 0.5, 0.6, 0.6, 0.7, 0.5_f64].map(f64::to_le_bytes).concat();
+        let arc = header_blob(&[&[1, 8, 0, 0, 0, 3, 0, 0, 0][..], &points].concat(), &Extent::new(0.5, 0.5, 0.7, 0.6), 4326);
+        db.execute("UPDATE points SET geom = ?1 WHERE fid = 5", [arc]).unwrap();
 
         let src = GpkgSource::open(&path, None).unwrap();
         assert_eq!(src.complete_extent_bounds(), Some(Extent::new(0.0, 0.0, 10.0, 10.0)));
@@ -3610,6 +3625,7 @@ mod tests {
         assert_eq!(area.features.iter().map(|f| f.id).collect::<Vec<_>>(), [1, 2, 4, 5]);
         assert_eq!(area.features, whole.features.into_iter().filter(|f| f.id != 3).collect::<Vec<_>>());
         assert_eq!((area.skipped, area.unread_dates, area.rounded_dates, area.not_utf8), (1, vec![1], vec![0, 1], vec![0, 0, 1]));
+        assert!(area.notes.iter().any(|n| n.contains("1 feature had curves")), "{:?}", area.notes);
 
         {
             let cancel = crate::progress::tests::Counted::cancelling_after(1);
