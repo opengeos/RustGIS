@@ -147,6 +147,8 @@ struct Meta {
     params: Vec<MetaParam>,
     /// The form has the [`OUTPUT`] field naming the layers the outputs come back as.
     names_outputs: bool,
+    /// The runner requires a folder of files as its output (#6347).
+    requires_output_dir: bool,
 }
 
 /// The parameter that names a tool's new layers, under the key the built-in tools use (#2224).
@@ -378,6 +380,7 @@ fn spec_of(m: &Value) -> Option<(ToolSpec, Meta)> {
     let defaults = m.get("defaults");
     let mut params = Vec::new();
     let mut meta = Vec::new();
+    let mut requires_output_dir = false;
     for p in m.get("params").and_then(Value::as_array).into_iter().flatten() {
         let Some(pname) = p.get("name").and_then(Value::as_str) else { continue };
         let schema = p.get("schema");
@@ -415,6 +418,7 @@ fn spec_of(m: &Value) -> Option<(ToolSpec, Meta)> {
         // Outputs are written to a scratch folder and come back as layers: no field of their own
         // (the one [`OUTPUT`] field below names the layers).
         if role == Role::Output {
+            requires_output_dir |= pname == "output_dir" && !optional;
             meta.push(MetaParam { name: pname.to_string(), role, data, default, field_names: false, text: false });
             continue;
         }
@@ -506,7 +510,7 @@ fn spec_of(m: &Value) -> Option<(ToolSpec, Meta)> {
         run: rustgis_analysis::external_placeholder,
     };
     let schema = spec.params;
-    Some((spec, Meta { schema, category, params: meta, names_outputs }))
+    Some((spec, Meta { schema, category, params: meta, names_outputs, requires_output_dir }))
 }
 
 /// `g` with every point converted by `f`, or `None` when a point can't be (rather than
@@ -1532,6 +1536,14 @@ pub fn staged_names<'a>(spec: &ToolSpec, params: &'a Value) -> Result<Vec<&'a st
 /// Validates input name lists before choosing a CRS or staging files, preserving their order.
 fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Value) -> Result<Job, String> {
     let id = spec.id.strip_prefix(PREFIX).ok_or("not a GeoLibre tool")?;
+    // Only files directly in the working folder come back. A tool that writes a subfolder would
+    // report success and lose every file in it when the working folder is removed.
+    if meta.requires_output_dir {
+        return Err(format!(
+            "RustGIS can't keep output folders. To save the files from {}, run `geolibre {id}` with `--output_dir`.",
+            spec.name
+        ));
+    }
     // It labels the numbers it is given with another system, and a map layer's are mostly not its
     // own: they are staged in a working system (a UTM zone), or in the layers' own where they are
     // all held in one ([`own_system`]). So it would move the layer, not label it (#4193), and

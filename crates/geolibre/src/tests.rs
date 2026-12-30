@@ -2789,6 +2789,51 @@ fn a_rewrite_of_non_finite_values_stops_for_cancel() {
     assert!(said.first().is_some_and(|m| !m.is_empty()) && said.last().is_some_and(Vec::is_empty), "{said:?}");
 }
 
+/// A folder of results would disappear with the working directory (#6347).
+#[test]
+fn tools_requiring_an_output_folder_are_refused_before_staging() {
+    let f = Fixture::new();
+    let manifest = |id: &str, name: &str, kind: &str, output: &str| {
+        json!({
+            "id": id, "display_name": name,
+            "params": [
+                {"name": "input", "io_role": "input", "data_kind": kind, "required": true},
+                {"name": output, "io_role": "output", "data_kind": "file", "required": true}
+            ]
+        })
+    };
+    for (id, name, kind, input) in [
+        ("raster_to_tiles", "Raster to XYZ Tiles", "raster", "dem"),
+        ("split_raster", "Split Raster", "raster", "dem"),
+        ("split_by_attributes", "Split By Attributes", "vector", "pts"),
+    ] {
+        let (spec, meta) = spec_of(&manifest(id, name, kind, "output_dir")).unwrap();
+        for key in ["output", "output_dir"] {
+            let params = rustgis_analysis::resolve_params(&spec, &json!({"input": input, (key): "results"})).unwrap();
+            let Err(error) = prepare_with(&spec, &meta, &f, &params) else { panic!("{id} accepted a folder output with {key}") };
+            assert!(error.contains(name) && error.contains(&format!("geolibre {id}")) && error.contains("--output_dir"), "{error}");
+        }
+    }
+    // The role and requirement matter. A parameter name alone doesn't make a folder output.
+    for param in [
+        json!({"name": "output_dir", "io_role": "output", "data_kind": "file", "required": false}),
+        json!({"name": "output_dir", "io_role": "input", "data_kind": "raster", "required": true}),
+        json!({"name": "output_dir", "data_kind": "string", "required": true}),
+    ] {
+        let (spec, meta) = spec_of(&json!({"id": "another_tool", "params": [param]})).unwrap();
+        let params = rustgis_analysis::resolve_params(&spec, &json!({"output_dir": "dem"})).unwrap();
+        prepare_with(&spec, &meta, &f, &params).unwrap();
+    }
+
+    // A single output file with the same data kind still comes back as a layer.
+    let (spec, meta) = spec_of(&manifest("slope", "Slope", "raster", "output")).unwrap();
+    let params = rustgis_analysis::resolve_params(&spec, &json!({"input": "dem", "output": "Grade"})).unwrap();
+    let job = prepare_with(&spec, &meta, &f, &params).unwrap();
+    let result = finish(&job, &mut [("output.tif".into(), f.tiff)], &[], None);
+    let Output::Layers(layers) = result.output else { panic!("expected a layer") };
+    assert!(matches!(&layers[..], [OutputLayer::Raster { name, .. }] if name == "Grade"));
+}
+
 /// Assign Projection Vector is refused (#4193): RustGIS stages a vector layer in a working system
 /// (here the UTM zone around the points), so the tool would label those numbers, not the layer's
 /// own, and move it. The error points to Define Projection. A file named by its path is passed
