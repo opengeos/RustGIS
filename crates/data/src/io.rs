@@ -6145,17 +6145,25 @@ fn found_xy_in_rows(headers: &[String], rows: &[impl TextRow], types: &[Option<F
     Ok(Some(if prefer_geographic { geographic } else { xy }))
 }
 
-/// A WKT column found: one named like geometry whose first value reads as WKT.
+/// A WKT column found: one named like geometry with a value that reads as WKT. Values before it
+/// that don't, such as `<Null>` or a curve, are counted when the rows are read. A column with none
+/// stays an attribute, which keeps its text.
 fn found_wkt(headers: &[String], rows: &[impl TextRow], budget: Option<&CsvReadBudget<'_>>) -> Result<Option<usize>> {
-    // The name first: looking for a column's first value costs a pass over the rows.
+    // The name first: looking for a column's value costs up to a pass over the rows.
     for (i, header) in headers.iter().enumerate() {
         if !WKT_NAMES.iter().any(|name| header.trim().eq_ignore_ascii_case(name)) {
             continue;
         }
-        if let Some(first) = rows.iter().filter_map(|r| r.cell(i)).map(str::trim).find(|s| !s.is_empty())
-            && csv_parse_wkt(first, budget, 0)?.is_some()
-        {
-            return Ok(Some(i));
+        for (n, row) in rows.iter().enumerate() {
+            if n.is_multiple_of(4096) {
+                crate::progress::check()?;
+            }
+            let text = row.cell(i).map(str::trim).filter(|s| !s.is_empty());
+            if let Some(text) = text
+                && csv_parse_wkt(text, budget, 0)?.is_some()
+            {
+                return Ok(Some(i));
+            }
         }
     }
     Ok(None)
@@ -6173,7 +6181,7 @@ pub struct Columns {
     pub delimiter: Option<u8>,
 }
 
-/// The rows [`csv_columns`] samples for coordinate ranges and a WKT column's first value.
+/// The rows [`csv_columns`] samples for coordinate ranges and a WKT column's values.
 const COLUMN_SAMPLE_ROWS: usize = 1000;
 
 /// The columns of rows under a header row, as [`read_rows`] would find them with `crs`.
@@ -6201,7 +6209,7 @@ fn columns_of_with_budget(
 }
 
 /// The columns of delimited text (split at `delimiter`, or the one found), without reading all
-/// of it: coordinate ranges and a WKT column's first value are checked within
+/// of it: coordinate ranges and a WKT column's values are checked within
 /// the first [`COLUMN_SAMPLE_ROWS`] rows only. A projected `crs` prefers planar x/y or
 /// easting/northing names over longitude/latitude, without inspecting coordinate ranges.
 pub fn csv_columns(text: &str, delimiter: Option<u8>, crs: Option<Crs>) -> Result<Columns> {
