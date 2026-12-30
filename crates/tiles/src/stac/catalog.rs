@@ -560,10 +560,12 @@ fn plain_origin(r: Result<crate::cache::Fetched, String>) -> Result<crate::cache
 }
 
 /// [`walk_blocking`], suppressing implicit S3 and web-service credentials when `anonymous` is true.
+/// Cancel is looked at before each few documents and ends the walk there: the caller looks at it
+/// again, as a walk stopped so isn't the whole one.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn walk_blocking_with(root: &str, filter: Filter, limit: usize, anonymous: bool) -> Walk {
     let mut w = Walk::new(root, filter, limit);
-    loop {
+    while rustgis_data::progress::check().is_ok() {
         // A few documents at a time, each on its own thread.
         let urls: Vec<(String, bool)> = std::iter::from_fn(|| w.next_request()).take(AT_ONCE).collect();
         if urls.is_empty() {

@@ -51502,6 +51502,91 @@ fn a_model_trained_within_the_work_limit_says_so() {
     assert_eq!(r["epochs"], 3, "{r}");
 }
 
+/// A server for `n` requests: a STAC API at `/v1` that finds one scene, and a static catalog at
+/// `/c/catalog.json` of two folders with a scene each.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn stac_catalog(n: usize) -> String {
+    let item = |id: &str| {
+        format!(
+            r#"{{"type": "Feature", "id": "{id}", "collection": "s2", "bbox": [7, 46, 8, 47],
+            "geometry": {{"type": "Polygon", "coordinates": [[[7, 46], [8, 46], [8, 47], [7, 47], [7, 46]]]}},
+            "properties": {{"datetime": "2024-06-02T10:30:00Z", "eo:cloud_cover": 3.5}}, "assets": {{}}}}"#
+        )
+    };
+    let folder = |rel: &str, links: &[&str]| {
+        let links: Vec<_> = links.iter().map(|href| json!({"rel": rel, "href": href})).collect();
+        json!({"type": "Catalog", "id": "c", "stac_version": "1.0.0", "description": "", "links": links}).to_string()
+    };
+    let found = format!(r#"{{"type": "FeatureCollection", "numberMatched": 9, "features": [{}]}}"#, item("found"));
+    serve_routes(
+        vec![
+            ("/v1/search", found),
+            ("/c/catalog.json", folder("child", &["./a/catalog.json", "./b/catalog.json"])),
+            ("/c/a/catalog.json", folder("item", &["./one.json"])),
+            ("/c/b/catalog.json", folder("item", &["./two.json"])),
+            ("/c/a/one.json", item("one")),
+            ("/c/b/two.json", item("two")),
+        ],
+        n,
+    )
+}
+
+/// A STAC search asks its server on its own thread (#6339): landing asks nothing, and gives the
+/// answer, footprints and notices of a search made at once. Cancel at any look lands nothing, and why
+/// a search can't be asked is said whatever changes while it waits.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stac_search_is_read_on_its_thread_and_asks_nothing_as_it_lands() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    let said = |s: &Session| s.notices.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    let shapes = json!({"type": "GeometryCollection", "geometries": [
+        {"type": "LineString", "coordinates": [[7.1, 46.1], [7.5, 46.5]]}, {"type": "Point", "coordinates": [7.8, 46.8]}]});
+    // The API: one request by the search made at once and one by the thread, and then nothing listens.
+    // The catalog: five documents each.
+    for (path, p, requests, notes) in [
+        ("v1", json!({"intersects": shapes, "buffer": 100, "bbox": [0, 0, 1, 1], "limit": 900}), 1, 4),
+        ("v1", json!({"bbox": [7, 46, 8, 47], "buffer": 5}), 1, 1),
+        ("c/catalog.json", json!({"collections": "s2", "properties": true}), 5, 0),
+    ] {
+        let mut q = p.clone();
+        q["url"] = json!(format!("{}/{path}", stac_catalog(2 * requests)));
+        let (mut here, mut s) = (Session::new(Project::default()), Session::new(Project::default()));
+        let answer = here.run("stac.search", &q).unwrap();
+        assert!(answer["count"].as_u64().is_some_and(|n| n > 0) && answer["layer"].is_number(), "{answer}");
+        let read = read_ahead(&mut s, "stac.search", &q).unwrap();
+        assert!(read.reads(), "{p}");
+        let read = read.run(&Control::new()).unwrap();
+        assert!(s.map().layers.is_empty() && s.notices.is_empty(), "nothing is said or added before it lands");
+        assert_eq!(read_land(&mut s, read).unwrap(), answer);
+        assert_eq!(said(&s), said(&here));
+        assert_eq!(said(&s).len(), notes, "{p}: {:?}", said(&s));
+        assert_eq!(s.map().layers.len(), 1);
+    }
+
+    // Cancel at each look: between the documents of a catalog too.
+    let q = json!({"url": format!("{}/c/catalog.json", stac_catalog(1_000))});
+    let mut s = Session::new(Project::default());
+    let mut looks = 0;
+    while read_ahead(&mut s, "stac.search", &q).unwrap().run(&Control::cancelled_at_look(looks + 1)).is_err() {
+        looks += 1;
+        assert!(looks < 1_000, "it never finishes");
+    }
+    assert!(looks >= 6, "{looks}");
+    assert!(s.map().layers.is_empty());
+
+    // Nothing selected as it was asked is the answer, whatever is selected by the time it lands.
+    let mut points = rustgis_data::Dataset::new("pts", rustgis_data::GeometryType::Point, vec![]);
+    points.push(Some(rustgis_data::Geometry::Point(rustgis_data::Coord::new(7.5, 46.5))), vec![]);
+    let id = s.map_mut().add_dataset(points);
+    let q = json!({"url": format!("{}/v1", stac_catalog(10)), "intersects": "selection", "layer": id});
+    let read = read_ahead(&mut s, "stac.search", &q).unwrap();
+    assert!(!read.reads());
+    s.map_mut().layer_mut(id).unwrap().selection = vec![0];
+    let read = read.run(&Control::new()).unwrap();
+    assert!(read_land(&mut s, read).unwrap_err().contains("select the features"));
+}
+
 /// A STAC search limited to a shape (`intersects`, from GeoJSON or the selected features, widened
 /// by `buffer` metres): the shape is sent in place of the bbox, what merging leaves out is said
 /// once, and clean input says nothing.
