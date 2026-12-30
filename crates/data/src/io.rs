@@ -583,16 +583,11 @@ fn project_for(ds: &Dataset, crs: Crs, held: crate::ZmHeld) -> Result<Dataset> {
     ds.engineering_line(crs).map_err(DataError::Format)?;
     let mut out = ds.clone();
     let to = export_conversion(ds, crs, held)?;
-    out.features.with_geometry_rows(|rows| project_features(rows, &to))?;
+    crate::progress::begin(out.features.len());
+    // A run of rows at a time, so the copy holds one run built beside its geometry.
+    out.features.try_geometry_runs(|rows, _| project_each(rows, &to, true))?;
     out.held_in = crs;
     Ok(out)
-}
-
-/// Converts features' geometry in place from `to`'s source system to its target, as a step of the
-/// progress. Fails on a coordinate the target can't hold, naming its feature.
-pub(crate) fn project_features(features: &mut [crate::Feature], to: &crate::raster::Reprojection) -> Result<()> {
-    crate::progress::begin(features.len());
-    project_each(features, to, true)
 }
 
 /// [`project`] for an export: a feature with a place `crs` can't hold keeps its attributes and is
@@ -614,7 +609,13 @@ fn project_leaving_out_placed(ds: &Dataset, crs: Crs, held: crate::ZmHeld) -> Re
     let mut out = ds.clone();
     let to = export_conversion(ds, crs, held)?;
     crate::progress::begin(out.features.len());
-    let (unplaced, placed) = out.features.with_geometry_rows(|rows| project_each_leaving_out(rows, &to, true))?;
+    let (mut unplaced, mut placed) = (0usize, rustgis_geom::Extent::EMPTY);
+    out.features.try_geometry_runs(|rows, _| {
+        let (left_out, run) = project_each_leaving_out(rows, &to, true)?;
+        unplaced = unplaced.saturating_add(left_out);
+        placed = placed.union(&run);
+        Ok::<(), DataError>(())
+    })?;
     out.held_in = crs;
     Ok((out, unplaced, (!to.is_identity()).then_some(placed)))
 }
@@ -1127,8 +1128,9 @@ fn place_whole(g: &Geometry, zm: Option<&Zm>, to: &crate::raster::Reprojection) 
     whole.then_some((g, moved))
 }
 
-/// [`project_features`] without a step of its own: it counts each feature in the step under way
-/// when `count` is set, and otherwise only stops once the run is cancelled.
+/// Converts features' geometry in place from `to`'s source system to its target, failing on a
+/// coordinate the target can't hold, naming its feature. It counts each feature in the step under
+/// way when `count` is set, and otherwise only stops once the run is cancelled.
 pub(crate) fn project_each(features: &mut [crate::Feature], to: &crate::raster::Reprojection, count: bool) -> Result<()> {
     for f in features {
         if count {
@@ -1411,6 +1413,14 @@ impl<'a> Row<'a> {
     /// The heights and measures of its vertices.
     pub(crate) fn zm(&self) -> Option<Cow<'_, Zm>> {
         self.moved.as_ref().map(Cow::Borrowed).or_else(|| self.row.zm())
+    }
+
+    /// The heights with the row's geometry, borrowed from storage when held there.
+    pub(crate) fn heights(&self) -> Option<&[f64]> {
+        match &self.moved {
+            Some(zm) => zm.z(),
+            None => self.row.zm_lists().0,
+        }
     }
 
     /// Its value in field `field`, or Null where it has none.
@@ -5453,8 +5463,9 @@ pub(crate) fn coerce(v: Value, ty: FieldType) -> Value {
 
 pub(crate) fn dominant_type(ds: &Dataset) -> GeometryType {
     let mut counts = [0usize; 3];
-    for g in ds.features.rows().filter_map(|f| f.geometry()) {
-        match g.kind() {
+    // Each row's kind, read without its geometry.
+    for kind in ds.features.rows().filter_map(crate::RowRef::kind) {
+        match kind {
             GeometryType::Point => counts[0] += 1,
             GeometryType::Polyline => counts[1] += 1,
             GeometryType::Polygon => counts[2] += 1,
@@ -5475,7 +5486,10 @@ pub(crate) fn dominant_type(ds: &Dataset) -> GeometryType {
 /// given there; a writer that adds a legacy `crs` member passes its own system's coordinates.
 pub fn to_geojson(ds: &Dataset) -> Json {
     let names = geojson_names(&ds.fields);
-    let features: Vec<Json> = ds.features.rows().map(|f| feature_to_geojson(&names, f)).collect();
+    // Each row's geometry is built into the same buffers: a geometry built and dropped a row
+    // would leave the values kept between its pieces, holding more memory than the rows' own.
+    let mut scratch = None;
+    let features: Vec<Json> = ds.features.rows().map(|f| feature_to_geojson(&names, f, &mut scratch)).collect();
     json!({"type": "FeatureCollection", "name": ds.name, "features": features})
 }
 
@@ -5538,9 +5552,10 @@ fn write_geojson_of<'a>(
 }
 
 /// A feature as a GeoJSON Feature, its attributes named by [`geojson_names`].
-fn feature_to_geojson(names: &[Cow<'_, str>], feature: crate::RowRef<'_>) -> Json {
+fn feature_to_geojson(names: &[Cow<'_, str>], feature: crate::RowRef<'_>, scratch: &mut Option<Geometry>) -> Json {
+    let row = Row { id: feature.id(), geometry: feature.geometry_into(scratch).map(Cow::Borrowed), row: feature, moved: None };
     // Making a value can't fail: every key is text.
-    serde_json::to_value(GeoJsonFeature { names, row: &Row::held(feature) }).unwrap_or_default()
+    serde_json::to_value(GeoJsonFeature { names, row: &row }).unwrap_or_default()
 }
 
 /// GeoJSON property names are case-sensitive. Reserve every original name before numbering
@@ -12721,9 +12736,8 @@ pub fn export_losses_notes_in(ds: &Dataset, ext: &str, name_field: Option<usize>
             notes
         }
         Losses::Kml => {
-            let placed = written_with_geometry(ds)?;
             let mut losses = XmlLosses::new(&ds.fields, false);
-            losses.count(ds.features.rows().zip(placed).filter_map(|(row, placed)| placed.then_some(row)))?;
+            losses.count_written(ds)?;
             losses.kml_notes(&ds.fields, name_field, target)
         }
         Losses::Gpx => gpx_notes(ds, name_field, target)?,
@@ -12791,9 +12805,7 @@ fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Re
         run.clear();
         for row in rows.by_ref().take(8192) {
             crate::progress::check()?;
-            if let Some(g) = row.geometry() {
-                g.for_each_coord(|_| vertices = vertices.saturating_add(1));
-            }
+            vertices = vertices.saturating_add(row.coord_count());
             run.push(row);
             if vertices >= 1 << 16 {
                 break;
@@ -12837,35 +12849,39 @@ impl XmlLosses {
 
     /// The GPX reader keeps a waypoint's elevation in both its shape and the `ele` field.
     /// A field value numerically equal to what its waypoint writes is still present in the file.
-    fn matching_elevation(&self, row: crate::RowRef<'_>, geometry: &Geometry) -> Option<usize> {
-        let field = self.ele_field.filter(|_| matches!(geometry, Geometry::Point(_)))?;
-        let zm = row.zm()?;
-        let z = *zm.z()?.first()?;
-        let matches = match row.value(field) {
+    fn matching_elevation(z: Option<f64>, value: ValueRef<'_>) -> bool {
+        let Some(z) = z else { return false };
+        match value {
             ValueRef::Float(ele) => z == ele,
             // Casting the field to f64 could round a large integer to the same height.
             ValueRef::Int(ele) => z.fract() == 0.0 && z as i128 == i128::from(ele),
             _ => false,
-        };
-        matches.then_some(field)
+        }
+    }
+
+    fn count_written(&mut self, ds: &Dataset) -> Result<()> {
+        // Counts only: a missing grid's loss is reported by the writer.
+        let to = ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?;
+        self.count(ds.features.rows(), |g| to.is_identity() || Dataset::converted_to_lonlat(&to, g).is_some())
     }
 
     /// Counts the rows with geometry in output coordinates, before XML serialization.
-    pub(crate) fn count<'a>(&mut self, rows: impl Iterator<Item = crate::RowRef<'a>>) -> Result<()> {
+    pub(crate) fn count<'a>(&mut self, rows: impl Iterator<Item = crate::RowRef<'a>>, placed: impl Fn(&Geometry) -> bool) -> Result<()> {
         for row in rows {
             crate::progress::check()?;
-            let Some(geometry) = row.geometry() else { continue };
-            let matching_elevation = self.matching_elevation(row, &geometry);
-            self.matched_elevation |= matching_elevation.is_some();
+            let Some(geometry) = row.geometry().filter(|g| placed(g)) else { continue };
+            let point_ele = self.ele_field.filter(|_| matches!(&*geometry, Geometry::Point(_)));
+            let z = if point_ele.is_some() || self.gpx && matches!(&*geometry, Geometry::Polygon(_)) { row.zm_lists().0 } else { None };
             for (field, (count, value)) in self.values.iter_mut().zip(row.values()).enumerate() {
-                *count += usize::from(!value.is_null() && matching_elevation != Some(field));
+                let matching = point_ele == Some(field) && Self::matching_elevation(z.and_then(|z| z.first()).copied(), value);
+                self.matched_elevation |= matching;
+                *count += usize::from(!value.is_null() && !matching);
             }
             match &*geometry {
                 Geometry::Polygon(polys) if self.gpx => {
                     self.polygons += 1;
                     self.holes += polys.iter().map(|rings| rings.len().saturating_sub(1)).sum::<usize>();
-                    let zm = row.zm();
-                    if let Some(z) = zm.as_deref().and_then(crate::Zm::z) {
+                    if let Some(z) = z {
                         self.holes_with_heights +=
                             crate::interop::gpx_rings(polys, Some(z)).filter(|(outer, _, z)| !outer && crate::any_xml_height(*z)).count();
                     }
@@ -12994,23 +13010,6 @@ fn xml_name_field_note(fields: &[Field], name_field: Option<usize>, target: &str
     names_note(std::slice::from_ref(field), vec!["name"], target, what)
 }
 
-/// Per feature of `ds`, whether a KML or GPX file of it writes the feature with its geometry: it has one, with a
-/// place in longitude/latitude. The writer leaves out the geometry of a feature held in another
-/// system whose place can't be given there.
-/// One pass over the features, looking at Cancel between them.
-fn written_with_geometry(ds: &Dataset) -> Result<Vec<bool>> {
-    // A check of each, none kept: not a missing grid's loss.
-    let to = ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?;
-    let to = (!to.is_identity()).then_some(to);
-    ds.features
-        .rows()
-        .map(|f| {
-            crate::progress::check()?;
-            Ok(f.geometry().is_some_and(|g| to.as_ref().is_none_or(|to| Dataset::converted_to_lonlat(to, &g).is_some())))
-        })
-        .collect()
-}
-
 /// Features a GPX file of `ds` leaves out: those without geometry, and multipoints without a
 /// point, which give no waypoint.
 pub fn gpx_left_out(ds: &Dataset) -> usize {
@@ -13028,9 +13027,8 @@ pub(crate) fn gpx_leaves_out(g: Option<&Geometry>) -> bool {
 
 /// What a GPX file of `ds` can't hold, each feature named from field `name_field`.
 pub fn gpx_notes(ds: &Dataset, name_field: Option<usize>, target: &str) -> Result<Vec<crate::loss::Note>> {
-    let placed = written_with_geometry(ds)?;
     let mut losses = XmlLosses::new(&ds.fields, true);
-    losses.count(ds.features.rows().zip(placed).filter_map(|(row, placed)| placed.then_some(row)))?;
+    losses.count_written(ds)?;
     Ok(losses.gpx_notes(&ds.fields, name_field, target))
 }
 

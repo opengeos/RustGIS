@@ -219,16 +219,21 @@ pub(crate) fn write_kml_rows<'a>(
 ) -> crate::Result<()> {
     // KML's description is text. Other types and differently-cased columns stay in
     // ExtendedData, where the reader preserves their values and reports name collisions.
-    let description = ds.fields.iter().position(|f| f.name == "description" && f.ty == crate::FieldType::Text);
+    let description_field = ds.fields.iter().position(|f| f.name == "description" && f.ty == crate::FieldType::Text);
+    let mut values = Vec::with_capacity(ds.fields.len());
     for f in rows {
         crate::progress::step(1)?;
         let Some(g) = f.geometry.as_deref() else { continue };
-        let name = name_field.map_or_else(|| f.id.to_string().into(), |fi| f.value(fi).file_text());
-        let description = match description.map(|fi| f.value(fi)) {
+        values.clear();
+        values.extend(f.values().take(ds.fields.len()));
+        values.resize(ds.fields.len(), crate::ValueRef::Null);
+        let value = |i| values.get(i).copied().unwrap_or(crate::ValueRef::Null);
+        let name = name_field.map_or_else(|| f.id.to_string().into(), |fi| value(fi).file_text());
+        let description = match description_field.map(value) {
             Some(crate::ValueRef::Text(text)) => Some(text),
             _ => None,
         };
-        let data = || ds.fields.iter().zip(f.values()).filter(|(_, v)| !v.is_null());
+        let data = || ds.fields.iter().zip(values.iter().copied()).filter(|(_, v)| !v.is_null());
         // All the placemark's text is checked before any of it is written.
         if let Some(text) = description {
             check_xml(text, "KML", || feature_place(&ds.name, f.id, "description"))?;
@@ -266,15 +271,14 @@ pub(crate) fn write_kml_rows<'a>(
             out.write_all(b"</value></Data>")?;
         }
         if !std::mem::replace(named, true) {
-            for (_, fd) in ds.fields.iter().enumerate().filter(|&(i, _)| f.value(i).is_null()) {
+            for (fd, _) in ds.fields.iter().zip(&values).filter(|(_, v)| v.is_null()) {
                 out.write_all(b"<Data name=\"")?;
                 write_xml(out, &fd.name, true)?;
                 out.write_all(b"\"/>")?;
             }
         }
         out.write_all(b"</ExtendedData>")?;
-        let zm = f.zm();
-        write_kml_geometry(out, g, zm.as_deref().and_then(crate::Zm::z))?;
+        write_kml_geometry(out, g, f.heights())?;
         out.write_all(b"</Placemark>\n")?;
     }
     Ok(())
@@ -404,8 +408,7 @@ pub(crate) fn write_gpx_rows<'a>(
         }
         let name = name_field.map_or_else(|| f.id.to_string().into(), |fi| f.value(fi).file_text());
         check_xml(&name, "GPX", || feature_place(&ds.name, f.id, "name"))?;
-        let zm = f.zm();
-        let mut z = zm.as_deref().and_then(crate::Zm::z);
+        let mut z = f.heights();
         match g {
             Geometry::Point(c) if !tracks => write_gpx_waypoint(out, c, &name, height(z, 0))?,
             Geometry::MultiPoint(v) if !tracks => {
