@@ -348,6 +348,10 @@ const ONLY_FRAMES_THEME: &str = "only map frames follow a theme";
 
 fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let id = element_id(s, p)?;
+    let flow = super::text::flow_change(
+        p,
+        index(s, p).ok().and_then(|i| s.project.layouts.get(i)?.element(id)).is_some_and(|e| matches!(e.kind, ElementKind::Text { .. })),
+    )?;
     // A profile reads its own keys (#2863 part 2), several of them other kinds' too.
     if let Ok(li) = index(s, p)
         && is_profile(s, li, id)
@@ -1257,8 +1261,12 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             fill,
             markup,
             literal,
+            flow_polygon,
             ..
         } => {
+            if let Some(shape) = flow {
+                *flow_polygon = shape;
+            }
             if let Some(m) = new_markup {
                 *markup = m;
             }

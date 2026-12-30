@@ -271,3 +271,20 @@ fn a_colorbar_turned_or_a_text_rotated_past_the_edge_is_told() {
     // Its ink is said too, as it is laid out (`say_text_fit`).
     assert_eq!(told.iter().filter(|t| t.contains("runs 10 mm past the page's right edge")).count(), 1, "{told:?}");
 }
+
+#[test]
+fn a_polygon_overflow_warns_only_in_the_preview_region_that_shows_it() {
+    let mut s = blank();
+    s.run(
+        "layout.addElement",
+        &json!({"kind":"text", "x":10,"y":10,"w":20,"h":10,"size":12,
+        "text":"A paragraph that needs a much larger boundary to fit all its words.",
+        "flowPolygon":[[0,0],[1,0],[1,1],[0,1]]}),
+    )
+    .unwrap();
+    for (x, warning) in [(60., false), (0., true)] {
+        let mark = s.notice_mark();
+        crate::cmd::layout::layout_png(&mut s, 0, 48., Some([x, 0., 50., 50.])).unwrap();
+        assert_eq!(s.notices_since(mark).iter().any(|n| n.text.contains("Text is cut off")), warning);
+    }
+}
