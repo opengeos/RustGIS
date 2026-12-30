@@ -1714,8 +1714,8 @@ pub struct UiState {
     pub(crate) history_jump: Option<chrome::HistoryJump>,
     /// Whether a layout's PDF georeferences its map frames (Layout › Export › Georeference PDF).
     pub(crate) pdf_georeference: bool,
-    /// The resolution picked in Export Layout's menu, where files are downloaded (web, phones).
-    pub(crate) layout_export_dpi: u32,
+    /// The resolution picked in Export Layout's menu, or the platform default before a choice.
+    pub(crate) layout_export_dpi: Option<u32>,
     /// The native title bar the header is drawn into; set by the desktop app on macOS.
     pub titlebar: Option<TitlebarMetrics>,
     /// Saved pane arrangements: (name, left pane, right pane in view, ribbon tab, right panes open).
@@ -2189,7 +2189,7 @@ impl Default for UiState {
             quick_access: Vec::new(),
             history_jump: None,
             pdf_georeference: true,
-            layout_export_dpi: 150,
+            layout_export_dpi: None,
             titlebar: None,
             pane_sets: Vec::new(),
             layer_filter: String::new(),
@@ -5644,6 +5644,8 @@ impl RustGisApp {
         // Opened again while it is in a window of its own, the table's window comes forward.
         if id == "table.open" {
             self.table.window.forward = true;
+            // And with the control points in the dock, the table comes in front of them.
+            self.table.dock_front = table::DockFront::Table;
         }
         // So does the layout's, the same layout opened again while it is in its window (another
         // one opened brings it forward too: `layoutview::show_window`).
@@ -5706,7 +5708,8 @@ impl RustGisApp {
             if id == "service.add" {
                 return readjob::run(self, "service.add", params);
             }
-            // Widening a STAC search area takes longer the more its shapes cross, and a file of them is read (#5956).
+            // A STAC search waits for its server (#6339); widening a search area takes longer the more its shapes
+            // cross, and a file of them is read (#5956).
             if let Some(command) = ["stac.area", "stac.search", "stac.exportScript"].into_iter().find(|command| *command == id)
                 && rustgis_engine::cmd::stac_area::makes_ahead(command, &params)
             {
