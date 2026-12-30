@@ -51,8 +51,7 @@ fn spans(p: &[Point], top: f64, bottom: f64) -> Vec<Span> {
         }
         ends.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
         let mut next = Vec::new();
-        for pair in ends.chunks_exact(2) {
-            let &[a, b] = pair else { continue };
+        for &[a, b] in ends.as_chunks::<2>().0 {
             for &(l, r) in &safe {
                 let (x, z) = (l.max(a.0.max(a.1)), r.min(b.0.min(b.1)));
                 if z - x >= 2. * PAD + rustgis_map::layout::MIN_ELEMENT_MM {
