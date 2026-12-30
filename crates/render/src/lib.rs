@@ -3678,11 +3678,12 @@ const LABEL_MIN_DEPTH_SCALE: f64 = 0.3;
 
 /// Adds to `attribution` the credits (`Layer::credit_shown`) of `map`'s layers that `which` takes
 /// and draw (at any of `scales` when given, else any shown layer), each once and on one line: a
-/// credit typed or read with line breaks is drawn as its words.
+/// credit typed or read with line breaks is drawn as its words, and that of a layer made from
+/// others ([`rustgis_map::joined_credits`]) as theirs, not repeated where they are shown too.
 fn add_layer_credits(attribution: &mut Vec<String>, map: &Map, scales: Option<&[f64]>, which: impl Fn(&rustgis_map::Layer) -> bool) {
     let shown = |l: &rustgis_map::Layer| scales.map_or_else(|| map.shows(l), |ss| ss.iter().any(|&s| map.draws_at(l, s)));
-    for credit in map.layers.iter().filter(|l| which(l) && shown(l)).filter_map(rustgis_map::Layer::credit_shown) {
-        let credit = credit.split_whitespace().collect::<Vec<_>>().join(" ");
+    let credits = map.layers.iter().filter(|l| which(l) && shown(l)).filter_map(rustgis_map::Layer::credit_shown);
+    for credit in credits.flat_map(rustgis_map::credits_in) {
         if !attribution.contains(&credit) {
             attribution.push(credit);
         }

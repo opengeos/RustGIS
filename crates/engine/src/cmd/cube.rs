@@ -70,6 +70,11 @@ pub trait TimeCube: Send + Sync {
     fn slice(&self, i: usize) -> Result<Option<(Arc<Raster>, usize)>, String>;
     /// What the cube holds, for the outputs' names.
     fn label(&self) -> String;
+    /// The credit of the map's layers it is read from, which its outputs keep (#5081); none for one
+    /// read from an address.
+    fn credit(&self) -> Option<&str> {
+        None
+    }
     /// The steps taken when no period is asked for (a following Zarr layer's), as a range.
     fn period(&self) -> (usize, usize) {
         (0, self.dates().len())
@@ -323,7 +328,7 @@ pub fn cube_with_callbacks(
 pub(crate) enum CubeAsked {
     Had(Arc<dyn TimeCube>),
     #[cfg(not(target_arch = "wasm32"))]
-    Zarr(super::zarr::CubeAsked, Needs),
+    Zarr(Box<super::zarr::CubeAsked>, Needs, Option<String>),
     Collection(Box<super::stac::CubePlan>),
 }
 
@@ -334,9 +339,9 @@ pub(crate) fn cube_asked(s: &mut Session, p: &Value, needs: Needs) -> Result<Cub
     match cube_choice(s, p)? {
         CubeChoice::Collection => {}
         #[cfg(not(target_arch = "wasm32"))]
-        CubeChoice::Zarr { .. } => {
+        CubeChoice::Zarr { layer } => {
             of_collections_only(p, false, needs)?;
-            return Ok(CubeAsked::Zarr(super::zarr::cube_asked(s, p)?, needs));
+            return Ok(CubeAsked::Zarr(Box::new(super::zarr::cube_asked(s, p)?), needs, layer_credit(s, layer)));
         }
         _ => return Ok(CubeAsked::Had(cube_from(s, p, needs)?.into())),
     }
@@ -351,7 +356,7 @@ impl CubeAsked {
         match self {
             CubeAsked::Had(cube) => done(Ok(cube)),
             #[cfg(not(target_arch = "wasm32"))]
-            CubeAsked::Zarr(asked, needs) => done(zarr_cube(asked, needs).map(Into::into)),
+            CubeAsked::Zarr(asked, needs, credit) => done(zarr_cube(*asked, needs, credit).map(Into::into)),
             CubeAsked::Collection(plan) => {
                 plan.build_with_callbacks(stop, said, Box::new(move |r| done(r.map(|cube| Arc::new(cube) as Arc<dyn TimeCube>))))
             }
@@ -366,7 +371,7 @@ impl CubeAsked {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         match self {
             CubeAsked::Had(cube) => Ok(cube),
-            CubeAsked::Zarr(asked, needs) => Ok(zarr_cube(asked, needs)?.into()),
+            CubeAsked::Zarr(asked, needs, credit) => Ok(zarr_cube(*asked, needs, credit)?.into()),
             CubeAsked::Collection(plan) => Ok(Arc::new(plan.build_waiting(&mut |text, warning| said.push((text, warning)))?)),
         }
     }
@@ -433,12 +438,15 @@ fn many_bands(p: &Value, needs: Needs) -> Result<(), String> {
     Ok(())
 }
 
-/// `outputs` with what reading the cube's slices said ([`TimeCube::lost`]) on the first of them:
-/// said once for the run, not once a layer.
+/// `outputs` with the cube's credit ([`TimeCube::credit`]), and with what reading its slices said
+/// ([`TimeCube::lost`]) on the first of them: said once for the run, not once a layer.
 fn with_lost(outputs: Result<Vec<Raster>, String>, cube: &dyn TimeCube) -> Result<Vec<Raster>, String> {
     let mut outputs = outputs?;
     if let Some(first) = outputs.first_mut() {
         first.lost = cube.lost().into();
+    }
+    for output in &mut outputs {
+        output.copyright = cube.credit().map(str::to_string);
     }
     Ok(outputs)
 }
@@ -453,6 +461,8 @@ pub struct Stack {
     /// Each slice on another is resampled onto it (nearest neighbour, as Raster Functions ›
     /// Resample does) as it is read, so only one is held at a time.
     grid: Option<Arc<Raster>>,
+    /// The credit of its layers.
+    credit: Option<String>,
 }
 
 impl Stack {
@@ -460,7 +470,7 @@ impl Stack {
     fn new(mut items: Vec<(f64, Arc<Raster>, usize)>, label: String) -> Stack {
         items.sort_by(|a, b| a.0.total_cmp(&b.0));
         let dates = items.iter().map(|i| i.0).collect();
-        Stack { items, dates, label, grid: None }
+        Stack { items, dates, label, grid: None, credit: None }
     }
 }
 
@@ -481,6 +491,9 @@ impl TimeCube for Stack {
     fn label(&self) -> String {
         self.label.clone()
     }
+    fn credit(&self) -> Option<&str> {
+        self.credit.as_deref()
+    }
     /// The grid the slices are put on, known before any is read (or resampled).
     fn size(&self) -> Option<(usize, usize)> {
         let g = self.grid.as_ref().or_else(|| self.items.first().map(|(_, r, _)| r))?;
@@ -488,9 +501,10 @@ impl TimeCube for Stack {
     }
 }
 
-/// A Zarr variable along its time dimension, and what reading its slices said, once each.
+/// A Zarr variable along its time dimension, what reading its slices said, once each, and the credit
+/// of the layer it is read for.
 #[cfg(not(target_arch = "wasm32"))]
-struct ZarrCube(super::zarr::ZarrCube, std::sync::Mutex<Vec<rustgis_data::loss::Note>>);
+struct ZarrCube(super::zarr::ZarrCube, std::sync::Mutex<Vec<rustgis_data::loss::Note>>, Option<String>);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl TimeCube for ZarrCube {
@@ -523,6 +537,9 @@ impl TimeCube for ZarrCube {
     }
     fn label(&self) -> String {
         self.0.zt.variable.clone()
+    }
+    fn credit(&self) -> Option<&str> {
+        self.2.as_deref()
     }
     fn period(&self) -> (usize, usize) {
         self.0.period
@@ -641,7 +658,7 @@ fn of_collections_only(p: &Value, collection: bool, needs: Needs) -> Result<(), 
 
 /// The cube of a Zarr variable asked for, its store's metadata and dates read.
 #[cfg(not(target_arch = "wasm32"))]
-fn zarr_cube(asked: super::zarr::CubeAsked, needs: Needs) -> Result<Box<dyn TimeCube>, String> {
+fn zarr_cube(asked: super::zarr::CubeAsked, needs: Needs, credit: Option<String>) -> Result<Box<dyn TimeCube>, String> {
     let cube = asked.read()?;
     // A trend takes the steps in time order: an axis out of order (descending) or with a
     // date twice would turn the test's sign or count a date twice. A summary doesn't mind.
@@ -651,7 +668,13 @@ fn zarr_cube(asked: super::zarr::CubeAsked, needs: Needs) -> Result<Box<dyn Time
             cube.zt.variable
         ));
     }
-    Ok(Box::new(ZarrCube(cube, std::sync::Mutex::default())))
+    Ok(Box::new(ZarrCube(cube, std::sync::Mutex::default(), credit)))
+}
+
+/// The credit of the map's layer `id`, for what is made from it.
+#[cfg(not(target_arch = "wasm32"))]
+fn layer_credit(s: &Session, id: Option<u32>) -> Option<String> {
+    rustgis_map::joined_credits(s.map().layer(id?).and_then(rustgis_map::Layer::credit_shown))
 }
 
 /// The cube a command's parameters name: a stack of layers, a Zarr variable, or a raster's bands.
@@ -725,7 +748,11 @@ pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn Tim
         // In a stack with mixed grids, the first layer supplies the output grid even when
         // its date is excluded. Otherwise only the selected dates contribute pixels.
         let input_dates: Vec<_> = items.iter().map(|(date, _, _)| *date).collect();
+        // The credits too are those of the layers whose pixels are read.
+        let mut credit = None;
         if let Ok(selected) = steps(&input_dates, (0, input_dates.len()), p) {
+            let read = sources.iter().enumerate().filter(|(i, _)| selected.contains(i)).filter_map(|(_, &(id, _))| s.map().layer(id));
+            credit = rustgis_map::joined_credits(read.filter_map(rustgis_map::Layer::credit_shown));
             let used = grids.then_some(0).into_iter().chain(selected).filter_map(|i| {
                 let &(id, name) = sources.get(i)?;
                 let (_, raster, _) = items.get(i)?;
@@ -737,6 +764,7 @@ pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn Tim
         }
         let mut stack = Stack::new(items, common_label(&label));
         stack.grid = first.filter(|_| grids);
+        stack.credit = credit;
         return Ok(Box::new(stack));
     }
     // Branch choice was captured without opening a collection/store.
@@ -746,12 +774,15 @@ pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn Tim
         #[cfg(not(target_arch = "wasm32"))]
         return Ok(Box::new(super::stac::stac_cube(s, p)?));
     }
-    if matches!(choice, CubeChoice::Zarr { .. }) {
+    if let CubeChoice::Zarr { layer } = choice {
         // The web app reads no Zarr store along its time axis yet: said, not taken for bands.
         #[cfg(target_arch = "wasm32")]
-        return Err(format!("in the web app, a Zarr variable's {what} can't be worked out yet (the desktop app can)"));
+        {
+            let _ = layer;
+            return Err(format!("in the web app, a Zarr variable's {what} can't be worked out yet (the desktop app can)"));
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        return zarr_cube(super::zarr::cube_asked(s, p)?, needs);
+        return zarr_cube(super::zarr::cube_asked(s, p)?, needs, layer_credit(s, layer));
     }
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
@@ -787,7 +818,8 @@ pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn Tim
         }
         items.push((date, r.clone(), b));
     }
-    let stack = Stack::new(items, l.name.clone());
+    let mut stack = Stack::new(items, l.name.clone());
+    stack.credit = rustgis_map::joined_credits(l.credit_shown());
     if let Some(message) = super::raster::overview_inputs([((), l.name.as_str(), r.as_ref())]) {
         s.notify_loss(rustgis_data::loss::LossCode::ApproximatedOverview, message);
     }
@@ -1929,8 +1961,7 @@ pub fn add_outputs(s: &mut Session, rasters: Vec<Raster>, dates: usize) -> CmdRe
     let mut layers = Vec::new();
     for r in rasters {
         let (name, layer) = output_layer(r)?;
-        let out = super::raster::add_raster(s, &name, layer)?;
-        layers.push(out["layer"].clone());
+        layers.push(add_output(s, &name, layer)?);
     }
     Ok(json!({ "layers": layers, "dates": dates }))
 }
@@ -1961,10 +1992,19 @@ pub(crate) fn output_layer(r: Raster) -> Result<(String, rustgis_map::raster::Ra
 pub(crate) fn add_output_layers(s: &mut Session, made: &[(String, rustgis_map::raster::RasterLayer)], dates: usize) -> CmdResult {
     let mut layers = Vec::new();
     for (name, layer) in made {
-        let out = super::raster::add_raster(s, name, layer.clone())?;
-        layers.push(out["layer"].clone());
+        layers.push(add_output(s, name, layer.clone())?);
     }
     Ok(json!({ "layers": layers, "dates": dates }))
+}
+
+/// Adds one of them and gives its id. A credit its GeoTIFF can't hold as it is (a TIFF tag is
+/// ASCII) is kept on the layer as well, so the project opened again shows it whole.
+fn add_output(s: &mut Session, name: &str, layer: rustgis_map::raster::RasterLayer) -> Result<Value, String> {
+    let id = super::raster::add_raster(s, name, layer)?["layer"].clone();
+    if let Some(l) = id.as_u64().and_then(|id| u32::try_from(id).ok()).and_then(|id| s.map_mut().layer_mut(id)) {
+        l.credit = l.file_credit().filter(|c| raster::tag_text(c) != *c).map(str::to_string);
+    }
+    Ok(id)
 }
 
 /// The values held by a raster's first band when it names its classes (firstDate's dates), in

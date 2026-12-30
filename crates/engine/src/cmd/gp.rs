@@ -517,7 +517,7 @@ pub fn external_start(s: &mut Session, tool: &str, params: &Value) -> Result<Ext
     {
         let op = admitted_saying(s, tool, params)?;
         let continuation = s.tool_continuation(&op)?;
-        let crate::policy::ToolOp { pin, params } = op.op();
+        let crate::policy::ToolOp { pin, params, .. } = op.op();
         let spec = pin.spec();
         if pin.resolved().source() != Some(rustgis_geolibre::SOURCE) {
             return Err(format!("no GeoLibre tool '{tool}'"));
@@ -777,7 +777,7 @@ fn preparing<T>(continuation: &crate::policy::Continuation, f: impl FnOnce() -> 
 pub fn plugin_start(s: &mut Session, tool: &str, params: &Value) -> Result<PluginRun, String> {
     let op = admitted_saying(s, tool, params)?;
     let continuation = s.tool_continuation(&op)?;
-    let crate::policy::ToolOp { pin, params: resolved } = op.op();
+    let crate::policy::ToolOp { pin, params: resolved, .. } = op.op();
     let spec = pin.spec();
     let plugin = pin.plugin().ok_or_else(|| format!("no plugin tool '{tool}'"))?;
     let (_, tid) = rustgis_plugins::split_id(spec.id).ok_or("invalid plugin tool id")?;
@@ -1081,7 +1081,7 @@ impl ToolRun {
 pub fn tool_start(s: &mut Session, tool: &str, params: &Value) -> Result<ToolRun, String> {
     let op = admitted_saying(s, tool, params)?;
     let continuation = s.tool_continuation(&op)?;
-    let crate::policy::ToolOp { pin, params: resolved } = op.op();
+    let crate::policy::ToolOp { pin, params: resolved, .. } = op.op();
     let pin = pin.clone();
     let resolved = resolved.clone();
     let spec = pin.spec();
@@ -1953,7 +1953,13 @@ fn finish(s: &mut Session, p: &Value) -> CmdResult {
     s.crs_used_elsewhere.extend(r.crs_used.iter().cloned());
     let c = r.continuation.clone();
     s.resume_gp(&c, landing(&r.result), |s| {
-        apply(s, Ran { name: r.tool, id: r.tool_id, command: None, started: r.started }, r.params, r.result, r.millis)
+        apply(
+            s,
+            Ran { name: r.tool, id: r.tool_id, command: None, started: r.started, credit: c.credit.clone() },
+            r.params,
+            r.result,
+            r.millis,
+        )
     })?
 }
 
@@ -6060,7 +6066,8 @@ fn buffer_point(s: &mut Session, p: &Value) -> CmdResult {
     let res = tool.pin.run(&PointInput(ds), &tool.params, &rustgis_analysis::control::Control::new(), &|| c.check());
     s.check_continuation(&c)?;
     let millis = now_ms().saturating_sub(t0);
-    let ran = Ran { name: "Buffer".into(), id: "buffer".into(), command: Some(("gp.bufferPoint".into(), command)), started: t0 };
+    let ran =
+        Ran { name: "Buffer".into(), id: "buffer".into(), command: Some(("gp.bufferPoint".into(), command)), started: t0, credit: None };
     apply(s, ran, params, res, millis)
 }
 
@@ -6227,10 +6234,10 @@ pub(crate) fn execute(
     control: &std::sync::Arc<rustgis_analysis::control::Control>,
     opts: &RunOpts,
 ) -> Result<(Value, ToolMessages), String> {
-    let crate::policy::ToolOp { pin, params } = op.op();
+    let crate::policy::ToolOp { pin, params, .. } = op.op();
     pin.current()?;
     let spec = pin.spec();
-    let run_of = |t0| Ran { name: spec.name.into(), id: spec.id.into(), command: opts.command.clone(), started: t0 };
+    let run_of = |t0| Ran { name: spec.name.into(), id: spec.id.into(), command: opts.command.clone(), started: t0, credit: None };
     let kept = || recorded(Some(spec), opts.record.clone().unwrap_or_else(|| params.clone()));
     #[cfg(not(target_arch = "wasm32"))]
     let recording = matches!(s.tools_ahead, Some(Ahead::Recording(_)));
@@ -6374,7 +6381,8 @@ pub(crate) fn execute(
     continuation.check()?;
     let keeps = keeps_selection(spec.id, params);
     fit_to_windows(s, &mut res, &ids, keeps);
-    let applied = apply_with(s, run_of(t0), kept(), res, millis, opts);
+    let ran = Ran { credit: continuation.credit.clone(), ..run_of(t0) };
+    let applied = apply_with(s, ran, kept(), res, millis, opts);
     #[cfg(not(target_arch = "wasm32"))]
     if let Ok((out, _)) = &applied
         && (recording || replayed_outputs.is_some())
@@ -6673,6 +6681,8 @@ struct Ran {
     /// When it started, in milliseconds since 1970: the time the history shows, also for a run
     /// finished later (a plugin's, a suite's).
     started: u64,
+    /// The credit of the layers it read ([`crate::policy::Continuation::credit`]), its output layers' too.
+    credit: Option<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6829,6 +6839,16 @@ fn put_table(s: &mut Session, mut t: rustgis_data::Dataset, opts: &RunOpts) -> (
     (n, renamed_from)
 }
 
+/// Gives the layer `id`, a tool's output just added to the map in view, the `credit` of the layers it
+/// was made from (#5081), with the one its own file gives.
+fn pass_credit(s: &mut Session, id: u32, credit: Option<&str>) {
+    let Some(l) = s.map_mut().layer_mut(id).filter(|_| credit.is_some()) else { return };
+    let joined = rustgis_map::joined_credits(l.file_credit().into_iter().chain(credit));
+    if joined.as_deref() != l.file_credit() {
+        l.credit = joined;
+    }
+}
+
 /// Adds a tool's result to the map and the history.
 fn apply(s: &mut Session, ran: Ran, params: Value, res: Result<rustgis_analysis::ToolResult, String>, millis: u64) -> CmdResult {
     apply_with(s, ran, params, res, millis, &RunOpts::default()).map(|(v, _)| v)
@@ -6845,7 +6865,7 @@ fn apply_with(
 ) -> Result<(Value, ToolMessages), String> {
     let continuation = s.continuation()?;
     s.check_continuation(&continuation)?;
-    let Ran { name, id, command, started } = ran;
+    let Ran { name, id, command, started, credit } = ran;
     let at = started / 1000;
     let mut result = match res {
         Err(e) => {
@@ -6922,6 +6942,7 @@ fn apply_with(
         }
         Output::Layer(ds) => {
             let id = super::layer::add_dataset(s, ds);
+            pass_credit(s, id, credit.as_deref());
             json!({"layer": id})
         }
         output @ (Output::Selection { .. } | Output::SelectionBitmap { .. }) => {
@@ -6979,6 +7000,7 @@ fn apply_with(
                 match o {
                     OutputLayer::Vector(ds) => {
                         let id = super::layer::add_dataset(s, ds);
+                        pass_credit(s, id, credit.as_deref());
                         landed.push((id, s.project.active_map));
                     }
                     OutputLayer::Raster { name, file_name, bytes } => {
@@ -6998,6 +7020,7 @@ fn apply_with(
                         match added {
                             Ok(v) => {
                                 if let Some(id) = v.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()) {
+                                    pass_credit(s, id, credit.as_deref());
                                     landed.push((id, s.project.active_map));
                                 }
                             }
@@ -8114,7 +8137,7 @@ mod file_tests {
                 let bytes = example_with(&Example { size: 16, tile: 16, no_overviews: true, scaled, ..Example::default() });
                 apply(
                     s,
-                    Ran { name: "Raster tool".into(), id: "rasterTool".into(), command: None, started: 1000 },
+                    Ran { name: "Raster tool".into(), id: "rasterTool".into(), command: None, started: 1000, credit: None },
                     p.clone(),
                     Ok(rustgis_analysis::ToolResult {
                         findings: None,
@@ -8162,7 +8185,7 @@ mod file_tests {
         s.registry.commands.push(C::new("test.applyFile", "File export", "Test", |s, p| {
             apply(
                 s,
-                Ran { name: "File export".into(), id: "vectorToPmtiles".into(), command: None, started: 1000 },
+                Ran { name: "File export".into(), id: "vectorToPmtiles".into(), command: None, started: 1000, credit: None },
                 p.clone(),
                 Ok(rustgis_analysis::ToolResult {
                     findings: None,
