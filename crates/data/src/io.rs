@@ -6880,7 +6880,7 @@ where
     fields.try_reserve_exact(width).map_err(no_memory)?;
     // Columns of numbers written with thousands separators (by their place among the attribute columns) and what to say of them.
     let mut grouped: Vec<(usize, Grouping)> = Vec::new();
-    let mut ambiguous_xy = [None, None];
+    let mut grouped_text_xy: [Option<usize>; 2] = [None, None];
     let mut grouped_notes = Vec::new();
     let mut grouped_kinds: [GroupedTally; GROUPED_KINDS.len()] = std::array::from_fn(|_| GroupedTally::default());
     // What the notes about grouped numbers keep, charged to the allowance like the names.
@@ -6892,11 +6892,17 @@ where
             None => match text_type(rows.iter().filter_map(|r| r.cell(i)).filter(|s| !Value::is_null_marker(s))) {
                 FieldType::Text => {
                     let verdict = grouped_column(rows, i, None)?;
-                    if matches!(verdict, GroupedColumn::Ambiguous { .. }) {
+                    if matches!(
+                        verdict,
+                        GroupedColumn::Ambiguous { .. }
+                            | GroupedColumn::Mixed { .. }
+                            | GroupedColumn::Conflicting { .. }
+                            | GroupedColumn::TooLong
+                    ) {
                         if x == Some(i) {
-                            ambiguous_xy[0] = Some(k);
+                            grouped_text_xy[0] = Some(k);
                         } else if y == Some(i) {
-                            ambiguous_xy[1] = Some(k);
+                            grouped_text_xy[1] = Some(k);
                         }
                     }
                     if let (Some(slot), Some(note)) =
@@ -6992,7 +6998,7 @@ where
     let mut zm_by_kind = [false; 3];
     let (mut extra_cells, mut extra_rows) = (0usize, 0usize);
     let mut grouped_text = String::new();
-    let mut decimal_commas = 0usize;
+    let mut decimal_commas = [0usize; 2];
     for (row_number, row) in text_rows.into_iter().enumerate() {
         let r = row.borrow();
         crate::progress::step(1)?;
@@ -7093,8 +7099,16 @@ where
             let read = |i: usize| attrs.get(i).and_then(crate::value::coordinate);
             match read(x).zip(read(y)) {
                 Some((x, y)) => {
-                    decimal_commas +=
-                        ambiguous_xy.iter().flatten().filter(|&&i| matches!(attrs.get(i), Some(Value::Text(t)) if t.contains(','))).count();
+                    for (count, col) in decimal_commas.iter_mut().zip(grouped_text_xy) {
+                        if let Some(i) = col
+                            && matches!(
+                                attrs.get(i),
+                                Some(Value::Text(t)) if grouped_shape(t.trim(), COMMA_THOUSANDS).is_some_and(|s| s.groups > 0)
+                            )
+                        {
+                            *count += 1;
+                        }
+                    }
                     Some(Shape::flat(Geometry::Point(Coord::new(x, y))))
                 }
                 None => {
@@ -7159,10 +7173,23 @@ where
     }
     ds.zm_dropped |= zm_rows > 0;
     report.messages.count_infinite_zm(zm_rows as u64);
-    if decimal_commas > 0 {
-        let cells = if decimal_commas == 1 { "cell" } else { "cells" };
+    let total_decimal_commas = decimal_commas[0] + decimal_commas[1];
+    if total_decimal_commas > 0 {
+        let cells = if total_decimal_commas == 1 { "cell" } else { "cells" };
+        let names: Vec<String> = decimal_commas
+            .into_iter()
+            .zip(grouped_text_xy)
+            .filter_map(|(count, col)| {
+                (count > 0).then(|| col.and_then(|i| headers.get(i)).map(|h| format!("'{}'", quoted_value(h.trim())))).flatten()
+            })
+            .collect();
+        let where_text = match names.as_slice() {
+            [a, b] => format!(" of {a} and {b}"),
+            [a] => format!(" of {a}"),
+            _ => String::new(),
+        };
         report.messages.push(crate::loss::Note::plain(format!(
-            "commas in {decimal_commas} ambiguous coordinate {cells} were read as decimal marks to place points"
+            "commas in {total_decimal_commas} coordinate {cells}{where_text} were read as decimal marks to place points"
         )));
     }
     if report.skipped > malformed {
@@ -16727,9 +16754,36 @@ mod tests {
         assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(500.0, 649.776))));
         let notes: Vec<_> = report.messages.iter().filter(|n| n.contains("decimal marks")).collect();
         assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("4 ambiguous coordinate cells") && notes[0].loss.is_none());
+        assert!(notes[0].contains("4 coordinate cells of 'x' and 'y'") && notes[0].loss.is_none());
         let (_, report) = read_csv_with("x;y\n500,000;\n512;650\n", "metres", &opts).unwrap();
         assert_eq!(report.skipped, 1);
+        assert!(!report.messages.iter().any(|n| n.contains("decimal marks")));
+    }
+
+    #[test]
+    fn csv_point_fields_report_grouped_commas_in_mixed_and_conflicting_columns() {
+        let opts = CsvOptions { crs: Some(Crs::WebMercator), ..Default::default() };
+        // Mixed: `n/a` keeps `x` as text; `1,113` and `1,250` are placed from their decimal reading.
+        let (ds, report) = read_csv_with("x;y\n1,113;10\n1,250;20\nn/a;30\n", "mixed", &opts).unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(1.113, 10.0))));
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(1.25, 20.0))));
+        assert_eq!(ds.features[2].geometry, None);
+        let notes: Vec<_> = report.messages.iter().filter(|n| n.contains("decimal marks")).collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("2 coordinate cells of 'x'") && notes[0].loss.is_none());
+        // Conflicting: `1,234.5` and `1.234,5` have no point, while `1,113` places one and is counted.
+        let (ds, report) = read_csv_with("x;y\n1,113;10\n1,234.5;20\n1.234,5;30\n", "conflicting", &opts).unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(1.113, 10.0))));
+        assert_eq!(ds.features[1].geometry, None);
+        assert_eq!(ds.features[2].geometry, None);
+        let notes: Vec<_> = report.messages.iter().filter(|n| n.contains("decimal marks")).collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("1 coordinate cell of 'x'") && notes[0].loss.is_none());
+        // Long decimal-comma coordinate (>64 bytes) exercises the heap scratch path cleanly.
+        let long_x = format!("-39,92379{}", "0".repeat(64));
+        let long_csv = format!("lon;lat\n{long_x};-18,48261\n");
+        let (ds, report) = read_csv(&long_csv, "long").unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-39.92379, -18.48261))));
         assert!(!report.messages.iter().any(|n| n.contains("decimal marks")));
     }
 
