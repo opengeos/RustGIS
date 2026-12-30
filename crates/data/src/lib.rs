@@ -2053,6 +2053,10 @@ pub enum ZmHeld {
     /// GeoJSON's: a position's third number is a height, and nothing in it is a measure
     /// (RFC 7946 §3.1.1). A vertex without a height has two numbers.
     Heights,
+    /// KML and KMZ: optional absolute heights in metres above EGM96.
+    Kml,
+    /// GPX: optional elevations in metres. Polygon holes aren't written.
+    Gpx,
     /// Heights alone, NaN at a vertex without one: GeoParquet 1.1's.
     HeightsOrNan,
     /// Both, so nothing is left out; or what is left out is counted elsewhere.
@@ -2069,6 +2073,8 @@ impl ZmHeld {
             // A GeoParquet as written by default, 1.1 ([`source::parquet::ParquetLayout::zm_held`]).
             "parquet" | "geoparquet" => ZmHeld::HeightsOrNan,
             "geojson" | "json" => ZmHeld::Heights,
+            "kml" | "kmz" => ZmHeld::Kml,
+            "gpx" => ZmHeld::Gpx,
             "gpkg" | "fgb" => ZmHeld::Both,
             "shp" | "zip" | "wkt" => ZmHeld::BothInOneSystem,
             _ => ZmHeld::Neither,
@@ -2086,25 +2092,50 @@ impl ZmHeld {
         let any = |values: Option<&[f64]>| values.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
         match self {
             ZmHeld::Neither => any(zm.z()) || any(zm.m()),
-            ZmHeld::Heights | ZmHeld::HeightsOrNan => any(zm.m()),
+            ZmHeld::Heights | ZmHeld::Kml | ZmHeld::Gpx | ZmHeld::HeightsOrNan => any(zm.m()),
             ZmHeld::Both | ZmHeld::BothInOneSystem => false,
         }
     }
 
-    /// Whether `zm` has a height at some of its vertices and none at others, which GeoJSON gives
-    /// as positions of three numbers and of two.
+    /// Whether `zm` mixes a height with missing heights in a format that writes two- and
+    /// three-number tuples together.
     pub(crate) fn is_height_in_part(self, zm: &Zm) -> bool {
-        self == ZmHeld::Heights && zm.z().is_some_and(|z| z.iter().any(|v| v.is_nan()) && z.iter().any(|v| !v.is_nan()))
+        matches!(self, ZmHeld::Heights | ZmHeld::Kml)
+            && zm.z().is_some_and(|z| z.iter().any(|v| v.is_nan()) && z.iter().any(|v| !v.is_nan()))
     }
 
-    /// How many of `rows` are written with a height at some of their vertices and none at others,
-    /// which GeoJSON gives as positions of three numbers and of two.
+    /// How many of `rows` use both two- and three-number tuples.
     pub(crate) fn heights_in_part<'a>(self, rows: impl IntoIterator<Item = RowRef<'a>>) -> usize {
-        if self != ZmHeld::Heights {
+        if !matches!(self, ZmHeld::Heights | ZmHeld::Kml) {
             return 0;
         }
         rows.into_iter().filter(|row| row.zm().is_some_and(|zm| self.is_height_in_part(&zm))).count()
     }
+
+    pub(crate) fn writes_height(self, row: RowRef<'_>) -> bool {
+        match self {
+            ZmHeld::Neither => false,
+            ZmHeld::Gpx => {
+                let zm = row.zm();
+                let Some(z) = zm.as_deref().and_then(Zm::z) else { return false };
+                match row.geometry().as_deref() {
+                    Some(Geometry::Polygon(polys)) => interop::gpx_rings(polys, Some(z)).any(|(outer, _, z)| outer && any_xml_height(z)),
+                    Some(_) => any_xml_height(Some(z)),
+                    None => false,
+                }
+            }
+            _ => has_height(row),
+        }
+    }
+
+    /// XML export changes x and y to longitude/latitude and writes the height numbers as held.
+    pub(crate) fn writes_heights_as_held(self) -> bool {
+        matches!(self, ZmHeld::Kml | ZmHeld::Gpx)
+    }
+}
+
+fn any_xml_height(z: Option<&[f64]>) -> bool {
+    z.is_some_and(|z| z.iter().any(|z| z.is_finite()))
 }
 
 /// Whether the row has a height at any vertex, 0 included: one of NaN is the lack of one.
@@ -2184,14 +2215,40 @@ impl HeightsIn {
 /// is written with the layer's own beside `crs`, so nothing is lost. It is lost, and said, in GeoJSON
 /// and in a system it can't be written beside, unless `crs` gives the same. Where `crs` gives another,
 /// or the layer doesn't know its own, the heights written aren't in the one the file names. `None`
-/// without heights written, and where neither says anything of them.
+/// without heights written, and where neither says anything of them. KML and GPX always write
+/// the original height numbers.
 pub fn vertical_left_out_of(layer: &Dataset, n: usize, target: &str, crs: raster::Crs, held: ZmHeld) -> Option<loss::Note> {
     match held {
         ZmHeld::Neither => None,
+        ZmHeld::Kml | ZmHeld::Gpx => xml_vertical_lost(layer, n, target, held),
         ZmHeld::Heights => vertical_lost(layer, n, target, crs, VerticalPlace::Wgs84),
         ZmHeld::HeightsOrNan | ZmHeld::Both => vertical_lost(layer, n, target, crs, VerticalPlace::Beside),
         ZmHeld::BothInOneSystem => vertical_lost(layer, n, target, crs, VerticalPlace::Code),
     }
+}
+
+/// KML declares EGM96 for absolute altitudes. GPX gives only the unit. Neither writer
+/// converts the height numbers, so say what a reader will take them to be.
+fn xml_vertical_lost(layer: &Dataset, n: usize, target: &str, held: ZmHeld) -> Option<loss::Note> {
+    if n == 0 {
+        return None;
+    }
+    let own = HeightsIn::written_from(layer, layer.coord_crs());
+    let written_in = if held == ZmHeld::Kml {
+        if let Some(known) = own.as_ref()
+            && HeightsIn::of_epsg(5773).is_some_and(|egm96| known.same(&egm96))
+        {
+            return None;
+        }
+        "KML absolute altitudes are read as metres above EGM96"
+    } else {
+        "GPX elevations are read as metres, and GPX does not record a vertical system"
+    };
+    let system = own.map_or_else(|| "unknown".into(), |own| own.label());
+    Some(loss::Note::loss(
+        loss::LossCode::DroppedVerticalCrs,
+        format!("{target}: the heights of {} are written as held. Their vertical system is {system}. {written_in}", layer.name),
+    ))
 }
 
 /// [`vertical_left_out_of`] for a database table, whose geometry has the code of `crs` and no place
@@ -2245,7 +2302,7 @@ fn vertical_lost(layer: &Dataset, n: usize, target: &str, crs: raster::Crs, plac
     Some(loss::Note::loss(loss::LossCode::DroppedVerticalCrs, text))
 }
 
-/// What writing `n` features of `whose` to GeoJSON `target` with a height at some of their vertices
+/// What writing `n` features of `whose` to GeoJSON or KML `target` with heights at some of their vertices
 /// only says ([`ZmHeld::heights_in_part`]): the file is right, so it is no loss, but a program that
 /// gives a geometry one number of dimensions (GDAL) reads a height of 0 where there is none.
 pub(crate) fn heights_in_part_of(whose: &str, n: usize, target: &str) -> Option<loss::Note> {
@@ -2283,7 +2340,7 @@ pub fn zm_left_out_of(whose: &str, n: usize, target: &str, held: ZmHeld) -> Opti
         return None;
     }
     let (what, holds) = match held {
-        ZmHeld::Heights | ZmHeld::HeightsOrNan => ("M values (measures)", "x, y and heights only"),
+        ZmHeld::Heights | ZmHeld::HeightsOrNan | ZmHeld::Kml | ZmHeld::Gpx => ("M values (measures)", "x, y and heights only"),
         ZmHeld::Neither | ZmHeld::Both | ZmHeld::BothInOneSystem => ("Z or M values (heights or measures)", "x and y only"),
     };
     let text = format!("{target}: {n} feature(s) of {whose} have {what}, which are left out: it holds {holds}");
@@ -2372,7 +2429,7 @@ pub fn export_notes_holding<'a>(
     notes.extend(zones_left_out_note(layers.iter().map(|(ds, _)| *ds), target));
     notes.extend(layers.iter().filter_map(|(ds, _)| heights_in_part_of(&ds.name, held.heights_in_part(ds.features.rows()), target)));
     notes.extend(layers.iter().filter_map(|(ds, _)| {
-        let with = usize::from(held != ZmHeld::Neither && ds.features.rows().any(has_height));
+        let with = usize::from(ds.features.rows().any(|row| held.writes_height(row)));
         vertical_left_out_of(ds, with, target, crs, held)
     }));
     let approximate: Vec<&Dataset> =
