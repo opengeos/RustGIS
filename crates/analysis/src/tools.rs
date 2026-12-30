@@ -3722,9 +3722,8 @@ enum ClipMask {
 /// batch. Small in tests, so they cross from one batch to the next.
 const CLIP_BATCH: usize = if cfg!(test) { 16 } else { 4096 };
 
-/// `items` in batches of up to `most`, and, when their results wait for the writer with heights and
-/// measures, of up to `bytes` in all by `size`, an item's coordinates: the values double what a
-/// batch of large features holds (#6331). An item larger than that is a batch of its own.
+/// `items` in batches of up to `most`, and of up to `bytes` in all by `size`, an item's coordinates
+/// ([`batch_bytes`]). An item larger than that is a batch of its own.
 fn batches<T>(items: &[T], most: usize, bytes: Option<usize>, size: impl Fn(&T) -> usize) -> impl Iterator<Item = &[T]> {
     let mut left = items;
     std::iter::from_fn(move || {
@@ -3743,14 +3742,21 @@ fn batches<T>(items: &[T], most: usize, bytes: Option<usize>, size: impl Fn(&T) 
     })
 }
 
-/// The coordinates a batch of [`batches`] may hold: with their values, as many bytes again, they
-/// come to a quarter of the scratch memory.
-fn valued_batch(valued: bool) -> Option<usize> {
-    valued.then(|| crate::parallel::scratch_budget() / 8)
+/// The most coordinates a batch of [`batches`] takes in: the pieces cut from them wait until the
+/// batch is written, and the output copies them into its own buffers, so what they held stays
+/// with the allocator for the next batch beside the output. With heights and measures (`valued`),
+/// as many bytes again, a batch also comes to no more than a quarter of the scratch memory (#6331).
+fn batch_bytes(valued: bool) -> Option<usize> {
+    let held = if valued { crate::parallel::scratch_budget() / 8 } else { usize::MAX };
+    Some(held.min(BATCH_BYTES))
 }
 
+/// The coordinates [`batch_bytes`] lets a batch take in whatever the scratch memory: past this, a
+/// smaller batch adds no time, and its pieces stay a small part of a large layer.
+const BATCH_BYTES: usize = 32 << 20;
+
 /// Adds `item` of `bytes` coordinates to `batch`, flushing it first when `item` would push a
-/// valued batch past `limit`, and flushing after once `batch` reaches `most` items or `limit`
+/// batch past `limit`, and flushing after once `batch` reaches `most` items or `limit`
 /// bytes. Matches [`batches`]: an item larger than `limit` runs in a batch of its own.
 fn push_batch<T>(
     batch: &mut Vec<T>,
@@ -4204,7 +4210,7 @@ fn clip_on_with_budget(
         }
         let height_sources = crate::source_values::Sources::default();
         let coordinates = |&r: &usize| row_coord_bytes(ds, r);
-        let limit = valued_batch(compatible || crate::source_values::has_values(ds));
+        let limit = batch_bytes(compatible || crate::source_values::has_values(ds));
         for batch in batches(input_rows, most_threads.saturating_mul(CLIP_BATCH), limit, coordinates) {
             let unions = crate::parallel::try_map_on(
                 batch,
@@ -4529,9 +4535,9 @@ fn outside_each<'a>(
     let mut heights = crate::source_values::Notices::default();
     let height_sources = crate::source_values::Sources::default();
     let restorer = crate::source_values::Restorer::new(threads, &height_sources);
-    for batch in batches(input_rows, usize::MAX, valued_batch(overlay.is_some() || crate::source_values::has_values(ds)), |&r| {
-        row_coord_bytes(ds, r)
-    }) {
+    for batch in
+        batches(input_rows, usize::MAX, batch_bytes(overlay.is_some() || crate::source_values::has_values(ds)), |&r| row_coord_bytes(ds, r))
+    {
         crate::parallel::try_map_runs_on(
             batch,
             threads,
@@ -5083,7 +5089,7 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
         }
     };
     for batch in
-        batches(&input_rows, usize::MAX, valued_batch(crate::source_values::has_values(ds) || crate::source_values::has_values(ov)), |&r| {
+        batches(&input_rows, usize::MAX, batch_bytes(crate::source_values::has_values(ds) || crate::source_values::has_values(ov)), |&r| {
             row_coord_bytes(ds, r)
         })
     {
@@ -5208,7 +5214,7 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
         for batch in batches(
             &pairs,
             usize::MAX,
-            valued_batch(crate::source_values::has_values(ds) || crate::source_values::has_values(ov)),
+            batch_bytes(crate::source_values::has_values(ds) || crate::source_values::has_values(ov)),
             |(z, _)| kept_union_bytes(&[], &z.poly),
         ) {
             crate::parallel::try_map_runs_on(
@@ -5890,12 +5896,12 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
             Ok(())
         };
         let mut work: Vec<(usize, usize)> = Vec::new();
-        let limit = valued_batch(compatible || crate::source_values::has_values(ds));
+        let limit = batch_bytes(compatible || crate::source_values::has_values(ds));
         let mut held = 0usize;
         for (ai, (_, _, ext, reached)) in batch.iter().enumerate() {
             met_by(ext, *reached, &mut cand_buf)?;
             for &li in &cand_buf {
-                let bytes = limit.map_or(0, |_| located.get(li).map_or(0, |(r, _)| row_coord_bytes(ds, *r)));
+                let bytes = located.get(li).map_or(0, |(r, _)| row_coord_bytes(ds, *r));
                 push_batch(&mut work, &mut held, (ai, li), bytes, SPLIT_PART_CHUNK, limit, |work| make(work, &mut outs, &mut rounded))?;
             }
         }
@@ -15767,6 +15773,17 @@ mod tests {
             assert_eq!(refused.features.geometry(0).as_deref(), Some(&rest), "{tool}");
             assert!(refused.features.zm(0).is_none(), "{tool}");
         }
+    }
+
+    /// A batch's pieces wait for the writer with or without heights and measures, so its bytes
+    /// are bounded either way, and with them by the scratch memory too.
+    #[test]
+    fn a_batch_takes_in_a_bounded_share_of_coordinates_with_or_without_values() {
+        assert_eq!(batch_bytes(false), Some(BATCH_BYTES));
+        assert_eq!(batch_bytes(true), Some((crate::parallel::scratch_budget() / 8).min(BATCH_BYTES)));
+        let sizes = vec![BATCH_BYTES / 3; 7];
+        let made: Vec<usize> = batches(&sizes, usize::MAX, batch_bytes(false), |&n| n).map(<[usize]>::len).collect();
+        assert_eq!(made, [3, 3, 1]);
     }
 
     #[test]
