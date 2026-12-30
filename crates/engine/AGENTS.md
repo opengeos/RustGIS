@@ -39,6 +39,7 @@ These rules add to the root [AGENTS.md](../../AGENTS.md).
 - **New public-API engine tests go in `crates/engine/tests/`**, as a child module of an existing
   target (no new top-level `tests/*.rs`): `layout_suite` (layouts), `engine_part1` (layers,
   selection, labels, styles), `engine_part2` (import, rasters, providers), or `integration`
-  (cross-command workflows, persistence). Open sessions via `tests/common/mod.rs` (`new_session`).
-- **Keep `crates/engine/src/tests/` for private-internal tests only** — add a submodule there,
-  never append to `src/tests.rs`.
+  (cross-command workflows, persistence). Open sessions via `tests/common/mod.rs` (`new_session`;
+  add `#[path = "../common/mod.rs"] mod common;` to `integration/main.rs` first).
+- **New private-internal tests go in a submodule under `crates/engine/src/tests/`** (declare `mod`
+  in `src/tests.rs`, don't add new test bodies to `src/tests.rs`).
