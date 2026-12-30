@@ -558,7 +558,7 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
                                 Some(line) if joined => line.push(end),
                                 _ => lines.push(vec![start, end]),
                             }
-                            if let Some((vertices, lists)) = source.filter(|(_, (z, m))| z.is_some() || m.is_some()) {
+                            if let Some((vertices, _)) = source.filter(|(_, (z, m))| z.is_some() || m.is_some()) {
                                 let fraction = |idx: Option<usize>| {
                                     idx.and_then(|i| facilities.get(i))
                                         .map(|(_, p)| p.fraction)
@@ -568,8 +568,7 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
                                 let tb = if stop + 2 == stops.len() { 1.0 } else { fraction(lb)? };
                                 let mut read = |share, said: &mut crate::heights::Between| {
                                     let t = share_between(ta, tb, share);
-                                    rows.read(vertices, t);
-                                    crate::heights::between_lists(lists, vertices, t, said).ok_or_else(|| crate::heights::misplaced(TOOL))
+                                    rows.between(vertices, t, said).ok_or_else(|| crate::heights::misplaced(TOOL))
                                 };
                                 let mut repeated = crate::heights::Between::default();
                                 let first = read(from, if joined { &mut repeated } else { &mut said })?;

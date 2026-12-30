@@ -15320,7 +15320,9 @@ mod tests {
             (vec![b, a, a], vec![20.0, 20.0, 10.0], 1),
             (vec![a, a, b], vec![20.0, 20.0, 20.0], 0),
             (vec![a, a, b], vec![nan, 20.0, 20.0], 0),
-            (vec![a, a, b], vec![20.0, nan, 20.0], 1),
+            (vec![a, a, b], vec![20.0, nan, 20.0], 0),
+            (vec![b, a, a], vec![20.0, nan, 20.0], 0),
+            (vec![a, a, a, b], vec![10.0, 20.0, nan, 20.0], 1),
             (vec![a, a, a, b, b], vec![10.0, 15.0, 20.0, 20.0, 30.0], 2),
         ] {
             let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
@@ -15336,6 +15338,9 @@ mod tests {
                 ("traceNetwork", serde_json::json!({"network": "lines", "starts": "at", "direction": "connected"})),
             ] {
                 let result = crate::run(tool, &input, &p).unwrap();
+                let Output::Layer(out) = &result.output else { panic!("a vector layer") };
+                let zm = out.features.zm(0).unwrap();
+                assert!(zm.z().unwrap().iter().all(|v| v.is_finite()), "{tool} {z:?}: {zm:?}");
                 let said = result.losses.iter().filter(|l| l.code == LossCode::DroppedZm).map(|l| l.text.as_str()).collect::<Vec<_>>();
                 if lost > 0 {
                     let want = format!("{lost} point(s) lost a height or measure where coincident source values disagreed");

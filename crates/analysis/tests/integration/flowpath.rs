@@ -148,7 +148,8 @@ fn no_basins_gives_no_centroidal_row_and_a_flat_line_is_refused() {
 #[test]
 fn a_height_lost_at_a_repeated_end_is_counted() {
     use rustgis_data::loss::LossCode;
-    for (at, other, lost) in [(0, 7.0, 1), (100, 7.0, 1), (50, 7.0, 0), (0, 3.0, 0), (100, 3.0, 0)] {
+    let none = f64::NAN;
+    for (at, other, lost) in [(0, 7.0, 1), (100, 7.0, 1), (50, 7.0, 0), (0, 3.0, 0), (100, 3.0, 0), (0, none, 0), (100, none, 0)] {
         for head_first in [true, false] {
             let fp = flowpath(head_first);
             let Some(Geometry::Line(mut parts)) = fp.features.geometry(0).map(|g| g.into_owned()) else { panic!("a line") };
