@@ -51655,6 +51655,30 @@ fn a_stac_search_read_on_its_thread_opens_a_remembered_login() {
     let why = read.run(&Control::new()).err().expect("an ended login was used");
     assert!(why.contains("account changed") && !why.contains(KEY), "{why}");
     assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+
+    // Asked anonymously, it neither opens a remembered login nor asks for one that is logged out:
+    // the server is asked without it, and refuses the document.
+    let saved = first.connections.find(&connection).unwrap().clone();
+    let q = json!({"url": q["url"], "footprints": false, "anonymous": true});
+    for remembered in [true, false] {
+        for ahead in [false, true] {
+            let mut s = fresh();
+            if !remembered {
+                s.database_logins.set_store(None);
+            }
+            asked.lock().unwrap().clear();
+            let answer = if ahead {
+                let read = read_ahead(&mut s, "stac.search", &q).and_then(|read| read.run(&Control::new()));
+                read.and_then(|read| read_land(&mut s, read))
+            } else {
+                s.run("stac.search", &q)
+            };
+            let answer = answer.unwrap_or_else(|e| panic!("remembered {remembered}, ahead {ahead}: {e}"));
+            assert_eq!((answer["read"].as_u64(), answer["failed"].as_u64()), (Some(1), Some(1)), "{answer}");
+            assert!(!crate::service_logins::logged_in(&s, &saved), "remembered {remembered}, ahead {ahead}");
+            assert!(asked.lock().unwrap().iter().all(|(_, sent)| !sent) && !asked.lock().unwrap().is_empty(), "{asked:?}");
+        }
+    }
 }
 
 /// A STAC search limited to a shape (`intersects`, from GeoJSON or the selected features, widened

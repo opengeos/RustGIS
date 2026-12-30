@@ -543,7 +543,7 @@ fn collection_item(v: &Value, from: &str) -> Option<Value> {
 }
 
 /// Walks a static catalog from `root` waiting for each document (the command line; the app reads
-/// them off the frame): the walk, finished.
+/// them off the frame): the walk, finished unless it was cancelled.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn walk_blocking(root: &str, filter: Filter, limit: usize) -> Walk {
     walk_blocking_with(root, filter, limit, false)

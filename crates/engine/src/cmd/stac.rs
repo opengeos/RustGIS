@@ -33,7 +33,12 @@ pub fn commands() -> Vec<C> {
 fn request_api(s: &mut Session, p: &Value) -> Result<String, String> {
     let bound = crate::service_logins::request_params(s, p)?;
     let api = stac::api(ps(bound.as_ref(), "url"))?;
-    crate::service_logins::request(s, ps(bound.as_ref(), "connection"), &api)
+    let connection = ps(bound.as_ref(), "connection");
+    // Asked anonymously, no saved login is looked for: prepared ahead, it isn't in an anonymous scope yet.
+    if connection.is_none_or(|c| c.trim().is_empty()) && super::asks_anonymous(p) {
+        return Ok(crate::render::rustgis_tiles::logins::inner(&api).to_string());
+    }
+    crate::service_logins::request(s, connection, &api)
 }
 
 /// The search a command describes (`view` is the map's current extent).
@@ -385,7 +390,7 @@ impl SearchRead {
         let SearchRead { search, by_api, session_anonymous, area, found } = self;
         // Read again only so that one that isn't true or false is said by the command, once: what
         // was read as the search was asked is said by nothing (#1600).
-        Flags::of(p, session_anonymous);
+        let _ = Flags::of(p, session_anonymous);
         if p.get("bbox").is_none_or(Value::is_null) {
             b(p, "view");
         }
