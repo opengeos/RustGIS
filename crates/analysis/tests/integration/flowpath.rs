@@ -164,6 +164,11 @@ fn a_height_lost_at_a_repeated_end_is_counted() {
             let r =
                 rustgis_analysis::run("flowpathCharacteristics", &l, &json!({"flowpath": "fp", "input": "dem", "basins": "b"})).unwrap();
             let said: Vec<_> = r.losses.iter().filter(|l| l.code == LossCode::DroppedZm).map(|l| l.text.as_str()).collect();
+            if other != 7.0 {
+                let Output::Layer(out) = &r.output else { panic!("a layer") };
+                assert!(out.features.rows().all(|row| row.zm().is_none_or(|zm| zm.z().unwrap().iter().all(|z| *z == 3.0))), "{at} {other}");
+                assert!(out.features.rows().any(|row| row.has_zm()), "{at} {other}");
+            }
             if lost > 0 {
                 assert!(matches!(&said[..], [t] if t.contains("1 point(s) lost a height or measure")), "{at} {other}: {said:?}");
             } else {
