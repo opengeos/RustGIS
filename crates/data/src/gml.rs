@@ -198,6 +198,7 @@ enum VerticalLookup<'a> {
 #[derive(Default)]
 struct HeightSystems<'a> {
     cache: HashMap<Option<&'a str>, VerticalLookup<'a>>,
+    dimensions: HashMap<&'a str, bool>,
 }
 
 impl<'a> HeightSystems<'a> {
@@ -236,6 +237,77 @@ impl<'a> HeightSystems<'a> {
         }
         system
     }
+
+    fn has_three_axes(&mut self, name: &'a str) -> bool {
+        if let Some(&three_axes) = self.dimensions.get(name) {
+            return three_axes;
+        }
+        let three_axes = srs_has_three_axes(name);
+        if self.dimensions.len() < MAX_SRS_CACHE {
+            self.dimensions.insert(name, three_axes);
+        }
+        three_axes
+    }
+}
+
+/// A compound name or a known EPSG system with three coordinate axes.
+fn srs_has_three_axes(name: &str) -> bool {
+    vertical(name).is_some()
+        || name.rsplit([':', '/', '#']).next().and_then(|code| code.trim().parse().ok()).is_some_and(|code| {
+            terrio_crs::SpatialRef::from_epsg(code)
+                .is_ok_and(|s| s.compound_parts().is_some() || s.is_geocentric() || s.is_geographic() && s.has_height())
+        })
+}
+
+/// A position list takes its dimension from the CRS in scope (OGC 07-036r1 §10.1.4.2,
+/// <https://docs.ogc.org/is/07-036r1/07-036r1.pdf#page=67>). Keep XY when the count or ring
+/// closure shows that a file naming a 3D CRS nevertheless writes only X and Y.
+fn pos_list_dimension<'a>(node: &Node<'a, '_>, values: &[Option<f64>], systems: Option<&mut HeightSystems<'a>>) -> usize {
+    let name = node.ancestors().find_map(|a| a.attribute("srsName"));
+    let names_three_axes = name.is_some_and(|name| match systems {
+        Some(systems) => systems.has_three_axes(name),
+        None => srs_has_three_axes(name),
+    });
+    if !names_three_axes {
+        return 2;
+    }
+    let len = values.len();
+    if values.is_empty() || !len.is_multiple_of(2) {
+        return 3;
+    }
+    if !len.is_multiple_of(3) {
+        return 2;
+    }
+    if let Some(count) = node.attribute("count").and_then(|n| n.trim().parse::<usize>().ok()) {
+        if count == len / 2 {
+            return 2;
+        }
+        if count == len / 3 {
+            return 3;
+        }
+    }
+    // One list must give the whole ring before its endpoints tell how to read it.
+    let whole_ring = node.parent_element().is_some_and(|parent| {
+        local(&parent) == "LinearRing"
+            && parent
+                .children()
+                .filter(|c| c.is_element() && is_gml(c) && matches!(local(c), "posList" | "pos" | "coord" | "coordinates"))
+                .take(2)
+                .count()
+                == 1
+    });
+    if whole_ring {
+        let closed = |dim| {
+            let Some(first) = values.get(..2) else { return false };
+            len / dim >= 4
+                && first.iter().all(|v| v.is_some_and(f64::is_finite))
+                && values.get(len - dim..).and_then(|last| last.get(..2)) == Some(first)
+        };
+        if closed(2) && !closed(3) {
+            return 2;
+        }
+    }
+    3
 }
 
 #[derive(Default)]
@@ -321,6 +393,7 @@ fn coords_with_heights<'a>(n: &Node<'a, '_>, mut systems: Option<&mut HeightSyst
                 let dim: usize = match c.ancestors().find_map(|a| a.attribute("srsDimension")) {
                     Some(d) => d.parse().ok().filter(|d| (2..=4).contains(d))?,
                     None if one => v.len(),
+                    None if local(&c) == "posList" => pos_list_dimension(&c, &v, systems.as_deref_mut()),
                     None => 2,
                 };
                 if !v.len().is_multiple_of(dim) {
