@@ -6880,7 +6880,7 @@ where
     fields.try_reserve_exact(width).map_err(no_memory)?;
     // Columns of numbers written with thousands separators (by their place among the attribute columns) and what to say of them.
     let mut grouped: Vec<(usize, Grouping)> = Vec::new();
-    let mut grouped_text_xy: [Option<usize>; 2] = [None, None];
+    let mut text_xy = [None, None];
     let mut grouped_notes = Vec::new();
     let mut grouped_kinds: [GroupedTally; GROUPED_KINDS.len()] = std::array::from_fn(|_| GroupedTally::default());
     // What the notes about grouped numbers keep, charged to the allowance like the names.
@@ -6892,19 +6892,6 @@ where
             None => match text_type(rows.iter().filter_map(|r| r.cell(i)).filter(|s| !Value::is_null_marker(s))) {
                 FieldType::Text => {
                     let verdict = grouped_column(rows, i, None)?;
-                    if matches!(
-                        verdict,
-                        GroupedColumn::Ambiguous { .. }
-                            | GroupedColumn::Mixed { .. }
-                            | GroupedColumn::Conflicting { .. }
-                            | GroupedColumn::TooLong
-                    ) {
-                        if x == Some(i) {
-                            grouped_text_xy[0] = Some(k);
-                        } else if y == Some(i) {
-                            grouped_text_xy[1] = Some(k);
-                        }
-                    }
                     if let (Some(slot), Some(note)) =
                         (verdict.kind().and_then(|kind| grouped_kinds.get_mut(kind)), grouped_note(header.trim(), &verdict))
                     {
@@ -6943,6 +6930,15 @@ where
                 ty => ty,
             },
         };
+        // The spreadsheet guard in a cell like '-1,234 hides its grouping
+        // until the text is read. Check the stored cell when placing a point.
+        if ty == FieldType::Text {
+            if x == Some(i) {
+                text_xy[0] = Some(k);
+            } else if y == Some(i) {
+                text_xy[1] = Some(k);
+            }
+        }
         fields.push(Field::new(copy_read_text(header.trim()).map_err(no_memory)?, ty));
     }
     for (what, slot) in GROUPED_KINDS.iter().zip(grouped_kinds) {
@@ -7099,7 +7095,7 @@ where
             let read = |i: usize| attrs.get(i).and_then(crate::value::coordinate);
             match read(x).zip(read(y)) {
                 Some((x, y)) => {
-                    for (count, col) in decimal_commas.iter_mut().zip(grouped_text_xy) {
+                    for (count, col) in decimal_commas.iter_mut().zip(text_xy) {
                         if let Some(i) = col
                             && matches!(
                                 attrs.get(i),
@@ -7178,7 +7174,7 @@ where
         let cells = if total_decimal_commas == 1 { "cell" } else { "cells" };
         let names: Vec<String> = decimal_commas
             .into_iter()
-            .zip(grouped_text_xy)
+            .zip(text_xy)
             .filter_map(|(count, col)| {
                 (count > 0).then(|| col.and_then(|i| headers.get(i)).map(|h| format!("'{}'", quoted_value(h.trim())))).flatten()
             })
@@ -16729,6 +16725,19 @@ mod tests {
         assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(1.234, 0.0))));
         assert_eq!(ds.features[2].geometry, Some(Geometry::Point(Coord::new(1.25, 1.0))));
         assert_eq!(report.skipped, 0);
+    }
+
+    #[test]
+    fn csv_point_fields_count_guarded_decimal_commas_after_reading_the_cell() {
+        let text = "lon;lat\n'-1,234;10\n'-18,48261;20\n'+2,345;\n";
+        let (ds, report) = read_csv(text, "places").unwrap();
+        assert_eq!(ds.value(0, 0).as_str(), Some("-1,234"));
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-1.234, 10.0))));
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(-18.48261, 20.0))));
+        assert_eq!(report.skipped, 1);
+        let notes: Vec<_> = report.messages.iter().filter(|n| n.contains("decimal marks")).collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("1 coordinate cell of 'lon'") && notes[0].loss.is_none());
     }
 
     #[test]
