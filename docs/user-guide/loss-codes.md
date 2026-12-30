@@ -16,6 +16,46 @@ run.
 
 Dropped means data was left out and is not in the result.
 
+### `dropped.arcgis-symbol` { #dropped.arcgis-symbol }
+
+Unsupported symbols or drawing settings were left out of the ArcGIS Pro import.
+
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.
+
+**What to do:** Check the named item in the source document and simplify it before importing again.
+
+### `dropped.arcgis-expression` { #dropped.arcgis-expression }
+
+Expressions outside the supported field and concatenation syntax were left out of the ArcGIS Pro import.
+
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.
+
+**What to do:** Check the named item in the source document and simplify it before importing again.
+
+### `dropped.arcgis-popup` { #dropped.arcgis-popup }
+
+Layer pop-ups were left out of the ArcGIS Pro import.
+
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.
+
+**What to do:** Check the named item in the source document and simplify it before importing again.
+
+### `dropped.arcgis-layer` { #dropped.arcgis-layer }
+
+Unsupported layers or data connections were left out of the ArcGIS Pro import.
+
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.
+
+**What to do:** Check the named item in the source document and simplify it before importing again.
+
+### `dropped.arcgis-setting` { #dropped.arcgis-setting }
+
+Unsupported properties or objects were left out of the ArcGIS Pro import.
+
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.
+
+**What to do:** Check the named item in the source document and simplify it before importing again.
+
 ### `dropped.legend` { #dropped.legend }
 
 A map service offered legend pictures that RustGIS does not show, so they were left out. These are pictures with addresses that fail RustGIS's checks, are in another format, or past the limit on legends per layer.
@@ -1042,6 +1082,14 @@ A Shaded Relief's rock hachures were drawn otherwise than set: seeded farther ap
 **Where you see it:** drawing the map or exporting it (PNG, PDF or SVG) with rock hachures (`raster.symbology` `"rockHachures"`). The notice names the layer, and the spacing drawn or the reason for the picture.
 
 **What to do:** For the spacing set, use a smaller map frame or page, or wider spacing; for vector strokes, take the layer's mask and tone curve away.
+
+### `approximated.arcgis-symbol` { #approximated.arcgis-symbol }
+
+The ArcGIS Pro symbol was drawn with the nearest available shape, size or colour.
+
+**Where you see it:** Opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.
+
+**What to do:** Check the layer in Symbology and adjust its appearance.
 
 ### `approximated.frame-shape` { #approximated.frame-shape }
 
