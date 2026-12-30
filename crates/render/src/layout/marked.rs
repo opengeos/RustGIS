@@ -100,6 +100,11 @@ impl<'a> Line<'a> {
         look.size.map_or(1.0, |own| within(own) / within(self.size))
     }
 
+    /// Whether a mark sets a part of the whole line, empty or not, in another size than the text's.
+    pub(crate) fn resized(self) -> bool {
+        self.looks.iter().any(|&(_, look)| self.scale_of(look) != 1.0)
+    }
+
     /// How many times as tall as a line in the text's size the whole line is: by its largest part
     /// with a letter it draws, or, in an empty line, by its largest.
     pub(crate) fn scale(self) -> f32 {

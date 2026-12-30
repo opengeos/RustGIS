@@ -270,6 +270,11 @@ fn an_svg_spaces_sized_lines_as_the_page_does() {
         let foot = f64::from(rows[0].1 + 1) * 25.4 / DPI;
         assert!(!text.contains("size") || (ys[0] - foot).abs() < 0.2, "{text}: {ys:?}, {foot} on the page");
     }
+    // A line in another size places the others so when it is empty too; a mark of the text's own
+    // size changes nothing.
+    let last = |text: &str| svg(&page(text, true, |_| {})).rsplit(r#" y=""#).next().unwrap().split('"').next().unwrap().to_string();
+    assert_eq!(last("{size=24}\n{/size}H"), last("{size=24}H\n{/size}H"));
+    assert_eq!(last("{size=12}H{/size}"), last("H"));
     // One line much smaller than its text isn't over its box, nor off the page.
     let l = page("{size=8}H{/size}", true, |k| {
         if let ElementKind::Text { size, .. } = k {
