@@ -646,6 +646,38 @@ impl Value {
     }
 }
 
+/// A coordinate from a table cell: a number, or text holding one, written with a decimal point
+/// or (when it has no point) a single decimal comma, as spreadsheets in many languages do. A comma
+/// never separates thousands: `1,234` is 1.234 (refusing it would refuse `1234,567` too), and
+/// `1,234.5` is not a number.
+pub fn coordinate<'a>(v: impl Into<ValueRef<'a>>) -> Option<f64> {
+    let n = match v.into() {
+        ValueRef::Int(i) => i as f64,
+        ValueRef::Float(f) => f,
+        ValueRef::Text(t) => {
+            let t = t.trim();
+            match t.parse::<f64>() {
+                Ok(n) => n,
+                Err(_) => {
+                    let (whole, fraction) = t.split_once(',')?;
+                    if t.contains('.') || fraction.contains(',') {
+                        return None;
+                    }
+                    // Only the comma spelling needs a temporary copy of the cell.
+                    let mut plain = String::new();
+                    plain.try_reserve_exact(t.len()).ok()?;
+                    plain.push_str(whole);
+                    plain.push('.');
+                    plain.push_str(fraction);
+                    plain.parse().ok()?
+                }
+            }
+        }
+        ValueRef::Null | ValueRef::Bool(_) | ValueRef::Date(_) | ValueRef::DateTime(_) => return None,
+    };
+    n.is_finite().then_some(n)
+}
+
 impl std::fmt::Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.view().fmt(f)

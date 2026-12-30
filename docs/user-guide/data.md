@@ -208,9 +208,12 @@ the table's name beside it (`input_name`). The **XY Table To Point** tool
 ([Geoprocessing](analysis.md), and a table's right-click menu) makes points of a table already in
 the project, from two fields of coordinates and their coordinate system. The points keep the table's
 numbers, held in that system, which exports use by default; a row whose numbers have no place in
-longitude/latitude gets no point. In a coordinate field of text, XY Table To Point reads a single
-comma as the decimal separator (`1,234` is 1.234) and never reads thousands separators; that is
-separate from how a delimited-text file's columns are read, below.
+longitude/latitude gets no point.
+
+When placing points from delimited text or a spreadsheet, Add Data accepts a decimal point or
+a single decimal comma. XY Table To Point reads text fields the same way. For example, `1,234`
+means 1.234 and `1,234.5` gives no point. If commas separate the columns, quote the cell
+(`"1,234"`). The rules below still apply to the attributes.
 
 **Numbers written with thousands separators.** A delimited-text column whose values are all
 plain numbers or grouped numbers (`"12,345"`, `"1,234,567.5"`, or `"1.234.567,5"` with `.` as the

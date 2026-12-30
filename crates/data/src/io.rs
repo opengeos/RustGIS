@@ -6074,16 +6074,10 @@ fn found_xy_in_rows(headers: &[String], rows: &[impl TextRow]) -> Result<Option<
     let mut xy_finite = false;
     for row in rows {
         crate::progress::check()?;
-        let point = |(x, y): (usize, usize)| {
-            let x = row.cell(x)?.trim().parse::<f64>().ok()?;
-            let y = row.cell(y)?.trim().parse::<f64>().ok()?;
-            let p = Coord::new(x, y);
-            p.is_finite().then_some(p)
-        };
-        let xy_point = point(xy);
+        let xy_point = row.point_at(xy);
         xy_finite |= xy_point.is_some();
         xy_usable += usize::from(xy_point.is_some_and(usable_degree_point));
-        geographic_usable += usize::from(point(geographic).is_some_and(usable_degree_point));
+        geographic_usable += usize::from(row.point_at(geographic).is_some_and(usable_degree_point));
     }
     let prefer_geographic = geographic_usable >= xy_usable && (geographic_usable > 0 || !xy_finite);
     Ok(Some(if prefer_geographic { geographic } else { xy }))
@@ -6422,6 +6416,13 @@ fn csv_memory_budget() -> usize {
 trait TextRow {
     fn cell(&self, index: usize) -> Option<&str>;
     fn len(&self) -> usize;
+
+    /// Count candidate pairs and place points by the same rule as XY Table To Point.
+    fn point_at(&self, (x, y): (usize, usize)) -> Option<Coord> {
+        let read = |i| crate::value::coordinate(ValueRef::Text(self.cell(i)?));
+        Some(Coord::new(read(x)?, read(y)?))
+    }
+
     fn heap_bytes(&self) -> usize {
         0
     }
@@ -6952,18 +6953,17 @@ where
         let extra = r.len().saturating_sub(headers.len());
         extra_cells += extra;
         extra_rows += usize::from(extra > 0);
-        let cell = |i: usize| r.cell(i).map(str::trim).unwrap_or("");
         let mut others = Vec::new();
-        let geom = if let Some((x, y)) = xy {
-            match cell(x).parse::<f64>().ok().zip(cell(y).parse::<f64>().ok()) {
-                Some((x, y)) if x.is_finite() && y.is_finite() => Some(crate::Shape::flat(Geometry::Point(Coord::new(x, y)))),
-                _ => {
+        let geom = if let Some(pair) = xy {
+            match r.point_at(pair) {
+                Some(point) => Some(crate::Shape::flat(Geometry::Point(point))),
+                None => {
                     report.skipped += 1;
                     None
                 }
             }
         } else if let Some(w) = wkt {
-            match cell(w) {
+            match r.cell(w).unwrap_or("").trim() {
                 "" => None,
                 t => match csv_parse_wkt(
                     t,
@@ -16537,6 +16537,48 @@ mod tests {
             let (ds, _) = read_csv_with(text, "explicit", &opts).unwrap();
             assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(1.0, 2.0))));
         }
+    }
+
+    #[test]
+    fn csv_decimal_comma_places_points_without_changing_the_fields() {
+        let text = "id;latitude;longitude\n1;-18,48261;-39,92379\n2;-4,29603;-41,76732\n";
+        let (ds, report) = read_csv(text, "points").unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-39.92379, -18.48261))));
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(-41.76732, -4.29603))));
+        assert_eq!(ds.value(0, 1).as_str(), Some("-18,48261"));
+        assert_eq!(report.skipped, 0);
+        assert!(report.messages.is_empty(), "{:?}", report.messages);
+    }
+
+    #[test]
+    fn csv_decimal_comma_counts_only_unusable_pairs_in_named_columns() {
+        let text = "east,north\n\"1113194,9\",0\n\"1,23.4\",2\n\"1,2,3\",4\nNaN,5\n1e400,6\n7,\n";
+        let opts = CsvOptions {
+            x: Some("east".into()),
+            y: Some("north".into()),
+            crs: Some(Crs::WebMercator),
+            delimiter: Some(b','),
+            ..Default::default()
+        };
+        let (ds, report) = read_csv_with(text, "metres", &opts).unwrap();
+        assert_eq!(report.skipped, 5);
+        assert_eq!(report.messages.len(), 1);
+        assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedGeometry));
+        assert_eq!(report.messages[0].text, "5 rows had no usable coordinates");
+        assert_eq!(ds.features.len(), 6);
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(1_113_194.9, 0.0))));
+        assert!(ds.features.iter().skip(1).all(|row| row.geometry.is_none()));
+    }
+
+    #[test]
+    fn csv_decimal_comma_counts_towards_coordinate_coverage() {
+        let text = "X;Y;Longitude;Latitude\n1;2;-39,92379;-18,48261\n";
+        let columns = csv_columns(text, None, None).unwrap();
+        assert_eq!((columns.x.as_deref(), columns.y.as_deref()), (Some("Longitude"), Some("Latitude")));
+        let (ds, report) = read_csv(text, "tie").unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-39.92379, -18.48261))));
+        assert_eq!(report.skipped, 0);
+        assert!(report.messages.iter().all(|note| note.loss.is_none()));
     }
 
     /// Both pairs compete by their coverage of usable degree positions.
