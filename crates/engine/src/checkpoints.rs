@@ -140,6 +140,8 @@ pub(crate) fn restore(s: &mut Session, p: &Value) -> CmdResult {
     // Its rows aren't new ones: an edited database layer keeps their keys ([`crate::fresh_source_ids`]).
     s.restores = s.restores.wrapping_add(1);
     s.merged = None;
+    // Checkpoint restore stays in the same project (no files swapped), so swap_project only uses
+    // `layout` and leaves the active report, presentation, and notebook selections untouched.
     let (mut current, ..) = s.swap_project(project, OpenViews { layout, ..Default::default() }, trust, constructions, s3_pending, None);
     let kept = s.keep_swapped_rows(&mut current);
     let mut empty_streamed = Vec::new();

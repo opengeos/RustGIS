@@ -1047,7 +1047,8 @@ fn run_target(params: &Value) -> Option<String> {
 }
 
 /// The layout and other open items remembered with an undo/redo step.
-#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Serialize))]
 struct OpenViews {
     layout: Option<usize>,
     report: Option<usize>,
@@ -4312,10 +4313,11 @@ impl Session {
                 if self.opened != opened {
                     opened_files = self.give_back(opened);
                 }
-                // After give_back, which holds the choices as they stood at replacement rather
-                // than at command start, and also when the command failed without replacing.
+                // Restore the choices from command start, after give_back (which holds
+                // replacement-time state) and when the command failed without replacing.
                 if let Some(open_s3) = open_s3 {
                     self.s3_pending = open_s3;
+                    s3_connections::refresh_pending_candidates(self);
                 }
                 if let Some(files) = files {
                     self.file_identity = files.identity;
@@ -6359,6 +6361,7 @@ impl Session {
         let cur = std::mem::replace(&mut self.project, p);
         let old_constructions = std::mem::replace(&mut self.constructions, constructions);
         let old_s3 = std::mem::replace(&mut self.s3_pending, s3_pending);
+        s3_connections::refresh_pending_candidates(self);
         let old_trust = (
             std::mem::replace(&mut self.trusted_tasks, trust.0),
             std::mem::replace(&mut self.trusted_models, trust.1),
