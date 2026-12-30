@@ -744,7 +744,9 @@ impl Descriptor {
         // The times the data file holds aren't known here, and TDEF can count more or fewer: rows
         // past its end are refused as they are read.
         let row = (cw as u64).checked_mul(self.sample.size() as u64).ok_or_else(too_large)?;
-        let record = self.grid_at().ok_or_else(too_large)?;
+        // A time so far on that its place can't be counted is in no file.
+        let time = self.chosen.time;
+        let record = self.grid_at().ok_or_else(|| if time > 0 { bad(format!("it has no time {time}")) } else { too_large() })?;
         let marker = self.sequential.then_some(record);
         let at = if self.sequential { record.checked_add(4).ok_or_else(too_large)? } else { record };
         let start = at.checked_add((f0 as u64).checked_mul(row).ok_or_else(too_large)?).ok_or_else(too_large)?;
@@ -767,7 +769,11 @@ impl Descriptor {
 
 /// Why the level or time `at` (`what`) isn't read: `of` has `count`.
 fn past(what: &str, at: u64, count: u64, of: &str) -> DataError {
-    let has = if count == 1 { format!("1 {what}, {what} 0") } else { format!("{count} {what}s, 0 to {}", count.saturating_sub(1)) };
+    let has = match count {
+        0 => format!("no {what}s"),
+        1 => format!("1 {what}, {what} 0"),
+        _ => format!("{count} {what}s, 0 to {}", count - 1),
+    };
     bad(format!("it has no {what} {at}: {of} has {has}"))
 }
 
@@ -776,8 +782,9 @@ fn past(what: &str, at: u64, count: u64, of: &str) -> DataError {
 ///
 /// Memory: the grid it gives (4 bytes a cell), one row of the file and the descriptor's text
 /// (at most [`MAX_DESCRIPTOR_BYTES`]); the data file is read a row at a time, never whole. It
-/// counts its progress by rows and stops between rows when cancelled.
-pub fn read_file(path: &Path, pick: &Pick) -> Result<Raster> {
+/// counts its progress by rows and stops between rows when cancelled. With it, whether the grid is
+/// the file's first, the one read when nothing is chosen.
+pub fn read_file(path: &Path, pick: &Pick) -> Result<(Raster, bool)> {
     // Read up to one byte past the limit, so a file that grew since it was listed is refused too.
     let mut bytes = Vec::new();
     crate::provenance::open(path)?.take(MAX_DESCRIPTOR_BYTES + 1).read_to_end(&mut bytes)?;
@@ -791,7 +798,8 @@ pub fn read_file(path: &Path, pick: &Pick) -> Result<Raster> {
         return Err(bad(format!("its data file {} is not a regular file", d.data_file)));
     }
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("grads");
-    read(&d, &d.grid_name(name), std::io::BufReader::new(crate::provenance::open(&data)?), data_meta.len(), super::max_samples())
+    let r = read(&d, &d.grid_name(name), std::io::BufReader::new(crate::provenance::open(&data)?), data_meta.len(), super::max_samples())?;
+    Ok((r, (d.chosen.variable, d.chosen.level, d.chosen.time) == (0, 0, 0)))
 }
 
 /// The end of a descriptor and its data file fetched by address and held together ([`pack`]).

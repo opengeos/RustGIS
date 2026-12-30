@@ -1895,6 +1895,12 @@ pub fn grads_read(p: &Value) -> Result<GradsRead, String> {
     Ok(GradsRead { undef, pick })
 }
 
+/// [`grads_read`] for the file `name`: what chooses a grid is looked at for a descriptor only, as
+/// any other file ignores it ([`grads_read_for`] says so).
+pub fn grads_read_named(name: &str, p: &Value) -> Result<GradsRead, String> {
+    if raster::grads::is_descriptor_name(name) { grads_read(p) } else { grads_read(&json!({"undef": p.get("undef")})) }
+}
+
 /// [`grads_read`] for a command whose file or address is a GrADS grid's when `grads`: one that
 /// isn't says what was given for it is ignored ([`GRADS_UNDEF_IGNORED`], [`GRADS_PICK_IGNORED`]).
 pub(crate) fn grads_read_for(s: &mut Session, p: &Value, grads: bool) -> Result<GradsRead, String> {

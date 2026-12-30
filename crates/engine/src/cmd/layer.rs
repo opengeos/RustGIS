@@ -11779,7 +11779,8 @@ fn grads_box_window(
     go_on()?;
     rustgis_data::progress::check().map_err(|e| named(e.to_string()))?;
     let bytes = rustgis_data::raster::geotiff::write_all(&r).map_err(|e| named(e.to_string()))?;
-    let name = asked.name.clone().unwrap_or_else(|| stem.clone());
+    // The read names it by the grid chosen.
+    let name = asked.name.clone().unwrap_or_else(|| r.name.clone());
     let layer = rustgis_map::RasterLayer::from_written(r, format!("{stem}.tif"), bytes);
     Ok(CogWindow { name, layer, notes, answer: None })
 }

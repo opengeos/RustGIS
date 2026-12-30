@@ -497,7 +497,7 @@ impl RasterLayer {
 
     /// Whether it is a Zarr variable: one that follows the time slider, or a slice (`t2m[time=3]`).
     pub fn is_zarr(&self) -> bool {
-        self.time_zarr.is_some() || self.subdataset.as_deref().is_some_and(|d| d.contains('[')) && !self.is_grads()
+        self.time_zarr.is_some() || (self.subdataset.as_deref().is_some_and(|d| d.contains('[')) && !self.is_grads())
     }
 
     /// Whether a captured opening still owns the live source and any deferred address look.
@@ -734,8 +734,9 @@ impl RasterLayer {
         if !crate::paths::is_local(path) {
             return Err("give a raster file or Zarr store on this computer: web addresses aren't repaired here".into());
         }
-        // Which grid of a GrADS descriptor was chosen names nothing in another kind of file.
-        let kept = self.subdataset.as_deref().filter(|_| !self.is_grads() || rustgis_data::raster::grads::is_descriptor_name(path));
+        // Which grid of a GrADS descriptor was chosen names nothing in another kind of file, nor
+        // what was chosen of that (a PDF's page) in a descriptor.
+        let kept = self.subdataset.as_deref().filter(|_| self.is_grads() == rustgis_data::raster::grads::is_descriptor_name(path));
         let sub = subdataset.or(kept);
         // A large tiled GeoTIFF is read in place, as when it was added (#2761): its overview,
         // waited for (a repair or reload reads ahead of the window, natively); read whole when

@@ -2600,12 +2600,13 @@ pub fn read_tiff_with_sidecar(file_name: &str, bytes: &[u8], pam: Option<&pam::P
 
 /// [`read_path`], applying a picture's world file when `world` is true.
 fn read_path_placing(path: &Path, world: bool, crs: Option<&str>) -> Result<Raster> {
-    read_path_placing_in(path, world, crs, true)
+    read_path_placing_in(path, world, crs, true, &grads::Pick::default())
 }
 
 /// [`read_path_placing`], with or without the Arc/Info grid route (`grids`): a caller that can't check a grid's files
 /// before they are opened asks for none, so a folder is then what it was before that route, whatever it holds.
-fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool) -> Result<Raster> {
+/// `pick` is the grid read of a GrADS descriptor, and nothing to any other file.
+fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool, pick: &grads::Pick) -> Result<Raster> {
     // An Arc/Info binary grid: its folder, or its `hdr.adf` (#4633). Before any reader chosen by a name's
     // suffix: a folder called `rain.json`, `x.gpkg` or `elevation.parquet` is still a folder holding a grid.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2662,6 +2663,8 @@ fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool
     #[cfg(target_arch = "wasm32")]
     let pam = sidecar.as_ref();
     let sidecar_nodata = pam.and_then(pam::Pam::nodata);
+    // Whether the grid read of a GrADS file isn't its first, the one a sidecar's band 1 describes.
+    let mut another_grid = false;
     let mut r = match ext.as_str() {
         "tif" | "tiff" => {
             // A scan is its pixels whatever its tags say; otherwise a `"crs"` given places a file
@@ -2715,7 +2718,11 @@ fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool
             }
         }
         // A GrADS descriptor and the data file it names beside it, read a row at a time.
-        "ctl" => grads::read_file(path, &grads::Pick::default())?,
+        "ctl" => {
+            let (r, first) = grads::read_file(path, pick)?;
+            another_grid = !first;
+            r
+        }
         #[cfg(not(target_arch = "wasm32"))]
         "hdf" if hdf4::is_hdf4_file(path) => return read_hdf4(path, None, crs).map(|(r, _)| r),
         #[cfg(not(target_arch = "wasm32"))]
@@ -2746,7 +2753,9 @@ fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool
         };
     }
     if let Some(p) = pam {
-        if matches!(ext.as_str(), "tif" | "tiff") {
+        if another_grid {
+            r.lost.push(crate::loss::Note::plain(format!("{} wasn't applied: it describes the file's first grid", pam::SIDECAR)));
+        } else if matches!(ext.as_str(), "tif" | "tiff") {
             r.apply_tiff_pam(p);
         } else {
             r.apply_pam(p, pam::SIDECAR);
@@ -3085,7 +3094,7 @@ pub fn read_path_with(path: &Path, subdataset: Option<&str>, crs: Option<&str>) 
 /// [`read_path`] for a caller that can't check an Arc/Info grid's files before they are opened (Mosaic Rasters): the
 /// grid route is not taken, in this very dispatch, so a folder is "not a regular file" whatever it holds or gains meanwhile.
 pub fn read_file_path(path: &Path) -> Result<Raster> {
-    read_path_placing_in(path, true, None, false)
+    read_path_placing_in(path, true, None, false, &grads::Pick::default())
 }
 
 /// [`read_path_with`] without the Arc/Info grid route, as [`read_file_path`] (a STAC mosaic's list).
@@ -3107,7 +3116,7 @@ fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<
     #[cfg(not(target_arch = "wasm32"))]
     if grids && aig::is_grid_path(&path.to_string_lossy()) {
         let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset, crs);
-        let mut r = read_path_placing_in(path, world, crs, grids)?;
+        let mut r = read_path_placing_in(path, world, crs, grids, &grads::Pick::default())?;
         r.lost.extend(ignored);
         return Ok(r);
     }
@@ -3174,13 +3183,11 @@ fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<
         return read_converted(path, &gdal::convert(path, subdataset, crs)?);
     }
     // A GrADS descriptor's variable, level and time (`rr[level=2,time=3]`).
-    if let Some(picked) = subdataset.map(str::trim).filter(|s| !s.is_empty() && grads::is_descriptor_name(&path.to_string_lossy())) {
-        let mut r = grads::read_file(path, &grads::Pick::of_text(picked)?)?;
-        r.lost.extend(elevation_ignores_path(&path.to_string_lossy(), None, crs));
-        return Ok(r);
-    }
-    let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset, crs);
-    let mut r = read_path_placing_in(path, world, crs, grids)?;
+    let picked =
+        subdataset.map(str::trim).filter(|s| !s.is_empty() && grads::is_descriptor_name(&path.to_string_lossy()) && !path.is_dir());
+    let pick = picked.map(grads::Pick::of_text).transpose()?.unwrap_or_default();
+    let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset.filter(|_| picked.is_none()), crs);
+    let mut r = read_path_placing_in(path, world, crs, grids, &pick)?;
     r.lost.extend(ignored);
     Ok(r)
 }

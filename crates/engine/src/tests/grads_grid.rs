@@ -26,6 +26,26 @@ fn requires(s: &Session) -> bool {
     saved["requires"].as_array().is_some_and(|r| r.contains(&json!("grads-grid")))
 }
 
+/// The `.aux.xml` beside a descriptor describes the first grid: named or not, that one is read
+/// with its scale, and another says it wasn't applied.
+#[test]
+fn a_sidecar_is_applied_to_the_grid_it_describes() {
+    let dir = Dir::new("grads-grid-sidecar");
+    let ctl = dir.0.join("W.ctl");
+    std::fs::write(&ctl, CTL.replace("t 3 99 temperature\nrr 0 99 rain", "rr 0 99 rain\nt 3 99 temperature")).unwrap();
+    std::fs::write(dir.0.join("W.bin"), [10f32; 4 * 8].map(f32::to_le_bytes).concat()).unwrap();
+    let sidecar = r#"<PAMDataset><PAMRasterBand band="1"><Description>rain</Description><Scale>0.1</Scale></PAMRasterBand></PAMDataset>"#;
+    std::fs::write(dir.0.join("W.ctl.aux.xml"), sidecar).unwrap();
+    for (pick, value, unapplied) in [(json!({}), 1.0, 0), (json!({"variable": "rr"}), 1.0, 0), (json!({"variable": "t"}), 10.0, 1)] {
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        let r = s.run("layer.addData", &with(json!({"path": ctl, "scaled": true}), &pick)).unwrap();
+        assert!((held(&s, &r) - value).abs() < 1e-5, "{pick}: {}", held(&s, &r));
+        let said = s.notices_since(mark).iter().filter(|n| n.text.contains("sidecar wasn't applied")).count();
+        assert_eq!(said, unapplied, "{pick}");
+    }
+}
+
 /// What is asked, and the value of the grid it names.
 fn asked() -> Vec<(Value, f32)> {
     vec![
@@ -80,7 +100,8 @@ fn a_grid_picked_by_address_with_a_box_or_a_descriptor_given_is_read() {
     std::fs::write(&bin, cells()).unwrap();
     let (base, _) = serve_files(vec![("/w/W.ctl".into(), CTL.as_bytes().to_vec()), ("/w/W.bin".into(), cells())]);
     let (ctl, data) = (format!("{base}/w/W.ctl"), format!("{base}/w/W.bin"));
-    for (pick, value) in asked() {
+    let names = ["W", "W", "W rr", "W [level=2]", "W t[level=1,time=1]"];
+    for ((pick, value), name) in asked().into_iter().zip(names) {
         for (command, p) in [
             ("layer.addUrl", json!({"url": ctl})),
             ("layer.addUrl", json!({"url": ctl, "bbox": [10.6, 40.6, 11.4, 41.4]})),
@@ -91,6 +112,9 @@ fn a_grid_picked_by_address_with_a_box_or_a_descriptor_given_is_read() {
             let mut s = Session::new(Project::default());
             let r = s.run(command, &p).unwrap_or_else(|e| panic!("{p}: {e}"));
             assert_eq!(held(&s, &r), value, "{p}");
+            assert_eq!(s.map().layers[0].name.to_lowercase(), name.to_lowercase(), "{p}");
+            s.run(command, &with(p.clone(), &json!({"name": "Mine"}))).unwrap();
+            assert!(s.map().layer_by_name("Mine").is_some(), "{p}");
             // Its cells are in the project, which any reader opens.
             assert!(!requires(&s), "{p}");
         }
@@ -101,7 +125,9 @@ fn a_grid_picked_by_address_with_a_box_or_a_descriptor_given_is_read() {
 /// read, and one past the file's end is refused, saying why.
 #[test]
 fn a_box_at_a_time_tdef_gets_wrong_goes_by_the_file() {
-    for (tdef, time, value) in [(1, 1, Some(100.0)), (31, 1, Some(100.0)), (31, 5, None)] {
+    let short = "it may hold fewer times than the descriptor's TDEF gives";
+    let cases = [(1, 1, Ok(100.0)), (31, 1, Ok(100.0)), (31, 5, Err(short)), (31, u64::MAX, Err("it has no time 18446744073709551615"))];
+    for (tdef, time, value) in cases {
         let ctl = CTL.replace("TDEF 2 ", &format!("TDEF {tdef} "));
         let files = vec![("/w/W.ctl".into(), ctl.into_bytes()), ("/w/W.bin".into(), cells())];
         let (base, _) = serve_ranged_files(files);
@@ -109,10 +135,10 @@ fn a_box_at_a_time_tdef_gets_wrong_goes_by_the_file() {
         let r =
             s.run("layer.addUrl", &json!({"url": format!("{base}/w/W.ctl"), "bbox": [10.6, 40.6, 11.4, 41.4], "index": {"time": time}}));
         match value {
-            Some(value) => assert_eq!(held(&s, &r.unwrap()), value, "TDEF {tdef}"),
-            None => {
+            Ok(value) => assert_eq!(held(&s, &r.unwrap()), value, "TDEF {tdef}"),
+            Err(why) => {
                 let e = r.unwrap_err().to_string();
-                assert!(e.contains("it may hold fewer times than the descriptor's TDEF gives"), "{e}");
+                assert!(e.contains(why), "{e}");
             }
         }
     }
@@ -216,6 +242,11 @@ fn a_repaired_layer_keeps_its_choice_for_another_descriptor_only() {
         assert_eq!(held(&s, &r), value);
         assert_eq!(s.map().layers[0].raster.as_ref().unwrap().subdataset.as_deref(), kept);
     }
+    // Nor does what another kind of file was chosen by choose a grid.
+    s.map_mut().layers[0].raster.as_mut().unwrap().subdataset = Some("2".into());
+    s.run("layer.repairSource", &json!({"layer": r["layer"], "path": dir.0.join("W.ctl")})).unwrap();
+    assert_eq!(held(&s, &r), 0.0);
+    assert_eq!(s.map().layers[0].raster.as_ref().unwrap().subdataset, None);
 }
 
 /// The saved project of `schema/fixtures/grads_grid.rgis` reads the grid its layer keeps.
