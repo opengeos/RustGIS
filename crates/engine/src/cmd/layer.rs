@@ -12351,7 +12351,13 @@ fn grads_data_page(data_url: &str, name: &str) -> String {
 
 /// A GrADS descriptor's data file that failed to come, named by its address.
 fn grads_data_failed(data_url: &str, name: &str, e: String) -> String {
-    let e = if e.starts_with("larger than ") { format!("{e}, what the .ctl left of the download limit") } else { e };
+    let e = if e.starts_with("larger than ") {
+        format!("{e}, what the .ctl left of the download limit")
+    } else if crate::render::rustgis_tiles::cache::http_status(&e) == Some(416) {
+        format!("{e} (it ends before the grid asked for: it may hold fewer times than the descriptor's TDEF gives)")
+    } else {
+        e
+    };
     let context = format!("GrADS descriptor: its data file {name} couldn't be fetched");
     grads_failed(data_url, rustgis_data::error::ErrorCode::with_context(&e, context))
 }
@@ -12364,7 +12370,6 @@ fn grads_failed(url: &str, e: String) -> String {
             " (to an address read with keys, this may also mean the file isn't there, or that the keys or signature don't cover it: a presigned address signs one file, so the descriptor's data file needs a signature of its own)"
         }
         Some(403) => " (S3 also answers this for a file that isn't there, to those who can't list its bucket)",
-        Some(416) => " (the data file ends before the grid asked for: it may hold fewer times than the descriptor's TDEF gives)",
         _ => "",
     };
     format!("{}{why}", crate::sources::message_with_address(url, &e))
