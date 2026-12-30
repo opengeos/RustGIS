@@ -77,7 +77,7 @@ pub(crate) fn compose(drawn: DrawnText, e: &Element, size: f64, style: TextStyle
     let points: Vec<_> = ring.points().iter().map(|&(x, y)| (x * w, y * h)).collect();
     let ink = super::halo_ink(*color, drawn.looks.iter().flatten().map(|(_, look)| look.color));
     let halo_reach = halo.drawn(ink).map_or(0., |(_, w)| crate::text::halo_reach(w as f32));
-    let look = super::TextLook { halo: *halo, outline: *outline, fill: *fill };
+    let look = super::TextLook { halo: *halo, outline: outline.filter(|o| o.color.a() > 0), fill: *fill };
     let effect = f64::from(halo_reach.max(look.outline_width() / 2.)) * 1.33 / super::PT_PER_MM;
     plan(&points, drawn, size, style, effect, |own| rustgis_map::layout::text_shows(own.unwrap_or(*color), *fill, *outline))
 }

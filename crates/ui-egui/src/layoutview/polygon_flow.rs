@@ -2,12 +2,12 @@
 //! lives here. The normal text form and commands own the entire paragraph.
 use super::*;
 use rustgis_engine::map::layout::{Element, FlowPolygon, MIN_ELEMENT_MM};
-use std::sync::Arc;
+use std::borrow::Cow;
 type Point = (f64, f64);
 
 pub(super) struct Draft {
     page: u64,
-    target: Option<u32>,
+    target: Option<(u32, Boundary)>,
     points: Vec<Point>,
     dragging: Option<usize>,
     current: usize,
@@ -31,7 +31,26 @@ struct Boundary {
     ring: FlowPolygon,
 }
 
+impl Boundary {
+    fn original(e: &Element) -> Option<Self> {
+        Some(Self { x: e.x, y: e.y, w: e.w, h: e.h, ring: e.kind.flow_polygon()?.clone() })
+    }
+
+    fn unchanged(&self, e: &Element) -> bool {
+        (self.x, self.y, self.w, self.h) == (e.x, e.y, e.w, e.h) && e.kind.flow_polygon() == Some(&self.ring)
+    }
+}
+
 impl Draft {
+    fn edit(&mut self, e: &Element) {
+        self.target = Boundary::original(e).map(|b| (e.id, b));
+        self.points = copied(e).unwrap_or_default();
+    }
+
+    fn target_id(&self) -> Option<u32> {
+        self.target.as_ref().map(|(id, _)| *id)
+    }
+
     pub(super) fn new(page: u64) -> Self {
         Self { page, target: None, points: Vec::new(), dragging: None, current: 0 }
     }
@@ -54,6 +73,14 @@ impl Draft {
 }
 
 fn commit(app: &mut RustGisApp, li: usize, id: Option<u32>, b: Boundary) {
+    // A command can replace the geometry after the frame took its snapshot.
+    if id.is_some()
+        && (app.layout.flow.as_ref().and_then(Draft::target_id) != id
+            || !app.session.project.layouts.get(li).is_some_and(|l| active(&app.layout, l)))
+    {
+        app.layout.cancel_tool();
+        return;
+    }
     let mut p = json!({"layout":li,"flowPolygon":b.ring,"x":b.x,"y":b.y,"w":b.w,"h":b.h});
     let result = if let Some(id) = id {
         p["element"] = json!(id);
@@ -78,32 +105,50 @@ fn editable(e: &Element) -> bool {
 
 pub(super) fn active(view: &LayoutView, l: &Layout) -> bool {
     view.flow.as_ref().is_some_and(|d| {
-        d.page == l.instance_id() && d.target.is_none_or(|id| view.selected == Some(id) && l.element(id).is_some_and(editable))
+        d.page == l.instance_id()
+            && d.target.as_ref().is_none_or(|(id, original)| {
+                view.selected == Some(*id) && l.element(*id).is_some_and(|e| editable(e) && original.unchanged(e))
+            })
     })
 }
 
-pub(super) fn preview(view: &LayoutView, li: usize, mut l: Arc<Layout>) -> Arc<Layout> {
-    if let Some(id) = view.selected
-        && l.element(id).is_some_and(|e| e.kind.flow_polygon().is_some())
-        && let Some(buf) = view.typing.get(&(li, id, format::Field::Own("text")))
-        && buf.len() <= 4 * rustgis_engine::map::layout::MAX_TEXT_CHARS
-        && buf.chars().count() <= rustgis_engine::map::layout::MAX_TEXT_CHARS
-        && let Some(e) = Arc::make_mut(&mut l).element_mut(id)
-        && let ElementKind::Text { text, .. } = &mut e.kind
-    {
-        text.clone_from(buf);
+/// Only the pending text and boundary cross the desktop worker queue.
+/// Apply them to the page used for drawing, leaving command checks on the saved page.
+pub(super) struct Preview {
+    id: u32,
+    text: Option<String>,
+    boundary: Option<Boundary>,
+}
+
+pub(super) fn preview(view: &LayoutView, li: usize, l: &Layout) -> Option<Box<Preview>> {
+    let id = view.selected?;
+    let e = l.element(id)?;
+    let ElementKind::Text { text, flow_polygon: Some(_), .. } = &e.kind else { return None };
+    let text = view
+        .typing
+        .get(&(li, id, format::Field::Own("text")))
+        .filter(|buf| {
+            buf.len() <= 4 * rustgis_engine::map::layout::MAX_TEXT_CHARS
+                && *buf != text
+                && buf.chars().count() <= rustgis_engine::map::layout::MAX_TEXT_CHARS
+        })
+        .cloned();
+    let boundary = view.flow.as_ref().filter(|d| d.target_id() == Some(id) && active(view, l)).and_then(Draft::boundary);
+    (text.is_some() || boundary.is_some()).then(|| Box::new(Preview { id, text, boundary }))
+}
+
+pub(super) fn apply(page: &mut Cow<'_, Layout>, preview: Option<Box<Preview>>) {
+    let Some(edit) = preview else { return };
+    let Some(e) = page.to_mut().element_mut(edit.id) else { return };
+    if let ElementKind::Text { text, flow_polygon, .. } = &mut e.kind {
+        if let Some(buf) = edit.text {
+            *text = buf;
+        }
+        if let Some(b) = edit.boundary {
+            (e.x, e.y, e.w, e.h) = (b.x, b.y, b.w, b.h);
+            *flow_polygon = Some(b.ring);
+        }
     }
-    if active(view, &l)
-        && let Some(d) = &view.flow
-        && let Some(id) = d.target
-        && let Some(b) = d.boundary()
-        && let Some(e) = Arc::make_mut(&mut l).element_mut(id)
-        && let ElementKind::Text { flow_polygon, .. } = &mut e.kind
-    {
-        (e.x, e.y, e.w, e.h) = (b.x, b.y, b.w, b.h);
-        *flow_polygon = Some(b.ring);
-    }
-    l
 }
 
 pub(super) fn controls(app: &mut RustGisApp, ui: &mut Ui, li: usize, l: &Layout) -> bool {
@@ -120,8 +165,7 @@ pub(super) fn controls(app: &mut RustGisApp, ui: &mut Ui, li: usize, l: &Layout)
                     .on_disabled_hover_text(tl!("Unlock, unanchor and reset rotation to edit corners."))
                     .clicked()
                 {
-                    d.target = Some(e.id);
-                    d.points = copied(e).unwrap_or_default();
+                    d.edit(e);
                 }
                 if ui
                     .add_enabled(!e.locked, egui::Button::new(tl!("Use rectangle")))
@@ -223,7 +267,7 @@ pub(super) fn controls(app: &mut RustGisApp, ui: &mut Ui, li: usize, l: &Layout)
     if d.points.len() >= 3 && b.is_none() {
         ui.label(tl!("Separate the corners and avoid crossing edges."));
     }
-    if let Some(id) = d.target
+    if let Some(id) = d.target_id()
         && let Some((page, losses)) = &app.layout.text_losses
         && *page == li
         && let Some(warning) = losses.iter().find(|l| l.id == id).and_then(format::lines_left_out_label)
@@ -238,7 +282,7 @@ pub(super) fn controls(app: &mut RustGisApp, ui: &mut Ui, li: usize, l: &Layout)
             ui.add_enabled(b.is_some(), egui::Button::new(if drawing { tl!("Finish boundary") } else { tl!("Apply changes") })).clicked();
         cancel |= ui.button(tl!("Cancel")).clicked();
     });
-    let target = d.target;
+    let target = d.target_id();
     if cancel {
         app.layout.cancel_tool();
     } else if finish && let Some(b) = b {
@@ -268,7 +312,7 @@ pub(super) fn interact_boundary(app: &mut RustGisApp, li: usize, l: &Layout, res
     if (d.target.is_none() && resp.double_clicked()) || (keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)))
     {
         if let Some(b) = d.boundary() {
-            let target = d.target;
+            let target = d.target_id();
             commit(app, li, target, b);
         }
         return true;

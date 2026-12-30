@@ -720,14 +720,17 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     let drawing = app.layout.worker.drawing() || worker::pan_drawing(app) || (app.reads_off_frame && busy && app.layout.texture.is_some());
     if blocked.is_none() && !drawing && (app.layout.key != Some(key) || due) && size[0] > 2 && size[1] > 2 {
         let info = page_info(app, li);
-        let layout = polygon_flow::preview(&app.layout, li, layout.clone());
         let pictures = app.layout.pictures_checked != Some((li, key.0));
         // The thread wakes the interface when it is done; without one it is drawn here.
         if !worker::start(app, ui.ctx(), &layout, key, dpi, &info, pictures) {
             worker::say_checks_here(app, &layout);
             let started = web_time::Instant::now();
-            let drawn =
-                app.session.on_page(&layout, |page, maps| rustgis_engine::cmd::layout::draw_view_page(page, maps, dpi, &info, pictures));
+            let preview = polygon_flow::preview(&app.layout, li, &layout);
+            let drawn = app.session.on_page(&layout, |page, maps| {
+                let mut page = std::borrow::Cow::Borrowed(page);
+                polygon_flow::apply(&mut page, preview);
+                rustgis_engine::cmd::layout::draw_view_page(&page, maps, dpi, &info, pictures)
+            });
             match drawn {
                 Ok(drawn) => show_page(app, ui.ctx(), li, key, landed, started, drawn),
                 Err(failed) => page_failed(app, ui.ctx(), (layout.instance_id(), &layout.name), key, landed, started.elapsed(), failed),

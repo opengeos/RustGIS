@@ -19,8 +19,11 @@ fn copy_and_move_leave_frame_untouched() {
     commit(&mut app, li, None, d.boundary().unwrap());
     let text = app.layout.selected.unwrap();
     assert_ne!(text, id);
+    d.edit(app.session.project.layouts[li].element(text).unwrap());
     d.points[2].0 = 24.;
-    commit(&mut app, li, Some(text), d.boundary().unwrap());
+    let b = d.boundary().unwrap();
+    app.layout.flow = Some(d);
+    commit(&mut app, li, Some(text), b);
     let page = &app.session.project.layouts[li];
     assert_eq!(page.element(id), Some(&frame));
     assert_eq!(page.elements.len(), 2);
@@ -183,7 +186,7 @@ fn sketch_and_drag_reflow_on_page() {
     assert!(app.layout.flow.is_none(), "Enter finishes without the Format pane");
     let id = app.layout.selected.unwrap();
     app.run("layout.update", json!({"element":id,"text":"A paragraph inside a bend."})).unwrap();
-    d.target = Some(id);
+    d.edit(app.session.project.layouts[li].element(id).unwrap());
     app.layout.flow = Some(d);
     let p = to_screen(page, s, (30., 25.));
     let end = to_screen(page, s, (103., 25.));
@@ -195,10 +198,16 @@ fn sketch_and_drag_reflow_on_page() {
     let d = app.layout.flow.as_ref().unwrap();
     assert!((d.points[2].0 - 103.).abs() < 0.1);
     let before = app.session.project.layouts[li].clone();
-    let shown = preview(&app.layout, li, Arc::new(before.clone()));
+    let mut shown = Cow::Borrowed(&before);
+    apply(&mut shown, preview(&app.layout, li, &before));
     assert_ne!(before.elements, shown.elements);
-    app.layout.cancel_tool();
-    assert_eq!(app.session.project.layouts[li], before);
+    let stale = d.boundary().unwrap();
+    app.run("layout.update", json!({"element":id,"x":45})).unwrap();
+    let moved = app.session.project.layouts[li].clone();
+    assert_ne!(moved, before);
+    commit(app, li, Some(id), stale);
+    assert!(app.layout.flow.is_none());
+    assert_eq!(app.session.project.layouts[li], moved);
 }
 
 #[test]
@@ -211,11 +220,19 @@ fn invalid_boundary_edits_drop_the_cached_preview() {
         .unwrap() as u32;
     let mut page = app.session.project.layouts[li].clone();
     let mut d = Draft::new(page.instance_id());
-    d.target = Some(id);
-    d.points = copied(page.element(id).unwrap()).unwrap();
+    d.edit(page.element(id).unwrap());
     app.layout.flow = Some(d);
     app.layout.selected = Some(id);
     assert!(active(&app.layout, &page));
+    let original = page.clone();
+    page.element_mut(id).unwrap().x += 4.;
+    assert!(!active(&app.layout, &page));
+    page = original.clone();
+    if let ElementKind::Text { flow_polygon, .. } = &mut page.element_mut(id).unwrap().kind {
+        *flow_polygon = Some(FlowPolygon::new(vec![(0., 0.), (1., 0.), (0., 1.)]).unwrap());
+    }
+    assert!(!active(&app.layout, &page));
+    page = original;
     page.element_mut(id).unwrap().anchor = Some(rustgis_engine::map::layout::Anchor { frame: 2, lon: 0., lat: 0. });
     assert!(!active(&app.layout, &page));
     page.element_mut(id).unwrap().anchor = None;

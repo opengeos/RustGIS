@@ -310,3 +310,32 @@ fn polygon_clear_respects_locks_and_checks_the_restored_box() {
     s.run("layout.update", &clear).unwrap();
     assert!(s.notices_since(mark).iter().any(|n| n.text.contains("make the box taller")));
 }
+
+#[test]
+fn polygon_ink_rechecks_only_visible_effects() {
+    let mut s = blank();
+    let id = s
+        .run(
+            "layout.addElement",
+            &json!({"kind":"text","text":"M","size":12,"w":40,"h":7,
+        "flowPolygon":[[0,0],[1,0],[1,1],[0,1]]}),
+        )
+        .unwrap()["element"]
+        .clone();
+    for (mut change, overflow) in [
+        (json!({"outline":{"color":"#00000000","width":5}}), false),
+        (json!({"outline":{"color":"#000000","width":5}}), true),
+        (json!({"outline":null}), false),
+        (json!({"halo":true,"haloWidth":10}), true),
+        (json!({"haloColor":"#ffffff00"}), false),
+        (json!({"haloColor":null}), true),
+    ] {
+        change["element"] = id.clone();
+        let mark = s.notice_mark();
+        s.run("layout.update", &change).unwrap();
+        assert_eq!(s.notices_since(mark).iter().any(|n| n.text.contains("1 unplaced word")), overflow, "{change}");
+        let mark = s.notice_mark();
+        crate::cmd::layout::layout_png(&mut s, 0, 96., None).unwrap();
+        assert_eq!(s.notices_since(mark).iter().any(|n| n.text.contains("Text is cut off")), overflow, "{change}");
+    }
+}

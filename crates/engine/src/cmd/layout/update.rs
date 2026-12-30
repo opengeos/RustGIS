@@ -1149,6 +1149,14 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     // A text's outline reaching further past its letters can take their ink off the page (#3459):
     // measured then, not on a colour alone, which the pane gives at each step of a pick.
     let reach = |o: Option<rustgis_map::layout::TextOutline>| o.filter(|o| o.color.a() > 0).map_or(0.0, |o| o.in_range().width);
+    // Polygon text reserves room for the halo and outline inside its boundary.
+    // A change in their reach can cost a whole line without resizing the box.
+    let polygon_effect = match &e.kind {
+        ElementKind::Text { flow_polygon: Some(_), halo, outline, .. } => {
+            new_halo.is_some_and(|h| h != *halo) || new_outline_fill.is_some_and(|(o, _)| reach(o) != reach(*outline))
+        }
+        _ => false,
+    };
     let outline_reaches = match (&e.kind, new_outline_fill) {
         (ElementKind::Text { outline, .. }, Some((o, _))) => reach(o) > reach(*outline),
         _ => false,
@@ -1702,6 +1710,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     // or scale bar moved, whose ink can then run off the page, too.
     // A legend's title or subtitle too: its lines may not fit the box they are wrapped to (#3129).
     if shown
+        || polygon_effect
         || TEXT_FIT_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null() || *k == "flowPolygon"))
         || BAR_FIT_KEYS.iter().any(|k| p.get(*k).is_some())
         || given(&["title", "subtitle"])
