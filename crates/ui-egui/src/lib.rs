@@ -5445,9 +5445,10 @@ impl RustGisApp {
 
     /// Follow the project the engine committed, including opens inside scripts and commands
     /// that bypass app dispatch. A failed replacement restores the previous opened counter.
-    fn follow_project_replacement(&mut self) {
+    /// Returns whether a replacement was just retired.
+    fn follow_project_replacement(&mut self) -> bool {
         if self.ui.reads_opened == self.session.opened {
-            return;
+            return false;
         }
         self.ui.reads_opened = self.session.opened;
         self.ui.web_file = None;
@@ -5500,6 +5501,7 @@ impl RustGisApp {
         for (.., left, _) in &self.ui.window_reads {
             left.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        true
     }
 
     /// Reports pending header reads, and Parquet tables being read by range, retired by either
@@ -6137,6 +6139,12 @@ impl RustGisApp {
             params.insert("newLayer".into(), Value::Bool(true));
         }
         let _diagnostics = self.session.diagnostics.enter();
+        // Reconcile a replacement made directly on the session before this command runs, so UI
+        // commands such as `ui.taskRecord` start on the new project instead of being cleared after.
+        if self.follow_project_replacement() {
+            self.sync_after_session_change();
+            layoutview::follow_project(self);
+        }
         if !matches!(id, "ui.menu" | "ui.ribbon" | "ui.language" | "ui.worldview") {
             self.ui.ribbon_peek = false;
         }
@@ -11289,7 +11297,6 @@ impl RustGisApp {
             // command started later binds it instead of meeting it mid-run (#1626). This runs every
             // frame; after the first call it returns at once.
             earthaccessui::restore(self, ctx);
-            let opened = self.session.opened;
             agentthreads::stop_unavailable_pane(self);
             if let Some(relay) = self.relay.clone() {
                 // A relay started before the first frame has no wake yet; now there is a context
@@ -11355,13 +11362,12 @@ impl RustGisApp {
                     None => {}
                 }
             }
-            if self.session.opened != opened {
-                self.sync_after_session_change();
-            }
         }
         // A project an agent or a script opened, before the frame draws the old one's fields.
+        if self.follow_project_replacement() {
+            self.sync_after_session_change();
+        }
         layoutview::follow_project(self);
-        self.follow_project_replacement();
         // A project's S3 sources waiting for a choice of saved connection: asked once.
         connectionui::follow_project(self);
         // Fonts installed last frame are active now.
@@ -16983,6 +16989,28 @@ mod peer_output_tests {
         ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx())).textures_delta.clear();
         assert!(app.ws.task_edit.is_none());
         assert_eq!(app.ws.task_step, 0);
+    }
+
+    #[test]
+    fn ui_task_record_after_direct_project_replacement_keeps_the_new_recording() {
+        let mut app = RustGisApp::with_sample();
+        let ctx = egui::Context::default();
+        app.session.run("project.new", &json!({})).unwrap();
+        let answer = app.run("ui.taskRecord", json!({})).unwrap();
+        assert_eq!(answer["recording"], json!(true));
+        assert!(app.ws.recording.is_some());
+        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("Recording stopped")).count(), 0);
+        ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx())).textures_delta.clear();
+        assert!(app.ws.recording.is_some());
+
+        // An active recording from the previous project stops once before the new one starts.
+        app.session.run("project.new", &json!({})).unwrap();
+        let answer = app.run("ui.taskRecord", json!({})).unwrap();
+        assert_eq!(answer["recording"], json!(true));
+        assert!(app.ws.recording.is_some());
+        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("Recording stopped")).count(), 1);
+        ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx())).textures_delta.clear();
+        assert!(app.ws.recording.is_some());
     }
 
     /// Opening a project, package, or template via `open_bytes` when unsaved edits exist and
