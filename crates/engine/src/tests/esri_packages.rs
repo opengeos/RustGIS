@@ -462,6 +462,7 @@ fn a_text_file_in_a_package_is_named_in_any_case() {
         ("p30/Sub/Stations.txt", table),
         ("p30/towns.geojson", towns.as_str()),
         ("p30/\u{e1}guas.txt", table),
+        ("p30/\u{e1}reas.geojson", towns.as_str()),
     ];
     std::fs::write(&path, package(&files)).unwrap();
     let mut s = session(&dir);
@@ -476,12 +477,16 @@ fn a_text_file_in_a_package_is_named_in_any_case() {
     // Its accent written after the letter, as macOS may.
     s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "p30/A\u{301}guas.txt"})).unwrap();
     assert!(names(&s).iter().any(|n| n == "\u{e1}guas"), "{:?}", names(&s));
+    // And a dataset's, found as one.
+    let r = s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "p30/A\u{301}reas.geojson"})).unwrap();
+    assert!(names(&s).iter().any(|n| n == "\u{e1}reas"), "{:?} {r}", names(&s));
     let error = s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "P30/sub"})).unwrap_err();
     assert!(error.contains("no layer 'P30/sub' in the package"), "{error}");
 }
 
 /// Of two folders whose names differ by case alone, one put there since it was unpacked, the one
-/// spelled as asked is taken, and each is looked in.
+/// spelled as asked is taken, each is looked in, and a name spelled as neither is refused, saying
+/// both.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_text_file_spelled_as_asked_is_taken_before_another_case() {
@@ -502,6 +507,11 @@ fn a_text_file_spelled_as_asked_is_taken_before_another_case() {
     {
         assert!(add(asked).contains(taken), "{asked}");
     }
+    let refused = session(&dir).run("layer.addData", &json!({"path": path.display().to_string(), "layer": "P30/A/Both.txt"})).unwrap_err();
+    assert!(refused.contains("(p30/A/both.txt, p30/a/both.txt)"), "{refused}");
+    let mut s = session(&dir);
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "layers": ["p30/a/both.txt", "p30/A/both.txt"]})).unwrap();
+    assert_eq!(names(&s).iter().filter(|n| n.starts_with("both")).count(), 2, "{:?}", names(&s));
 }
 
 /// Makes `link` a link to the folder `to`: a junction on Windows, which needs no privilege.
