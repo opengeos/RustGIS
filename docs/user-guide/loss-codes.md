@@ -116,7 +116,7 @@ A GeoTIFF drawn as a tile layer leaves out its band names, class names, waveleng
 
 A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number. A setting of a layer or style that can't be read is left out, as if the file didn't give it, except a colour ramp with an unknown name, which is drawn gray.
 
-**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read; opening a project, or a map, layer or style file, whose symbol expressions, fills, colour ramp or reference scale can't be read; opening a project whose geoprocessing environment or measured graticules hold a value that can't be used; Change Detection (`raster.change`): with `"method": "ratio"` or `"percent"`, cells where the first raster is 0; with any method, a result past the range of 32-bit floats; Mosaic Rasters (`raster.mosaic`) with an `operator` other than `first`: values equal to the mosaic's no-data value; Exploratory Analysis (`data.explore`): NaN, infinite and other non-number values it left out; Data Engineering (`data.profile`): the same values, left out of a numeric field's min, max and mean; a GeoLibre Principal Component Analysis whose report can't be made into a table.
+**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read; opening a project, or a map, layer or style file, whose symbol expressions, fills, colour ramp or reference scale can't be read; opening a project whose geoprocessing environment or measured graticules hold a value that can't be used; Change Detection (`raster.change`): with `"method": "ratio"` or `"percent"`, cells where the first raster is 0; with any method, a result past the range of 32-bit floats; Mosaic Rasters (`raster.mosaic`) with an `operator` other than `first`: values equal to the mosaic's no-data value; Exploratory Analysis (`data.explore`): NaN, infinite and other non-number values it left out; Data Engineering (`data.profile`): the same values, left out of a numeric field's min, max and mean; a GeoLibre Principal Component Analysis whose report can't be made into a table; pasting features (`edit.paste`) whose value for a joined field isn't what the join gives.
 
 **What to do:** Correct the value in the source, or, on export, use a destination field that can hold it.
 
@@ -164,9 +164,10 @@ A calculation gave no result for some rows, or for some points along a line over
 
 Z (height) or M (measure) values were not kept.
 
-**Where you see it:** reading malformed or overflowing KML altitudes, unreadable, overflowing or excess GML ordinates, GML boxes and envelopes expanded into flat rings, infinite ordinates in CSV or workbook WKT columns, unreadable DXF heights, unreadable elevations in GPX routes and tracks, infinite heights in LandXML, DXF or city-model lines, GeoJSON or TopoJSON positions with more numbers than a height, infinite values in a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server table, the curves of a SQL Server table, and its geographies larger than a hemisphere, which its server makes straight without theirs, the measures of a File Geodatabase's multipatches or heights and measures there that can't be read, the measures of an ArcGIS layer read in GeoJSON (its server leaves them out), infinite values in sources read through GDAL or DuckDB, or shapes with curves read through GDAL (it leaves their measures and some heights out as it makes them straight); exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT holds both, GeoJSON, GeoParquet 1.1, KML, KMZ and GPX heights only), or can't be told from no data there (below -1e38 in a Shapefile); a GeoJSON line with Z or M values given to Cut Polygon or Reshape (`edit.cutPolygon`, `edit.reshape`), or a geometry with numbers past the height given to Create Feature or Set Geometry (`edit.addFeature`, `edit.setGeometry`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, a Merge of polygons or with a feature that has none, or a shape brought back from an offline area; Cut Polygon or Reshape where vertices at one place had different values, of which one vertex's are kept.
+**Where you see it:** reading malformed or overflowing KML altitudes, unreadable, overflowing or excess GML ordinates, GML boxes and envelopes expanded into flat rings, infinite ordinates in CSV or workbook WKT columns, unreadable DXF heights, unreadable elevations in GPX routes and tracks, infinite heights in LandXML, DXF or city-model lines, GeoJSON or TopoJSON positions with more numbers than a height, infinite values in a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server table, the curves of a SQL Server table, and its geographies larger than a hemisphere, which its server makes straight without theirs, the measures of a File Geodatabase's multipatches or heights and measures there that can't be read, the measures of an ArcGIS layer read in GeoJSON (its server leaves them out), infinite values in sources read through GDAL or DuckDB, or shapes with curves read through GDAL (it leaves their measures and some heights out as it makes them straight); exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT holds both, GeoJSON, GeoParquet 1.1, KML, KMZ and GPX heights only), or can't be told from no data there (below -1e38 in a Shapefile); a GeoJSON line with Z or M values given to Cut Polygon or Reshape (`edit.cutPolygon`, `edit.reshape`), or a geometry with numbers past the height given to Create Feature or Set Geometry (`edit.addFeature`, `edit.setGeometry`); Set Geometry or Merge Features where the original vertices and edges cannot supply a value, or a shape brought back from an offline area; Cut Polygon or Reshape where vertices at one place had different values, of which one vertex's are kept.
 
 Overlay tools also report a new vertex where its source edges cannot supply a value, and a position where coincident source vertices with different values become one.
+Repair Geometry and Check Geometry report features whose unusable geometry was left out. Repair Geometry also counts valued vertices in unusable line parts or polygon rings it discards. Bend Lines counts new arc vertices without source values. Vector to PMTiles counts the features whose heights or measures its tile geometry cannot carry.
 
 **What to do:** Keep the source file where heights or measures matter. GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server tables, ArcGIS layers, GML, CSV and workbook WKT columns, and sources read through GDAL or DuckDB keep both where the geometry supports them. Exceptions include File Geodatabase multipatches, SQL Server curves and geographies larger than a hemisphere, GML boxes and envelopes, and the measures and some heights of layers with curves read through GDAL. GeoJSON, TopoJSON and KML keep heights. LandXML, supported DXF entities and city-model lines also keep vertex heights. To export features with both, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT. GeoJSON, GeoParquet 1.1, KML, KMZ and GPX keep heights on export. GPX omits polygon holes and their heights.
 
@@ -238,12 +239,15 @@ A line with more than two vertices was bent between its two ends, so the vertice
 
 ### `dropped.mask` { #dropped.mask }
 
-A layer's mask was cleared because its map no longer has a compatible mask layer by that name.
+A layer's mask was cleared because its map no longer has a compatible mask layer by that name, or
+left out of a web map, web scene, web layer or web style, which draw each layer whole.
 
 **Where you see it:** Paste Layers, Add Layer File, and removing a polygon or raster layer that
-masks another layer (including as part of removing a group).
+masks another layer (including as part of removing a group); sharing a masked layer as a web map,
+web scene, web layer or web style.
 
-**What to do:** Copy or add the mask layer with the layer it masks.
+**What to do:** Copy or add the mask layer with the layer it masks. For a web item, clip the layer to
+the mask first, or share a picture of the map, which keeps it.
 
 ### `dropped.mask-coverage` { #dropped.mask-coverage }
 
@@ -672,6 +676,14 @@ A label class's priority, which orders its labels where they compete, was remove
 
 **What to do:** Set the label class's priority field again, in the Labeling pane or with labels.placement, to a field of the layer.
 
+### `dropped.join` { #dropped.join }
+
+A join, or the fields it adds, was left out.
+
+**Where you see it:** saving a layer, group, map or template file without the table or layer a join reads (the file keeps the join, not its values); Package Map, where a join that has no fields at the time is left out; a field package, which holds no standalone tables; a join whose fields can't be worked out (its table or layer is missing or shares its name with another, a key field is gone, or there isn't the memory for it), as the notice says; and a layer listing more than 16 joins, of which only the first 16 are worked out.
+
+**What to do:** Save or package the project, which holds the table or layer a join reads, and give a layer at most 16 joins.
+
 ### `dropped.locked-label` { #dropped.locked-label }
 
 Labels were locked while a labelled layer was still loading, had failed to read or was drawn as a sample, so features whose rows are drawn afterwards have no label while the lock holds.
@@ -837,7 +849,7 @@ Elevation tiles that were asked for couldn't be read or were not heights, or hel
 
 Display filters that could not be read on a layer's reloaded fields were removed, or, after a cut-short answer, kept but not applied.
 
-**Where you see it:** refreshing a service layer (`service.refresh`), when one or more of a layer's display filters name a field the reloaded service no longer has or fail to parse. Readable display filters on the same layer are kept. When the service cut its answer short, the unreadable ones are kept and aren't applied, as their fields may be in what was left out.
+**Where you see it:** refreshing a service layer (`service.refresh`), when one or more of a layer's display filters name a field the reloaded service no longer has or fail to parse. Readable display filters on the same layer are kept. When the service cut its answer short, the unreadable ones are kept and aren't applied, as their fields may be in what was left out. Also a display filter that reads a field a join added, when that field is gone or changed: it is kept and isn't applied.
 
 **What to do:** Add the display filters again (Style › Drawing › Display Filters) once the fields return, or rewrite them for the current fields.
 
@@ -1104,6 +1116,14 @@ A label class of a saved style applied to a layer named a field the layer doesn'
 
 **What to do:** Add the field the style names to the layer, or set the label class's field or text in the layer's labels.
 
+### `changed.join` { #changed.join }
+
+Joined fields were written as the layer's own fields, without the join that kept them up to date.
+
+**Where you see it:** Package Map (`map.package`), which holds no standalone tables.
+
+**What to do:** Keep the project: what was packaged no longer follows changes to the joined table.
+
 ### `changed.stale-sidecar` { #changed.stale-sidecar }
 
 A companion file was left behind and may no longer match the data written.
@@ -1161,6 +1181,8 @@ A Z (height) or M (measure) value was worked out between the values of the verti
 **Where you see it:** inserting a vertex on an edge of a feature that has Z or M values (`edit.vertex`): the new vertex gets the value as far along the edge as it lies, or none when an end of the edge has none or the vertex follows a line's last. Split gives it where it cuts a line between two vertices (`edit.split`), for the vertex both pieces get there. Cut Polygon and Reshape (`edit.cutPolygon`, `edit.reshape`) give it where the line crosses an edge, and the line's other vertices have none. Reading DXF gives it for heights at vertices inserted along bulged polylines. Points Along Lines gives it for the points it places between two vertices, with those left without a value beside one that has none counted too.
 
 Clip, Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split report how many vertices get a height or measure interpolated along a source edge.
+
+Repair Geometry, Set Geometry and Merge Features use it when a new vertex is placed on a source edge. Trace Network, Service Area lines and Flowpath Characteristics use it when an output cuts a source segment.
 
 **What to do:** Give the vertex its measured height or measure where it matters: a value worked out is the one a straight edge between its neighbours has there.
 
@@ -1571,7 +1593,7 @@ A DXF entity was placed using a fallback extrusion direction because the supplie
 
 A layer's definition query could not be read, so RustGIS read the layer as if it had no query. A service refresh removes the query, unless the service cut its answer short: the query is then kept, as its field may be in what was left out, and isn't applied. Other operations ignore it for that operation.
 
-**Where you see it:** a chart in the Infographics pane (Chart a Layer), Table Statistics, geoprocessing tools, Polygons to Raster, Process (a raster clipped to a polygon layer), Validate Topology, Route, Neighborhood, Simulate Points, the AlphaEarth similarity's reference layer, refreshing a service layer (`service.refresh`) and discarding edits on a PostGIS layer (`pg.discardEdits`), when a layer's saved query names a field it no longer has or does not parse.
+**Where you see it:** a chart in the Infographics pane (Chart a Layer), Table Statistics, geoprocessing tools, Polygons to Raster, Process (a raster clipped to a polygon layer), Validate Topology, Route, Neighborhood, Simulate Points, the AlphaEarth similarity's reference layer, refreshing a service layer (`service.refresh`) and discarding edits on a PostGIS layer (`pg.discardEdits`), when a layer's saved query names a field it no longer has or does not parse; and a layer whose query reads a field a join added, when that field is gone or changed (the query is kept).
 
 **What to do:** Fix or clear the layer's definition query (Data › Definition Query). After a service refresh, re-add the query when the field returns.
 

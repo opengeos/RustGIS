@@ -236,6 +236,9 @@ impl Session {
     /// Private pre-handler capture shared by native reads and the exact scoped archive entry.
     /// Preparation runs outside command dispatch and needs its own last-resort panic guard.
     fn capture_read(&mut self, command: &str, params: &Value) -> Result<crate::cmd::reads::ReadAhead, String> {
+        // Before the worker takes its copy of the rows, and before it works for nothing (#4161).
+        self.refresh_joins();
+        crate::cmd::join::refuse_write(self, command, params)?;
         let label = self.registry.get(command).map(|spec| spec.label).unwrap_or(command);
         let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.capture_read_inner(command, params)))
             .unwrap_or_else(|payload| Err(crate::bug(label, payload.as_ref())));
@@ -1259,11 +1262,11 @@ impl Session {
         if let Some(why) = self.extensions().blocks(id) {
             // Only its own completion may release the raster, as `finish_raster` does.
             if let Some(run) = params.get("ran").and_then(Value::as_u64)
-                && let Some(c) = self.raster_results.iter().find(|(n, _)| *n == run).and_then(|(_, m)| m.continuation.as_ref())
+                && let Some(c) = self.work.raster_results.iter().find(|(n, _)| *n == run).and_then(|(_, m)| m.continuation.as_ref())
                 && c.node.id() == id
                 && self.check_delivery_owner(c).is_ok()
             {
-                self.raster_results.retain(|(n, _)| *n != run);
+                self.work.raster_results.retain(|(n, _)| *n != run);
             }
             return Err(why);
         }
@@ -1300,7 +1303,7 @@ impl Session {
         let resolved = self.given_paths(self.policy_agent(), id, params)?;
         let (given, params) = (params, &*resolved);
         if let Some(id_of_run) = params.get("ran").and_then(Value::as_u64)
-            && let Some(c) = self.raster_results.iter().find(|(n, _)| *n == id_of_run).and_then(|(_, m)| m.continuation.clone())
+            && let Some(c) = self.work.raster_results.iter().find(|(n, _)| *n == id_of_run).and_then(|(_, m)| m.continuation.clone())
         {
             self.continuation_owner(&c)?;
             if id != c.node.id() {
@@ -1385,6 +1388,8 @@ impl Session {
         let node = op.node.clone();
         let number = node.number;
         let result = self.with_node(node, |s| crate::cmd::gp::execute(s, op, control, opts));
+        // A tool run by itself passes no `invoke`: a model's next step reads what it changed.
+        self.refresh_joins();
         if let Ok((value, _)) = &result {
             // Engine apply's result identifies the actual output kind. An identically named
             // layer must never substitute for a produced standalone table (or vice versa).
@@ -1434,6 +1439,7 @@ impl Session {
     /// A UI completion resumes the stored owner; scoped callers must already be that owner.
     pub fn finish_raster(&mut self, command: &str, id: u64, params: &Value) -> CmdResult {
         let c = self
+            .work
             .raster_results
             .iter()
             .find(|(n, _)| *n == id)
@@ -1445,7 +1451,7 @@ impl Session {
         // A run whose extension was turned off while it ran is never finished: its raster is
         // let go here rather than kept to no end.
         if let Some(why) = self.extensions().blocks(c.node.id()) {
-            self.raster_results.retain(|(n, _)| *n != id);
+            self.work.raster_results.retain(|(n, _)| *n != id);
             return Err(why);
         }
         let mut params = params.clone();
@@ -1464,12 +1470,19 @@ impl Session {
         if self.depth == 0 && self.on_journal.is_some() {
             self.journal_command_caller = Some(self.journal_caller(op.node.id()));
         }
+        // Joined columns (#4161) are worked out around every command, whatever runs it (`run`,
+        // a script's, task's or plugin's step, a background read landing), and none may write one.
+        self.refresh_joins_and(self.depth == 0);
+        if let CommandOp::Registered { spec, params } = &op.op {
+            crate::cmd::join::refuse_write(self, spec.id, params)?;
+        }
         // Where the layers of an add land is the command's own, a script's or a task's line too:
         // each starts afresh, and the command it is a part of gets its own back. One run by itself
         // is part of none, whatever a panic left.
         let outer_landing = self.landing.replace(crate::cmd::navigate::Landing::default()).filter(|_| self.depth > 0);
         let result = self.invoke_unfloored(op, txn);
         self.landing = outer_landing;
+        self.refresh_joins_and(self.depth == 0);
         // Whatever the command replaced, new features stay above the ids field packages hold: here,
         // where every command runs (a script's or a task's lines too), so the next one allocates
         // above them.
@@ -1528,11 +1541,16 @@ impl Session {
                         let editor = s.trust_editor(spec.id, &params);
                         let add = |s: &mut Session| {
                             let before = crate::service_logins::before(s, spec.id, &params)?;
+                            let joined = spec.mutates.then(|| crate::cmd::join::hold(s));
                             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| spec.run.call(s, &params)))
                                 .unwrap_or_else(|payload| {
                                     let incident = rustgis_data::incident::caught(payload.as_ref());
                                     Err(rustgis_data::incident::message(spec.label, spec.mutates, &incident.id))
                                 });
+                            // Refused here, inside the transaction, so what it did is undone.
+                            let result = result.and_then(|value| {
+                                joined.as_deref().map_or(Ok(()), |held| crate::cmd::join::check(s, held)).map(|()| value)
+                            });
                             // A nested plugin command may fail after making additions. Its outer
                             // transaction owns rollback; mark those additions anonymous meanwhile.
                             if let Some(before) = before {
