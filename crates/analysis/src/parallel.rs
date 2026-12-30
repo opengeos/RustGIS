@@ -49,6 +49,38 @@ pub(crate) fn threads_for_features(items: usize, min_items: usize, vertices: imp
     cores().min(items).min(vertices() / THREAD_VERTICES).max(1)
 }
 
+/// A few features' vertices: all of them, and the largest feature's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Vertices {
+    pub(crate) total: usize,
+    pub(crate) largest: usize,
+}
+
+impl Vertices {
+    /// The vertices of features with `counts` vertices each.
+    pub(crate) fn of(counts: impl IntoIterator<Item = usize>) -> Self {
+        counts.into_iter().fold(Self::default(), |v, n| Self { total: v.total.saturating_add(n), largest: v.largest.max(n) })
+    }
+}
+
+/// The working memory a thread may hold for each vertex of the feature it is making, where the
+/// tool has no estimate of its own: Buffer, the heaviest, measured about 350 bytes (#4678).
+pub(crate) const VERTEX_SCRATCH: usize = 512;
+
+/// [`threads_for_features`] for tools without an estimate of their own scratch: below `min_items`,
+/// beyond one thread's, no more threads than [`scratch_budget`] holds of the largest feature at
+/// [`VERTEX_SCRATCH`] a vertex, so a few huge features don't take a huge feature's work on every
+/// thread. At or above `min_items`, as [`threads_for`].
+pub(crate) fn threads_for_features_held(items: usize, min_items: usize, vertices: impl FnOnce() -> Vertices) -> usize {
+    let mut largest = 0;
+    let threads = threads_for_features(items, min_items, || {
+        let v = vertices();
+        largest = v.largest;
+        v.total
+    });
+    threads.min(1 + scratch_budget() / largest.saturating_mul(VERTEX_SCRATCH).max(1))
+}
+
 /// [`threads_for_features`], each thread holding up to `scratch_bytes` at its peak: beyond one
 /// thread's, no more than [`scratch_budget`] holds.
 pub(crate) fn threads_for_features_scratch(
@@ -202,7 +234,8 @@ pub(crate) fn try_map<T: Sync, S, R: Send, E: Send + From<Cancelled>>(
 }
 
 /// [`try_map`] of features, `vertices` giving each one's: fewer than `min_items` of them are made on
-/// several threads too when they are large ([`threads_for_features`]).
+/// several threads too when they are large, as many as the scratch memory holds
+/// ([`threads_for_features_held`]).
 pub(crate) fn try_map_features<T: Sync, S, R: Send, E: Send + From<Cancelled>>(
     items: &[T],
     min_items: usize,
@@ -210,7 +243,7 @@ pub(crate) fn try_map_features<T: Sync, S, R: Send, E: Send + From<Cancelled>>(
     scratch: impl Fn() -> S + Sync,
     f: impl Fn(&mut S, usize, &T) -> Result<R, E> + Sync,
 ) -> Result<Vec<R>, E> {
-    let threads = threads_for_features(items.len(), min_items, || items.iter().map(&vertices).fold(0, usize::saturating_add));
+    let threads = threads_for_features_held(items.len(), min_items, || Vertices::of(items.iter().map(&vertices)));
     try_map_on(items, threads, scratch, f)
 }
 
@@ -296,7 +329,8 @@ pub(crate) fn try_map_indices<S, R: Send, E: Send + From<Cancelled>>(
 }
 
 /// [`try_map_indices`] of a layer's rows, `vertices` giving each one's: fewer than `min_items` of
-/// them are made on several threads too when they are large ([`threads_for_features`]).
+/// them are made on several threads too when they are large, as many as the scratch memory holds
+/// ([`threads_for_features_held`]).
 pub(crate) fn try_map_rows<S, R: Send, E: Send + From<Cancelled>>(
     len: usize,
     min_items: usize,
@@ -304,7 +338,7 @@ pub(crate) fn try_map_rows<S, R: Send, E: Send + From<Cancelled>>(
     scratch: impl Fn() -> S + Sync,
     f: impl Fn(&mut S, usize) -> Result<R, E> + Sync,
 ) -> Result<Vec<R>, E> {
-    let threads = threads_for_features(len, min_items, || (0..len).map(&vertices).fold(0, usize::saturating_add));
+    let threads = threads_for_features_held(len, min_items, || Vertices::of((0..len).map(&vertices)));
     try_map_by(len, threads, shared_take(len, threads), true, scratch, f)
 }
 
@@ -445,6 +479,35 @@ mod tests {
         assert_eq!(made, items.iter().map(|&n| (n, n)).collect::<Vec<_>>());
         let rows = try_map_rows(10, 256, |_| THREAD_VERTICES, || (), |_, i| Ok::<_, Cancelled>(i * 3)).unwrap();
         assert_eq!(rows, (0..10).map(|i| i * 3).collect::<Vec<_>>());
+    }
+
+    /// Below the count threshold, tools without their own estimate take no more threads than the
+    /// scratch memory holds of the largest feature's work: when it holds only one thread's, the
+    /// features are made on this one. At or above the threshold, the count decides as before.
+    #[test]
+    fn few_huge_features_take_only_the_threads_the_scratch_memory_holds() {
+        let few_large = Vertices::of([THREAD_VERTICES; 4]);
+        assert_eq!(few_large, Vertices { total: 4 * THREAD_VERTICES, largest: THREAD_VERTICES });
+        // Room for one more thread's work, and for none.
+        let one_more = THREAD_VERTICES * VERTEX_SCRATCH;
+        let (two, one) = rustgis_data::threads::within_share(usize::MAX, one_more, || {
+            (threads_for_features_held(4, 256, || few_large), threads_for_features_held(4, 256, || Vertices::of([THREAD_VERTICES * 2; 4])))
+        });
+        assert_eq!((two, one), (cores().min(2), 1));
+        assert_eq!(threads_for_features_held(300, 256, || panic!("many features were sized")), threads_for(300, 256));
+        assert_eq!(threads_for_features_held(1, 256, || panic!("one feature was sized")), 1);
+        let caller = std::thread::current().id();
+        let items: Vec<usize> = (0..4).collect();
+        let on = rustgis_data::threads::within_share(usize::MAX, one_more, || {
+            try_map_features(&items, 256, |_| 2 * THREAD_VERTICES, || (), |_, _, _| Ok::<_, Cancelled>(std::thread::current().id()))
+        })
+        .unwrap();
+        assert!(on.iter().all(|&id| id == caller), "a huge feature's work went to another thread");
+        let rows = rustgis_data::threads::within_share(usize::MAX, one_more, || {
+            try_map_rows(4, 256, |_| 2 * THREAD_VERTICES, || (), |_, _| Ok::<_, Cancelled>(std::thread::current().id()))
+        })
+        .unwrap();
+        assert!(rows.iter().all(|&id| id == caller), "a huge row's work went to another thread");
     }
 
     /// A short run of long items is taken an item at a time, so every thread gets some; a long

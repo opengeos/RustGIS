@@ -2578,10 +2578,9 @@ fn buffer_rows(
     let coarse = std::sync::atomic::AtomicUsize::new(0);
     crate::control::begin(geoms.len());
     for batch in geoms.chunks(BUFFER_BATCH) {
-        let made = crate::parallel::try_map_features(
+        let made = crate::parallel::try_map_on(
             batch,
-            PARALLEL_FEATURES,
-            |f| f.coord_count(),
+            crate::geodesic::buffer_threads(batch),
             || (),
             |_, _, f| -> Result<Option<Feature>, String> {
                 let Some(g) = f.geometry() else { return Ok(None) };
@@ -8749,8 +8748,8 @@ fn select_rows_on(
     let mut scan = |piece: &Dataset, counted: bool, kept: Option<&rustgis_data::memory::Kept>| -> Result<(), String> {
         let len = piece.features.len();
         bitmap.try_grow(total.saturating_add(len), kept)?;
-        let vertices = || (0..len).map(|r| piece.features.row(r).map_or(0, |f| f.coord_count())).fold(0, usize::saturating_add);
-        let t = threads.unwrap_or_else(|| crate::parallel::threads_for_features(len, PARALLEL_FEATURES, vertices));
+        let vertices = || crate::parallel::Vertices::of((0..len).map(|r| piece.features.row(r).map_or(0, |f| f.coord_count())));
+        let t = threads.unwrap_or_else(|| crate::parallel::threads_for_features_held(len, PARALLEL_FEATURES, vertices));
         let found = crate::parallel::try_map_by(
             len,
             t,
@@ -32200,5 +32199,28 @@ mod tests {
         assert_eq!(several.features.len(), 4);
         let shapes = |d: &Dataset| d.features.iter().map(|f| f.geometry.clone()).collect::<Vec<_>>();
         assert_eq!(shapes(&several), shapes(&one));
+    }
+
+    /// Buffer's few large features take only the threads the scratch memory holds of the largest
+    /// one's work: room for one more gives two, less than that keeps them on one.
+    #[test]
+    fn a_few_huge_features_are_buffered_on_the_threads_the_scratch_memory_holds() {
+        let n = crate::parallel::THREAD_VERTICES / 2 + 1;
+        let mut input = Dataset::new("input", GeometryType::Polygon, vec![]);
+        for i in 0..4 {
+            let ring: Vec<Coord> = (0..=n)
+                .map(|k| {
+                    let t = std::f64::consts::TAU * (k % n) as f64 / n as f64;
+                    Coord::new(f64::from(i) + 0.4 * t.cos(), 0.4 * t.sin())
+                })
+                .collect();
+            input.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        }
+        let rows: Vec<_> = (0..4).filter_map(|r| input.features.row(r)).collect();
+        let largest = rows.iter().map(|r| r.coord_count()).max().unwrap_or(0);
+        let one_more = largest * crate::parallel::VERTEX_SCRATCH;
+        let threads = |scratch| rustgis_data::threads::within_share(usize::MAX, scratch, || crate::geodesic::buffer_threads(&rows));
+        assert_eq!(threads(one_more), rustgis_data::threads::max().min(2));
+        assert_eq!(threads(one_more - 1), 1);
     }
 }
