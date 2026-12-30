@@ -36,12 +36,14 @@ These rules add to the root [AGENTS.md](../../AGENTS.md).
   `gp.finish`), never as a blocking call.
 
 ## Tests
-- **New public-API tests go in `crates/engine/tests/`**, not `src/tests.rs` or `src/tests/`. Add a
-  child module to the matching consolidated target rather than a new top-level `tests/*.rs` binary,
-  and use `common::new_session` / `common::isolate()`:
+- **New public-API engine tests go in `crates/engine/tests/`**, not `src/tests.rs` or `src/tests/`
+  (keep `analysis` tests in `crates/analysis`). Add a child module to the matching consolidated
+  target rather than a new top-level `tests/*.rs` binary, and use `common::new_session` /
+  `common::isolate()` (`integration` has no `common` module yet, so add
+  `#[path = "../common/mod.rs"] mod common;` to its `main.rs` first):
   `layout_suite` (layouts and publication), `engine_part1` (layers, selection, labels, styles),
   `engine_part2` (import, rasters, providers), `integration` (cross-command workflows, persistence).
-- **Keep `src/tests/` for tests that need `pub(crate)` or private internals.** Add a submodule there
-  rather than appending to `src/tests.rs`.
-- `src/tests.rs` and `src/tests/` (~8.5 MB of source today) compile into the one `--lib` test binary,
-  which drives peak build memory and slows test iteration.
+- **Keep `crates/engine/src/tests/` for tests that need `pub(crate)` or private internals.** Add a
+  submodule there rather than appending to `src/tests.rs`.
+- `crates/engine/src/tests.rs` and `src/tests/` (~8.5 MB of source today) compile into the one
+  `--lib` test binary, which drives peak build memory and slows test iteration.
