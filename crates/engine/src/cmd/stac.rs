@@ -133,12 +133,47 @@ pub(super) fn collections(s: &mut Session, p: &Value) -> CmdResult {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let asked = ListAsk::of(s, p)?;
-        let fetched = match super::reads::take::<Result<crate::render::rustgis_tiles::cache::Fetched, String>>(s, LISTING) {
-            Some(read) => read?,
-            None => asked.read()?,
+        let listed = match super::reads::take::<Result<Listed, String>>(s, LISTING) {
+            Some(read) => {
+                // Read again only so that one that isn't true or false is said by the command, once.
+                let _ = b(p, "anonymous");
+                read?
+            }
+            None => ListAsk::of(s, p)?.read()?,
         };
-        collections_json_from_origin(s, &asked.api, &fetched.bytes, &fetched.origin.without_anonymous())
+        Ok(listed.say(s))
+    }
+}
+
+/// The answer of `stac.collections`, at most as long as a listing may be, and what to warn of.
+struct Listed {
+    out: Value,
+    said: Vec<String>,
+}
+
+impl Listed {
+    /// What `bytes`, the document `api` lists itself with, holds. It takes as long as the document is large.
+    fn parse(api: &str, bytes: &[u8], origin: &crate::render::rustgis_tiles::address::Origin) -> Result<Listed, String> {
+        if stac::catalog::is_static(api) {
+            let listing = stac::catalog::parse_children_noted(bytes, origin)?;
+            let said = catalog_link_notes(listing.refused, listing.skipped, listing.omitted);
+            let c = listing.links;
+            let mut out = json!({"count": c.len(), "static": true, "collections": c.iter().map(|c| json!({"id": c.url, "title": c.title})).collect::<Vec<_>>()});
+            if !said.is_empty() {
+                out["truncated"] = json!(true);
+            }
+            return Ok(Listed { out, said });
+        }
+        let c = stac::parse_collections(bytes)?;
+        let out = json!({"count": c.len(), "collections": c.iter().map(|c| json!({"id": c.id, "title": c.title})).collect::<Vec<_>>()});
+        Ok(Listed { out, said: Vec::new() })
+    }
+
+    fn say(self, s: &mut Session) -> Value {
+        for note in self.said {
+            s.warn(note);
+        }
+        self.out
     }
 }
 
@@ -167,12 +202,15 @@ impl ListAsk {
         Ok(ListAsk { api, fetch_url })
     }
 
-    /// One request, which Cancel doesn't interrupt; it is looked at before and after.
-    fn read(&self) -> Result<crate::render::rustgis_tiles::cache::Fetched, String> {
-        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    /// One request, which Cancel doesn't interrupt, and its answer parsed, during which Cancel is looked at.
+    fn read(&self) -> Result<Listed, String> {
+        let check = || rustgis_data::progress::check().map_err(|e| e.to_string());
+        check()?;
         let fetched = crate::render::rustgis_tiles::cache::download_blocking_with_origin(&self.fetch_url)?;
-        rustgis_data::progress::check().map_err(|e| e.to_string())?;
-        Ok(fetched)
+        check()?;
+        let listed = Listed::parse(&self.api, &fetched.bytes, &fetched.origin.without_anonymous())?;
+        check()?;
+        Ok(listed)
     }
 }
 
@@ -186,7 +224,7 @@ fn collections_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -
 use super::reads::{no_read as collections_ahead, no_read as asset_ahead};
 
 pub(super) fn collections_json(s: &mut Session, api: &str, bytes: &[u8]) -> CmdResult {
-    collections_json_from_origin(s, api, bytes, &crate::render::rustgis_tiles::address::Origin::named(api))
+    Listed::parse(api, bytes, &crate::render::rustgis_tiles::address::Origin::named(api)).map(|listed| listed.say(s))
 }
 
 /// The notices for the catalog links a listing left out: `refused` by the document's network
@@ -206,28 +244,6 @@ pub(crate) fn catalog_link_notes(refused: usize, skipped: usize, omitted: usize)
     .filter(|(n, ..)| *n > 0)
     .map(|(n, one, many)| if n == 1 { format!("1 catalog link {one}") } else { format!("{n} catalog links {many}") })
     .collect()
-}
-
-fn collections_json_from_origin(
-    s: &mut Session,
-    api: &str,
-    bytes: &[u8],
-    origin: &crate::render::rustgis_tiles::address::Origin,
-) -> CmdResult {
-    if stac::catalog::is_static(api) {
-        let listing = stac::catalog::parse_children_noted(bytes, origin)?;
-        for note in catalog_link_notes(listing.refused, listing.skipped, listing.omitted) {
-            s.warn(note);
-        }
-        let c = listing.links;
-        let mut out = json!({"count": c.len(), "static": true, "collections": c.iter().map(|c| json!({"id": c.url, "title": c.title})).collect::<Vec<_>>()});
-        if listing.refused > 0 || listing.omitted > 0 || listing.skipped > 0 {
-            out["truncated"] = json!(true);
-        }
-        return Ok(out);
-    }
-    let c = stac::parse_collections(bytes)?;
-    Ok(json!({"count": c.len(), "collections": c.iter().map(|c| json!({"id": c.id, "title": c.title})).collect::<Vec<_>>()}))
 }
 
 /// The search `p` describes, limited to the shape it names (`intersects`, widened by `buffer`),

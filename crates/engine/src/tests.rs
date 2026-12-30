@@ -27007,6 +27007,57 @@ fn stac_collections_and_items_are_read_on_their_thread() {
     assert!(read_ahead(&mut Session::new(Project::default()), "stac.collections", &Value::Null).unwrap().reads());
 }
 
+/// A long list of collections is parsed on the thread, not as it lands (#6440): Cancel is looked at along the
+/// document, and one cancelled at any look, or an answer that can't be read, publishes nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_long_stac_listing_is_parsed_on_its_thread_with_cancel() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    const PIECE: usize = 64 << 10;
+    // Entries past the listing's limits, each with a long field that isn't listed.
+    let pad = "x".repeat(100);
+    let collections: Vec<_> = (0..2500).map(|i| json!({"id": format!("c{i}"), "title": "T", "description": pad})).collect();
+    let links: Vec<_> = (0..2500).map(|i| json!({"rel": "child", "href": format!("./{i}/catalog.json"), "description": pad})).collect();
+    let api = json!({"collections": collections}).to_string();
+    let catalog = json!({"type": "Catalog", "id": "c", "links": links}).to_string();
+    let pieces = (api.len().min(catalog.len()) / PIECE) as u64;
+    assert!(pieces >= 4, "{pieces}");
+    let cut = api[..api.len() - 1].to_string();
+    let base = serve_routes(vec![("/v1/collections", api), ("/c/catalog.json", catalog), ("/cut/collections", cut)], 100_000);
+    let said = |s: &Session| s.notices.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    for (path, notes) in [("v1", 0), ("c/catalog.json", 1)] {
+        let q = json!({"url": format!("{base}/{path}")});
+        let mut here = Session::new(Project::default());
+        let answer = here.run("stac.collections", &q).unwrap();
+        assert_eq!((&answer["count"], here.notices.len()), (&json!(2000), notes), "{path}: {:?}", said(&here));
+
+        let mut s = Session::new(Project::default());
+        let all = Control::cancelled_at_look(u64::MAX);
+        let read = read_ahead(&mut s, "stac.collections", &q).unwrap().run(&all).unwrap();
+        let looks = all.looked();
+        assert!(looks > pieces, "{path}: Cancel is looked at {looks} times over {pieces} pieces: it isn't parsed on the thread");
+        assert!(s.notices.is_empty(), "{path}: {:?}", said(&s));
+        assert_eq!(read_land(&mut s, read).unwrap(), answer, "{path}");
+        assert_eq!(said(&s), said(&here), "{path}");
+
+        for look in 1..=looks {
+            let mut s = Session::new(Project::default());
+            let read = read_ahead(&mut s, "stac.collections", &q).unwrap().run(&Control::cancelled_at_look(look));
+            let why = read.err().unwrap_or_else(|| panic!("{path}: ran on after a Cancel at look {look}"));
+            assert!(why.contains("cancelled"), "{path}, look {look}: {why}");
+            assert!(s.notices.is_empty(), "{path}, look {look}: {:?}", said(&s));
+        }
+    }
+
+    // An answer cut short is an error as it lands, with no part of the list.
+    let mut s = Session::new(Project::default());
+    let read = read_ahead(&mut s, "stac.collections", &json!({"url": format!("{base}/cut")})).unwrap().run(&Control::new()).unwrap();
+    let why = read_land(&mut s, read).unwrap_err();
+    assert!(why.contains("isn't JSON"), "{why}");
+    assert!(s.map().layers.is_empty() && s.undo_depth() == 0);
+}
+
 /// A STAC API (a local one): its collections, a search adding the footprints, and an item's
 /// asset added by its address; assets elsewhere than the web are refused by name.
 #[test]

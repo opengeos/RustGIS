@@ -4691,8 +4691,12 @@ fn a_scoped_stac_asset_is_answered_with_its_layer() {
     assert!(s.map().layers.is_empty(), "nothing is added before it lands");
     let landed = crate::cmd::reads::read_land(&mut s, read).unwrap();
     assert_eq!((landed["features"].clone(), landed.get("pending")), (json!(1), None), "{landed}");
-    assert_eq!(s.map().layers.len(), 1);
+    assert_eq!((s.map().layers.len(), s.undo_depth()), (1, 1), "one Undo step");
     assert!(s.take_url_requests().is_empty());
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.map().layers.is_empty());
+    s.run("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.map().layers.len(), 1);
 }
 
 /// The warp the tests below ask for: a scan on a grid in UTM, fitted by an affine through six points.
