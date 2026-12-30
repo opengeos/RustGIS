@@ -1,5 +1,8 @@
 //! Home › Add (Add Data), Layers pane actions, and the Feature Layer / Labeling / Data tabs.
 
+mod references;
+use references::Reference;
+
 use std::path::Path;
 
 use rustgis_data::{Dataset, GeometryType, photo};
@@ -420,7 +423,7 @@ pub fn commands() -> Vec<C> {
         C::new("layer.lineStrokes", "Line Strokes", "Style › Drawing", line_strokes).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_lines_or_points)
             .params(
-                r##"{"layer"?, "strokes": [{"color"?: "#RRGGBB"|"#RRGGBBAA"|null (null: the renderer's line colour), "width"?: points|null (1/96 inch; null: the renderer's width), "offset"?: points (1/96 inch; positive: right of the line's direction, negative: left; a curved arrow's: away from its circle's centre, whichever way it turns), "cap"?: "round"|"flat"|"square", "join"?: "round"|"miter"|"bevel", "level"?: 0..255|null (with layer.strokeLevels: the level it draws at; null: its place in the stack), "dash"?: [points (1/96 inch), …]|null (dash, gap, … in turn, at most 8; null: solid), "markers"?: {"mark"?: "circle"|"square"|"triangle"|"diamond"|"star"|"character"|"image"|"hash" (a mark across the line), "char"?: text (a character of a font as the marker instead of a shape), "font"?: text (the installed family it is drawn from; none: the label font), "image"?: text (a PNG, JPEG or SVG image as base64 of at most 2 MiB and 2048 × 2048 pixels (an SVG: as much to draw, with no filters, text, images, animation or links to other files), as the marker instead of a shape: as wide as its size, as tall as its proportions make it; the stroke's colour and the outline don't show), "size"?: points (1/96 inch; a marker's size, a hash mark's length; default 4), "at"?: "interval"|"vertices"|"innerVertices"|"first"|"last"|"middle"|"segmentMiddles" or a list of them (default "interval"), "interval"?: points (1/96 inch; default 12), "offsetAlong"?: points (1/96 inch; from the start, back from the end, on from the middle), "rotate"?: bool (turned with the line; default true), "averageAngle"?: points (1/96 inch; the stretch of line a marker at an interval turns with; 0: its segment), "angle"?: degrees clockwise (a hash mark at 0 crosses the line square), "outline"?: "#RRGGBB"|"#RRGGBBAA" (the markers' outline, as wide as the stroke)}|null (markers or hash marks along the line in the stroke's colour, instead of a line; cap, join and dash don't apply), "arrow"?: {"startWidth"?: points (1/96 inch; the body's width at its tail; default 3.78, 1 mm), "endWidth"?: points (1/96 inch; where it meets the head; default 3.78), "headLength"?: points (1/96 inch; default 5.67, 1.5 mm), "headThickness"?: points (1/96 inch; how far the head reaches from the line on each side; default 5.67), "heads"?: "end"|"start"|"both" (default "end"), "half"?: "whole"|"left"|"right" (the half left or right of the line's direction; default "whole"), "curved"?: bool (along the circle through the first, middle and last vertex, or per segment through each two segments; default true), "perSegment"?: bool (one per segment; false: one per part, from its first vertex to its last, curved or straight as "curved" says; default true), "outline"?: "#RRGGBB"|"#RRGGBBAA"|null (as wide as the stroke; null: none)}|null (lengths 0 to 100; an arrow along the line filled in the stroke's colour, instead of a line, shifted by "offset" (a curved one away from its circle's centre when positive); with markers too, both drawn, the arrow under them; on a point layer kept but not drawn, which is said; a key it doesn't read is said; cap, join and dash don't apply, said when given other than the stroke had)}] (drawn bottom first; [] goes back to the single stroke, or for a class to the layer's strokes; on a point layer they are its marks: each stroke's markers drawn at the point in place of the symbol's, "offsetAlong" shifting a mark right and "offset" down, both turned with its "angle", and "rotate" turning it by layer.markerRotation's field), "value"?: text|number (a Unique Values class's own strokes), "index"?: number (a Graduated Colors class's, 0 = the lowest), "other"?: true (Unique Values' <all other values>)}"##,
+                r##"{"layer"?, "strokes": [{"color"?: "#RRGGBB"|"#RRGGBBAA"|null (null: the renderer's line colour), "width"?: points|null (1/96 inch; null: the renderer's width), "offset"?: points (1/96 inch; positive: right of the line's direction, negative: left; a curved arrow's: away from its circle's centre, whichever way it turns), "cap"?: "round"|"flat"|"square", "join"?: "round"|"miter"|"bevel", "level"?: 0..255|null (with layer.strokeLevels: the level it draws at; null: its place in the stack), "dash"?: [points (1/96 inch), …]|null (dash, gap, … in turn, at most 8; null: solid), "markers"?: {"mark"?: "circle"|"square"|"triangle"|"diamond"|"star"|"character"|"image"|"hash" (a mark across the line), "char"?: text (a character of a font as the marker instead of a shape), "font"?: text (the installed family it is drawn from; none: the label font), "image"?: text (a PNG, JPEG or SVG image as base64 of at most 2 MiB and 2048 × 2048 pixels (an SVG: as much to draw, with no filters, text, images, animation or links to other files), as the marker instead of a shape: as wide as its size, as tall as its proportions make it; the stroke's colour and the outline don't show), "size"?: points (1/96 inch; a marker's size, a hash mark's length; default 4), "at"?: "interval"|"vertices"|"innerVertices"|"first"|"last"|"middle"|"segmentMiddles" or a list of them (default "interval"), "interval"?: points (1/96 inch; default 12), "offsetAlong"?: points (1/96 inch; from the start, back from the end, on from the middle), "rotate"?: bool (turned with the line; default true), "averageAngle"?: points (1/96 inch; the stretch of line a marker at an interval turns with; 0: its segment), "angle"?: degrees clockwise (a hash mark at 0 crosses the line square), "outline"?: "#RRGGBB"|"#RRGGBBAA" (the markers' outline, as wide as the stroke)}|null (markers or hash marks along the line in the stroke's colour, instead of a line; cap, join and dash don't apply), "arrow"?: {"startWidth"?: points (1/96 inch; the body's width at its tail; default 3.78, 1 mm), "endWidth"?: points (1/96 inch; where it meets the head; default 3.78), "headLength"?: points (1/96 inch; default 5.67, 1.5 mm), "headThickness"?: points (1/96 inch; how far the head reaches from the line on each side; default 5.67), "heads"?: "end"|"start"|"both" (default "end"), "half"?: "whole"|"left"|"right" (the half left or right of the line's direction; default "whole"), "curved"?: bool (along the circle through the first, middle and last vertex, or per segment through each two segments; default true), "perSegment"?: bool (one per segment; false: one per part, from its first vertex to its last, curved or straight as "curved" says; default true), "outline"?: "#RRGGBB"|"#RRGGBBAA"|null (as wide as the stroke; null: none)}|null (lengths 0 to 100; an arrow along the line filled in the stroke's colour, instead of a line, shifted by "offset" (a curved one away from its circle's centre when positive); with markers too, both drawn, the arrow under them; on a point layer kept but not drawn, which is said; a key it doesn't read is said; cap, join and dash don't apply, said when given other than the stroke had), "gradient"?: {"from": "#RRGGBB"|"#RRGGBBAA", "to": "#RRGGBB"|"#RRGGBBAA"}|null (the line's colour at its first vertex and at its last, changing with the distance along it, in place of "color", which is kept but not drawn, said when given other than the stroke had; a line of several parts fades once, through its parts in turn, and lines merged by layer.mergeFeatures each on their own; markers and arrows don't take it, which is said)}] (drawn bottom first; [] goes back to the single stroke, or for a class to the layer's strokes; on a point layer they are its marks: each stroke's markers drawn at the point in place of the symbol's, "offsetAlong" shifting a mark right and "offset" down, both turned with its "angle", and "rotate" turning it by layer.markerRotation's field), "value"?: text|number (a Unique Values class's own strokes), "index"?: number (a Graduated Colors class's, 0 = the lowest), "other"?: true (Unique Values' <all other values>)}"##,
             ),
         C::new("layer.fillLayers", "Fill Layers", "Style › Drawing", fill_layers).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_polygon_features)
@@ -1382,6 +1385,10 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
     // The keys in `ignored`, to keep each once however many a call gives.
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut unseen_arrows = 0;
+    // The same of its gradient.
+    let (mut unread_gradient_keys, mut seen_gradient_keys) = (Vec::new(), std::collections::HashSet::new());
+    let mut undrawn_gradients = 0;
+    let mut undrawn_colors = 0;
     for (i, v) in list.iter().enumerate() {
         let o = v.as_object().ok_or_else(|| format!("stroke {} is not an object", i + 1))?;
         let color = match o.get("color") {
@@ -1453,11 +1460,21 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
                 Some(arrow)
             }
         };
+        let gradient = match o.get("gradient") {
+            None | Some(Value::Null) => None,
+            Some(g) => {
+                let (gradient, unknown) = line_gradient(g).map_err(|e| format!("stroke {}: gradient: {e}", i + 1))?;
+                unread_gradient_keys.extend(unknown.into_iter().filter(|k| seen_gradient_keys.insert(*k)));
+                Some(gradient)
+            }
+        };
         let (width, offset) = (num("width")?, num("offset")?.unwrap_or(0.0));
         let was = before.get(i).copied().unwrap_or_default();
         let drawn_as_marks = arrow.is_some() || marks.last().is_some_and(Option::is_some);
         undrawn_line_keys += usize::from(drawn_as_marks && (cap != was.cap || join != was.join || dash != was.dash));
-        strokes.push(LineStroke { color, width, offset, cap, join, level, dash, markers: None, arrow });
+        undrawn_gradients += usize::from(drawn_as_marks && gradient.is_some() && (gradient != was.gradient || was.fade().is_some()));
+        undrawn_colors += usize::from(!drawn_as_marks && gradient.is_some() && color.is_some() && color != was.color);
+        strokes.push(LineStroke { color, width, offset, cap, join, level, dash, markers: None, arrow, gradient });
     }
     // Every stroke's markers read without their images first, then those checked: a call refused
     // for a later stroke's markers checks no new image either (one kept already and refused is
@@ -1511,6 +1528,27 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
             false,
         );
     }
+    if let Some(said) = crate::ignored_keys("layer.lineStrokes gradient", unread_gradient_keys, GRADIENT_KEYS) {
+        s.notify(said, false);
+    }
+    if undrawn_colors > 0 {
+        s.notify_text(
+            crate::notice_text::NoticeText::format(
+                "{n} stroke(s) keep a colour but aren't drawn in it: their gradient is drawn",
+                [("n", undrawn_colors.to_string().into())],
+            ),
+            false,
+        );
+    }
+    if undrawn_gradients > 0 {
+        s.notify_text(
+            crate::notice_text::NoticeText::format(
+                "{n} stroke(s) drawn as markers or an arrow keep a gradient but aren't drawn with it: it applies to a line",
+                [("n", undrawn_gradients.to_string().into())],
+            ),
+            false,
+        );
+    }
     if unseen_arrows > 0 {
         s.notify(format!("{unseen_arrows} arrow(s) kept on a point layer's strokes but not drawn: a point draws its markers only"), false);
     }
@@ -1520,6 +1558,9 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
 /// The keys a stroke's `arrow` reads ([`line_arrow`]).
 pub(crate) const ARROW_KEYS: &[&str] =
     &["startWidth", "endWidth", "headLength", "headThickness", "heads", "half", "curved", "perSegment", "outline"];
+
+/// The keys a stroke's `gradient` reads ([`line_gradient`]).
+const GRADIENT_KEYS: &[&str] = &["from", "to"];
 
 /// The alpha a polygon fill gets back when No Fill is turned off: a new polygon symbol's.
 fn shown_fill_alpha() -> u8 {
@@ -2259,6 +2300,18 @@ fn line_arrow(v: &Value) -> Result<(rustgis_map::LineArrow, Vec<&str>), String> 
         outline,
     };
     Ok((arrow, unknown))
+}
+
+/// A stroke's `gradient` (`layer.lineStrokes`): both its colours, and the keys it doesn't read, to
+/// be said.
+fn line_gradient(v: &Value) -> Result<(rustgis_map::LineGradient, Vec<&str>), String> {
+    let o = v.as_object().ok_or("an object, such as {\"from\": \"#FFD54F\", \"to\": \"#B71C1C\"}")?;
+    let color = |k: &str| {
+        let c = o.get(k).and_then(Value::as_str).and_then(Rgba::from_hex);
+        c.ok_or_else(|| format!("{k} must be #RRGGBB or #RRGGBBAA"))
+    };
+    let unknown = o.keys().map(String::as_str).filter(|k| !GRADIENT_KEYS.contains(k)).collect();
+    Ok((rustgis_map::LineGradient { from: color("from")?, to: color("to")? }, unknown))
 }
 
 /// A stroke's `markers`: what it draws along the line instead of a line, and where.
@@ -14689,12 +14742,7 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
     let mut patches_capped = 0usize;
     let (mut undetailed, mut details_capped) = (0usize, 0usize);
     for layout in &mut s.project.layouts {
-        let frames: Vec<u32> = layout
-            .elements
-            .iter()
-            .filter(|e| matches!(&e.kind, rustgis_map::layout::ElementKind::MapFrame { map: m, .. } if m.eq_ignore_ascii_case(&map)))
-            .map(|e| e.id)
-            .collect();
+        let frames: Vec<_> = references::frames(&layout.elements, &map).collect();
         for e in &mut layout.elements {
             if let rustgis_map::layout::ElementKind::Legend {
                 frame,
@@ -15076,18 +15124,6 @@ fn renamed_statistics(text: &str, limit: usize, braces: bool, replace: &mut impl
     }
 }
 
-/// The ids of `layout`'s map frames showing the map `map`.
-fn frames_showing(layout: &rustgis_map::layout::Layout, map: &str) -> Vec<u32> {
-    layout
-        .elements
-        .iter()
-        .filter_map(|e| match &e.kind {
-            rustgis_map::layout::ElementKind::MapFrame { map: m, .. } if m.eq_ignore_ascii_case(map) => Some(e.id),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Carries typed references to a renamed layer along with it. Map-local references and layout
 /// frames stay in their map. A name still present there keeps its references, as legends do;
 /// project-wide references without a map stay unchanged when another map still has that name.
@@ -15096,7 +15132,6 @@ fn frames_showing(layout: &rustgis_map::layout::Layout, map: &str) -> Vec<u32> {
 /// name or ID. Script text, tool parameters and command history are not rewritten.
 fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
     use rustgis_map::design::{Elevation, TopologyRule};
-    use rustgis_map::layout::ElementKind;
 
     let case_only = old.eq_ignore_ascii_case(new);
     let old_present = !case_only && s.map().layers.iter().any(|l| l.name.eq_ignore_ascii_case(old));
@@ -15179,15 +15214,7 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
                 replace(layer);
             }
             let map_name = s.map().name.clone();
-            for layout in &mut s.project.layouts {
-                if let Some(series) = &mut layout.series
-                    && layout.elements.iter().any(|e| {
-                        e.id == series.frame && matches!(&e.kind, ElementKind::MapFrame { map, .. } if map.eq_ignore_ascii_case(&map_name))
-                    })
-                {
-                    replace(&mut series.layer);
-                }
-            }
+            references::series(&mut s.project, &map_name, &mut replace);
         }
         return;
     }
@@ -15216,60 +15243,28 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
     let mut texts_with_braces = 0usize;
     // A name with a brace can't be written into a token: the texts keep the old one.
     let braces = new.contains(['{', '}']);
-    for layout in &mut s.project.layouts {
-        let frames = frames_showing(layout, &map_name);
-        // A text's layer statistics (#2853) read the map of the layout's first frame.
-        let texts_read_this_map = layout.first_frame().is_some_and(|f| frames.contains(&f));
-        for element in &mut layout.elements {
-            match &mut element.kind {
-                ElementKind::Table { frame, layer, .. } | ElementKind::Chart { frame, layer, .. } if frames.contains(frame) => {
-                    replace(layer)
-                }
-                ElementKind::Colorbar { frame, layer: Some(layer), .. } if frames.contains(frame) => replace(layer),
-                ElementKind::Profile(p) if frames.contains(&p.frame) => {
-                    replace(&mut p.layer);
-                    if let Some(fills) = &mut p.fills {
-                        replace(&mut fills.layer);
-                    }
-                }
-                ElementKind::Bivariate(key) if frames.contains(&key.frame) => replace(&mut key.layer),
-                // A frame of this map shaped by its layer (#3457).
-                ElementKind::MapFrame { shape: rustgis_map::layout::FrameShape::Layer { layer, .. }, .. }
-                    if frames.contains(&element.id) =>
-                {
-                    replace(layer)
-                }
-                ElementKind::Text { text, literal: false, .. } if texts_read_this_map => {
-                    match renamed_statistics(text, rustgis_map::layout::MAX_TEXT_CHARS, braces, &mut replace) {
-                        Renamed::To(renamed) => *text = renamed,
-                        Renamed::TooLong => texts_too_long += 1,
-                        Renamed::Braces => texts_with_braces += 1,
-                        Renamed::Same => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(series) = &mut layout.series
-            && frames.contains(&series.frame)
-        {
-            replace(&mut series.layer);
-        }
-    }
-    // A presentation's map page draws its title over its own map, where a layer statistic is filled
-    // in (#2853).
     let mut titles_too_long = 0usize;
     let mut titles_with_braces = 0usize;
-    for page in s.project.presentations.iter_mut().flat_map(|p| &mut p.pages) {
-        if matches!(&page.kind, rustgis_map::presentation::PageKind::Map { map, .. } if map.eq_ignore_ascii_case(&map_name)) {
-            match renamed_statistics(&page.title, rustgis_map::presentation::MAX_TITLE, braces, &mut replace) {
-                Renamed::To(renamed) => page.title = renamed,
-                Renamed::TooLong => titles_too_long += 1,
-                Renamed::Braces => titles_with_braces += 1,
-                Renamed::Same => {}
+    references::publications(&mut s.project, &map_name, |reference| {
+        let (text, limit, too_long, with_braces) = match reference {
+            Reference::Element { layer, fills } => {
+                replace(layer);
+                if let Some(fill) = fills {
+                    replace(fill);
+                }
+                return;
             }
+            Reference::Series(layer) => return replace(layer),
+            Reference::Text(text) => (text, rustgis_map::layout::MAX_TEXT_CHARS, &mut texts_too_long, &mut texts_with_braces),
+            Reference::Title(text) => (text, rustgis_map::presentation::MAX_TITLE, &mut titles_too_long, &mut titles_with_braces),
+        };
+        match renamed_statistics(text, limit, braces, &mut replace) {
+            Renamed::To(renamed) => *text = renamed,
+            Renamed::TooLong => *too_long += 1,
+            Renamed::Braces => *with_braces += 1,
+            Renamed::Same => {}
         }
-    }
+    });
     // These items do not record a map; changing an ambiguous name would redirect references
     // used with another map. Keep those spellings until the user chooses their intended layer.
     let shared = s.project.maps.iter().enumerate().any(|(i, map)| {
@@ -15439,8 +15434,7 @@ pub(super) fn drop_layers_before_rename(s: &mut Session, ids: &[u32], rename: Op
 fn follow_removal(s: &mut Session, names: &[String], removed_masks: &RemovedMasks, settings: Option<NoticeText>) {
     terrain_follows_removal(s, names);
     square_labels_follow_removal(s, names);
-    layouts_follow_removal(s, names);
-    pages_follow_removal(s, names);
+    publications_follow_removal(s, names);
     if let Some(notice) = settings {
         s.notify_text(notice, false);
     }
@@ -15706,50 +15700,46 @@ fn layers_follow_removal(s: &mut Session, names: &[String], removed_masks: &Remo
     ))
 }
 
-/// After layers called `names` are removed: a table's, chart's, colorbar's, profile's or bivariate
-/// key's layer, and a text's layer statistics (#2853), keep the name, so a layer of that name brings
-/// them back, and are drawn without it meanwhile: how many elements, said once. Which elements read
-/// the active map is as for a rename (`references_follow_layer`).
-fn layouts_follow_removal(s: &mut Session, names: &[String]) {
-    use rustgis_map::layout::ElementKind;
-
-    let gone: Vec<&String> = names.iter().filter(|n| named_layers(s, n) == 0).collect();
-    let map_name = &s.map().name;
-    // The removed names some element reads, each once.
-    let mut named: Vec<&str> = Vec::new();
-    let mut count = 0usize;
-    for layout in &s.project.layouts {
-        let frames = frames_showing(layout, map_name);
-        let texts_read_this_map = layout.first_frame().is_some_and(|f| frames.contains(&f));
-        for element in &layout.elements {
-            let reads: Vec<&str> = match &element.kind {
-                ElementKind::Table { frame, layer, .. } | ElementKind::Chart { frame, layer, .. } if frames.contains(frame) => {
-                    vec![layer]
-                }
-                ElementKind::Colorbar { frame, layer: Some(layer), .. } if frames.contains(frame) => vec![layer],
-                ElementKind::Profile(p) if frames.contains(&p.frame) => {
-                    std::iter::once(&p.layer).chain(p.fills.as_ref().map(|f| &f.layer)).map(String::as_str).collect()
-                }
-                ElementKind::Bivariate(key) if frames.contains(&key.frame) => vec![&key.layer],
-                ElementKind::Text { text, literal: false, .. } if texts_read_this_map => {
-                    rustgis_map::layout::stat_tokens(text).iter().map(|t| t.layer).collect()
-                }
-                // A frame shaped by its polygons (#3457), drawn as its rectangle without them.
-                ElementKind::MapFrame { shape: rustgis_map::layout::FrameShape::Layer { layer, .. }, .. }
-                    if frames.contains(&element.id) =>
-                {
-                    vec![layer]
-                }
-                _ => continue,
-            };
-            count += usize::from(reads_removed(&reads, &gone, &mut named));
-        }
+/// Count without editing. Layout elements and pages keep each name so a layer
+/// of that name brings the reference back. Report the two kinds separately.
+fn publications_follow_removal(s: &mut Session, names: &[String]) {
+    if s.project.layouts.is_empty() && s.project.presentations.is_empty() {
+        return;
     }
+    let gone: Vec<_> = names.iter().filter(|n| named_layers(s, n) == 0).collect();
+    if gone.is_empty() {
+        return;
+    }
+    let map = s.map().name.clone();
+    let (mut count, mut pages) = (0, 0);
+    let (mut named, mut page_names) = (Vec::new(), Vec::new());
+    references::publications(&mut s.project, &map, |reference| {
+        let (total, affected) = match reference {
+            Reference::Element { .. } | Reference::Text(_) => (&mut count, &mut named),
+            Reference::Series(_) | Reference::Title(_) => (&mut pages, &mut page_names),
+        };
+        let lost = match reference {
+            Reference::Element { layer, fills: Some(fill) } => reads_removed(&[layer, fill], &gone, affected),
+            Reference::Element { layer, fills: None } | Reference::Series(layer) => reads_removed(&[layer], &gone, affected),
+            Reference::Text(text) | Reference::Title(text) => {
+                let reads: Vec<_> = rustgis_map::layout::stat_tokens(text).iter().map(|t| t.layer).collect();
+                reads_removed(&reads, &gone, affected)
+            }
+        };
+        *total += usize::from(lost);
+    });
     let keys = [
         "{count} layout element(s) name the removed layer {names}: they are drawn without it until a layer of that name comes back",
         "{count} layout element(s) name the removed layers {names}: they are drawn without it until a layer of that name comes back",
     ];
     if let Some(notice) = removed_notice(keys, count, &named) {
+        s.notify_text(notice, false);
+    }
+    let keys = [
+        "{count} map series or presentation title(s) name the removed layer {names}: a series exports only its current page, and a title shows the figure as written, until a layer of that name comes back",
+        "{count} map series or presentation title(s) name the removed layers {names}: a series exports only its current page, and a title shows the figure as written, until a layer of that name comes back",
+    ];
+    if let Some(notice) = removed_notice(keys, pages, &page_names) {
         s.notify_text(notice, false);
     }
 }
@@ -15806,39 +15796,6 @@ fn reads_removed<'a>(reads: &[&str], gone: &[&'a String], named: &mut Vec<&'a st
         }
     }
     lost
-}
-
-/// After layers called `names` are removed: a map series' index layer, and the layer statistics
-/// (#2853) in a presentation map page's title, keep the name, so a layer of that name brings them
-/// back: how many series and titles, said once (#3075). Which of them read the active map is as for
-/// a rename (`references_follow_layer`).
-fn pages_follow_removal(s: &mut Session, names: &[String]) {
-    use rustgis_map::presentation::PageKind;
-
-    let gone: Vec<&String> = names.iter().filter(|n| named_layers(s, n) == 0).collect();
-    let map_name = &s.map().name;
-    let mut named: Vec<&str> = Vec::new();
-    let mut count = 0usize;
-    for layout in &s.project.layouts {
-        if let Some(series) = &layout.series
-            && frames_showing(layout, map_name).contains(&series.frame)
-        {
-            count += usize::from(reads_removed(&[&series.layer], &gone, &mut named));
-        }
-    }
-    for page in s.project.presentations.iter().flat_map(|p| &p.pages) {
-        if matches!(&page.kind, PageKind::Map { map, .. } if map.eq_ignore_ascii_case(map_name)) {
-            let reads: Vec<&str> = rustgis_map::layout::stat_tokens(&page.title).iter().map(|t| t.layer).collect();
-            count += usize::from(reads_removed(&reads, &gone, &mut named));
-        }
-    }
-    let keys = [
-        "{count} map series or presentation title(s) name the removed layer {names}: a series exports only its current page, and a title shows the figure as written, until a layer of that name comes back",
-        "{count} map series or presentation title(s) name the removed layers {names}: a series exports only its current page, and a title shows the figure as written, until a layer of that name comes back",
-    ];
-    if let Some(notice) = removed_notice(keys, count, &named) {
-        s.notify_text(notice, false);
-    }
 }
 
 /// After layers called `names` are removed: point labels turned square to one of them (#2263),

@@ -1265,16 +1265,19 @@ fn georeference_points_are_typed_in_a_table() {
     // None of the table's text boxes lacks a name.
     let unnamed = h.unnamed_widgets();
     assert!(unnamed.is_empty(), "each coordinate cell is named for a screen reader: {unnamed:?}");
-    // The table's cells are the text boxes between its "Column" heading and "Add Row": wherever the other
+    // The table's cells are the text boxes under its "Column" heading, in the dock under the map: wherever the other
     // boxes (search, filters) are, and however many rows there are.
+    // (The headings are those of the points in degrees, the system this test types them in.)
     let cells = |h: &egui_kittest::Harness<'_, RustGisApp>| {
-        let (top, bottom) = (h.get_by_role_and_label(Role::Label, "Column").rect().bottom(), h.get_by_label("Add Row").rect().top());
-        h.query_all_by_role(Role::TextInput).filter(|n| n.rect().top() > top && n.rect().bottom() < bottom).count()
+        ["Column", "Row", "Lon", "Lat"].into_iter().map(|head| h.query_all_by_role_and_label(Role::TextInput, head).count()).sum::<usize>()
     };
     assert_eq!(cells(&h), 8, "two rows of four");
     for (i, text) in ["0", "0", "10", "50", "2", "2", "10.02", "49.98"].into_iter().enumerate() {
-        let (top, bottom) = (h.get_by_role_and_label(Role::Label, "Column").rect().bottom(), h.get_by_label("Add Row").rect().top());
-        let cell = h.query_all_by_role(Role::TextInput).filter(|n| n.rect().top() > top && n.rect().bottom() < bottom).nth(i).unwrap();
+        // Row by row, left to right: the cells named by a heading, in the order they are drawn.
+        let mut named: Vec<_> =
+            ["Column", "Row", "Lon", "Lat"].into_iter().flat_map(|head| h.query_all_by_role_and_label(Role::TextInput, head)).collect();
+        named.sort_by(|a, b| (a.rect().top().round(), a.rect().left()).partial_cmp(&(b.rect().top().round(), b.rect().left())).unwrap());
+        let cell = named.into_iter().nth(i).unwrap();
         cell.click();
         cell.type_text(text);
         h.step();
@@ -2861,6 +2864,30 @@ fn plugins_can_have_a_tab_of_their_own() {
     h.step();
     assert!(h.state().ui.hidden_tabs.contains(&"plugin:ui-tab".to_string()));
     h.state_mut().run("ui.customizeRibbon", json!({"tab": "plugin:ui-tab"})).unwrap();
+    // So does one group of it, by its label (#5462).
+    h.state_mut().ui.tab = "plugin:ui-tab".into();
+    h.state_mut().run("ui.customizeRibbon", json!({"tab": "plugin:ui-tab", "group": "Things"})).unwrap();
+    h.step();
+    h.step();
+    assert_eq!(h.query_all_by_label("Tab Hello").count(), 0);
+    h.state_mut().run("ui.customizeRibbon", json!({"tab": "plugin:ui-tab", "group": "Things"})).unwrap();
+    h.step();
+    h.step();
+    assert_eq!(h.query_all_by_label("Tab Hello").count(), 1);
+    // And the group of a plugin without a tab of its own, on the Plugins tab, by the plugin's id.
+    let mut shared: serde_json::Value = serde_json::from_str(&rp::testing::manifest("ui-shared", &[])).unwrap();
+    shared["commands"][0]["label"] = json!("Shared Hello");
+    let pkg = rp::testing::zip_of(&[("plugin.json", shared.to_string().as_bytes()), ("plugin.wasm", &rp::testing::wasm())]);
+    rp::load(rp::Package::from_zip(&pkg).unwrap(), "test").unwrap();
+    h.state_mut().ui.tab = "Plugins".into();
+    h.step();
+    h.step();
+    assert_eq!(h.query_all_by_label("Shared Hello").count(), 1);
+    h.state_mut().run("ui.customizeRibbon", json!({"tab": "Plugins", "group": "plugin:ui-shared"})).unwrap();
+    h.step();
+    h.step();
+    assert_eq!(h.query_all_by_label("Shared Hello").count(), 0);
+    rp::unload("ui-shared");
     // A disabled plugin's tab goes, and the ribbon falls back to the Plugins tab.
     h.state_mut().ui.tab = "plugin:ui-tab".into();
     rp::set_enabled("ui-tab", false).unwrap();
