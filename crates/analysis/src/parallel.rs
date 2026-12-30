@@ -31,6 +31,35 @@ pub(crate) fn threads_for(items: usize, min_items: usize) -> usize {
     cores().min(items.div_ceil(BATCH)).max(1)
 }
 
+/// The vertices past which features too few for their tool's count threshold are still made on
+/// several threads, one for each this many, up to one a feature: below it, starting a thread costs
+/// more than it saves. Measured on Clip, Buffer and Feature To Point (#4678).
+pub(crate) const THREAD_VERTICES: usize = 50_000;
+
+/// [`threads_for`] for `items` features. Below `min_items`, by their vertices, `vertices()`, asked
+/// only then: one thread for each [`THREAD_VERTICES`], up to one a feature, so a few large features
+/// still share the work. Always one in the browser.
+pub(crate) fn threads_for_features(items: usize, min_items: usize, vertices: impl FnOnce() -> usize) -> usize {
+    if cfg!(target_arch = "wasm32") || items < 2 {
+        return 1;
+    }
+    if items >= min_items {
+        return threads_for(items, min_items);
+    }
+    cores().min(items).min(vertices() / THREAD_VERTICES).max(1)
+}
+
+/// [`threads_for_features`], each thread holding up to `scratch_bytes` at its peak: beyond one
+/// thread's, no more than [`scratch_budget`] holds.
+pub(crate) fn threads_for_features_scratch(
+    items: usize,
+    min_items: usize,
+    scratch_bytes: usize,
+    vertices: impl FnOnce() -> usize,
+) -> usize {
+    threads_for_features(items, min_items, vertices).min(1 + scratch_budget() / scratch_bytes.max(1))
+}
+
 /// How many threads to make `items` long items on, one at a time ([`try_map_each_on`]): one below
 /// `min_items` and in the browser, no more than there are items, and, beyond one thread's
 /// `scratch_bytes`, no more than [`scratch_budget`] holds.
@@ -172,29 +201,24 @@ pub(crate) fn try_map<T: Sync, S, R: Send, E: Send + From<Cancelled>>(
     try_map_on(items, threads_for(items.len(), min_items), scratch, f)
 }
 
-/// [`try_map`] on `threads` threads, this one among them. Each takes the next [`BATCH`] of items
-/// until none are left or one has failed, so the work is shared however it is spread, and the
-/// results go back in their places. A thread that can't start (a limit on threads, say) leaves
-/// its share to the others; one that panics passes its panic on, as an item made here would.
-pub(crate) fn try_map_on<T: Sync, S, R: Send, E: Send + From<Cancelled>>(
+/// [`try_map`] of features, `vertices` giving each one's: fewer than `min_items` of them are made on
+/// several threads too when they are large ([`threads_for_features`]).
+pub(crate) fn try_map_features<T: Sync, S, R: Send, E: Send + From<Cancelled>>(
     items: &[T],
-    threads: usize,
+    min_items: usize,
+    vertices: impl Fn(&T) -> usize,
     scratch: impl Fn() -> S + Sync,
     f: impl Fn(&mut S, usize, &T) -> Result<R, E> + Sync,
 ) -> Result<Vec<R>, E> {
-    try_map_by(items.len(), threads, BATCH, true, scratch, |state, i| f(state, i, &items[i]))
+    let threads = threads_for_features(items.len(), min_items, || items.iter().map(&vertices).fold(0, usize::saturating_add));
+    try_map_on(items, threads, scratch, f)
 }
 
-/// The items each of `threads` threads takes at a time from `left` items: one each when there are
-/// few per thread, so long items lying together are shared out, up to [`BATCH`] when there are
-/// many, so cheap items don't wait on taking them.
-fn shared_take(left: usize, threads: usize) -> usize {
-    (left / threads.max(1).saturating_mul(BATCH)).clamp(1, BATCH)
-}
-
-/// [`try_map_on`], each thread taking [`shared_take`] items at a time: every thread gets work from
-/// a short run of long items, which batches of [`BATCH`] would leave to a few.
-pub(crate) fn try_map_shared_on<T: Sync, S, R: Send, E: Send + From<Cancelled>>(
+/// [`try_map`] on `threads` threads, this one among them. Each takes the next [`shared_take`] of
+/// items until none are left or one has failed, so the work is shared however it is spread, and
+/// the results go back in their places. A thread that can't start (a limit on threads, say) leaves
+/// its share to the others; one that panics passes its panic on, as an item made here would.
+pub(crate) fn try_map_on<T: Sync, S, R: Send, E: Send + From<Cancelled>>(
     items: &[T],
     threads: usize,
     scratch: impl Fn() -> S + Sync,
@@ -203,12 +227,19 @@ pub(crate) fn try_map_shared_on<T: Sync, S, R: Send, E: Send + From<Cancelled>>(
     try_map_by(items.len(), threads, shared_take(items.len(), threads), true, scratch, |state, i| f(state, i, &items[i]))
 }
 
+/// The items each of `threads` threads takes at a time from `left` items: one each when there are
+/// few per thread, so long items lying together are shared out, up to [`BATCH`] when there are
+/// many, so cheap items don't wait on taking them.
+pub(crate) fn shared_take(left: usize, threads: usize) -> usize {
+    (left / threads.max(1).saturating_mul(BATCH)).clamp(1, BATCH)
+}
+
 /// The items each thread makes per run of [`try_map_runs_on`]: enough that starting the threads
 /// costs nothing beside them, few enough that what a run holds is small beside a large layer.
 /// Small in tests, so they cross from one run to the next.
 const RUN_PER_THREAD: usize = if cfg!(test) { 2 } else { 4096 };
 
-/// [`try_map_shared_on`] a run of items at a time, each run's results handed to `sink` in order, with
+/// [`try_map_on`] a run of items at a time, each run's results handed to `sink` in order, with
 /// their item, before the next run is made: the same calls of `sink` in the same order as after
 /// one [`try_map_on`] of them all, without holding every item's result at once. A tool whose
 /// results become its output's rows thus holds its output once and a run of results beside it,
@@ -223,7 +254,7 @@ pub(crate) fn try_map_runs_on<T: Sync, S, R: Send, E: Send + From<Cancelled>>(
     let run = threads.max(1).saturating_mul(RUN_PER_THREAD);
     for (k, chunk) in items.chunks(run).enumerate() {
         let start = k.saturating_mul(run);
-        let made = try_map_shared_on(chunk, threads, &scratch, |s, i, t| f(s, start.saturating_add(i), t))?;
+        let made = try_map_on(chunk, threads, &scratch, |s, i, t| f(s, start.saturating_add(i), t))?;
         for (t, r) in chunk.iter().zip(made) {
             sink(t, r)?;
         }
@@ -260,7 +291,21 @@ pub(crate) fn try_map_indices<S, R: Send, E: Send + From<Cancelled>>(
     scratch: impl Fn() -> S + Sync,
     f: impl Fn(&mut S, usize) -> Result<R, E> + Sync,
 ) -> Result<Vec<R>, E> {
-    try_map_by(len, threads_for(len, min_items), BATCH, true, scratch, f)
+    let threads = threads_for(len, min_items);
+    try_map_by(len, threads, shared_take(len, threads), true, scratch, f)
+}
+
+/// [`try_map_indices`] of a layer's rows, `vertices` giving each one's: fewer than `min_items` of
+/// them are made on several threads too when they are large ([`threads_for_features`]).
+pub(crate) fn try_map_rows<S, R: Send, E: Send + From<Cancelled>>(
+    len: usize,
+    min_items: usize,
+    vertices: impl Fn(usize) -> usize,
+    scratch: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, usize) -> Result<R, E> + Sync,
+) -> Result<Vec<R>, E> {
+    let threads = threads_for_features(len, min_items, || (0..len).map(&vertices).fold(0, usize::saturating_add));
+    try_map_by(len, threads, shared_take(len, threads), true, scratch, f)
 }
 
 /// Maps by position, each thread taking `take` items at a time.
@@ -381,6 +426,27 @@ impl Drop for StopOnPanic<'_> {
 mod tests {
     use super::*;
 
+    /// A few features share the threads by their vertices, a thread for each [`THREAD_VERTICES`]
+    /// up to one a feature; few small ones stay on one, sized without starting any; many are
+    /// counted as before, without a sizing pass; and one feature is never split.
+    #[test]
+    fn few_large_features_share_the_threads_and_few_small_ones_dont() {
+        let cores = cores();
+        assert_eq!(threads_for_features(10, 256, || 10 * 100), 1);
+        assert_eq!(threads_for_features(200, 256, || 200 * 100), 1);
+        assert_eq!(threads_for_features(10, 256, || 10 * 150_000), cores.min(10));
+        assert_eq!(threads_for_features(4, 256, || 3 * THREAD_VERTICES), cores.min(3));
+        assert_eq!(threads_for_features(1, 256, || panic!("one feature was sized")), 1);
+        assert_eq!(threads_for_features(300, 256, || panic!("many features were sized")), threads_for(300, 256));
+        assert_eq!(threads_for_features_scratch(10, 256, usize::MAX, || 10 * 150_000), 1);
+        // On any number of threads, the results come back in their order.
+        let items: Vec<usize> = (0..10).collect();
+        let made = try_map_features(&items, 256, |_| THREAD_VERTICES, || (), |_, i, &n| Ok::<_, Cancelled>((i, n))).unwrap();
+        assert_eq!(made, items.iter().map(|&n| (n, n)).collect::<Vec<_>>());
+        let rows = try_map_rows(10, 256, |_| THREAD_VERTICES, || (), |_, i| Ok::<_, Cancelled>(i * 3)).unwrap();
+        assert_eq!(rows, (0..10).map(|i| i * 3).collect::<Vec<_>>());
+    }
+
     /// A short run of long items is taken an item at a time, so every thread gets some; a long
     /// run [`BATCH`] at a time. The results are in their order either way.
     #[test]
@@ -391,7 +457,7 @@ mod tests {
         assert_eq!(shared_take(1 << 20, 8), BATCH);
         assert_eq!(shared_take(0, 0), 1);
         let items: Vec<usize> = (0..40).collect();
-        let made = try_map_shared_on(&items, 4, || (), |_, i, &n| Ok::<_, Cancelled>((i, n * 2))).unwrap();
+        let made = try_map_on(&items, 4, || (), |_, i, &n| Ok::<_, Cancelled>((i, n * 2))).unwrap();
         assert_eq!(made, items.iter().map(|&n| (n, n * 2)).collect::<Vec<_>>());
     }
 

@@ -226,7 +226,14 @@ pub(crate) fn geodesic_buffers_with_limit(
     metres: f64,
     limit: usize,
 ) -> Result<(Vec<Option<Geometry>>, usize), &'static str> {
-    buffers_on(geoms, |g| Some(Cow::Borrowed(*g)), metres, crate::parallel::threads_for(geoms.len(), PARALLEL_FEATURES), limit)
+    let vertices = || geoms.iter().map(|g| g.coord_count()).fold(0, usize::saturating_add);
+    buffers_on(
+        geoms,
+        |g| Some(Cow::Borrowed(*g)),
+        metres,
+        crate::parallel::threads_for_features(geoms.len(), PARALLEL_FEATURES, vertices),
+        limit,
+    )
 }
 
 /// [`geodesic_buffers_with_limit`] of rows, each built on the thread that buffers it rather than
@@ -236,7 +243,8 @@ pub(crate) fn geodesic_buffers_of_rows(
     metres: f64,
     limit: usize,
 ) -> Result<(Vec<Option<Geometry>>, usize), &'static str> {
-    buffers_on(rows, |r| r.geometry(), metres, crate::parallel::threads_for(rows.len(), PARALLEL_FEATURES), limit)
+    let vertices = || rows.iter().map(|r| r.coord_count()).fold(0, usize::saturating_add);
+    buffers_on(rows, |r| r.geometry(), metres, crate::parallel::threads_for_features(rows.len(), PARALLEL_FEATURES, vertices), limit)
 }
 
 /// [`geodesic_buffers_with_limit`] of `items`, `shape` giving each one's geometry, on `threads`
