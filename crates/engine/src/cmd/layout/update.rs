@@ -1702,7 +1702,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     // or scale bar moved, whose ink can then run off the page, too.
     // A legend's title or subtitle too: its lines may not fit the box they are wrapped to (#3129).
     if shown
-        || TEXT_FIT_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+        || TEXT_FIT_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null() || *k == "flowPolygon"))
         || BAR_FIT_KEYS.iter().any(|k| p.get(*k).is_some())
         || given(&["title", "subtitle"])
         // `null` too, which gives the title its own weight or ink back (#3676).

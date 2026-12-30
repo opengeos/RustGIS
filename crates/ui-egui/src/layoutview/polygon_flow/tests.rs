@@ -200,3 +200,38 @@ fn sketch_and_drag_reflow_on_page() {
     app.layout.cancel_tool();
     assert_eq!(app.session.project.layouts[li], before);
 }
+
+#[test]
+fn invalid_boundary_edits_drop_the_cached_preview() {
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"template":"blank"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let id = app.run("layout.addElement", json!({"kind":"text","text":"Test","flowPolygon":[[0,0],[1,0],[1,1],[0,1]]})).unwrap()["element"]
+        .as_u64()
+        .unwrap() as u32;
+    let mut page = app.session.project.layouts[li].clone();
+    let mut d = Draft::new(page.instance_id());
+    d.target = Some(id);
+    d.points = copied(page.element(id).unwrap()).unwrap();
+    app.layout.flow = Some(d);
+    app.layout.selected = Some(id);
+    assert!(active(&app.layout, &page));
+    page.element_mut(id).unwrap().anchor = Some(rustgis_engine::map::layout::Anchor { frame: 2, lon: 0., lat: 0. });
+    assert!(!active(&app.layout, &page));
+    page.element_mut(id).unwrap().anchor = None;
+    if let ElementKind::Text { rotation, .. } = &mut page.element_mut(id).unwrap().kind {
+        *rotation = 30.;
+    }
+    assert!(!active(&app.layout, &page));
+    app.layout.selected = None;
+    app.layout.key = Some((0, li, [100, 100], 0, 0, 0));
+    let mut h = egui_kittest::Harness::builder().build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            controls(app, ui, li, &page);
+        },
+        app,
+    );
+    h.run_steps(2);
+    assert!(!h.state().layout.drawing_text());
+    assert!(h.state().layout.key.is_none());
+}

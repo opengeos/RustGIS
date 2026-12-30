@@ -288,3 +288,25 @@ fn a_polygon_overflow_warns_only_in_the_preview_region_that_shows_it() {
         assert_eq!(s.notices_since(mark).iter().any(|n| n.text.contains("Text is cut off")), warning);
     }
 }
+
+#[test]
+fn polygon_clear_respects_locks_and_checks_the_restored_box() {
+    let mut s = blank();
+    let id = s
+        .run(
+            "layout.addElement",
+            &json!({"kind":"text", "w":40,"h":10,"size":12,
+        "text":"first\nsecond\nthird\nfourth\nfifth","flowPolygon":[[0,0],[1,0],[1,1],[0,1]]}),
+        )
+        .unwrap()["element"]
+        .clone();
+    s.run("layout.update", &json!({"element":id,"locked":true})).unwrap();
+    let clear = json!({"element":id,"flowPolygon":null});
+    let before = s.project.layouts[0].clone();
+    assert!(s.run("layout.update", &clear).unwrap_err().contains("locked"));
+    assert_eq!(s.project.layouts[0], before);
+    s.run("layout.update", &json!({"element":id,"locked":false})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &clear).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("make the box taller")));
+}

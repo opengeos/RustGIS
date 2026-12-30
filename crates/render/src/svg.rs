@@ -170,6 +170,10 @@ fn elements(
                 let plan = crate::layout::polygon_flow::compose(drawn, e, *size, style);
                 let style = plan.style;
                 let centre = (x + w / 2., y + h / 2.);
+                // Apply opacity once to the combined halo. Hold the foreground
+                // until all the fragments behind it have been written.
+                let mut foreground = String::new();
+                let mut coat = None;
                 for (index, piece) in plan.pieces.iter().enumerate() {
                     let (dx, dy, w, h) = piece.rect;
                     let (x, y) = (x + dx, y + dy);
@@ -267,11 +271,28 @@ fn elements(
                     };
                     // Its halo, as a PDF page keeps it (#1815): the text again under itself, filled and
                     // stroked in the halo's colour, in one coat at its alpha, and not read twice.
-                    let owns = lines.iter().flat_map(|(_, line, _)| line.parts().map(|(_, look)| look.color));
-                    if let Some((behind, width)) = halo.drawn(crate::layout::halo_ink(*color, owns)) {
+                    if index == 0 {
+                        // A single box can have lines below it. Only drawn lines
+                        // supply the automatic halo colour.
+                        let ink = if plan.pieces.len() == 1 {
+                            let owns = lines.iter().flat_map(|(_, line, _)| line.parts().map(|(_, look)| look.color));
+                            crate::layout::halo_ink(*color, owns)
+                        } else {
+                            let owns = plan
+                                .pieces
+                                .iter()
+                                .flat_map(|p| p.drawn.words().lines())
+                                .flat_map(|(line, _)| line.parts().map(|(_, look)| look.color));
+                            crate::layout::halo_ink(*color, owns)
+                        };
+                        coat = halo.drawn(ink);
+                        if let Some((ink, _)) = coat {
+                            let _ = writeln!(s, r#"<g aria-hidden="true" opacity="{}">"#, num(f64::from(ink.a()) / 255.0));
+                        }
+                    }
+                    if let Some((behind, width)) = coat {
                         let opaque = behind.with_alpha(255);
                         let reach = f64::from(crate::text::halo_reach(width as f32)) * 1.33 / PT_PER_MM;
-                        let _ = writeln!(s, r#"<g aria-hidden="true" opacity="{}">"#, num(f64::from(behind.a()) / 255.0));
                         let haloed = format!("{}{}", paint("fill", opaque), paint("stroke", opaque));
                         // A part in a clear colour takes none, as a clear text doesn't.
                         let own = |c: Rgba| match c.a() {
@@ -286,8 +307,8 @@ fn elements(
                             num(2.0 * reach)
                         );
                         element(&mut s, &stroked, &own);
-                        s.push_str("</g>\n");
                     }
+                    let front = if coat.is_some() { &mut foreground } else { &mut s };
                     // Its outline (#3459): the text's own stroke, over its fill or alone, as a PDF writes
                     // it, its width in points as the size is. Hatched letters are filled with a
                     // pattern of lines in the text's colour, at its angle, spacing and width.
@@ -315,7 +336,7 @@ fn elements(
                             // down).
                             for ink in &inks {
                                 let _ = writeln!(
-                                    s,
+                                    front,
                                     r#"<defs><pattern id="{}" patternUnits="userSpaceOnUse" width="{}" height="{}" patternTransform="rotate({})"><rect y="{}" width="{}" height="{}"{}/></pattern></defs>"#,
                                     pattern(*ink),
                                     num(spacing),
@@ -341,13 +362,17 @@ fn elements(
                         );
                     }
                     // A part's own colour fills it as the text's fills the rest.
-                    element(&mut s, &painted, &|c| match fill.kept() {
+                    element(front, &painted, &|c| match fill.kept() {
                         TextFill::Hatch(_) => format!(r#" fill="url(#{})""#, pattern(c)),
                         TextFill::None if outline.is_some() => String::new(),
                         // An opaque one says so in a see-through text, whose opacity it would take.
                         _ if c.a() == 255 && color.a() < 255 => format!(r#"{} fill-opacity="1""#, paint("fill", c)),
                         _ => paint("fill", c),
                     });
+                }
+                if coat.is_some() {
+                    s.push_str("</g>\n");
+                    s.push_str(&foreground);
                 }
             }
             ElementKind::Rectangle { fill, outline, width, radius, dash } => {

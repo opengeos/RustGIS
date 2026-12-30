@@ -153,7 +153,7 @@ pub(crate) const UI_COMMANDS: &[UiCommand] = &[
     UiCommand::new("ui.layoutPicture"),
     UiCommand::new("ui.layoutSelect"),
     UiCommand::new("ui.layoutTool"),
-    UiCommand::listed("ui.layoutPolygonText", "Draw Polygon Text", "Publish"),
+    UiCommand::listed("ui.layoutPolygonText", "Polygon Text", "Publish"),
     UiCommand::new("ui.learn"),
     UiCommand::new("ui.linkCursors"),
     UiCommand::new("ui.magnifier"),

@@ -48,16 +48,17 @@ pub struct TextLoss {
 // Only polygon overflow adds a word count to the existing line counts.
 impl std::fmt::Debug for TextLoss {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { id, name, left_out, flow, at_least, below_box, past_limit, off_page, unit_label } = self;
         let mut loss = f.debug_struct("TextLoss");
-        loss.field("id", &self.id).field("name", &self.name).field("left_out", &self.left_out);
-        if let Some(flow) = self.flow {
-            loss.field("flow", &flow);
+        loss.field("id", id).field("name", name).field("left_out", left_out);
+        if let Some(flow) = flow {
+            loss.field("flow", flow);
         }
-        loss.field("at_least", &self.at_least)
-            .field("below_box", &self.below_box)
-            .field("past_limit", &self.past_limit)
-            .field("off_page", &self.off_page)
-            .field("unit_label", &self.unit_label)
+        loss.field("at_least", at_least)
+            .field("below_box", below_box)
+            .field("past_limit", past_limit)
+            .field("off_page", off_page)
+            .field("unit_label", unit_label)
             .finish()
     }
 }
@@ -212,6 +213,19 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
             let mut looks = Vec::new();
             // Those of what its wrap left off past the most lines drawn.
             let mut rest = Vec::new();
+            // A text's outline is centred on its letters' edge, so half its width lies outside
+            // their ink (#3459), and can run off the page where the letters don't.
+            let stroke = match &e.kind {
+                ElementKind::Text { outline: Some(o), .. } if o.color.a() > 0 => o.in_range().width as f32 * 1.33 * ppp / 2.0,
+                _ => 0.0,
+            };
+            // Whether a part of a marked text in a colour of its own (none, the text's) has ink.
+            let shows = |own: Option<Rgba>| match &e.kind {
+                ElementKind::Text { color, fill, outline, markup: true, .. } => {
+                    rustgis_map::layout::text_shows(own.unwrap_or(*color), *fill, *outline)
+                }
+                _ => true,
+            };
             // `fits`: how many of its lines the element draws, when it decides that itself.
             let (s, size, face, align, spacing, title, broken, fits, block) = match &e.kind {
                 ElementKind::Text {
@@ -253,12 +267,17 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                             let space = style.spacing * 1.33 * ppp;
                             let parts = spread.then(|| spread_line(line, mm(width), px, style.face, space)).flatten();
                             let ink = match parts {
-                                Some(parts) => spread_bounds(&parts, px, style.face, space, |_| true),
-                                None => line.bounds(px, style.face, space),
+                                Some(parts) => spread_bounds(&parts, px, style.face, space, shows),
+                                None => line.bounds_of(px, style.face, space, shows),
                             };
                             let (x, y) = (r.x() + mm(x), r.y() + mm(y) + 0.6 * px);
                             ink.is_some_and(|i| {
-                                ink_off_page(e, r, [x + i.left(), y + i.top(), x + i.right(), y + i.bottom()], (w as f32, h as f32))
+                                ink_off_page(
+                                    e,
+                                    r,
+                                    [x + i.left() - stroke, y + i.top() - stroke, x + i.right() + stroke, y + i.bottom() + stroke],
+                                    (w as f32, h as f32),
+                                )
                             })
                         });
                         return (off_page || plan.overflow.is_some()).then(|| TextLoss {
@@ -361,19 +380,6 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 r.y() + shift + px * 0.6
             };
             let turn = Transform::from_rotate_at(e.rotation() as f32, r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
-            // A text's outline is centred on its letters' edge, so half its width lies outside
-            // their ink (#3459), and can run off the page where the letters don't.
-            let stroke = match &e.kind {
-                ElementKind::Text { outline: Some(o), .. } if o.color.a() > 0 => o.in_range().width as f32 * 1.33 * ppp / 2.0,
-                _ => 0.0,
-            };
-            // Whether a part of a marked text in a colour of its own (none, the text's) has ink.
-            let shows = |own: Option<Rgba>| match &e.kind {
-                ElementKind::Text { color, fill, outline, markup: true, .. } => {
-                    rustgis_map::layout::text_shows(own.unwrap_or(*color), *fill, *outline)
-                }
-                _ => true,
-            };
             let lines = s.lines();
             let (mut cut, mut left_out, mut below_box, mut past_limit, mut off_page) = (false, 0, false, false, false);
             for (i, line) in lines.enumerate() {

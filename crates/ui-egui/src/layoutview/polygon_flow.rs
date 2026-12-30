@@ -72,11 +72,13 @@ fn commit(app: &mut RustGisApp, li: usize, id: Option<u32>, b: Boundary) {
     }
 }
 
+fn editable(e: &Element) -> bool {
+    !e.locked && e.rotation() == 0. && e.anchor.is_none() && e.kind.flow_polygon().is_some()
+}
+
 pub(super) fn active(view: &LayoutView, l: &Layout) -> bool {
     view.flow.as_ref().is_some_and(|d| {
-        d.page == l.instance_id()
-            && d.target
-                .is_none_or(|id| view.selected == Some(id) && l.element(id).is_some_and(|e| !e.locked && e.kind.flow_polygon().is_some()))
+        d.page == l.instance_id() && d.target.is_none_or(|id| view.selected == Some(id) && l.element(id).is_some_and(editable))
     })
 }
 
@@ -106,13 +108,15 @@ pub(super) fn preview(view: &LayoutView, li: usize, mut l: Arc<Layout>) -> Arc<L
 
 pub(super) fn controls(app: &mut RustGisApp, ui: &mut Ui, li: usize, l: &Layout) -> bool {
     if !active(&app.layout, l) {
-        app.layout.flow = None;
+        if app.layout.drawing_text() {
+            app.layout.cancel_tool();
+        }
         let selected = app.layout.selected.and_then(|id| l.element(id));
         let mut d = Draft::new(l.instance_id());
         if let Some(e) = selected.filter(|e| e.kind.flow_polygon().is_some()) {
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(!e.locked && e.rotation() == 0. && e.anchor.is_none(), egui::Button::new(tl!("Edit vertices")))
+                    .add_enabled(editable(e), egui::Button::new(tl!("Edit vertices")))
                     .on_disabled_hover_text(tl!("Unlock, unanchor and reset rotation to edit corners."))
                     .clicked()
                 {

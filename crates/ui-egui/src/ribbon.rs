@@ -4070,7 +4070,7 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
         big(
             ui,
             app,
-            "g_text",
+            "polygon_text",
             "Polygon\nText",
             "Draw the boundary of a paragraph on the layout.",
             "ui.layoutPolygonText",

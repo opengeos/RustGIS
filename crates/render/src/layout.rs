@@ -1391,12 +1391,12 @@ fn draw_page(
                     let plan = polygon_flow::compose(drawn, e, *size, style);
                     let paint = |c: &mut Canvas, r: Rect, scale: f64| {
                         let mm = |d: f64| (d * k * scale) as f32;
-                        for piece in &plan.pieces {
+                        let blocks = plan.pieces.iter().filter_map(|piece| {
                             let (x, y, w, h) = piece.rect;
-                            if let Some(at) = Rect::from_xywh(r.x() + mm(x), r.y() + mm(y), mm(w), mm(h)) {
-                                text_block(c, at, piece.drawn.words(), *size as f32, *color, look, plan.style, ppp * scale);
-                            }
-                        }
+                            let at = Rect::from_xywh(r.x() + mm(x), r.y() + mm(y), mm(w), mm(h))?;
+                            Some((at, piece.drawn.words()))
+                        });
+                        text_blocks(c, blocks, *size as f32, *color, look, plan.style, ppp * scale);
                     };
                     if *rotation == 0. {
                         paint(&mut pm, r, 1.)

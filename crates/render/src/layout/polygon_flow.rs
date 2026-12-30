@@ -79,10 +79,10 @@ pub(crate) fn compose(drawn: DrawnText, e: &Element, size: f64, style: TextStyle
     let halo_reach = halo.drawn(ink).map_or(0., |(_, w)| crate::text::halo_reach(w as f32));
     let look = super::TextLook { halo: *halo, outline: *outline, fill: *fill };
     let effect = f64::from(halo_reach.max(look.outline_width() / 2.)) * 1.33 / super::PT_PER_MM;
-    plan(&points, drawn, size, style, effect)
+    plan(&points, drawn, size, style, effect, |own| rustgis_map::layout::text_shows(own.unwrap_or(*color), *fill, *outline))
 }
 
-fn plan(points: &[Point], drawn: DrawnText, size: f64, style: TextStyle, effect: f64) -> Plan {
+fn plan(points: &[Point], drawn: DrawnText, size: f64, style: TextStyle, effect: f64, shows: impl Fn(Option<super::Rgba>) -> bool) -> Plan {
     let inset = PAD + effect;
     let (px, spacing) = wrap_px(size, style);
     let height = line_pitch_mm(size);
@@ -227,10 +227,33 @@ fn plan(points: &[Point], drawn: DrawnText, size: f64, style: TextStyle, effect:
             }
         }
     }
-    let rest = drawn.s.get(offset..).unwrap_or_default();
-    let words = rest.split(word_separator).filter(|w| !w.trim().is_empty()).count();
-    let partial =
-        rest.starts_with(|c: char| !word_separator(c)) && drawn.s.get(..offset).is_some_and(|s| s.ends_with(|c: char| !word_separator(c)));
+    // Clear marks still occupy space. Count a missing word only once,
+    // when its first visible character is encountered, even across marks.
+    let mut words = 0;
+    let mut partial = false;
+    let mut base = 0;
+    for (i, raw) in drawn.s.split_inclusive('\n').enumerate() {
+        let start = offset.saturating_sub(base);
+        base += raw.len();
+        if start >= raw.len() {
+            continue;
+        }
+        let mut split = raw.get(..start).is_some_and(|s| s.ends_with(|c| !word_separator(c)));
+        let mut counted = false;
+        for (part, look) in Line::new(raw, drawn.looks.get(i)).part(start..raw.len()).parts() {
+            let visible = shows(look.color);
+            for c in part.chars() {
+                if word_separator(c) {
+                    split = false;
+                    counted = false;
+                } else if visible && !counted && !c.is_whitespace() {
+                    words += 1;
+                    partial |= split;
+                    counted = true;
+                }
+            }
+        }
+    }
     limited |= top + ROWS as f64 * step + height <= end;
     let overflow = (words > 0).then_some(Overflow { words, partial, limited });
     Plan { pieces, overflow, style: TextStyle { valign: TextVAlign::Top, align: TextAlign::Left, ..style } }
@@ -240,7 +263,7 @@ mod tests {
     use super::*;
     fn plan(p: &[Point], text: &str, size: f64, bold: bool) -> Plan {
         let style = super::super::text_style(bold, false, rustgis_map::layout::FontFamily::Sans, None, TextAlign::Left, 0.);
-        super::plan(p, DrawnText { s: text.into(), spread: vec![], looks: vec![], rest: vec![] }, size, style, 0.)
+        super::plan(p, DrawnText { s: text.into(), spread: vec![], looks: vec![], rest: vec![] }, size, style, 0., |_| true)
     }
 
     #[test]
@@ -315,7 +338,7 @@ mod tests {
             let style = text_style(false, false, FontFamily::Sans, None, align, 0.).justified(align == TextAlign::Left);
             let source = "**Bold** words in this paragraph break into lines.\nLast.";
             let drawn = drawn_text(source, true, |s| s.to_string(), Default::default(), false, 45., 12., style);
-            let a = super::plan(&p, drawn, 12., style, 0.);
+            let a = super::plan(&p, drawn, 12., style, 0., |_| true);
             assert!(a.overflow.is_none());
             assert!(a.pieces[0].drawn.looks[0][0].1.bold);
             assert_eq!(a.pieces[0].drawn.spread[0], align == TextAlign::Left);
