@@ -82,7 +82,13 @@ fn mixed_wkt_collection_marks_zm_dropped_only_on_the_affected_layer() {
 #[test]
 fn an_unreadable_first_wkt_value_does_not_hide_the_column() {
     use rustgis_data::loss::LossCode;
-    for first in ["POINT Z (1 2 3 4)", "<Null>", "CIRCULARSTRING (0 0, 1 1, 2 0)", "not recorded"] {
+    for first in [
+        "POINT Z (1 2 3 4)",
+        "<Null>",
+        "CIRCULARSTRING (0 0, 1 1, 2 0)",
+        "SRID=4326;CURVEPOLYGON ZM ((0 0 1 2, 1 1 1 2, 0 0 1 2))",
+        "pointz(1 2",
+    ] {
         let csv = format!("wkt,id\n\"{first}\",1\n\"POINT Z (5 6 -7)\",2\n");
         assert_eq!(rustgis_data::io::csv_columns(&csv, None, None).unwrap().wkt.as_deref(), Some("wkt"), "{first}");
         let (ds, report) = rustgis_data::io::read_csv(&csv, "mixed").unwrap();
@@ -92,9 +98,18 @@ fn an_unreadable_first_wkt_value_does_not_hide_the_column() {
         let lost: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedGeometry)).map(|n| n.as_str()).collect();
         assert_eq!(lost, ["1 rows had geometry that isn't readable WKT"], "{first}");
     }
-    // With no value that reads, the column stays an attribute and keeps its text.
-    let csv = "wkt,id\n\"CIRCULARSTRING (0 0, 1 1, 2 0)\",1\nnot recorded,2\n";
-    let (ds, _) = rustgis_data::io::read_csv(csv, "table").unwrap();
-    assert_eq!(ds.geometry_type, rustgis_data::GeometryType::None);
-    assert_eq!(ds.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["wkt", "id"]);
+    // Other text first, or no value that reads, leaves the column an attribute with its text.
+    for (first, second) in [
+        ("CIRCULARSTRING (0 0, 1 1, 2 0)", "<Null>"),
+        ("Main Street", "POINT (1 2)"),
+        ("Point Pleasant (north)", "POINT (1 2)"),
+        ("point", "POINT (1 2)"),
+    ] {
+        let csv = format!("geometry,id\n\"{first}\",1\n\"{second}\",2\n");
+        assert_eq!(rustgis_data::io::csv_columns(&csv, None, None).unwrap().wkt, None, "{first}");
+        let (ds, _) = rustgis_data::io::read_csv(&csv, "table").unwrap();
+        assert_eq!(ds.geometry_type, rustgis_data::GeometryType::None, "{first}");
+        let kept = ds.features.row(0).and_then(|r| r.values().next().map(|v| v.to_string()));
+        assert_eq!(kept.as_deref(), Some(first));
+    }
 }

@@ -6145,9 +6145,44 @@ fn found_xy_in_rows(headers: &[String], rows: &[impl TextRow], types: &[Option<F
     Ok(Some(if prefer_geographic { geographic } else { xy }))
 }
 
-/// A WKT column found: one named like geometry with a value that reads as WKT. Values before it
-/// that don't, such as `<Null>` or a curve, are counted when the rows are read. A column with none
-/// stays an attribute, which keeps its text.
+/// Whether text that doesn't read as WKT starts as a geometry does (`POINT Z (`, `CIRCULARSTRING(`),
+/// curves and surfaces included. An `EMPTY` one of any kind reads.
+fn starts_as_wkt(text: &str) -> bool {
+    const KINDS: &[&str] = &[
+        "POINT",
+        "LINESTRING",
+        "POLYGON",
+        "MULTIPOINT",
+        "MULTILINESTRING",
+        "MULTIPOLYGON",
+        "GEOMETRYCOLLECTION",
+        "CIRCULARSTRING",
+        "COMPOUNDCURVE",
+        "CURVEPOLYGON",
+        "MULTICURVE",
+        "MULTISURFACE",
+        "POLYHEDRALSURFACE",
+        "TIN",
+        "TRIANGLE",
+    ];
+    let text = text.trim();
+    let body = match text.get(..5) {
+        Some(p) if p.eq_ignore_ascii_case("SRID=") => text.split_once(';').map_or("", |(_, body)| body),
+        _ => text,
+    };
+    // The words before the first bracket: the kind, then its dimensions, if apart.
+    let Some((head, _)) = body.split_once(['(', '[']) else { return false };
+    let mut words = head.split_whitespace();
+    let Some(kind) = words.next() else { return false };
+    let tag = words.next().is_none_or(|w| ["Z", "M", "ZM"].iter().any(|d| w.eq_ignore_ascii_case(d)));
+    let base = kind.strip_suffix(['M', 'm']).unwrap_or(kind);
+    let base = base.strip_suffix(['Z', 'z']).unwrap_or(base);
+    tag && words.next().is_none() && KINDS.iter().any(|k| base.eq_ignore_ascii_case(k))
+}
+
+/// A WKT column found: one named like geometry whose first value reads as WKT, passing over
+/// `<Null>` and WKT that doesn't read, which are counted when the rows are read. Any other text
+/// first, or no value that reads, leaves the column an attribute, which keeps its text.
 fn found_wkt(headers: &[String], rows: &[impl TextRow], budget: Option<&CsvReadBudget<'_>>) -> Result<Option<usize>> {
     // The name first: looking for a column's value costs up to a pass over the rows.
     for (i, header) in headers.iter().enumerate() {
@@ -6158,11 +6193,12 @@ fn found_wkt(headers: &[String], rows: &[impl TextRow], budget: Option<&CsvReadB
             if n.is_multiple_of(4096) {
                 crate::progress::check()?;
             }
-            let text = row.cell(i).map(str::trim).filter(|s| !s.is_empty());
-            if let Some(text) = text
-                && csv_parse_wkt(text, budget, 0)?.is_some()
-            {
+            let Some(text) = row.cell(i).map(str::trim).filter(|s| !s.is_empty() && !Value::is_null_marker(s)) else { continue };
+            if csv_parse_wkt(text, budget, 0)?.is_some() {
                 return Ok(Some(i));
+            }
+            if !starts_as_wkt(text) {
+                break;
             }
         }
     }
@@ -16390,7 +16426,7 @@ mod tests {
         assert_eq!((c.x.as_deref(), c.y.as_deref()), (Some("lon"), Some("lat")));
         let c = csv_columns("easting,lat\n1,2\n", None, None).unwrap();
         assert_eq!((c.x, c.y), (None, None));
-        // A WKT column by its name and first value, not by its name alone.
+        // A WKT column by its name and values, not by its name alone.
         let c = csv_columns("id,geometry\n1,\n2,POINT (1 2)\n", None, None).unwrap();
         assert_eq!(c.wkt.as_deref(), Some("geometry"));
         assert_eq!(csv_columns("id,geometry\n1,not wkt\n", None, None).unwrap().wkt, None);
