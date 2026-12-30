@@ -28,6 +28,9 @@ const STRIP_SAMPLES: usize = 4 << 20;
 /// Most bytes of samples, as the file stores them, read at a time for the sake of whole chunks: a
 /// field compressed whole is one chunk. Past it a chunk is decoded once for each strip of it.
 const CHUNK_BYTES: usize = 256 << 20;
+/// Most bands read, as many as a `.aux.xml` may describe ([`pam`]): each takes memory of its own
+/// however few cells it has, and a small file can declare any number.
+const MAX_BANDS: usize = 65_536;
 /// The first bytes of an HDF5 file.
 const HDF5_SIGNATURE: &[u8] = b"\x89HDF\r\n\x1a\n";
 /// Most names listed in a message.
@@ -168,8 +171,14 @@ impl LeftOut {
         lost.chain(of(&self.said, "of the file's structure").map(Note::plain)).collect()
     }
 
-    /// `e`, with the datasets left out: one of them may be what was asked for.
-    fn explain(&self, e: DataError) -> DataError {
+    /// `e`, with the datasets left out: one of them may be the `layer` asked for, which is then the
+    /// first described.
+    fn explain(&mut self, e: DataError, layer: Option<&str>) -> DataError {
+        if let Some(layer) = layer {
+            let named = [format!("the dataset \"{}\" ", short(layer.trim())), format!("the image \"{}\" ", short(layer.trim()))];
+            let asked = |t: &String| named.iter().any(|n| t.get(..n.len()).is_some_and(|start| start.eq_ignore_ascii_case(n)));
+            self.datasets.sort_by_key(|t| !asked(t));
+        }
         match (e, self.datasets.is_empty()) {
             (DataError::Format(e), false) => {
                 let why: Vec<String> = self.notes().into_iter().take(1).map(|n| n.text).collect();
@@ -190,7 +199,7 @@ fn read(stem: &str, file: &str, layer: Option<&str>, crs: Option<&str>, open: im
         left_out.take(file);
         opened
     })
-    .map_err(|e| left_out.explain(e))?;
+    .map_err(|e| left_out.explain(e, layer))?;
     read.raster.lost.extend(left_out.notes());
     Ok(read)
 }
@@ -298,6 +307,9 @@ fn grid(stem: &str, source: &mut LazyRaster, crs: Option<&str>) -> Result<Raster
     let (cols, rows, bands) = (source.width(), source.height(), source.band_count());
     if cols == 0 || rows == 0 || bands == 0 {
         return Err(bad("the raster has no cells"));
+    }
+    if bands > MAX_BANDS {
+        return Err(bad(format!("the raster has {bands} bands, more than the {MAX_BANDS} read")));
     }
     if !source.has_geo_transform() {
         return Err(bad("the raster isn't georeferenced: it has no grid (a swath, or a plain array)"));
@@ -532,6 +544,11 @@ mod tests {
         assert!(notes.len() == 2 && notes.iter().all(|n| n.loss == Some(LossCode::DroppedFeature) && n.text.len() < 3_000), "{notes:?}");
         assert!(notes[0].text.starts_with("7 variable(s)") && notes[0].text.ends_with("and 2 more"), "{notes:?}");
         assert!(LeftOut::default().notes().is_empty());
+        // The one asked for is described, however many there are.
+        let datasets = (0..7).map(|n| format!("the dataset \"v{n}\" was left out: no {n}")).collect();
+        let mut left_out = LeftOut { datasets, ..LeftOut::default() };
+        let e = left_out.explain(bad("no subdataset"), Some("\"MOD Grid\":V6")).to_string();
+        assert!(e.contains("couldn't be read: the dataset \"v6\" was left out: no 6; the dataset \"v0\""), "{e}");
     }
 
     /// Each field keeps its grid's name: 200,000 letters by 10,000 fields would be over 12 GB, of a
@@ -674,6 +691,19 @@ mod tests {
     }
 
     #[test]
+    fn a_raster_of_too_many_bands_is_refused() {
+        // The sizes of `byx`: 3 bands of 10 rows and 12 columns.
+        let sizes = |bands: u32| [&[0, 3][..], &bands.to_be_bytes(), &[0, 0, 0, 10, 0, 0, 0, 12]].concat();
+        let mut data = GRIDS.to_vec();
+        // Where the directory's record of them (tag 701) is.
+        let at = 47_923;
+        assert_eq!(data[at..at + 14], sizes(3));
+        data[at..at + 14].copy_from_slice(&sizes(65_537));
+        let e = read_bytes("grids.hdf", &data, Some("byx"), None).err().unwrap().to_string();
+        assert!(e.contains("65537 bands"), "{e}");
+    }
+
+    #[test]
     fn a_row_or_block_too_large_to_hold_is_refused() {
         assert!(held_at_once(CHUNK_BYTES, CHUNK_BYTES).is_ok());
         let e = held_at_once(2_000_000_000, CHUNK_BYTES).unwrap_err().to_string();
@@ -719,13 +749,14 @@ mod tests {
         assert!(kept.push(&RasterData::U8(vec![1]), None, &mut out).is_err());
     }
 
-    /// The file on disk reads as its bytes do, through the readers a layer opens and reopens with.
+    /// The file on disk reads as its bytes do, through this reader alone.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_file_reads_as_its_bytes_do() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hdf4/grids.hdf");
         for layer in [None, Some("ybx"), Some("\"Zone 18\":u")] {
-            let file = super::super::read_path_with(&path, layer, None).unwrap();
+            // Not through `read_hdf4`, which would have GDAL read what this reader can't.
+            let file = read_path(&path, layer, None).unwrap().raster;
             let held = read_bytes("grids.hdf", GRIDS, layer, None).unwrap().raster;
             assert_eq!((&file.name, file.transform, file.crs, file.nodata), (&held.name, held.transform, held.crs, held.nodata));
             assert!(file.bands.iter().zip(&held.bands).all(|(a, b)| a.data == b.data));
