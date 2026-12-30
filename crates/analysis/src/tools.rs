@@ -4100,7 +4100,7 @@ impl<'a> ClipOutputBudget<'a> {
 /// the masks' edges, made when a polygon or line feature first needs a mask's (holding each of its edges'
 /// boxes meanwhile, twice its coordinates, on one thread).
 fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Option<usize>) -> Result<ToolResult, String> {
-    clip_on_with_budget(inp, p, threads, cache_bytes, rustgis_data::source::read_budget::bytes)
+    clip_on_with_budget(inp, p, threads, cache_bytes, rustgis_data::source::read_budget::bytes, |_| {})
 }
 
 fn clip_on_with_budget(
@@ -4109,6 +4109,7 @@ fn clip_on_with_budget(
     threads: Option<usize>,
     cache_bytes: Option<usize>,
     read_budget: fn() -> u64,
+    observe_batch: impl Fn(usize),
 ) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
     let clip_ds = input(inp, p, "clip")?;
@@ -4439,6 +4440,7 @@ fn clip_on_with_budget(
                 said.restore_near(&height_sources, c, std::iter::once(f).chain(others), domain, scope, "Clip")
             };
             let restorer = crate::source_values::Restorer::new(clip_threads, &height_sources);
+            observe_batch(clip_threads);
             let clipped = crate::parallel::try_map_on(
                 batch,
                 clip_threads,
@@ -28196,7 +28198,7 @@ mod tests {
             visited: Cell::new(0),
             on_visit: Box::new(|| {}),
         };
-        let err = clip_on_with_budget(&inp, &p, Some(1), None, || 1 << 20).unwrap_err();
+        let err = clip_on_with_budget(&inp, &p, Some(1), None, || 1 << 20, |_| {}).unwrap_err();
         assert!(err.contains("read budget"), "{err}");
         assert_eq!(inp.visited.get(), 2, "must refuse in piece 2 without visiting piece 3");
 
@@ -28217,7 +28219,7 @@ mod tests {
             visited: Cell::new(0),
             on_visit: Box::new(|| BUDGET.with(|b| *b.borrow_mut() = 256 << 10)),
         };
-        let ok = clip_on_with_budget(&inp, &p, Some(1), None, || BUDGET.with(|b| *b.borrow())).unwrap();
+        let ok = clip_on_with_budget(&inp, &p, Some(1), None, || BUDGET.with(|b| *b.borrow()), |_| {}).unwrap();
         assert_eq!(layer(ok).features.len(), 64);
     }
 
@@ -32199,10 +32201,14 @@ mod tests {
         assert_eq!(crate::parallel::threads_for_features(2, PARALLEL_FEATURES, || rows_vertices(&small, &[0, 1])), 1);
         let m = Map(HashMap::from([("input".into(), input), ("mask".into(), mask)]));
         let p = serde_json::json!({"input": "input", "clip": "mask"});
-        let one = layer(clip_on(&m, &p, Some(1), None).unwrap());
-        assert_eq!(crate::parallel::LAST_BATCH_THREADS.get(), 1);
-        let several = layer(clip_on(&m, &p, None, None).unwrap());
-        assert_eq!(crate::parallel::LAST_BATCH_THREADS.get(), cores.min(2));
+        let clip = |threads, expected| {
+            let requested = std::cell::Cell::new(0);
+            let result = clip_on_with_budget(&m, &p, threads, None, rustgis_data::source::read_budget::bytes, |n| requested.set(n));
+            assert_eq!(requested.get(), expected);
+            layer(result.unwrap())
+        };
+        let one = clip(Some(1), 1);
+        let several = clip(None, cores.min(2));
         assert_eq!(several.features.len(), 4);
         let shapes = |d: &Dataset| d.features.iter().map(|f| f.geometry.clone()).collect::<Vec<_>>();
         assert_eq!(shapes(&several), shapes(&one));
