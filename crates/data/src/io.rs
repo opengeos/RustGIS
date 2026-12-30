@@ -12957,8 +12957,12 @@ impl XmlLosses {
 
     /// The GPX reader keeps a waypoint's elevation in both its shape and the `ele` field.
     /// A field value numerically equal to what its waypoint writes is still present in the file.
-    fn matching_elevation(z: Option<f64>, value: ValueRef<'_>) -> bool {
-        let Some(z) = z else { return false };
+    /// Of a multipoint, each of its waypoints writes it.
+    fn matching_elevation(z: Option<&[f64]>, value: ValueRef<'_>) -> bool {
+        z.is_some_and(|z| !z.is_empty() && z.iter().all(|z| Self::is_elevation(*z, value)))
+    }
+
+    fn is_elevation(z: f64, value: ValueRef<'_>) -> bool {
         match value {
             ValueRef::Float(ele) => z == ele,
             // Casting the field to f64 could round a large integer to the same height.
@@ -12978,10 +12982,10 @@ impl XmlLosses {
         for row in rows {
             crate::progress::check()?;
             let Some(geometry) = row.geometry().filter(|g| placed(g)) else { continue };
-            let point_ele = self.ele_field.filter(|_| matches!(&*geometry, Geometry::Point(_)));
+            let point_ele = self.ele_field.filter(|_| matches!(&*geometry, Geometry::Point(_) | Geometry::MultiPoint(_)));
             let z = if point_ele.is_some() || self.gpx && matches!(&*geometry, Geometry::Polygon(_)) { row.zm_lists().0 } else { None };
             for (field, (count, value)) in self.values.iter_mut().zip(row.values()).enumerate() {
-                let matching = point_ele == Some(field) && Self::matching_elevation(z.and_then(|z| z.first()).copied(), value);
+                let matching = point_ele == Some(field) && Self::matching_elevation(z, value);
                 self.matched_elevation |= matching;
                 *count += usize::from(!value.is_null() && !matching);
             }

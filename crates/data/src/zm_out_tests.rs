@@ -481,6 +481,16 @@ fn xml_export_heights_gpx_round_trips_elevations() {
     let lost = notes(&differing);
     assert!(lost.iter().any(|note| note.loss == Some(LossCode::DroppedValue) && note.text.contains("'ele'")), "{lost:?}");
 
+    // Of a multipoint, only where every waypoint of it writes the value.
+    for (z, kept) in [([12.0, 12.0], true), ([12.0, 9.0], false)] {
+        let mut points = Dataset::new("points", GeometryType::Point, vec![crate::Field::new("ele", crate::FieldType::Double)]);
+        let zm = Zm::new(Some(z.to_vec()), None).unwrap();
+        let shape = Shape::with_zm(Geometry::MultiPoint(vec![c(1.0, 2.0), c(3.0, 4.0)]), zm).unwrap();
+        points.push_shape(Some(shape), vec![crate::Value::Float(12.0)]);
+        let said = notes(&points);
+        assert_eq!(said.iter().all(|note| !note.text.contains("'ele'")), kept, "{z:?}: {said:?}");
+    }
+
     let notes = crate::export_notes_holding([(&ds, ds.extent())], "out", Crs::LonLat, ZmHeld::of("gpx"));
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(notes.iter().any(|note| note.loss == Some(LossCode::DroppedVerticalCrs) && note.text.contains("read as metres")));
