@@ -61,15 +61,16 @@ fn marks_are_read_by_add_and_update_kept_by_a_save_and_undone() {
 
 #[test]
 fn marks_in_braces_not_read_are_said() {
-    let one = "1 mark isn't read, so it is drawn as typed: {size=8} (a colour is {color=#RRGGBB}…{/color}; a size isn't read)";
+    let forms = "(a colour is {color=#RRGGBB}…{/color}; a size is {size=8}…{/size}, from 2 to 400 points)";
+    let one = format!("1 mark isn't read, so it is drawn as typed: {{size=8}} {forms}");
     let (mut s, id) = texted(json!({"text": "**a** {size=8}b", "markup": true}));
     assert_eq!(said(&s), [one]);
     s.notices.clear();
     // Said again only when the text or its marks are given.
     update(&mut s, id, json!({"size": 14})).unwrap();
     assert!(said(&s).is_empty());
-    update(&mut s, id, json!({"text": "{size=8}b{/size} {color=red}c{/color} {size=8}d"})).unwrap();
-    let many = "5 marks aren't read, so they are drawn as typed: {size=8}, {/size}, {color=red}, {/color} (a colour is {color=#RRGGBB}…{/color}; a size isn't read)";
+    update(&mut s, id, json!({"text": "{size=1}b{/size} {color=red}c{/color} {size=1}d"})).unwrap();
+    let many = format!("5 marks aren't read, so they are drawn as typed: {{size=1}}, {{/size}}, {{color=red}}, {{/color}} {forms}");
     assert_eq!(said(&s), [many]);
     s.notices.clear();
     let six: String = (1..=6).map(|n| format!("{{size={n}}}")).collect();
@@ -77,7 +78,7 @@ fn marks_in_braces_not_read_are_said() {
     assert!(said(&s)[0].contains("{size=5}, … (a colour"), "{:?}", said(&s));
     s.notices.clear();
     // Marks that are read, and any mark while they are off, say nothing.
-    update(&mut s, id, json!({"text": "{color=#ff0000}a{/color} * {scale}"})).unwrap();
+    update(&mut s, id, json!({"text": "{color=#ff0000}a{/color} * {scale} {size=8}b{/size}"})).unwrap();
     update(&mut s, id, json!({"text": "{size=8}", "markup": false})).unwrap();
     assert!(said(&s).is_empty());
 }

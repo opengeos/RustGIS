@@ -170,10 +170,12 @@ fn elements(
                 // As the page draws it: the size in points, the block at the top, middle or bottom
                 // of the box (from the top when taller than it), lines 1.25 em times the line
                 // spacing apart, the first baseline 0.6 of the size below the block's top, lines
-                // past the frame left out.
+                // past the frame left out. A line's size is its largest part's, and its baseline is
+                // as far from the others' as on the page, where it is further under a larger line's middle.
                 let em = size.clamp(2.0, 400.0) * 1.33 / PT_PER_MM;
                 let ls = f64::from(style.line_spacing);
-                let top = y + crate::layout::text_shift(style.valign, h, em, words.s, ls);
+                let under = em * f64::from(crate::text::styled_base(1.0, style.face));
+                let top = y + crate::layout::text_shift(style.valign, h, em, words, ls);
                 let (anchor, tx) = match style.align {
                     TextAlign::Left => ("start", x),
                     TextAlign::Center => ("middle", x + w / 2.0),
@@ -184,9 +186,12 @@ fn elements(
                 let lines: Vec<(f64, Line, Option<Vec<(Line, f64)>>)> = words
                     .lines()
                     .take(200)
-                    .enumerate()
-                    .map(|(i, l)| (top + em * (0.6 + 1.25 * ls * i as f64), l))
-                    .take_while(|(ly, _)| *ly <= y + h + em)
+                    .scan(0.0, |above, l| {
+                        let tall = f64::from(l.0.scale());
+                        let ly = top + em * (0.6 * tall + 1.25 * ls * *above);
+                        *above += tall;
+                        (ly <= y + h + em * tall).then_some((ly + under * (tall - 1.0), l))
+                    })
                     .map(|(ly, (l, spread))| {
                         let pieces = spread.then(|| crate::layout::spread_pieces_mm(l, w, *size, style)).flatten();
                         (ly, l, pieces)
@@ -210,6 +215,10 @@ fn elements(
                         }
                         if look.italic && !*italic {
                             attrs.push_str(r#" font-style="italic""#);
+                        }
+                        let scale = line.scale_of(look);
+                        if scale != 1.0 {
+                            let _ = write!(attrs, r#" font-size="{}""#, num(em * f64::from(scale)));
                         }
                         attrs.push_str(&look.color.map(own).unwrap_or_default());
                         let _ = match attrs.as_str() {
@@ -663,7 +672,7 @@ fn paint(attr: &str, c: rustgis_map::Rgba) -> String {
 }
 
 /// A number with at most three decimals and no trailing zeros.
-fn num(v: f64) -> String {
+pub(crate) fn num(v: f64) -> String {
     if !v.is_finite() {
         return "0".into();
     }
