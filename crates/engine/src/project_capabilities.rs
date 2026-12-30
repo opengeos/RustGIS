@@ -904,6 +904,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("terrain-method", command_uses_terrain_method),
     ("terrain-edges", command_uses_terrain_edges),
     ("layer-credit", command_sets_layer_credit),
+    ("grads-grid", command_picks_grads_grid),
     (super::ATTENTION_EXCLUSIONS, command_uses_attention_exclusions),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
     ("tabulate-intersection-empty-zones", command_uses_tabulate_empty_zones),
@@ -4631,6 +4632,32 @@ fn grads_undef_kept(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| r.undef_kept)
 }
 
+/// A GrADS descriptor's layer read at a variable, level or time chosen (#3888): an older reader
+/// would read the first and save the layer again without the choice.
+fn grads_grid_picked(layer: &Layer) -> bool {
+    let named = |r: &rustgis_map::RasterLayer| r.path.as_deref().is_some_and(rustgis_data::raster::grads::is_descriptor_name);
+    layer.raster.as_ref().is_some_and(|r| r.embedded.is_none() && r.subdataset.is_some() && named(r))
+}
+
+/// A saved step that adds a GrADS grid of a variable, level or time chosen: an older reader says it
+/// ignores them, and adds the first.
+fn command_picks_grads_grid(id: &str, params: &Value) -> bool {
+    let text = |k: &str| params.get(k).and_then(Value::as_str).map(str::trim);
+    // Another file's are ignored by any reader, and blank ones choose nothing.
+    let grads = || {
+        params.get("ctl").is_some_and(|v| !v.is_null())
+            || text("path").is_some_and(rustgis_data::raster::grads::is_descriptor_name)
+            || text("url").is_some_and(crate::cmd::layer::is_grads_address)
+    };
+    match id {
+        "layer.addData" | "layer.addUrl" | "layer.addDownload" => {
+            grads() && crate::cmd::raster::grads_read(params).is_ok_and(|read| read.pick.text().is_some())
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_picks_grads_grid)),
+        _ => false,
+    }
+}
+
 /// A GeoTIFF layer given its system (#4500), which an older reader would ignore.
 fn geotiff_crs(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| {
@@ -4783,6 +4810,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (ascii_grid_crs(layer), "ascii-grid-crs"),
         (geotiff_crs(layer), "geotiff-crs"),
         (grads_undef_kept(layer), "grads-undef-kept"),
+        (grads_grid_picked(layer), "grads-grid"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -4866,6 +4894,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut raster_class_style = false;
     let mut keyframe_turn = false;
     let mut undef_kept = false;
+    let mut grid_picked = false;
     let mut empty_group_order = false;
     let mut themes = false;
     for map in maps {
@@ -4912,6 +4941,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         ascii_crs |= map.layers.iter().any(ascii_grid_crs);
         tiff_crs |= map.layers.iter().any(geotiff_crs);
         undef_kept |= map.layers.iter().any(grads_undef_kept);
+        grid_picked |= map.layers.iter().any(grads_grid_picked);
         // An older reader doesn't know the MGRS graticule (#1042 piece 8): it refuses the
         // project by name rather than failing to read the type.
         mgrs |= map.graticule_type == rustgis_map::graticule::GraticuleType::Mgrs;
@@ -5089,6 +5119,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (ascii_crs, "ascii-grid-crs"),
         (tiff_crs, "geotiff-crs"),
         (undef_kept, "grads-undef-kept"),
+        (grid_picked, "grads-grid"),
         (keyframe_turn, super::KEYFRAME_TURN),
         (empty_group_order, super::EMPTY_GROUP_ORDER),
         (themes, super::MAP_THEMES),
@@ -7390,6 +7421,12 @@ mod tests {
             (&["layer-credit"], "layer.credit", json!({"credit": "Example Agency"})),
             (&["layer-credit"], "layer.credit", json!({"credit": ""})),
             (&["layer-credit"], "layer.credit", json!({"credit": null})),
+            (&["grads-grid"], "layer.addData", json!({"path": "W.ctl", "variable": "rr"})),
+            (&["grads-grid"], "layer.addUrl", json!({"url": "https://example.com/W.ctl", "index": {"time": 1}})),
+            (&["grads-grid"], "layer.addData", json!({"path": "W.bin", "ctl": "DSET ^W.bin", "variable": "rr"})),
+            (&[], "layer.addData", json!({"path": "W.ctl", "variable": null})),
+            (&[], "layer.addData", json!({"path": "W.ctl", "variable": " ", "index": {"level": null}})),
+            (&[], "layer.addData", json!({"path": "grid.asc", "variable": "rr"})),
             // An SVG image is a picture marker as well, in a node as in a saved command.
             (&["picture-markers", "svg-markers"], "layer.marker", json!({"image": svg})),
             (&[], "buffer", json!({"input": "Cities", "distance": 1})),

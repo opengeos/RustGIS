@@ -2715,7 +2715,7 @@ fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool
             }
         }
         // A GrADS descriptor and the data file it names beside it, read a row at a time.
-        "ctl" => grads::read_file(path)?,
+        "ctl" => grads::read_file(path, &grads::Pick::default())?,
         #[cfg(not(target_arch = "wasm32"))]
         "hdf" if hdf4::is_hdf4_file(path) => return read_hdf4(path, None, crs).map(|(r, _)| r),
         #[cfg(not(target_arch = "wasm32"))]
@@ -3173,6 +3173,12 @@ fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<
     if (subdataset.is_some() || crs.is_some()) && gdal::is_gdal_raster_name(&path.to_string_lossy()) {
         return read_converted(path, &gdal::convert(path, subdataset, crs)?);
     }
+    // A GrADS descriptor's variable, level and time (`rr[level=2,time=3]`).
+    if let Some(picked) = subdataset.map(str::trim).filter(|s| !s.is_empty() && grads::is_descriptor_name(&path.to_string_lossy())) {
+        let mut r = grads::read_file(path, &grads::Pick::of_text(picked)?)?;
+        r.lost.extend(elevation_ignores_path(&path.to_string_lossy(), None, crs));
+        return Ok(r);
+    }
     let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset, crs);
     let mut r = read_path_placing_in(path, world, crs, grids)?;
     r.lost.extend(ignored);
@@ -3220,7 +3226,8 @@ const MOSAIC_DESKTOP_ONLY: &str = "a raster mosaic names tile files on this comp
 /// and the file is read without them. A command may give them, and so may a project saved when
 /// these files went through GDAL. `None` for other files, or when neither is given.
 ///
-/// A GrADS descriptor says the same of them: its first variable is read, as WGS 84.
+/// A GrADS descriptor says the same of them: its grid is chosen by other parameters, and is read as
+/// WGS 84.
 /// Name-only (never inspects the local filesystem, so uploads and byte imports stay independent of
 /// folders in the working directory); local path readers use [`elevation_ignores_path`].
 pub fn elevation_ignores(name: &str, subdataset: Option<&str>, crs: Option<&str>) -> Option<String> {
@@ -3246,7 +3253,7 @@ pub fn elevation_ignores(name: &str, subdataset: Option<&str>, crs: Option<&str>
 /// a `.ctl` (by [`elevation_ignores`]) or a data file read with a descriptor given as text alike.
 pub fn grads_ignores(subdataset: Option<&str>, crs: Option<&str>) -> Option<String> {
     let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
-    const FIRST: &str = "a GrADS descriptor is read at its first variable, level and time";
+    const FIRST: &str = "a GrADS descriptor's grid is chosen with \"variable\" and \"index\"";
     const PLACE: &str = "a GrADS grid is read as WGS 84 longitude/latitude";
     match (given(subdataset), given(crs)) {
         (true, true) => Some(format!("the \"layer\" and \"crs\" given are ignored: {FIRST}, and {PLACE}")),

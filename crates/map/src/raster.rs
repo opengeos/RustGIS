@@ -490,6 +490,16 @@ impl std::fmt::Debug for RasterLayer {
 }
 
 impl RasterLayer {
+    /// Whether it is a grid of a GrADS descriptor, whose `subdataset` names which of them.
+    pub fn is_grads(&self) -> bool {
+        self.path.as_deref().or(self.file_name.as_deref()).is_some_and(rustgis_data::raster::grads::is_descriptor_name)
+    }
+
+    /// Whether it is a Zarr variable: one that follows the time slider, or a slice (`t2m[time=3]`).
+    pub fn is_zarr(&self) -> bool {
+        self.time_zarr.is_some() || self.subdataset.as_deref().is_some_and(|d| d.contains('[')) && !self.is_grads()
+    }
+
     /// Whether a captured opening still owns the live source and any deferred address look.
     pub fn same_opening(&self, other: &Self) -> bool {
         self.read_generation == other.read_generation && self.restyle == other.restyle && self.look == other.look
@@ -724,7 +734,9 @@ impl RasterLayer {
         if !crate::paths::is_local(path) {
             return Err("give a raster file or Zarr store on this computer: web addresses aren't repaired here".into());
         }
-        let sub = subdataset.or(self.subdataset.as_deref());
+        // Which grid of a GrADS descriptor was chosen names nothing in another kind of file.
+        let kept = self.subdataset.as_deref().filter(|_| !self.is_grads() || rustgis_data::raster::grads::is_descriptor_name(path));
+        let sub = subdataset.or(kept);
         // A large tiled GeoTIFF is read in place, as when it was added (#2761): its overview,
         // waited for (a repair or reload reads ahead of the window, natively); read whole when
         // that can't be read after all; in the units the layer had either way.
