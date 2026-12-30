@@ -1088,6 +1088,7 @@ struct PutAside {
     layer_selection_of: Option<u32>,
     table_layer: Option<u32>,
     table_standalone: Option<u32>,
+    s3_pending: Vec<s3_connections::PendingS3>,
     tool: Tool,
     measurements: Vec<serde_json::Value>,
     topology_errors: Vec<TopologyIssue>,
@@ -4115,6 +4116,7 @@ impl Session {
         // command run by itself, not to those it runs.
         let merge = if self.depth == 0 { self.merge.take() } else { None };
         let open_layout = self.active_layout;
+        let open_items = (self.active_report, self.active_presentation, self.active_notebook);
         // The project's generation rolls back with it: a project opened part way (a task's step)
         // and then undone is the one before, still open.
         let opened = self.opened;
@@ -4283,6 +4285,7 @@ impl Session {
                 }
                 (self.trusted_tasks, self.trusted_models, self.trusted_notebooks) = trust;
                 self.active_layout = open_layout;
+                (self.active_report, self.active_presentation, self.active_notebook) = open_items;
                 self.active_layer = open_layer;
                 // Replaced during the command: what it held beside itself (its undo history, its
                 // trust, its unsaved state) comes back with it.
@@ -4492,6 +4495,7 @@ impl Session {
             layer_selection_of: self.layer_selection_of.take(),
             table_layer: self.table_layer,
             table_standalone: self.table_standalone,
+            s3_pending: take(&mut self.s3_pending),
             tool: self.tool,
             measurements: take(&mut self.measurements),
             topology_errors: take(&mut self.topology_errors),
@@ -4560,6 +4564,7 @@ impl Session {
             layer_selection_of,
             table_layer,
             table_standalone,
+            s3_pending,
             tool,
             measurements,
             topology_errors,
@@ -4607,6 +4612,7 @@ impl Session {
         (self.project_starts, self.history_from_file) = (project_starts, history_from_file);
         (self.trusted_tasks, self.trusted_models, self.trusted_notebooks) = (trusted_tasks, trusted_models, trusted_notebooks);
         (self.active_layer, self.table_layer, self.table_standalone, self.tool) = (active_layer, table_layer, table_standalone, tool);
+        self.s3_pending = s3_pending;
         (self.layer_selection, self.layer_selection_of) = (layer_selection, layer_selection_of);
         (self.measurements, self.topology_errors, self.edit_counts) = (measurements, topology_errors, edit_counts);
         (self.path, self.model_run, self.style_view) = (path, model_run, style_view);
@@ -6199,6 +6205,8 @@ impl Session {
     /// front end setting up how the project starts): what [`PutAside`] holds, dropped.
     pub fn clear_history(&mut self) {
         let mut replaced = self.take_project_state();
+        // Clearing history leaves the current project waiting for its S3 choices.
+        self.s3_pending = std::mem::take(&mut replaced.s3_pending);
         // So are the DEMs its open left to be read after it showed (#4383).
         self.terrain_blocks_opening = std::mem::take(&mut replaced.terrain_blocks_opening);
         // The layers still opening are the project's own, which stays. The opens said without

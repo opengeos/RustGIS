@@ -36970,6 +36970,51 @@ fn a_failed_command_reopens_the_layout_open_before_it() {
     assert_eq!(s.active_layout.and_then(|i| s.project.layouts.get(i)).map(|l| l.name.as_str()), Some("A"));
 }
 
+fn project_with_choices() -> Session {
+    let mut s = world();
+    for name in ["First", "Second"] {
+        s.run("report.new", &json!({"name": name, "layer": "Countries", "fields": ["name"]})).unwrap();
+        s.run("presentation.new", &json!({"name": name})).unwrap();
+        s.run("notebook.new", &json!({"name": name})).unwrap();
+    }
+    s.active_report = Some(1);
+    s.active_presentation = Some(1);
+    s.active_notebook = Some(1);
+    s.s3_pending.push(crate::s3_connections::PendingS3 {
+        source: "s3://maps/data".into(),
+        endpoint: None,
+        bucket: "maps".into(),
+        candidates: vec!["first".into(), "second".into()],
+    });
+    s
+}
+
+#[test]
+fn project_choices_do_not_carry_over_even_when_the_indices_fit() {
+    let mut s = project_with_choices();
+    let text = serde_json::to_string(&s.project).unwrap();
+    s.run("project.openText", &json!({"text": text})).unwrap();
+    assert_eq!((s.project.reports.len(), s.project.presentations.len(), s.project.notebooks.len()), (2, 2, 2));
+    assert_eq!((s.active_report, s.active_presentation, s.active_notebook), (None, None, None));
+    assert!(s.s3_pending.is_empty());
+}
+
+#[test]
+fn project_choices_return_after_failed_replacement() {
+    let mut s = project_with_choices();
+    s.clear_history();
+    assert_eq!(s.s3_pending.len(), 1);
+    let result = s.guarded("Task", true, |s| {
+        s.run("project.new", &json!({"name": "Other"}))?;
+        assert!(s.s3_pending.is_empty());
+        Err("a later step failed".into())
+    });
+    assert!(result.is_err());
+    assert_eq!(s.s3_pending.len(), 1);
+    assert_eq!(s.s3_pending[0].candidates, ["first", "second"]);
+    assert_eq!((s.active_report, s.active_presentation, s.active_notebook), (Some(1), Some(1), Some(1)));
+}
+
 /// A command that opens another project part way and then fails (a plugin's command through its
 /// bridge) leaves the project before it open, counted as it was: the interface keeps what it
 /// holds for it.
