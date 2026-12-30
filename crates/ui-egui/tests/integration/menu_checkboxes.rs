@@ -331,6 +331,13 @@ fn hidden_ribbon_groups_are_kept_for_the_next_start() {
     };
     start().run("ui.customizeRibbon", json!({"tab": "Style", "group": "Light and Shadow"})).unwrap();
     assert_eq!(start().ui.hidden_groups, [("Style".to_string(), "Light and Shadow".to_string())]);
+    // Entries this version has no tab or group for go back with a change, and Settings stays whole.
+    *saved.lock().unwrap() = Some(r#"[["Settings","Customize"],["Newer","Group"]]"#.into());
+    let mut app = start();
+    app.run("ui.customizeRibbon", json!({"tab": "Style", "group": "Layer"})).unwrap();
+    assert_eq!(saved.lock().unwrap().as_deref(), Some(r#"[["Settings","Customize"],["Newer","Group"],["Style","Layer"]]"#));
+    app.ui.tab = "Settings".into();
+    assert!(harness(app).query_by_role_and_label(egui::accesskit::Role::Button, "Ribbon").is_some());
     let notice = "The saved list of hidden ribbon groups can't be read: it is left as it is, every group shows, and groups hidden now stay hidden only until the app closes.";
     let says = |app: &RustGisApp| app.session.notices.iter().any(|n| n.text == notice);
     assert!(!says(&start()));

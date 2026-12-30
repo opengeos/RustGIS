@@ -8927,12 +8927,13 @@ impl RustGisApp {
                         let groups = ribbon::groups::of_tab(self, tab);
                         if !groups.iter().any(|(id, _)| id == group) {
                             let names: Vec<&str> = groups.iter().map(|(id, _)| id.as_str()).collect();
-                            return Err(match names.is_empty() {
-                                true => i18n::fmt("the {tab} tab isn't there or has no groups", &[("tab", tab)]),
-                                false => i18n::fmt(
+                            return Err(if names.is_empty() {
+                                i18n::fmt("the {tab} tab isn't there or has no groups", &[("tab", tab)])
+                            } else {
+                                i18n::fmt(
                                     "the {tab} tab has no group {group}: it has {names}",
                                     &[("tab", tab), ("group", group), ("names", &names.join(", "))],
-                                ),
+                                )
                             });
                         }
                         self.ui.hidden_groups.push(entry);

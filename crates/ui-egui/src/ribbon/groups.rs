@@ -116,15 +116,15 @@ pub(crate) fn of_tab(app: &RustGisApp, tab: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Saved hidden groups, (tab, group id), under the current tab names, without those of tabs whose
-/// groups always show. A group that isn't there now is kept: its plugin may be back later.
+/// Saved hidden groups, (tab, group id), under the current tab names. One on a tab or a group that
+/// isn't there is kept, and saved again with the next change: its plugin may be back later, or a
+/// newer version may have written it.
 pub fn current_hidden_groups(saved: Vec<(String, String)>) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     // A set beside the list, so a long saved list isn't searched once per entry.
     let mut seen = std::collections::HashSet::new();
     for (tab, group) in saved {
-        let Some(tab) = super::hideable_tab(&tab) else { continue };
-        let entry = (tab.to_string(), group);
+        let entry = (super::hideable_tab(&tab).unwrap_or(&tab).to_string(), group);
         if seen.insert(entry.clone()) {
             out.push(entry);
         }
@@ -149,7 +149,8 @@ fn drawing_id() -> egui::Id {
 /// Draws `tab`'s groups with `add`, without the hidden ones; a line says so when that leaves none.
 pub(super) fn draw_tab(app: &mut RustGisApp, ui: &mut Ui, tab: &str, add: impl FnOnce(&mut RustGisApp, &mut Ui)) {
     let hidden: Vec<String> = app.ui.hidden_groups.iter().filter(|(t, _)| t == tab).map(|(_, g)| g.clone()).collect();
-    if hidden.is_empty() {
+    // A tab that always shows keeps its groups, whatever the preferences say.
+    if hidden.is_empty() || super::FIXED_TABS.contains(&tab) {
         return add(app, ui);
     }
     let id = drawing_id();
@@ -218,7 +219,13 @@ mod tests {
         ];
         assert_eq!(
             current_hidden_groups(saved),
-            vec![pair("Publish", "Output"), pair("Analyze", "Tasks"), pair("plugin:gone", "Points, lines")]
+            vec![
+                pair("Publish", "Output"),
+                pair("Analyze", "Tasks"),
+                pair("Settings", "Theme"),
+                pair("Nowhere", "Theme"),
+                pair("plugin:gone", "Points, lines"),
+            ]
         );
     }
 }
