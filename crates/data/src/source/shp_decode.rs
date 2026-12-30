@@ -15,6 +15,7 @@ struct Column {
     /// Byte offset in the row (after the deletion flag) and width.
     offset: usize,
     len: usize,
+    decimals: u8,
     out: FieldType,
 }
 
@@ -135,7 +136,6 @@ pub(crate) fn with_values_from<I: Iterator<Item = (f64, f64)>>(
 }
 
 /// The most [`with_values`] allocates for record `c`: one list of its heights and measures.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn values_workspace(c: &[u8]) -> usize {
     use crate::memory::allocation_block as block;
     let Ok(Some(ValuesAt { n, z, m })) = values_at(c) else { return 0 };
@@ -282,15 +282,12 @@ pub(crate) fn read_table(mut f: impl Read) -> Result<Table> {
         };
         let mut name = [0; 11];
         name.copy_from_slice(&d[..11]);
-        columns.push(Column { name, ty, offset, len, out });
+        columns.push(Column { name, ty, offset, len, decimals, out });
         offset += len;
     }
-    // Some writers leave the deletion flag out of the declared row length.
-    // Only repair this exact discrepancy. Wider rows may contain padding.
-    let row_len = if row_len == offset { offset + 1 } else { row_len };
-    if offset + 1 > row_len {
-        return Err(bad("the .dbf's fields are wider than its rows"));
-    }
+    // A stale width can omit the deletion flag or part of a field.
+    // The descriptors give the minimum stride. Keep any extra padding.
+    let row_len = row_len.max(offset + 1);
     Ok(Table { header_len, row_len, rows, columns, ldid: head.get(29).copied().unwrap_or(0) })
 }
 
@@ -322,7 +319,7 @@ impl Table {
             return;
         }
         for (k, c) in self.columns.iter().enumerate() {
-            if c.ty == b'C' && encoding.malformed(padded(c.bytes(row))) {
+            if c.out == FieldType::Text && crate::dbf::unread_kind(c.ty, c.len).is_none() && encoding.malformed(padded(c.bytes(row))) {
                 super::not_utf8_at(counts, k);
             }
         }
@@ -452,7 +449,13 @@ fn value(c: &Column, b: &[u8], encoding: &dyn shapefile::dbase::Encoding, nonfin
             };
             let integer = c.out == FieldType::Integer;
             // Parse whole integers exactly before accepting decimal or exponent notation.
-            if integer && let Ok(i) = t.parse::<i64>() {
+            // Wide N and F columns have a Double schema, but a zero-decimal
+            // ID beyond the exact range of a Double must keep its digits.
+            if c.decimals == 0
+                && (integer || t.len() >= 16)
+                && let Ok(i) = t.parse::<i64>()
+                && (integer || i.unsigned_abs() > 1 << 53)
+            {
                 return Value::Int(i);
             }
             let number = t.parse::<f64>().ok();
