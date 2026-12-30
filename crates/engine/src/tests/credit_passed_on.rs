@@ -58,6 +58,21 @@ fn a_tools_output_keeps_the_credits_of_its_inputs() {
     assert!(s.map().layer_by_name("Shut").is_none());
 }
 
+/// An input of one layer whose name has a `;` is that layer, not those its parts name.
+#[test]
+fn a_layer_named_with_a_semicolon_gives_its_own_credit() {
+    let mut s = vectors();
+    for (name, renamed, credited) in
+        [("Zones", "Zones;Wells", "Survey Office"), ("Wells", "Zones", "Water Board"), ("Parcels", "Wells", "Registry")]
+    {
+        credit(&mut s, name, credited);
+        let id = s.map().layer_by_name(name).unwrap().id;
+        s.map_mut().layer_mut(id).unwrap().name = renamed.into();
+    }
+    s.run("gp.run", &json!({"tool": "buffer", "params": {"input": "Zones;Wells", "distance": 10, "output": "Near"}})).unwrap();
+    assert_eq!(shown(&s, "Near").as_deref(), Some("Survey Office"));
+}
+
 /// One run off the window, as the desktop app runs it, lands with the credits too.
 #[test]
 fn a_tool_finished_in_the_background_keeps_them_too() {
@@ -212,9 +227,12 @@ fn credits_with_bars_are_told_apart() {
     credit(&mut s, "Parcels", "Registry");
     intersect(&mut s, "Zones", "Parcels", "Both");
     assert_eq!(shown(&s, "Both").as_deref(), Some("Survey | Registry"));
-    let mut tiles = rustgis_map::tiles::TileLayer::new("Base", rustgis_map::tiles::TileKind::Raster, "https://example.com/{z}/{x}/{y}.png");
-    tiles.attribution = "Registry | Survey | Atlas".into();
-    s.map_mut().tiles.push(tiles);
+    for attribution in ["Survey |", "Registry | Survey | Atlas"] {
+        let url = "https://example.com/{z}/{x}/{y}.png";
+        let mut tiles = rustgis_map::tiles::TileLayer::new(attribution, rustgis_map::tiles::TileKind::Raster, url);
+        tiles.attribution = attribution.into();
+        s.map_mut().tiles.push(tiles);
+    }
     let mut credits = crate::render::map_credits(s.map(), None).credits;
     credits.sort();
     assert_eq!(credits, ["Atlas", "Registry", "Survey"]);

@@ -3722,9 +3722,8 @@ pub fn map_credits(map: &Map, scales: Option<&[f64]>) -> MapCredits {
     let mut failed_tiles = Vec::new();
     let mut push_unique = |list: Vec<String>| {
         for credit in list {
-            // One that names several sources gives those not named yet, as a layer's does.
-            let several = rustgis_map::credits_in(&credit);
-            for credit in if several.len() > 1 { several } else { vec![credit] } {
+            // Read as a layer's is: of one that names several sources, those not named yet.
+            for credit in rustgis_map::credits_in(&credit) {
                 if !credits.contains(&credit) {
                     credits.push(credit);
                 }
