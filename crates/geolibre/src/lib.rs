@@ -147,8 +147,8 @@ struct Meta {
     params: Vec<MetaParam>,
     /// The form has the [`OUTPUT`] field naming the layers the outputs come back as.
     names_outputs: bool,
-    /// The runner requires a folder of files as its output (#6347).
-    requires_output_dir: bool,
+    /// The runner's output folder argument, if any (#6347).
+    output_folder: Option<&'static str>,
 }
 
 /// The parameter that names a tool's new layers, under the key the built-in tools use (#2224).
@@ -380,7 +380,7 @@ fn spec_of(m: &Value) -> Option<(ToolSpec, Meta)> {
     let defaults = m.get("defaults");
     let mut params = Vec::new();
     let mut meta = Vec::new();
-    let mut requires_output_dir = false;
+    let mut output_folder = None;
     for p in m.get("params").and_then(Value::as_array).into_iter().flatten() {
         let Some(pname) = p.get("name").and_then(Value::as_str) else { continue };
         let schema = p.get("schema");
@@ -418,7 +418,11 @@ fn spec_of(m: &Value) -> Option<(ToolSpec, Meta)> {
         // Outputs are written to a scratch folder and come back as layers: no field of their own
         // (the one [`OUTPUT`] field below names the layers).
         if role == Role::Output {
-            requires_output_dir |= pname == "output_dir" && !optional;
+            // We supply every output, even optional ones. The manifest calls a folder a file,
+            // a raster (Lidar Point Stats) or LiDAR (Select Tiles By Polygon).
+            if let Some(flag) = ["output_dir", "output_directory"].into_iter().find(|&flag| flag == pname) {
+                output_folder = Some(flag);
+            }
             meta.push(MetaParam { name: pname.to_string(), role, data, default, field_names: false, text: false });
             continue;
         }
@@ -510,7 +514,7 @@ fn spec_of(m: &Value) -> Option<(ToolSpec, Meta)> {
         run: rustgis_analysis::external_placeholder,
     };
     let schema = spec.params;
-    Some((spec, Meta { schema, category, params: meta, names_outputs, requires_output_dir }))
+    Some((spec, Meta { schema, category, params: meta, names_outputs, output_folder }))
 }
 
 /// `g` with every point converted by `f`, or `None` when a point can't be (rather than
@@ -1488,6 +1492,10 @@ impl ResolvedTool {
         }
         Ok(())
     }
+    /// The argument for a folder of results RustGIS cannot keep, for the tool form to explain.
+    pub fn output_folder(&self) -> Option<&'static str> {
+        self.meta.output_folder
+    }
     /// Preparation uses captured metadata, never another lookup by tool name.
     /// Uses captured manifest metadata to prepare arguments; does not resolve the tool by name.
     pub fn prepare(&self, inputs: &dyn Inputs, params: &Value) -> Result<Job, String> {
@@ -1538,9 +1546,9 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
     let id = spec.id.strip_prefix(PREFIX).ok_or("not a GeoLibre tool")?;
     // Only files directly in the working folder come back. A tool that writes a subfolder would
     // report success and lose every file in it when the working folder is removed.
-    if meta.requires_output_dir {
+    if let Some(flag) = meta.output_folder {
         return Err(format!(
-            "RustGIS can't keep output folders. To save the files from {}, run `geolibre {id}` with `--output_dir`.",
+            "RustGIS can't keep output folders. To save the files from {}, run `geolibre {id}` with `--{flag}`.",
             spec.name
         ));
     }

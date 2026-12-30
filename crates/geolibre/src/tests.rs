@@ -2802,21 +2802,25 @@ fn tools_requiring_an_output_folder_are_refused_before_staging() {
             ]
         })
     };
-    for (id, name, kind, input) in [
-        ("raster_to_tiles", "Raster to XYZ Tiles", "raster", "dem"),
-        ("split_raster", "Split Raster", "raster", "dem"),
-        ("split_by_attributes", "Split By Attributes", "vector", "pts"),
+    for (id, name, kind, input, flag, out_kind, required) in [
+        ("raster_to_tiles", "Raster to XYZ Tiles", "raster", "dem", "output_dir", "file", true),
+        ("split_by_attributes", "Split By Attributes", "vector", "pts", "output_dir", "file", true),
+        ("select_tiles_by_polygon", "Select Tiles By Polygon", "vector", "pts", "output_directory", "lidar", true),
+        ("lidar_point_stats", "Lidar Point Stats", "lidar", "cloud.las", "output_directory", "raster", false),
     ] {
-        let (spec, meta) = spec_of(&manifest(id, name, kind, "output_dir")).unwrap();
-        for key in ["output", "output_dir"] {
+        let mut tool = manifest(id, name, kind, flag);
+        tool["params"][1]["data_kind"] = json!(out_kind);
+        tool["params"][1]["required"] = json!(required);
+        let (spec, meta) = spec_of(&tool).unwrap();
+        for key in ["output", flag] {
             let params = rustgis_analysis::resolve_params(&spec, &json!({"input": input, (key): "results"})).unwrap();
             let Err(error) = prepare_with(&spec, &meta, &f, &params) else { panic!("{id} accepted a folder output with {key}") };
-            assert!(error.contains(name) && error.contains(&format!("geolibre {id}")) && error.contains("--output_dir"), "{error}");
+            assert!(error.contains(name) && error.contains(&format!("geolibre {id}")) && error.contains(&format!("`--{flag}`")), "{error}");
         }
     }
-    // The role and requirement matter. A parameter name alone doesn't make a folder output.
+    // Only output parameters count. The similarly named out_dir is a D8 direction raster.
     for param in [
-        json!({"name": "output_dir", "io_role": "output", "data_kind": "file", "required": false}),
+        json!({"name": "out_dir", "io_role": "output", "data_kind": "raster", "required": false}),
         json!({"name": "output_dir", "io_role": "input", "data_kind": "raster", "required": true}),
         json!({"name": "output_dir", "data_kind": "string", "required": true}),
     ] {

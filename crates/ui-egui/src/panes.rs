@@ -4789,6 +4789,19 @@ fn tool_form_number(tool: &str, name: &str, text: &str) -> Value {
 fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysis::ToolSpec, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     let _ = ctx;
+    // Explain the same refusal as the runner in the interface language, before starting a job.
+    if let Some((tool, flag)) = rustgis_engine::cmd::gp::geolibre_output_folder(spec) {
+        let mut lines = vec![tl!("RustGIS can't keep output folders.").to_string()];
+        if tool == "raster_to_tiles" {
+            lines.push(crate::i18n::fmt("For a single tile archive, use {tool}.", &[("tool", tl_raw!("Raster to PMTiles"))]));
+        }
+        lines.push(crate::i18n::fmt(
+            "To save separate files, run `geolibre {tool}` with `--{flag}` in a terminal on your computer.",
+            &[("tool", tool), ("flag", flag)],
+        ));
+        app.gp.last = Some((false, lines));
+        return;
+    }
     let mut params = serde_json::Map::new();
     // The tools of a suite or a plugin read their inputs as text; a plugin's is handed
     // every parameter, so it gets only those it declares.
