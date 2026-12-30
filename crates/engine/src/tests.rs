@@ -37045,6 +37045,7 @@ fn project_s3_choices_roll_back_without_or_before_replacement() {
     assert_eq!(s.s3_pending, original);
 
     // A choice added before a replacement is rolled back with the command, not kept via PutAside.
+    s.connections.connections.push(saved_s3_connection("extra", "imported"));
     let mut during = None;
     let result = s.guarded("Task", true, |s| {
         s.s3_pending.push(crate::s3_connections::PendingS3 {
