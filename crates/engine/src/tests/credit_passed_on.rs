@@ -58,6 +58,23 @@ fn a_tools_output_keeps_the_credits_of_its_inputs() {
     assert!(s.map().layer_by_name("Shut").is_none());
 }
 
+/// Generate Tessellation reads its input over that layer's area only: over the world or the map's
+/// extent, the layer named gives no credit.
+#[test]
+fn a_tessellation_has_the_credit_of_the_layer_it_covers_only() {
+    let mut s = vectors();
+    credit(&mut s, "Zones", "Survey Office");
+    for (area, credited) in [(Some("World"), None), (None, None), (Some("Input Layer"), Some("Survey Office"))] {
+        let output = format!("Cells {}", area.unwrap_or("default"));
+        let mut params = json!({"input": "Zones", "resolution": 2, "output": output});
+        if let Some(area) = area {
+            params["area"] = json!(area);
+        }
+        s.run("gp.run", &json!({"tool": "a5Grid", "params": params})).unwrap();
+        assert_eq!(shown(&s, &output).as_deref(), credited, "{area:?}");
+    }
+}
+
 /// An input of one layer whose name has a `;` is that layer, not those its parts name.
 #[test]
 fn a_layer_named_with_a_semicolon_gives_its_own_credit() {
@@ -227,7 +244,7 @@ fn credits_with_bars_are_told_apart() {
     credit(&mut s, "Parcels", "Registry");
     intersect(&mut s, "Zones", "Parcels", "Both");
     assert_eq!(shown(&s, "Both").as_deref(), Some("Survey | Registry"));
-    for attribution in ["Survey |", "Registry | Survey | Atlas"] {
+    for attribution in ["Survey |", "Registry | Survey | Atlas", "|"] {
         let url = "https://example.com/{z}/{x}/{y}.png";
         let mut tiles = rustgis_map::tiles::TileLayer::new(attribution, rustgis_map::tiles::TileKind::Raster, url);
         tiles.attribution = attribution.into();
@@ -235,5 +252,5 @@ fn credits_with_bars_are_told_apart() {
     }
     let mut credits = crate::render::map_credits(s.map(), None).credits;
     credits.sort();
-    assert_eq!(credits, ["Atlas", "Registry", "Survey"]);
+    assert_eq!(credits, ["Atlas", "Registry", "Survey", "|"]);
 }

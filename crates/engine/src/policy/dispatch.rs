@@ -1676,6 +1676,9 @@ impl Session {
     /// The credit of what a tool makes of the layers `node` reads (#5081): theirs, as the map shows
     /// them now. `None` when none has any.
     fn inputs_credit(&self, node: &Node, params: &Value) -> Option<String> {
+        if matches!(&node.op, Op::Tool(pin) if !rustgis_analysis::reads_layers(pin.spec().id, params)) {
+            return None;
+        }
         let layer = |target: &Target| match target {
             Target::Layer { key, .. } => key.get(self),
             Target::LayerInMap { map, id, instance, .. } => LayerKey { map: *map, id: *id, instance: *instance }.get(self),
@@ -1693,8 +1696,6 @@ impl Session {
             };
             targets.chain(names.into_iter().filter_map(|name| self.map().layer_by_name(name)))
         };
-        #[cfg(not(feature = "geolibre"))]
-        let _ = params;
         rustgis_map::joined_credits(targets.filter_map(rustgis_map::Layer::credit_shown))
     }
     /// Own private identity snapshots cross workers; display copies never become authority.
