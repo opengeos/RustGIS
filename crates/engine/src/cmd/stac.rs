@@ -14,7 +14,8 @@ pub fn commands() -> Vec<C> {
             .view()
             .params(r#"{"url"?: "a STAC API (default: Earth Search, https://earth-search.aws.element84.com/v1; Planetary Computer: https://planetarycomputer.microsoft.com/api/stac/v1), or a static catalog's catalog.json or collection.json (its child catalogs and collections are listed)", "connection"?: "as service.add: the saved web-service connection whose login the request uses", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)}"#),
         C::new("stac.search", "STAC Search", "Home › Add › Web Data › STAC Search", search).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network))
-            .scoped_read(crate::ScopedRead::SearchArea).read_ahead(SEARCHING, true, search_ahead).params(
+            // Refused when no thread can be had: run here, its requests would hold the window (60 s each).
+            .scoped_read(crate::ScopedRead::SearchArea).read_ahead(SEARCHING, true, search_ahead).opens(open_login).params(
             r#"{"url"?: "a STAC API (default: Earth Search), or a static catalog's catalog.json or collection.json (walked from there, at most 400 documents)", "collections"?: id | [ids] (APIs), "bbox"?: [west, south, east, north] | "view" (the map's extent), "intersects"?: GeoJSON (a geometry, a feature or a collection of features, as stac.area returns) | "selection" (the selected features of "layer"): the search area, which replaces bbox; only the highest dimension present is kept (polygons, then lines, then points) and what is left out is reported, "layer"?: the layer (name or id) whose selection "selection" uses (default the active layer), "buffer"?: the distance to widen an intersects point or line into a polygon (default 0), "unit"?: "Meters" | "Feet" | "Kilometers" | "Miles" (the buffer's unit, default Meters), "datetime"?: "2024-06-01" | "2024-06-01/2024-06-30", "limit"?: 1–200 (default 10), "maxCloud"?: percent, "sortby"?: "eo:cloud_cover" | "-datetime" (APIs that sort), "phase"?: "pre" | "post" (static catalogs of events), "properties"?: bool (every property of each item, not only its date and cloud cover; default false), "footprints"?: bool (adds the items' footprints as a layer, default true), "connection"?: "as service.add: the saved web-service connection whose login the request uses", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)}"#,
         ),
         C::new("stac.addFootprints", "Add STAC Footprints", "Home › Add › Web Data › STAC Search", add_footprints_cmd).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -246,7 +247,10 @@ const SEARCHING: &str = "STAC Search";
 fn search(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(target_arch = "wasm32")]
     {
-        request_api(s, p)?;
+        let api = request_api(s, p)?;
+        if stac::catalog::is_static(&api) {
+            crate::render::rustgis_tiles::address::check(&api, None)?;
+        }
         search_with_area(s, p)?;
         Err("in the web app, search STAC with Home › Add › Web Data › STAC Search".into())
     }
@@ -258,6 +262,11 @@ fn search(s: &mut Session, p: &Value) -> CmdResult {
         };
         read.land(s, p)
     }
+}
+
+/// Opens the login a search sends, as its request would, before the accounts it is bound to are recorded.
+fn open_login(s: &mut Session, p: &Value) -> Result<(), String> {
+    request_api(s, p).map(drop)
 }
 
 /// A search read ahead on a thread, with Cancel, its area made there too: of the login, extent and
@@ -285,9 +294,25 @@ struct SearchAsk {
     search: Search,
     area: Option<super::stac_area::Asked>,
     phase: Option<String>,
+    /// The session itself sends no login.
+    session_anonymous: bool,
+    flags: Flags,
+}
+
+/// The true/false values a search reads as it is asked.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct Flags {
     anonymous: bool,
     /// Every property of each item is given.
     properties: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Flags {
+    fn of(p: &Value, session_anonymous: bool) -> Flags {
+        Flags { anonymous: session_anonymous || b(p, "anonymous") == Some(true), properties: b(p, "properties").unwrap_or(false) }
+    }
 }
 
 /// A search's answer, to be said and added to the map.
@@ -296,6 +321,7 @@ struct SearchRead {
     search: Search,
     /// The API was asked, not a static catalog walked.
     by_api: bool,
+    session_anonymous: bool,
     area: Option<super::stac_area::Made>,
     /// `None` when there was no area to search with, which `area` says why.
     found: Option<Result<Found, String>>,
@@ -316,27 +342,29 @@ impl SearchAsk {
         if stac::catalog::is_static(&api) {
             crate::render::rustgis_tiles::address::check(&api, None)?;
         }
+        let session_anonymous = s.web_logins.is_anonymous();
         Ok(SearchAsk {
             api,
             search: search_params(s, p)?,
             area: super::stac_area::Asked::of_search(s, p)?,
             phase: ps(p, "phase").map(str::to_string),
-            anonymous: s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true),
-            properties: b(p, "properties").unwrap_or(false),
+            session_anonymous,
+            flags: Flags::of(p, session_anonymous),
         })
     }
 
     /// Makes the area and searches with it, waiting for each request; Cancel is looked at between them.
     fn read(self) -> Result<SearchRead, String> {
-        let SearchAsk { api, mut search, area, phase, anonymous, properties } = self;
+        let SearchAsk { api, mut search, area, phase, session_anonymous, flags } = self;
+        let Flags { anonymous, properties } = flags;
         let check = || rustgis_data::progress::check().map_err(|e| e.to_string());
         let by_api = !stac::catalog::is_static(&api);
         let area = area.map(super::stac_area::Asked::make);
         check()?;
         let found = match area.as_ref().map(super::stac_area::Made::area) {
             Some(None) => None,
-            shaped => {
-                if let Some(a) = shaped.flatten() {
+            made => {
+                if let Some(a) = made.flatten() {
                     within(&mut search, a);
                 }
                 Some(if by_api {
@@ -347,14 +375,20 @@ impl SearchAsk {
             }
         };
         check()?;
-        Ok(SearchRead { search, by_api, area, found })
+        Ok(SearchRead { search, by_api, session_anonymous, area, found })
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SearchRead {
     fn land(self, s: &mut Session, p: &Value) -> CmdResult {
-        let SearchRead { search, by_api, area, found } = self;
+        let SearchRead { search, by_api, session_anonymous, area, found } = self;
+        // Read again only so that one that isn't true or false is said by the command, once: what
+        // was read as the search was asked is said by nothing (#1600).
+        Flags::of(p, session_anonymous);
+        if p.get("bbox").is_none_or(Value::is_null) {
+            b(p, "view");
+        }
         let area = area.map(|made| super::stac_area::landed(s, made)).transpose()?;
         say_unused(s, p, area.is_some());
         if by_api {

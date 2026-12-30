@@ -560,8 +560,8 @@ fn plain_origin(r: Result<crate::cache::Fetched, String>) -> Result<crate::cache
 }
 
 /// [`walk_blocking`], suppressing implicit S3 and web-service credentials when `anonymous` is true.
-/// Cancel is looked at before each few documents and ends the walk there: the caller looks at it
-/// again, as a walk stopped so isn't the whole one.
+/// Cancel is looked at before each few documents and ends the walk there, with what it had found: the
+/// caller looks at Cancel again before it takes the walk for a whole one.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn walk_blocking_with(root: &str, filter: Filter, limit: usize, anonymous: bool) -> Walk {
     let mut w = Walk::new(root, filter, limit);
