@@ -14,7 +14,7 @@ pub fn clipped_text(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo) ->
 
 /// A text element (or a legend's title) [`clipped_text`] finds cut off, with the lines of it
 /// left out of the page (#2346).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct TextLoss {
     pub id: u32,
     pub name: String,
@@ -42,6 +42,24 @@ pub struct TextLoss {
     /// A scale bar's unit label shortened with an ellipsis to fit its room, or left out with no
     /// room for even its first character; `None` for a text, or a unit label drawn whole.
     pub unit_label: Option<UnitLabelCut>,
+}
+
+// Keep the measured diagnostics of rectangular text and legend titles stable.
+// Only polygon overflow adds a word count to the existing line counts.
+impl std::fmt::Debug for TextLoss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut loss = f.debug_struct("TextLoss");
+        loss.field("id", &self.id).field("name", &self.name).field("left_out", &self.left_out);
+        if let Some(flow) = self.flow {
+            loss.field("flow", &flow);
+        }
+        loss.field("at_least", &self.at_least)
+            .field("below_box", &self.below_box)
+            .field("past_limit", &self.past_limit)
+            .field("off_page", &self.off_page)
+            .field("unit_label", &self.unit_label)
+            .finish()
+    }
 }
 
 /// How a scale bar's unit label is cut to fit its room ([`TextLoss::unit_label`]).
