@@ -11,7 +11,7 @@ use rustgis_map::{LineGradient, Rgba};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tiny_skia::{
-    BlendMode, LineCap, LineJoin, Path, PathBuilder, PathSegment, Pixmap, PixmapPaint, PremultipliedColorU8, Stroke, Transform,
+    BlendMode, LineCap, LineJoin, Paint, Path, PathBuilder, PathSegment, Pixmap, PixmapPaint, PremultipliedColorU8, Stroke, Transform,
 };
 
 /// The side of the pictures a line is drawn in, in pixels: those it doesn't reach are never made,
@@ -244,6 +244,7 @@ pub(crate) fn draw(pm: &mut Canvas, along: &Along, g: LineGradient, stroke: &Str
         past: if stroke.line_cap == LineCap::Butt { 1.0 } else { near },
         reach,
         tips: stroke.line_cap == LineCap::Square || matches!(stroke.line_join, LineJoin::Miter | LineJoin::MiterClip),
+        edge: paint(Rgba::rgb(0, 0, 0), 1.0),
         stroke: Stroke { dash: None, ..stroke.clone() },
     });
     for (at, ink) in by_cell(ink, area, reach, cell) {
@@ -257,6 +258,9 @@ pub(crate) fn draw(pm: &mut Canvas, along: &Along, g: LineGradient, stroke: &Str
 struct Look {
     shades: [PremultipliedColorU8; 256],
     stroke: Stroke,
+    /// Its edge's paint, smoothed or not as the thread that draws the layer is set, which the ones
+    /// that make the pictures aren't.
+    edge: Paint<'static>,
     /// How far from the line, and past its ends, its colours go, and, for a stroke with corners
     /// (`tips`), how far those of what is left without one.
     near: f32,
@@ -331,7 +335,7 @@ impl Cell {
         self.ink.iter().for_each(|run| add(&mut pb, run));
         let edge = pb.finish()?;
         let to = Transform::from_translate(MARGIN as f32 - x, MARGIN as f32 - y - edges.start as f32);
-        mask.stroke_path(&edge, &paint(Rgba::rgb(0, 0, 0), 1.0), &look.stroke, to, None);
+        mask.stroke_path(&edge, &look.edge, &look.stroke, to, None);
         let cut = PixmapPaint { blend_mode: BlendMode::DestinationIn, ..PixmapPaint::default() };
         let up = MARGIN as i32 + rows.start.saturating_sub(edges.start) as i32;
         colours.draw_pixmap(-(MARGIN as i32), -up, mask.as_ref(), &cut, Transform::identity(), None);

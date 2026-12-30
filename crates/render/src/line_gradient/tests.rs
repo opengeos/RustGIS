@@ -419,10 +419,14 @@ fn several_threads_draw_the_same_as_one() {
         assert!(!pm.allocation_failed());
         pm.into_pixmap()
     };
-    for every in [true, false] {
+    // Smoothed, and not, as the fast display draws.
+    for (every, smooth) in [(true, true), (false, true), (true, false), (false, false)] {
+        let _smooth = crate::Antialias::set(smooth);
         let several = drawn(true, every);
         assert!(several.pixels().iter().filter(|p| p.alpha() > 0).count() > 50_000);
         assert!(several.data() == rustgis_data::threads::within_share(1, usize::MAX, || drawn(true, every)).data());
+        let blended = several.pixels().iter().filter(|p| (1..199).contains(&p.alpha())).count();
+        assert!(every || (blended > 0) == smooth, "{blended}");
         if !every {
             assert!(several.data() == drawn(false, every).data());
         }
@@ -498,6 +502,7 @@ fn a_picture_past_memory_fails_the_canvas() {
         let look = super::Look {
             shades: [tiny_skia::PremultipliedColorU8::TRANSPARENT; 256],
             stroke: tiny_skia::Stroke::default(),
+            edge: tiny_skia::Paint::default(),
             near: 1.0,
             past: 1.0,
             reach: 1.0,

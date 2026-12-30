@@ -277,14 +277,15 @@ impl Canvas {
     }
 
     /// Keeps what is drawn from now on for bands, drawn on several threads (see [`crate::bands`]),
-    /// on a large canvas that draws pixels; on a recording only strokes that fade along their lines
-    /// wait ([`Canvas::fade`]), and on a small one, or in the browser, nothing does. Ended by [`Canvas::end_bands`]; anything that touches the pixels meanwhile first
-    /// draws what is kept, so the order stays.
+    /// on a large canvas that draws pixels. On a recording only strokes that fade along their lines
+    /// wait ([`Canvas::fade`]); on a small canvas, or in the browser, nothing does. Ended by
+    /// [`Canvas::end_bands`]; anything that touches the pixels meanwhile first draws what is kept,
+    /// so the order stays.
     pub(crate) fn begin_bands(&mut self) {
         if self.rec.is_none() && self.bands.is_none() && crate::bands::applies(self.pm.width(), self.pm.height()) {
             self.bands = Some(Box::default());
         }
-        if let Some(r) = &mut self.rec {
+        if let Some(r) = self.rec.as_mut().filter(|_| !cfg!(target_arch = "wasm32")) {
             r.waiting.get_or_insert_default();
         }
     }
@@ -356,7 +357,7 @@ impl Canvas {
         let mut faded = Made::looking(true);
         for (pixels, (cell, ts)) in crate::bands::compressed(cells.iter().map(|c| &c.0), &mut faded).into_iter().zip(&cells) {
             if let Some(pixels) = pixels {
-                r.drawing.pixels(pixels, ts.pre_translate(cell.x as f32, cell.y as f32), 1.0, false);
+                r.drawing.image_compressed(pixels, ts.pre_translate(cell.x as f32, cell.y as f32), 1.0, false);
             }
         }
         self.note_faded(&faded);
