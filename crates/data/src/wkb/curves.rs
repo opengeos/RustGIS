@@ -187,8 +187,8 @@ impl Reader<'_> {
                 if n == 0 {
                     return Some(());
                 }
-                // Each arc adds two vertices to the first.
-                if h.ty == 8 && n % 2 == 0 {
+                // An arc has three vertices, and each further one adds two.
+                if h.ty == 8 && (n == 1 || n % 2 == 0) {
                     return None;
                 }
                 let mut from = self.vertex(h)?;
@@ -520,6 +520,7 @@ mod tests {
         for (what, bytes) in [
             ("a huge count", [&half[..5], &u32::MAX.to_le_bytes(), &half[9..]].concat()),
             ("an even number of points", [run(8, &HALF[..2], true), vec![0; 16]].concat()),
+            ("an arc of one point", group(9, &[run(8, &HALF[..1], true), run(2, &HALF[..2], true)])),
             ("a coordinate that isn't a number", run(8, &[[0.0, 0.0], [f64::NAN, 1.0], [2.0, 0.0]], true)),
             ("coordinates too large", run(8, &[[0.0, 0.0], [1e154, 1e150], [2e154, 0.0]], true)),
             ("a polygon in a compound curve", group(9, &[group(10, std::slice::from_ref(&half))])),

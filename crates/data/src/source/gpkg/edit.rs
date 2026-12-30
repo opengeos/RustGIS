@@ -253,7 +253,7 @@ impl EditTable {
                     if segments > budget.bytes() {
                         let why = super::super::whole_read_refusal_of(self.table(), budget.bytes(), budget.cap());
                         return Err(DataError::Format(format!(
-                            "{why} Its curves take more than that as straight segments: load fewer rows with Most rows (limit in a command)."
+                            "{why} Its curves take more than that as straight segments. Lower Most rows (\"limit\" in a command) to load fewer."
                         )));
                     }
                 }
