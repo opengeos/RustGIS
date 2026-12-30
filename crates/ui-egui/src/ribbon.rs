@@ -6958,7 +6958,11 @@ fn label_groups(app: &mut RustGisApp, ui: &mut Ui) {
     });
     group(ui, "Label Class", |ui| {
         ui.vertical(|ui| {
-            ui.add_space(6.0);
+            let target = crate::i18n::fmt("Labels for {layer}", &[("layer", &layer.name)]);
+            ui.add_sized(
+                vec2(172.0, 16.0),
+                egui::Label::new(egui::RichText::new(target).font(semibold(11.5))).truncate().selectable(false),
+            );
             ui.horizontal(|ui| {
                 let input_label = ui.label(egui::RichText::new(tl!("Class")).size(11.5));
                 crate::labelpane::class_combo(app, ui, &layer, &c, 140.0)
@@ -8429,6 +8433,22 @@ mod tests {
         h.run();
         assert_eq!(h.state().ui.right, Some(crate::RightPane::LayerProperties));
         assert_eq!(h.state().ui.layer_properties_tab, crate::layerprops::Topic::Query);
+    }
+
+    #[test]
+    fn the_labeling_ribbon_names_the_active_layer() {
+        let mut h = tab_harness(cities(), labeling_tab);
+        assert!(
+            h.query_by_role_and_label(egui::accesskit::Role::Label, "Labels for Cities").is_some(),
+            "the ribbon names the selected layer"
+        );
+        h.state_mut().run("layer.select", json!({"layer": "Countries"})).unwrap();
+        h.run();
+        assert!(
+            h.query_by_role_and_label(egui::accesskit::Role::Label, "Labels for Countries").is_some(),
+            "the ribbon follows the new selection"
+        );
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Label, "Labels for Cities").is_none(), "the previous target is gone");
     }
 
     /// The Labeling tab holds every label group (#897): a feature layer's, then the map's, which
