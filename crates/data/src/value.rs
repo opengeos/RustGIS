@@ -663,13 +663,23 @@ pub fn coordinate<'a>(v: impl Into<ValueRef<'a>>) -> Option<f64> {
                     if t.contains('.') || fraction.contains(',') {
                         return None;
                     }
-                    // Only the comma spelling needs a temporary copy of the cell.
-                    let mut plain = String::new();
-                    plain.try_reserve_exact(t.len()).ok()?;
-                    plain.push_str(whole);
-                    plain.push('.');
-                    plain.push_str(fraction);
-                    plain.parse().ok()?
+                    // Common coordinates fit on the stack. A longer cell can
+                    // use at most one fallibly allocated copy within scratch.
+                    let mut short = [0u8; 64];
+                    let mut long = Vec::new();
+                    let plain = if let Some(bytes) = short.get_mut(..t.len()) {
+                        bytes.copy_from_slice(t.as_bytes());
+                        bytes
+                    } else {
+                        if crate::memory::allocation_block(t.len()) > crate::memory::thread_scratch() {
+                            return None;
+                        }
+                        long.try_reserve_exact(t.len()).ok()?;
+                        long.extend_from_slice(t.as_bytes());
+                        long.as_mut_slice()
+                    };
+                    *plain.get_mut(whole.len())? = b'.';
+                    std::str::from_utf8(plain).ok()?.parse().ok()?
                 }
             }
         }

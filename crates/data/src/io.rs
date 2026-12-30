@@ -6064,20 +6064,47 @@ fn usable_degree_point(p: Coord) -> bool {
     p.x.abs() <= 180.0 && p.y.abs() <= 90.0 && (p.x != 0.0 || p.y != 0.0)
 }
 
-/// Compares complete pairs by usable degree positions regardless of header order, preferring
-/// longitude/latitude on a tie. With no usable positions, retains finite X/Y for the import notices.
+/// Commas in X/Y may group projected metres. Only plain X/Y numbers
+/// compete with longitude/latitude, but finite X/Y remains a fallback.
 /// Explicit columns and projected systems bypass this inference.
-fn found_xy_in_rows(headers: &[String], rows: &[impl TextRow]) -> Result<Option<(usize, usize)>> {
+fn found_xy_in_rows(headers: &[String], rows: &[impl TextRow], types: &[Option<FieldType>]) -> Result<Option<(usize, usize)>> {
     let Some(xy) = found_non_geographic_xy(headers) else { return Ok(found_geographic_xy(headers)) };
     let Some(geographic) = found_geographic_xy(headers) else { return Ok(Some(xy)) };
+    // A sheet can fix a column's type even if its date cells look like numbers.
+    let dated = |(x, y)| [x, y].into_iter().any(|i| types.get(i).copied().flatten().is_some_and(FieldType::is_temporal));
+    if dated(xy) {
+        return Ok(Some(geographic));
+    }
+    if dated(geographic) {
+        return Ok(Some(xy));
+    }
+    // Only competing pairs need their numbers before field conversion. A column
+    // containing 1.5 and 1,234 reads the latter as 1234, outside degree range.
+    let mut plain = String::new();
+    let mut grouping = |i| -> Result<_> {
+        // Both conventions need a comma somewhere in the column.
+        for row in rows {
+            crate::progress::check()?;
+            if row.cell(i).is_some_and(|s| s.contains(',')) {
+                return Ok(match grouped_column(rows, i, Some(&mut plain))? {
+                    GroupedColumn::Numbers { grouping, .. } => Some(grouping),
+                    _ => None,
+                });
+            }
+        }
+        Ok(None)
+    };
+    let planar = [grouping(xy.0)?, grouping(xy.1)?];
+    let degrees = [grouping(geographic.0)?, grouping(geographic.1)?];
     let (mut xy_usable, mut geographic_usable) = (0usize, 0usize);
     let mut xy_finite = false;
     for row in rows {
         crate::progress::check()?;
-        let xy_point = row.point_at(xy);
+        let xy_point = row.point_at(xy, planar, &mut plain)?;
         xy_finite |= xy_point.is_some();
-        xy_usable += usize::from(xy_point.is_some_and(usable_degree_point));
-        geographic_usable += usize::from(row.point_at(geographic).is_some_and(usable_degree_point));
+        let comma = |i| row.cell(i).is_some_and(|s| s.contains(','));
+        xy_usable += usize::from(!comma(xy.0) && !comma(xy.1) && xy_point.is_some_and(usable_degree_point));
+        geographic_usable += usize::from(row.point_at(geographic, degrees, &mut plain)?.is_some_and(usable_degree_point));
     }
     let prefer_geographic = geographic_usable >= xy_usable && (geographic_usable > 0 || !xy_finite);
     Ok(Some(if prefer_geographic { geographic } else { xy }))
@@ -6115,17 +6142,18 @@ pub struct Columns {
 const COLUMN_SAMPLE_ROWS: usize = 1000;
 
 /// The columns of rows under a header row, as [`read_rows`] would find them with `crs`.
-pub(crate) fn columns_of(headers: &[String], rows: &[Vec<String>], crs: Option<Crs>) -> Result<Columns> {
-    columns_of_with_budget(headers, rows, crs, None)
+pub(crate) fn columns_of(headers: &[String], rows: &[Vec<String>], crs: Option<Crs>, types: &[Option<FieldType>]) -> Result<Columns> {
+    columns_of_with_budget(headers, rows, crs, types, None)
 }
 
 fn columns_of_with_budget(
     headers: &[String],
     rows: &[Vec<String>],
     crs: Option<Crs>,
+    types: &[Option<FieldType>],
     budget: Option<&CsvReadBudget<'_>>,
 ) -> Result<Columns> {
-    let xy = if crs.is_none_or(Crs::is_geographic) { found_xy_in_rows(headers, rows)? } else { found_projected_xy(headers) };
+    let xy = if crs.is_none_or(Crs::is_geographic) { found_xy_in_rows(headers, rows, types)? } else { found_projected_xy(headers) };
     let wkt = if xy.is_some() { None } else { found_wkt(headers, rows, budget)? };
     let name = |i: usize| headers.get(i).map(|h| h.trim().to_string());
     Ok(Columns {
@@ -6161,7 +6189,7 @@ pub fn csv_columns(text: &str, delimiter: Option<u8>, crs: Option<Crs>) -> Resul
         });
     let mut left = csv_memory_budget();
     let budget = CsvReadBudget { left: &mut left, scratch };
-    Ok(Columns { delimiter: Some(delimiter), ..columns_of_with_budget(&headers, &rows, crs, Some(&budget))? })
+    Ok(Columns { delimiter: Some(delimiter), ..columns_of_with_budget(&headers, &rows, crs, &[], Some(&budget))? })
 }
 
 /// The text of a delimited file from its bytes, and the note to report when it wasn't UTF-8.
@@ -6417,10 +6445,17 @@ trait TextRow {
     fn cell(&self, index: usize) -> Option<&str>;
     fn len(&self) -> usize;
 
-    /// Count candidate pairs and place points by the same rule as XY Table To Point.
-    fn point_at(&self, (x, y): (usize, usize)) -> Option<Coord> {
-        let read = |i| crate::value::coordinate(ValueRef::Text(self.cell(i)?));
-        Some(Coord::new(read(x)?, read(y)?))
+    /// A candidate point for column selection, read as its fields will be.
+    fn point_at(&self, (x, y): (usize, usize), [gx, gy]: [Option<Grouping>; 2], plain: &mut String) -> Result<Option<Coord>> {
+        let mut read = |i, group| -> Result<_> {
+            let text = unguard(self.cell(i).unwrap_or(""));
+            let text = match group {
+                Some(g) => grouped_coordinate(text, g, plain)?,
+                None => text,
+            };
+            Ok(crate::value::coordinate(ValueRef::Text(text)))
+        };
+        Ok(read(x, gx)?.zip(read(y, gy)?).map(|(x, y)| Coord::new(x, y)))
     }
 
     fn heap_bytes(&self) -> usize {
@@ -6780,8 +6815,11 @@ where
     let (x, y, inferred_other_pairs) = match (x, y) {
         (Some(x), Some(y)) => (Some(x), Some(y), Vec::new()),
         (None, None) if wkt_given.is_none() => {
-            let picked =
-                if opts.crs.is_none_or(Crs::is_geographic) { found_xy_in_rows(headers, rows)? } else { found_projected_xy(headers) };
+            let picked = if opts.crs.is_none_or(Crs::is_geographic) {
+                found_xy_in_rows(headers, rows, types.unwrap_or_default())?
+            } else {
+                found_projected_xy(headers)
+            };
             let others = picked.map_or_else(Vec::new, |p| inferred_other_xy_pairs(headers, p));
             let (px, py) = picked.unzip();
             (px, py, others)
@@ -6842,6 +6880,7 @@ where
     fields.try_reserve_exact(width).map_err(no_memory)?;
     // Columns of numbers written with thousands separators (by their place among the attribute columns) and what to say of them.
     let mut grouped: Vec<(usize, Grouping)> = Vec::new();
+    let mut ambiguous_xy = [None, None];
     let mut grouped_notes = Vec::new();
     let mut grouped_kinds: [GroupedTally; GROUPED_KINDS.len()] = std::array::from_fn(|_| GroupedTally::default());
     // What the notes about grouped numbers keep, charged to the allowance like the names.
@@ -6852,7 +6891,14 @@ where
             // `<Null>` is read as empty, so it types a column no more than an empty cell does.
             None => match text_type(rows.iter().filter_map(|r| r.cell(i)).filter(|s| !Value::is_null_marker(s))) {
                 FieldType::Text => {
-                    let verdict = grouped_column(rows, i);
+                    let verdict = grouped_column(rows, i, None)?;
+                    if matches!(verdict, GroupedColumn::Ambiguous { .. }) {
+                        if x == Some(i) {
+                            ambiguous_xy[0] = Some(k);
+                        } else if y == Some(i) {
+                            ambiguous_xy[1] = Some(k);
+                        }
+                    }
                     if let (Some(slot), Some(note)) =
                         (verdict.kind().and_then(|kind| grouped_kinds.get_mut(kind)), grouped_note(header.trim(), &verdict))
                     {
@@ -6946,6 +6992,7 @@ where
     let mut zm_by_kind = [false; 3];
     let (mut extra_cells, mut extra_rows) = (0usize, 0usize);
     let mut grouped_text = String::new();
+    let mut decimal_commas = 0usize;
     for (row_number, row) in text_rows.into_iter().enumerate() {
         let r = row.borrow();
         crate::progress::step(1)?;
@@ -6954,15 +7001,7 @@ where
         extra_cells += extra;
         extra_rows += usize::from(extra > 0);
         let mut others = Vec::new();
-        let geom = if let Some(pair) = xy {
-            match r.point_at(pair) {
-                Some(point) => Some(crate::Shape::flat(Geometry::Point(point))),
-                None => {
-                    report.skipped += 1;
-                    None
-                }
-            }
-        } else if let Some(w) = wkt {
+        let geom = if let Some(w) = wkt {
             match r.cell(w).unwrap_or("").trim() {
                 "" => None,
                 t => match csv_parse_wkt(
@@ -7044,11 +7083,31 @@ where
             }
             attrs.push(value);
         }
+        let consumed = r.heap_bytes();
+        drop(row);
+        // X/Y and WKT are mutually exclusive, so no column was omitted for X/Y.
+        // Read the stored values, just as XY Table To Point does. A flat point
+        // needs no heap bytes in the conversion check above. The raw row is
+        // already released before any temporary copy of a coordinate cell.
+        let geom = if let Some((x, y)) = xy {
+            let read = |i: usize| attrs.get(i).and_then(crate::value::coordinate);
+            match read(x).zip(read(y)) {
+                Some((x, y)) => {
+                    decimal_commas +=
+                        ambiguous_xy.iter().flatten().filter(|&&i| matches!(attrs.get(i), Some(Value::Text(t)) if t.contains(','))).count();
+                    Some(Shape::flat(Geometry::Point(Coord::new(x, y))))
+                }
+                None => {
+                    report.skipped += 1;
+                    None
+                }
+            }
+        } else {
+            geom
+        };
         if let (Some(budget), Some(builder)) = (&mut csv_budget, &mut builder) {
             let allowance = *budget.left;
-            let consumed = r.heap_bytes();
             // Conversion above checked both forms. Only unconverted records are still live.
-            drop(row);
             budget.scratch = budget.scratch.saturating_sub(consumed);
             let peak_left = allowance
                 .saturating_sub(csv_fixed.saturating_add(budget.scratch).saturating_add(allocation_block(grouped_text.capacity())));
@@ -7100,6 +7159,12 @@ where
     }
     ds.zm_dropped |= zm_rows > 0;
     report.messages.count_infinite_zm(zm_rows as u64);
+    if decimal_commas > 0 {
+        let cells = if decimal_commas == 1 { "cell" } else { "cells" };
+        report.messages.push(crate::loss::Note::plain(format!(
+            "commas in {decimal_commas} ambiguous coordinate {cells} were read as decimal marks to place points"
+        )));
+    }
     if report.skipped > malformed {
         report.messages.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedGeometry,
@@ -7370,6 +7435,21 @@ fn grouped_plain(v: &str, g: Grouping, out: &mut String) {
     out.extend(v.trim().chars().filter(|c| *c != g.thousands).map(|c| if c == g.decimal { '.' } else { c }));
 }
 
+/// One reusable buffer for the four candidate coordinate columns. Removing
+/// group marks never grows the input, so reserve once without doubling it.
+fn grouped_coordinate<'a>(v: &str, g: Grouping, out: &'a mut String) -> Result<&'a str> {
+    let n = v.trim().len();
+    if n > out.capacity() {
+        if allocation_block(n) > crate::memory::thread_scratch() {
+            return Err(no_memory_for("a grouped coordinate"));
+        }
+        *out = String::new();
+        out.try_reserve_exact(n).map_err(|_| no_memory_for("a grouped coordinate"))?;
+    }
+    grouped_plain(v, g, out);
+    Ok(out)
+}
+
 /// What a text column, none of whose values is a plain number, says about grouped numbers.
 #[derive(Debug, PartialEq)]
 enum GroupedColumn {
@@ -7402,11 +7482,9 @@ fn quoted_value(v: &str) -> String {
 /// separators only when the column also has a decimal comma (`1.234,5`, `12,5`): a column of dotted
 /// codes like `100.200.300` stays text.
 ///
-/// This is a second pass over every value of a Text column, in the header phase after
-/// [`text_type`]'s, with two parses a value. Like that pass it is a long step that looks at no
-/// Cancel and counts no progress, so a wide text-heavy file holds the window about twice as long as
-/// typing alone does.
-fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
+/// Called after [`text_type`] for Text fields and before choosing between competing
+/// coordinate pairs. Check Cancel on both passes without counting rows twice.
+fn grouped_column<R: TextRow>(rows: &[R], i: usize, mut coordinate: Option<&mut String>) -> Result<GroupedColumn> {
     #[derive(Default)]
     struct Fit {
         bad: usize,
@@ -7419,6 +7497,7 @@ fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
     // Values that neither grouping reads (`n/a`), and the first of them.
     let (mut neither, mut first_neither) = (0usize, None::<String>);
     for v in values() {
+        crate::progress::check()?;
         count += 1;
         let (a, b) = (grouped_shape(v, COMMA_THOUSANDS), grouped_shape(v, DOT_THOUSANDS));
         for (fit, shape) in [(&mut comma, a), (&mut dot, b)] {
@@ -7447,7 +7526,7 @@ fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
         }
     }
     if !looks_grouped {
-        return GroupedColumn::NotGrouped;
+        return Ok(GroupedColumn::NotGrouped);
     }
     // The grouping the whole column fits and the other one rejects. Dots as thousands separators
     // also need a decimal comma somewhere in the column, or `100.200.300` codes would turn to numbers.
@@ -7457,26 +7536,32 @@ fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
         _ => None,
     };
     if grouping == Some(DOT_THOUSANDS) && !dot.decimal {
-        return GroupedColumn::NotGrouped;
+        return Ok(GroupedColumn::NotGrouped);
     }
     if let Some(grouping) = grouping {
-        let (mut column, mut plain) = (TextColumn::default(), String::new());
+        let (mut column, mut buffer) = (TextColumn::default(), String::new());
         for v in values() {
-            grouped_plain(v, grouping, &mut plain);
+            crate::progress::check()?;
+            let plain = if let Some(scratch) = coordinate.as_deref_mut() {
+                grouped_coordinate(v, grouping, scratch)?
+            } else {
+                grouped_plain(v, grouping, &mut buffer);
+                buffer.as_str()
+            };
             // A whole number written with a zero fraction is held only exactly, as without it.
             if plain.split_once('.').is_some_and(|(whole, zeros)| zeros.bytes().all(|b| b == b'0') && !double_holds(whole)) {
-                return GroupedColumn::TooLong;
+                return Ok(GroupedColumn::TooLong);
             }
-            column.add(&plain);
+            column.add(plain);
         }
-        return match column.ty() {
+        return Ok(match column.ty() {
             FieldType::Text => GroupedColumn::TooLong,
             ty => GroupedColumn::Numbers { grouping, ty, values: count },
-        };
+        });
     }
     if comma.bad == 0 || dot.bad == 0 {
         // Every value fits a grouping, but none of them only that one.
-        return match first_both {
+        return Ok(match first_both {
             Some(v) => {
                 let plain = |g| {
                     let mut out = String::new();
@@ -7491,14 +7576,14 @@ fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
                 }
             }
             None => GroupedColumn::NotGrouped,
-        };
+        });
     }
     // Only the values that look grouped are numbers here: a plain `7` fits a grouping but isn't one.
-    match first_neither {
+    Ok(match first_neither {
         Some(first) => GroupedColumn::Mixed { numbers: grouped_values, others: neither, first },
         // Every value reads in one grouping or the other, but no one grouping reads them all.
         None => GroupedColumn::Conflicting { comma_only: dot.first_bad.unwrap_or_default(), dot_only: comma.first_bad.unwrap_or_default() },
-    }
+    })
 }
 
 /// The wordings of the notes about grouped numbers, one for each kind of [`GroupedColumn`] that has a note.
@@ -16579,6 +16664,71 @@ mod tests {
         assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-39.92379, -18.48261))));
         assert_eq!(report.skipped, 0);
         assert!(report.messages.iter().all(|note| note.loss.is_none()));
+    }
+
+    #[test]
+    fn csv_point_fields_follow_each_columns_grouping() {
+        let text = "id;Northing;Easting\na;1,5;1.5\nb;1,234;1,234\nc;1.234,5;1,234.5\n";
+        for (x, y) in [(None, None), (Some("Easting".into()), Some("Northing".into()))] {
+            let opts = CsvOptions { x, y, crs: Some(Crs::WebMercator), ..Default::default() };
+            let (ds, report) = read_csv_with(text, "metres", &opts).unwrap();
+            assert_eq!(ds.value(1, 2), &Value::Float(1234.0));
+            assert_eq!(ds.value(1, 1), &Value::Float(1.234));
+            assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(1234.0, 1.234))));
+            assert_eq!(ds.features[2].geometry, Some(Geometry::Point(Coord::new(1234.5, 1234.5))));
+            assert_eq!(report.skipped, 0);
+            assert!(report.messages.iter().all(|note| note.loss.is_none()));
+        }
+    }
+
+    #[test]
+    fn csv_point_fields_use_the_same_grouping_to_choose_columns() {
+        let text = "X;Y;Longitude;Latitude\n10;20;1.5;6\n11;21;1,234;7\n";
+        // 1234 is outside longitude range, so X/Y has better coverage.
+        let columns = csv_columns(text, None, None).unwrap();
+        assert_eq!((columns.x.as_deref(), columns.y.as_deref()), (Some("X"), Some("Y")));
+        let (ds, _) = read_csv(text, "coverage").unwrap();
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(11.0, 21.0))));
+    }
+
+    #[test]
+    fn csv_point_fields_keep_numeric_text_and_guarded_signs() {
+        let text = "lon;lat\n'-093,1445780;+44.9500000\n1,234;0\n+12,5e-1;1\n";
+        let (ds, report) = read_csv(text, "places").unwrap();
+        assert_eq!(ds.value(0, 0).as_str(), Some("-093,1445780"));
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-93.144578, 44.95))));
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(1.234, 0.0))));
+        assert_eq!(ds.features[2].geometry, Some(Geometry::Point(Coord::new(1.25, 1.0))));
+        assert_eq!(report.skipped, 0);
+    }
+
+    #[test]
+    fn csv_point_fields_do_not_choose_planar_comma_cells_over_longitude_latitude() {
+        let text = "id;x;y;longitude;latitude\n1;145,123;45,678;-83.5;35.5\n2;146,200;46,100;-83.6;35.6\n3;147,300;47,250;;\n";
+        let columns = csv_columns(text, None, None).unwrap();
+        assert_eq!((columns.x.as_deref(), columns.y.as_deref()), (Some("longitude"), Some("latitude")));
+        let (ds, report) = read_csv(text, "places").unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-83.5, 35.5))));
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(-83.6, 35.6))));
+        assert_eq!(ds.features[2].geometry, None);
+        assert_eq!(report.skipped, 1);
+        assert!(!report.messages.iter().any(|n| n.contains("decimal marks")));
+        // X/Y is still a fallback when neither pair has a plain degree position.
+        let (ds, _) = read_csv("x;y;lon;lat\n1,5;2,5;;\n", "fallback").unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(1.5, 2.5))));
+    }
+
+    #[test]
+    fn csv_point_fields_report_only_ambiguous_commas_used_to_place_points() {
+        let opts = CsvOptions { crs: Some(Crs::WebMercator), ..Default::default() };
+        let (ds, report) = read_csv_with("x;y\n500,000;649,776\n512,345;650,001\n", "metres", &opts).unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(500.0, 649.776))));
+        let notes: Vec<_> = report.messages.iter().filter(|n| n.contains("decimal marks")).collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("4 ambiguous coordinate cells") && notes[0].loss.is_none());
+        let (_, report) = read_csv_with("x;y\n500,000;\n512;650\n", "metres", &opts).unwrap();
+        assert_eq!(report.skipped, 1);
+        assert!(!report.messages.iter().any(|n| n.contains("decimal marks")));
     }
 
     /// Both pairs compete by their coverage of usable degree positions.
