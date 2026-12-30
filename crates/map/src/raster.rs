@@ -490,14 +490,15 @@ impl std::fmt::Debug for RasterLayer {
 }
 
 impl RasterLayer {
-    /// Whether it is a grid of a GrADS descriptor, whose `subdataset` names which of them.
-    pub fn is_grads(&self) -> bool {
-        self.path.as_deref().or(self.file_name.as_deref()).is_some_and(rustgis_data::raster::grads::is_descriptor_name)
+    /// Whether its `subdataset` is the variable, level and time chosen of a GrADS file. Read from
+    /// what the layer keeps, not its path: a Zarr store's folder can be named `.ctl` too.
+    pub fn is_grads_pick(&self) -> bool {
+        self.subdataset.as_deref().is_some_and(rustgis_data::raster::grads::is_kept_pick)
     }
 
     /// Whether it is a Zarr variable: one that follows the time slider, or a slice (`t2m[time=3]`).
     pub fn is_zarr(&self) -> bool {
-        self.time_zarr.is_some() || (self.subdataset.as_deref().is_some_and(|d| d.contains('[')) && !self.is_grads())
+        self.time_zarr.is_some() || (self.subdataset.as_deref().is_some_and(|d| d.contains('[')) && !self.is_grads_pick())
     }
 
     /// Whether a captured opening still owns the live source and any deferred address look.
@@ -735,9 +736,16 @@ impl RasterLayer {
             return Err("give a raster file or Zarr store on this computer: web addresses aren't repaired here".into());
         }
         // Which grid of a GrADS descriptor was chosen names nothing in another kind of file, nor
-        // what was chosen of that (a PDF's page) in a descriptor.
-        let kept = self.subdataset.as_deref().filter(|_| self.is_grads() == rustgis_data::raster::grads::is_descriptor_name(path));
-        let sub = subdataset.or(kept);
+        // what was chosen of that (a PDF's page) in a descriptor. A folder named `.ctl` is no
+        // descriptor: it is a Zarr store or an Arc/Info grid.
+        use rustgis_data::raster::grads;
+        let descriptor = grads::is_descriptor_name(path) && !std::path::Path::new(path).is_dir();
+        let asked = match subdataset {
+            Some(text) if descriptor => grads::Pick::of_text(text).map_err(|e| e.to_string())?.kept(),
+            Some(text) => Some(text.to_string()),
+            None => self.subdataset.clone().filter(|_| self.is_grads_pick() == descriptor),
+        };
+        let sub = asked.as_deref();
         // A large tiled GeoTIFF is read in place, as when it was added (#2761): its overview,
         // waited for (a repair or reload reads ahead of the window, natively); read whole when
         // that can't be read after all; in the units the layer had either way.

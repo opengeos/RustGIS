@@ -1348,7 +1348,7 @@ pub(crate) fn loss_lines(losses: Vec<(String, rustgis_data::loss::Note)>) -> Vec
 /// `crs` is the coordinate system an ASCII grid is read with ([`ascii_crs`]). A GrADS descriptor's
 /// cells equal to its `UNDEF` are no data unless `undef` is false ([`grads_read`]): the layer
 /// keeps that choice, so the project reads them so again. `page` is a PDF's page, or which of a
-/// GrADS file's grids is read ([`raster::grads::Pick::text`]).
+/// GrADS file's grids is read ([`raster::grads::Pick::kept`]).
 pub fn add_path(
     s: &mut Session,
     path: &str,

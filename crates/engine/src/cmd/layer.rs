@@ -3876,7 +3876,7 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     if is_raster_path(path) {
         let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty());
         let page = if descriptor {
-            grads.pick.text()
+            grads.pick.kept()
         } else if grid {
             None
         } else {
@@ -5476,7 +5476,7 @@ fn file_ahead(p: &Value, preview: bool) -> Option<super::reads::ReadWork> {
         let page = if grid {
             None
         } else if rustgis_data::raster::grads::is_descriptor_name(&path) {
-            super::raster::grads_read(p).ok()?.pick.text()
+            super::raster::grads_read(p).ok()?.pick.kept()
         } else {
             super::raster::pdf_page(&path, p).ok()?
         };

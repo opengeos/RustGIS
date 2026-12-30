@@ -2754,7 +2754,10 @@ fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool
     }
     if let Some(p) = pam {
         if another_grid {
-            r.lost.push(crate::loss::Note::plain(format!("{} wasn't applied: it describes the file's first grid", pam::SIDECAR)));
+            r.lost.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedScale,
+                format!("{} wasn't applied: it describes the file's first grid", pam::SIDECAR),
+            ));
         } else if matches!(ext.as_str(), "tif" | "tiff") {
             r.apply_tiff_pam(p);
         } else {
@@ -3182,9 +3185,10 @@ fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<
     if (subdataset.is_some() || crs.is_some()) && gdal::is_gdal_raster_name(&path.to_string_lossy()) {
         return read_converted(path, &gdal::convert(path, subdataset, crs)?);
     }
-    // A GrADS descriptor's variable, level and time (`rr[level=2,time=3]`).
-    let picked =
-        subdataset.map(str::trim).filter(|s| !s.is_empty() && grads::is_descriptor_name(&path.to_string_lossy()) && !path.is_dir());
+    // A GrADS descriptor's variable, level and time (`grads:rr[level=2,time=3]`).
+    let picked = subdataset
+        .map(str::trim)
+        .filter(|s| grads::is_kept_pick(s) && grads::is_descriptor_name(&path.to_string_lossy()) && !path.is_dir());
     let pick = picked.map(grads::Pick::of_text).transpose()?.unwrap_or_default();
     let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset.filter(|_| picked.is_none()), crs);
     let mut r = read_path_placing_in(path, world, crs, grids, &pick)?;

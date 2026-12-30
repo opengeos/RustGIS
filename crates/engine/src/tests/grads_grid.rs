@@ -41,8 +41,8 @@ fn a_sidecar_is_applied_to_the_grid_it_describes() {
         let mark = s.notice_mark();
         let r = s.run("layer.addData", &with(json!({"path": ctl, "scaled": true}), &pick)).unwrap();
         assert!((held(&s, &r) - value).abs() < 1e-5, "{pick}: {}", held(&s, &r));
-        let said = s.notices_since(mark).iter().filter(|n| n.text.contains("sidecar wasn't applied")).count();
-        assert_eq!(said, unapplied, "{pick}");
+        let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("sidecar wasn't applied")).map(|n| n.loss()).collect();
+        assert_eq!(said, vec![Some(rustgis_data::loss::LossCode::DroppedScale); unapplied], "{pick}");
     }
 }
 
@@ -237,7 +237,7 @@ fn a_repaired_layer_keeps_its_choice_for_another_descriptor_only() {
     std::fs::write(&grid, "ncols 2\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n7 7\n").unwrap();
     let mut s = Session::new(Project::default());
     let r = s.run("layer.addData", &json!({"path": dir.0.join("W.ctl"), "index": {"time": 1}})).unwrap();
-    for (path, value, kept) in [(dir.0.join("V.ctl"), 100.0, Some("[time=1]")), (grid, 7.0, None)] {
+    for (path, value, kept) in [(dir.0.join("V.ctl"), 100.0, Some("grads:[time=1]")), (grid, 7.0, None)] {
         s.run("layer.repairSource", &json!({"layer": r["layer"], "path": path})).unwrap();
         assert_eq!(held(&s, &r), value);
         assert_eq!(s.map().layers[0].raster.as_ref().unwrap().subdataset.as_deref(), kept);
@@ -247,6 +247,54 @@ fn a_repaired_layer_keeps_its_choice_for_another_descriptor_only() {
     s.run("layer.repairSource", &json!({"layer": r["layer"], "path": dir.0.join("W.ctl")})).unwrap();
     assert_eq!(held(&s, &r), 0.0);
     assert_eq!(s.map().layers[0].raster.as_ref().unwrap().subdataset, None);
+}
+
+/// A repair can name the grid, as the layer keeps it or without its mark.
+#[test]
+fn a_repair_names_the_grid_to_read() {
+    let dir = Dir::new("grads-grid-repair-named");
+    std::fs::write(dir.0.join("W.ctl"), CTL).unwrap();
+    std::fs::write(dir.0.join("W.bin"), cells()).unwrap();
+    let mut s = Session::new(Project::default());
+    let r = s.run("layer.addData", &json!({"path": dir.0.join("W.ctl")})).unwrap();
+    for table in ["rr[time=1]", "grads:rr[time=1]"] {
+        let repaired = s.run("layer.repairSource", &json!({"layer": r["layer"], "path": dir.0.join("W.ctl"), "table": table})).unwrap();
+        assert_eq!(repaired["table"], "grads:rr[time=1]");
+        assert_eq!(held(&s, &r), 103.0, "{table}");
+    }
+}
+
+/// A Zarr store's folder can be named `.ctl`: its slice is no GrADS grid, is read again as the
+/// slice it was, and its project opens in a version that doesn't know `grads-grid`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_zarr_slice_from_a_folder_named_ctl_stays_a_zarr_slice() {
+    let _cache = zarr_cache_lock();
+    let (dir, path) = zarr_store_over_time("named-ctl");
+    let _gone = Dir(dir.clone());
+    let stores = ["model.ctl", "moved.ctl"].map(|name| dir.join(name));
+    std::fs::rename(&path, &stores[0]).unwrap();
+    let mut s = Session::new(Project::default());
+    let r = s.run("layer.addZarr", &json!({"path": stores[0], "variable": "t", "index": {"time": 1}})).unwrap();
+    let id = r["layer"].as_u64().unwrap() as u32;
+    let check = |s: &mut Session, id: u32| {
+        let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+        assert!(rl.is_zarr() && !rl.is_grads_pick());
+        assert_eq!(rl.subdataset.as_deref(), Some("t[time=1]"));
+        // The second month's cells are 100 to 111.
+        assert!(rl.preview_ok("test fixture").unwrap().value(0, 0, 0).is_some_and(|v| (100.0..112.0).contains(&v)));
+        assert!(!requires(s));
+        s.run("zarr.series", &json!({"layer": id, "lon": 1.0, "lat": 30.0})).unwrap();
+    };
+    check(&mut s, id);
+    std::fs::rename(&stores[0], &stores[1]).unwrap();
+    s.run("layer.repairSource", &json!({"layer": id, "path": stores[1]})).unwrap();
+    check(&mut s, id);
+    let saved = serde_json::to_string(&s.project).unwrap();
+    let mut again = Session::new(Project::default());
+    again.run("project.openText", &json!({"text": saved})).unwrap();
+    let id = again.map().layers[0].id;
+    check(&mut again, id);
 }
 
 /// The saved project of `schema/fixtures/grads_grid.rgis` reads the grid its layer keeps.

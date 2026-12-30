@@ -4646,8 +4646,7 @@ fn grads_undef_kept(layer: &Layer) -> bool {
 /// A GrADS descriptor's layer read at a variable, level or time chosen (#3888): an older reader
 /// would read the first and save the layer again without the choice.
 fn grads_grid_picked(layer: &Layer) -> bool {
-    let named = |r: &rustgis_map::RasterLayer| r.path.as_deref().is_some_and(rustgis_data::raster::grads::is_descriptor_name);
-    layer.raster.as_ref().is_some_and(|r| r.embedded.is_none() && r.subdataset.is_some() && named(r))
+    layer.raster.as_ref().is_some_and(|r| r.embedded.is_none() && r.is_grads_pick())
 }
 
 /// A saved step that adds a GrADS grid of a variable, level or time chosen: an older reader says it

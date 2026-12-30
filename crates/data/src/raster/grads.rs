@@ -48,6 +48,15 @@ const MAX_COUNT: usize = 1 << 20;
 /// Why a descriptor can't be read from its bytes alone (an upload).
 pub const NEEDS_ITS_DATA: &str = "a GrADS descriptor (.ctl) names a data file beside it, which an upload doesn't bring: add the .ctl by its path (desktop, command line and Python) or by its address";
 
+/// What a layer's kept choice starts with (`grads:rr[level=2]`): a folder named `.ctl` can be a Zarr
+/// store or an Arc/Info grid, and a Zarr store's slice is named as [`Pick::text`] is.
+const KEPT: &str = "grads:";
+
+/// Whether a layer's `subdataset` is the grid chosen of a GrADS file ([`Pick::kept`]).
+pub fn is_kept_pick(subdataset: &str) -> bool {
+    subdataset.starts_with(KEPT)
+}
+
 /// Whether a file name is a GrADS descriptor's (`.ctl`).
 pub fn is_descriptor_name(name: &str) -> bool {
     Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ctl"))
@@ -149,8 +158,15 @@ impl Pick {
         Some(format!("{name}[{}]", at.join(",")))
     }
 
-    /// The choice a layer keeps ([`Pick::text`]).
+    /// The choice as a layer keeps it: [`Pick::text`] after [`KEPT`], which no other kind of
+    /// raster's dataset starts with.
+    pub fn kept(&self) -> Option<String> {
+        self.text().map(|text| format!("{KEPT}{text}"))
+    }
+
+    /// The choice a text says ([`Pick::text`]), or the one a layer keeps ([`Pick::kept`]).
     pub fn of_text(text: &str) -> Result<Pick> {
+        let text = text.strip_prefix(KEPT).unwrap_or(text);
         let Some((name, at)) = text.strip_suffix(']').and_then(|t| t.rsplit_once('[')) else {
             return Ok(Pick { variable: Some(text.to_string()).filter(|t| !t.is_empty()), ..Pick::default() });
         };
@@ -1408,8 +1424,11 @@ mod tests {
         ] {
             assert_eq!(pick.text().as_deref(), Some(text));
             assert_eq!(Pick::of_text(text).unwrap(), pick);
+            let kept = pick.kept().unwrap();
+            assert!(is_kept_pick(&kept) && !is_kept_pick(text));
+            assert_eq!(Pick::of_text(&kept).unwrap(), pick);
         }
-        assert_eq!(Pick::default().text(), None);
+        assert_eq!((Pick::default().text(), Pick::default().kept()), (None, None));
         for text in ["rr[level=x]", "rr[member=1]", "rr[2]"] {
             assert!(Pick::of_text(text).is_err(), "{text}");
         }
