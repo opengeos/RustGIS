@@ -315,13 +315,19 @@ fn hidden_ribbon_groups_are_kept_for_the_next_start() {
     };
     start().run("ui.customizeRibbon", json!({"tab": "Style", "group": "Light and Shadow"})).unwrap();
     assert_eq!(start().ui.hidden_groups, [("Style".to_string(), "Light and Shadow".to_string())]);
-    let notice = "The saved list of hidden ribbon groups can't be read: every group shows.";
+    let notice = "The saved list of hidden ribbon groups can't be read: it is left as it is, every group shows, and groups hidden now stay hidden only until the app closes.";
     let says = |app: &RustGisApp| app.session.notices.iter().any(|n| n.text == notice);
     assert!(!says(&start()));
     *saved.lock().unwrap() = Some("not a list".into());
-    let app = start();
+    let mut app = start();
     assert!(app.ui.hidden_groups.is_empty());
     assert!(says(&app));
+    // A change then works for this run, says it isn't kept, and leaves the saved text alone.
+    app.run("ui.customizeRibbon", json!({"tab": "Style", "group": "Layer"})).unwrap();
+    assert_eq!(app.ui.hidden_groups, [("Style".to_string(), "Layer".to_string())]);
+    let unkept = "The saved list of hidden ribbon groups couldn't be read when the app started, so this change isn't kept with the preferences: it lasts until the app closes.";
+    assert!(app.session.notices.iter().any(|n| n.text == unkept));
+    assert_eq!(saved.lock().unwrap().as_deref(), Some("not a list"));
 }
 
 #[test]

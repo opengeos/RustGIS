@@ -3058,7 +3058,12 @@ fn labeling_tab(app: &mut RustGisApp, ui: &mut Ui) {
 fn layer_hint(ui: &mut Ui, text: &str) {
     // Not a group of the tab's: hiding Style's Layer group leaves it. It says why the tab is bare.
     groups::note_drawn(ui);
-    framed_group(ui, "Layer", |ui| {
+    hint(ui, "Layer", text);
+}
+
+/// A line of text in place of a tab's groups, under `title`.
+fn hint(ui: &mut Ui, title: &str, text: &str) {
+    framed_group(ui, title, |ui| {
         let t = Tokens::get(ui.ctx());
         ui.add_sized(vec2(220.0, CONTENT_H), egui::Label::new(egui::RichText::new(tl!(text)).color(t.text_dim)).wrap());
     });

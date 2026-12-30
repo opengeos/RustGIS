@@ -90,11 +90,8 @@ pub(crate) fn of_tab(app: &RustGisApp, tab: &str) -> Vec<(String, String)> {
     let lang = app.lang().code();
     let mut out: Vec<(String, String)> = Vec::new();
     if let Some(plugin) = tab.strip_prefix("plugin:") {
-        let plugin = rustgis_engine::plugins::get(plugin).filter(|p| p.enabled);
-        for g in
-            plugin.iter().filter_map(|p| p.manifest.tab.as_ref().map(|t| (p, t))).flat_map(|(p, t)| t.groups.iter().map(move |g| (p, g)))
-        {
-            let (p, g) = g;
+        let Some(p) = rustgis_engine::plugins::get(plugin).filter(|p| p.enabled) else { return out };
+        for g in p.manifest.tab.iter().flat_map(|t| &t.groups) {
             // Groups of one name are hidden and shown together.
             if !out.iter().any(|(id, _)| *id == g.label) {
                 out.push((g.label.clone(), p.manifest.translate(lang, &g.label).to_string()));
@@ -159,7 +156,7 @@ pub(super) fn draw_tab(app: &mut RustGisApp, ui: &mut Ui, tab: &str, add: impl F
     // Taken out, so that nothing drawn after the ribbon reads it.
     let done = ui.data_mut(|d| d.remove_temp::<Drawing>(id)).unwrap_or_default();
     if done.skipped && !done.drawn {
-        super::layer_hint(ui, "This tab's groups are hidden. Show them in Settings › Customize › Ribbon.");
+        super::hint(ui, "Hidden Groups", "This tab's groups are hidden. Show them in Settings › Customize › Ribbon.");
     }
 }
 

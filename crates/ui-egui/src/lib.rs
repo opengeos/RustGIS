@@ -1707,6 +1707,8 @@ pub struct UiState {
     pub hidden_tabs: Vec<String>,
     /// Groups hidden from their tab, as (tab, group id): the same menu.
     pub hidden_groups: Vec<(String, String)>,
+    /// The saved hidden groups couldn't be read, so they are kept and changes aren't saved over them.
+    pub hidden_groups_unreadable: bool,
     /// Extra Quick Access Toolbar commands.
     pub quick_access: Vec<String>,
     pub(crate) history_jump: Option<chrome::HistoryJump>,
@@ -2183,6 +2185,7 @@ impl Default for UiState {
             geolibre_zarr: Vec::new(),
             hidden_tabs: Vec::new(),
             hidden_groups: Vec::new(),
+            hidden_groups_unreadable: false,
             quick_access: Vec::new(),
             history_jump: None,
             pdf_georeference: true,
@@ -3182,7 +3185,11 @@ impl RustGisApp {
             match serde_json::from_str(&saved) {
                 Ok(groups) => self.ui.hidden_groups = ribbon::groups::current_hidden_groups(groups),
                 Err(_) => {
-                    self.session.notify(tl!("The saved list of hidden ribbon groups can't be read: every group shows.").to_string(), false)
+                    self.ui.hidden_groups_unreadable = true;
+                    self.session.notify(
+                        tl!("The saved list of hidden ribbon groups can't be read: it is left as it is, every group shows, and groups hidden now stay hidden only until the app closes.").to_string(),
+                        false,
+                    );
                 }
             }
         }
@@ -8912,7 +8919,7 @@ impl RustGisApp {
                     return Err(format!("the {tab} tab always shows"));
                 }
                 if let Some(group) = p.get("group").filter(|g| !g.is_null()) {
-                    let entry = (tab, group.as_str().ok_or("group must be a group's name")?.to_string());
+                    let entry = (tab, group.as_str().ok_or_else(|| tl!("group must be a group's name").to_string())?.to_string());
                     if self.ui.hidden_groups.contains(&entry) {
                         self.ui.hidden_groups.retain(|g| *g != entry);
                     } else {
@@ -8921,13 +8928,21 @@ impl RustGisApp {
                         if !groups.iter().any(|(id, _)| id == group) {
                             let names: Vec<&str> = groups.iter().map(|(id, _)| id.as_str()).collect();
                             return Err(match names.is_empty() {
-                                true => format!("the {tab} tab isn't there or has no groups"),
-                                false => format!("the {tab} tab has no group {group}: it has {}", names.join(", ")),
+                                true => i18n::fmt("the {tab} tab isn't there or has no groups", &[("tab", tab)]),
+                                false => i18n::fmt(
+                                    "the {tab} tab has no group {group}: it has {names}",
+                                    &[("tab", tab), ("group", group), ("names", &names.join(", "))],
+                                ),
                             });
                         }
                         self.ui.hidden_groups.push(entry);
                     }
-                    if let Some(save) = &self.services.save_pref {
+                    if self.ui.hidden_groups_unreadable {
+                        self.session.notify(
+                            tl!("The saved list of hidden ribbon groups couldn't be read when the app started, so this change isn't kept with the preferences: it lasts until the app closes.").to_string(),
+                            false,
+                        );
+                    } else if let Some(save) = &self.services.save_pref {
                         save("hidden_groups", &json!(self.ui.hidden_groups).to_string());
                     }
                     return Ok(Value::Null);
