@@ -529,6 +529,7 @@ fn geometry<'a>(g: &Node<'a, '_>, heights: &mut Heights, lost: &Cell<usize>, sys
         "Envelope" | "Box" => {
             let (c, z) = coords_with_heights(g, None)?;
             heights.dropped += z.dropped + z.z.iter().chain(&z.m).filter(|z| z.is_finite()).count();
+            heights.infinite |= z.infinite;
             let (a, b) = (c.first()?, c.get(1)?);
             let (w, e, s, n) = (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y));
             (w < e && s < n).then(|| {

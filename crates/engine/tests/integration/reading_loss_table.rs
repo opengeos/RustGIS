@@ -141,6 +141,7 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
         "GML: an unreadable pos height",
         "GML: an unreadable coordinates height",
         "GML: an envelope with heights",
+        "GML: an envelope with an infinite height",
     ])),
     ("GML", "curve segments", Loses(ApproximatedCurve), Cases(&["GML: an arc"])),
     ("GML", "curves given by a centre point", Loses(ApproximatedCurve), Cases(&["GML: a curve given by a centre point"])),

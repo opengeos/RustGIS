@@ -639,6 +639,13 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             Expect::Classified(LossCode::DroppedZm, "2 Z or M values were left out"),
         ),
         case(
+            "GML: an envelope with an infinite height",
+            "a.gml",
+            gml("<gml:Envelope><gml:lowerCorner>10 48</gml:lowerCorner><gml:upperCorner>11 49</gml:upperCorner></gml:Envelope>"),
+            gml("<gml:Envelope><gml:lowerCorner>10 48</gml:lowerCorner><gml:upperCorner>11 49 inf</gml:upperCorner></gml:Envelope>"),
+            Expect::Classified(LossCode::DroppedZm, "1 feature had infinite Z or M values"),
+        ),
+        case(
             "GML: a vertical system it can't read",
             "a.gml",
             gml(r#"<gml:Point srsName="urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::5773"><gml:pos>48 10 5</gml:pos></gml:Point>"#),
