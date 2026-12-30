@@ -6146,8 +6146,7 @@ fn found_xy_in_rows(headers: &[String], rows: &[impl TextRow], types: &[Option<F
 }
 
 /// Whether text that doesn't read as WKT starts as a geometry does (`POINT Z (`, `CIRCULARSTRING(`),
-/// curves and surfaces included, with a number, bracket or kind inside, unlike `Point (north)`. An
-/// `EMPTY` one of any kind reads.
+/// curves and surfaces included, with a number, bracket, kind or `EMPTY` inside, unlike `Point (north)`.
 fn starts_as_wkt(text: &str) -> bool {
     const KINDS: &[&str] = &[
         "POINT",
@@ -6175,7 +6174,7 @@ fn starts_as_wkt(text: &str) -> bool {
     let Some((head, inside)) = body.split_once(['(', '[']) else { return false };
     let mut words = head.split_whitespace();
     let Some(kind) = words.next() else { return false };
-    let tag = words.next().is_none_or(|w| ["Z", "M", "ZM"].iter().any(|d| w.eq_ignore_ascii_case(d)));
+    let dims_fit = words.next().is_none_or(|w| ["Z", "M", "ZM"].iter().any(|d| w.eq_ignore_ascii_case(d)));
     let is_kind = |word: &str| {
         let base = word.strip_suffix(['M', 'm']).unwrap_or(word);
         let base = base.strip_suffix(['Z', 'z']).unwrap_or(base);
@@ -6186,9 +6185,9 @@ fn starts_as_wkt(text: &str) -> bool {
     let geometry_inside = if word.is_empty() {
         inside.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | '(' | '['))
     } else {
-        word.eq_ignore_ascii_case("nan") || is_kind(word)
+        ["NaN", "EMPTY"].iter().any(|w| word.eq_ignore_ascii_case(w)) || is_kind(word)
     };
-    tag && words.next().is_none() && is_kind(kind) && geometry_inside
+    dims_fit && words.next().is_none() && is_kind(kind) && geometry_inside
 }
 
 /// A WKT column found: one named like geometry whose first value reads as WKT, passing over

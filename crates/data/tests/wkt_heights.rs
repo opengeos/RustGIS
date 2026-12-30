@@ -88,6 +88,7 @@ fn an_unreadable_first_wkt_value_does_not_hide_the_column() {
         "CIRCULARSTRING (0 0, 1 1, 2 0)",
         "SRID=4326;CURVEPOLYGON ZM ((0 0 1 2, 1 1 1 2, 0 0 1 2))",
         "pointz(1 2",
+        "MULTIPOINT (EMPTY, (1 2))",
         "COMPOUNDCURVE (CIRCULARSTRING (0 0, 1 1, 2 0))",
     ] {
         let csv = format!("wkt,id\n\"{first}\",1\n\"POINT Z (5 6 -7)\",2\n");
