@@ -7371,6 +7371,12 @@ fn grouped_shape(v: &str, g: Grouping) -> Option<GroupedShape> {
     first_fits.then_some(GroupedShape { groups, decimal: fraction.is_some() })
 }
 
+/// Whether the commas of a number written as `v` can be thousands separators (`1,234`), so that
+/// reading one as a decimal mark is a choice to say. `-18,48261` and `0,125` can only be decimals.
+pub fn comma_may_group(v: &str) -> bool {
+    grouped_shape(v.trim(), COMMA_THOUSANDS).is_some_and(|shape| shape.groups > 0)
+}
+
 /// `v` as plain number text: no thousands separators, a `.` for the decimal one.
 fn grouped_plain(v: &str, g: Grouping, out: &mut String) {
     out.clear();
