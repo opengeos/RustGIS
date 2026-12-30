@@ -1174,15 +1174,15 @@ fn stored_extent(value: ValueRef<'_>, key: i64, strict: bool) -> Result<Extent> 
         ValueRef::Null => Ok(Extent::EMPTY),
         ValueRef::Blob(bytes) if is_empty_blob(bytes) => Ok(Extent::EMPTY),
         value => {
-            let extent = if strict {
-                match value {
-                    ValueRef::Blob(bytes) => {
-                        split_blob(bytes).and_then(|(envelope, body)| wkb::stored_extent(body).map(|extent| envelope.unwrap_or(extent)))
-                    }
-                    _ => None,
-                }
-            } else {
+            let extent = if !strict {
                 native_extent(value)
+            } else if let ValueRef::Blob(bytes) = value
+                && let Some((envelope, body)) = split_blob(bytes)
+            {
+                let extent = wkb::stored_extent(body).map_err(|e| super::super::gpkg_blob::at_row(key, e))?;
+                extent.map(|extent| envelope.unwrap_or(extent))
+            } else {
+                None
             };
             extent.ok_or_else(|| DataError::Format(format!("row {key}: its stored geometry can't be read, so nothing was saved")))
         }
@@ -1290,7 +1290,7 @@ fn native_extent(v: ValueRef<'_>) -> Option<Extent> {
         return None;
     }
     let (envelope, body) = split_blob(b)?;
-    envelope.or_else(|| wkb::stored_extent(body)).filter(|e| !e.is_empty())
+    envelope.or_else(|| wkb::stored_extent(body).ok().flatten()).filter(|e| !e.is_empty())
 }
 
 fn register_functions(conn: &Connection) -> Result<()> {
@@ -2577,7 +2577,8 @@ mod tests {
         let body = [&[1, 8, 0, 0, 0][..], &count.to_le_bytes(), &circles, &[0; 16]].concat();
         conn.execute("UPDATE roads SET geom = ?1 WHERE fid = 7", [header_blob(&body, &Extent::new(0.0, 0.0, 1.0, 1.0), 4326)]).unwrap();
         let reads = both_readers(&path).map(|source| source.read(&Request { extent: None, limit: 100, own: None }).map(|_| ()));
-        for read in reads.into_iter().chain([table.read_editable(MAX_EDITABLE).map(|_| ())]) {
+        let bounds = rebuild_spatial(&conn, "roads", "fid", "geom", None).map(|_| ());
+        for read in reads.into_iter().chain([table.read_editable(MAX_EDITABLE).map(|_| ()), bounds]) {
             let error = read.unwrap_err().to_string();
             assert!(error.starts_with("row 7: a feature with curves takes more than"), "{error}");
         }

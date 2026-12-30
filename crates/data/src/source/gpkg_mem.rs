@@ -420,7 +420,7 @@ impl GpkgMemSource {
                     match env {
                         Some(x) => e = e.union(&x),
                         None => {
-                            if let Some(x) = wkb::stored_extent(body) {
+                            if let Ok(Some(x)) = wkb::stored_extent(body) {
                                 e = e.union(&x);
                             }
                         }

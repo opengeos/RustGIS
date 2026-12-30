@@ -187,8 +187,8 @@ impl Reader<'_> {
                 if n == 0 {
                     return Some(());
                 }
-                // An arc has three vertices, and each further one adds two.
-                if h.ty == 8 && (n == 1 || n % 2 == 0) {
+                // A line has at least two vertices. An arc has three, and each further one adds two.
+                if n == 1 || h.ty == 8 && n % 2 == 0 {
                     return None;
                 }
                 let mut from = self.vertex(h)?;
@@ -334,6 +334,13 @@ impl Writer<'_> {
                 self.head(if h.ty == 7 { 7 } else { h.ty - 6 }, h)?;
                 self.count(members)?;
                 for _ in 0..members {
+                    let start = self.from.pos;
+                    let ty = self.from.head()?.ty;
+                    self.from.pos = start;
+                    // Only a collection holds members of any type.
+                    if h.ty == 11 && !matches!(ty, 2 | 8 | 9) || h.ty == 12 && !matches!(ty, 3 | 10) {
+                        return None;
+                    }
                     self.geometry(depth + 1)?;
                 }
                 Some(())
@@ -498,7 +505,7 @@ mod tests {
     #[test]
     fn the_box_of_a_curve_holds_its_segments() {
         // Three quarters of a circle reach farther left than any of the points they are given by.
-        let e = stored_extent(&run(8, &[[1.0, 0.0], [0.0, 1.0], [0.0, -1.0]], true)).unwrap();
+        let e = stored_extent(&run(8, &[[1.0, 0.0], [0.0, 1.0], [0.0, -1.0]], true)).unwrap().unwrap();
         assert!((e.min_x + 1.0).abs() < 1e-12 && (e.max_x, e.min_y, e.max_y) == (1.0, -1.0, 1.0), "{e:?}");
     }
 
@@ -515,21 +522,24 @@ mod tests {
     #[test]
     fn malformed_curves_are_refused() {
         let half = run(8, &HALF, true);
-        // Heads alone, each a group of one: read without a limit, they overflow the stack.
-        let nested = |ty: u8| [1, ty, 0, 0, 0, 1, 0, 0, 0].repeat(100_000);
+        // Heads alone, each a collection of one: read without a limit, they overflow the stack.
+        let nested = [1, 7, 0, 0, 0, 1, 0, 0, 0].repeat(100_000);
         for (what, bytes) in [
             ("a huge count", [&half[..5], &u32::MAX.to_le_bytes(), &half[9..]].concat()),
             ("an even number of points", [run(8, &HALF[..2], true), vec![0; 16]].concat()),
             ("an arc of one point", group(9, &[run(8, &HALF[..1], true), run(2, &HALF[..2], true)])),
+            ("a line of one point", group(9, &[run(2, &HALF[..1], true), run(2, &HALF[..2], true)])),
             ("a coordinate that isn't a number", run(8, &[[0.0, 0.0], [f64::NAN, 1.0], [2.0, 0.0]], true)),
             ("coordinates too large", run(8, &[[0.0, 0.0], [1e154, 1e150], [2e154, 0.0]], true)),
             ("a polygon in a compound curve", group(9, &[group(10, std::slice::from_ref(&half))])),
+            ("a polygon in a multicurve", group(11, &[group(10, std::slice::from_ref(&half))])),
+            ("a line in a multisurface", group(12, std::slice::from_ref(&half))),
             ("a gap", group(9, &[half.clone(), run(2, &[[10.0, 0.001], [20.0, 0.0]], true)])),
             ("a part with other dimensions", group(9, &[run(3008, &[[0.0; 4]; 3], true)])),
             ("a ring with other dimensions", group(10, &[run(1008, &[[0.0; 3]; 3], true)])),
             ("a member cut short", group(11, &[half.clone(), vec![1, 8]])),
-            ("nested multicurves", nested(11)),
-            ("nested collections", nested(7)),
+            ("nested collections", nested.clone()),
+            ("nested collections after a curve", group(7, &[half.clone(), nested])),
         ] {
             assert!(straight(&bytes).unwrap().is_none_or(|s| decode(&s.bytes).is_none()), "{what}");
         }

@@ -467,17 +467,16 @@ fn part_count(g: &Geometry) -> usize {
 
 /// The box around every coordinate stored for a geometry [`decode`] reads, with those of the parts
 /// it doesn't keep ([`drops_members`]), as a spatial index of the stored geometry holds it. A curve's
-/// is that of its segments.
-pub(crate) fn stored_extent(bytes: &[u8]) -> Option<Extent> {
-    let plain = straight(bytes).ok()??;
+/// is that of its segments. `None` when it can't be read, and an error when there is no memory for it.
+pub(crate) fn stored_extent(bytes: &[u8]) -> crate::Result<Option<Extent>> {
+    let Some(plain) = straight(bytes)? else { return Ok(None) };
     let bytes = &*plain.bytes;
-    let (kept, part) = decode_parts(bytes)?;
+    let Some((kept, part)) = decode_parts(bytes) else { return Ok(None) };
     if !part {
-        return Some(kept.extent());
+        return Ok(Some(kept.extent()));
     }
     let mut all = Extent::EMPTY;
-    Reader::new(bytes).expand(0, &mut all)?;
-    Some(all)
+    Ok(Reader::new(bytes).expand(0, &mut all).map(|()| all))
 }
 
 /// Encoded width: 16 bytes per coordinate, 4 per count and 5 per geometry head.
@@ -1100,7 +1099,7 @@ mod tests {
                 let (kept, part) = decode_parts(&body).unwrap();
                 assert!(matches!(&kept, Geometry::Polygon(p) if p.len() == 1 && p[0].len() == rings), "{kept:?}");
                 assert_eq!(part, dropped, "{body:?}");
-                assert_eq!(stored_extent(&body), Some(Extent::new(0.0, 0.0, 9.0, top)));
+                assert_eq!(stored_extent(&body).unwrap(), Some(Extent::new(0.0, 0.0, 9.0, top)));
             }
         }
     }
