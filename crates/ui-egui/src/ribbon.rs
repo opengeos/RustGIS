@@ -59,6 +59,11 @@ pub fn current_hidden_tabs(saved: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Whether a saved hidden tab is one this version doesn't know: a newer one may have written it.
+pub(crate) fn unknown_tab(name: &str) -> bool {
+    hideable_tab(name).is_none() && !FIXED_TABS.contains(&name)
+}
+
 /// The current name of a saved tab that can be hidden; `None` for a tab that always shows or is
 /// gone.
 fn hideable_tab(name: &str) -> Option<&str> {
@@ -307,7 +312,10 @@ fn tab_strip(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         // button and the active tool indicator) when the window is too narrow for them.
         let tool = tool_indicator(app, ui);
         let tool_w = tool.as_ref().map_or(0.0, |(_, w)| w + ui.spacing().item_spacing.x);
-        let room = (ui.available_width() - COLLAPSE_W - 8.0 - tool_w).max(60.0);
+        // At the narrowest its name gives way, down to its arrow and then nothing: the Project button and the tabs stay clear.
+        let setup = setup_name(app, ui, ui.available_width() - COLLAPSE_W - 8.0 - tool_w - 60.0 - ui.spacing().item_spacing.x);
+        let setup_w = setup.as_ref().map_or(0.0, |(_, w)| w + ui.spacing().item_spacing.x);
+        let room = (ui.available_width() - COLLAPSE_W - 8.0 - tool_w - setup_w).max(60.0);
         // Each caption measured once, in semibold (the active tab's face) whichever tab is active, so
         // the tabs don't move as another is chosen; the tabs take those widths. Tighter tabs when the
         // window is too narrow for the usual padding, with the spacing between tabs left out of the room.
@@ -401,8 +409,41 @@ fn tab_strip(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     app.map.cancel_sketch();
                 }
             }
+            if let Some((name, w)) = setup {
+                let (r, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
+                let said = crate::i18n::fmt("Setup {name}", &[("name", app.setup.name().unwrap_or_default())]);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &said));
+                let fill = if resp.hovered() { t.hover } else { t.ribbon };
+                ui.painter().rect_filled(r, CornerRadius::same(11), fill);
+                ui.painter().rect_stroke(r, CornerRadius::same(11), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+                let arrow = Rect::from_center_size(pos2(r.max.x - 14.0, r.center().y), vec2(12.0, 12.0));
+                icons::paint(ui.painter(), arrow, "chevron_down", t.text_dim, t.accent);
+                let drawn = crate::i18n::display(&name);
+                ui.painter().text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, drawn, regular(11.5), t.text);
+                let resp = resp.on_hover_text(tl!("The setup in use until RustGIS closes. Your own settings aren't changed."));
+                crate::widgets::show_menu(&resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| crate::setup::menu(app, ui));
+            }
         });
     });
+}
+
+/// The setup in use at the right of the tab strip: its name, cut to 24 characters and to `room`
+/// points, and its width. With no room for a letter it is the menu's arrow alone, and with none for
+/// that (the narrowest window, while a tool is active) it isn't drawn.
+fn setup_name(app: &RustGisApp, ui: &Ui, room: f32) -> Option<(String, f32)> {
+    let name = app.setup.name()?;
+    let count = name.chars().count();
+    for take in (1..=count.min(24)).rev() {
+        let mut shown: String = name.chars().take(take).collect();
+        if take < count {
+            shown.push('…');
+        }
+        let w = text_w(ui, &crate::i18n::display(&shown), regular(11.5)) + 34.0;
+        if w <= room {
+            return Some((shown, w));
+        }
+    }
+    (room >= 28.0).then(|| (String::new(), 28.0))
 }
 
 fn tool_btn(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, desc: &str, tool: Tool) {
@@ -4026,6 +4067,17 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
         if big(ui, app, "g_text", "Text", "Add a text element.", "ui.menu", Value::Null, false, false).clicked() {
             add(app, json!({"kind": "text"}));
         }
+        big(
+            ui,
+            app,
+            "polygon_text",
+            "Polygon\nText",
+            "Draw the boundary of a paragraph on the layout.",
+            "ui.layoutPolygonText",
+            Value::Null,
+            app.layout.drawing_text(),
+            false,
+        );
         big_menu(ui, app, "dynamic_text", "Dynamic\nText", "Add text that updates: page, date, scale, map and more.", |ui, app| {
             for (token, what) in [
                 ("{date}", "Current date"),
@@ -4527,6 +4579,17 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
                 }
             }
         });
+    });
+    group(ui, "Setup", |ui| {
+        let tip = "Use a setup file (.rgissetup), such as a class's, until RustGIS closes. Your own settings aren't changed.";
+        big(ui, app, "open", "Open\nSetup…", tip, "ui.setup.open", Value::Null, false, false);
+        let tip = "Save how RustGIS looks and starts now to a setup file, to share it.";
+        big(ui, app, "save", "Save\nSetup…", tip, "ui.setup.save", Value::Null, false, false);
+        // The menu of the setup's name on the tab row, which stays where the name doesn't fit.
+        if app.setup.name().is_some() {
+            let tip = "Keep the setup in use as your own settings, show everything, or leave it.";
+            big_form_menu(ui, app, "settings", "Setup\nin Use", tip, |ui, app| crate::setup::menu(app, ui));
+        }
     });
     group(ui, "Language", |ui| {
         language_menu(app, ui);
@@ -6937,6 +7000,21 @@ fn apply_label_size_drag(app: &mut RustGisApp, drag: LabelSizeDrag) {
     }
 }
 
+/// The heading as drawn and its logical name for assistive technology.
+fn labeling_layer_heading(name: &str) -> (String, String) {
+    use rustgis_engine::data::display_marks::back_to_front;
+
+    let logical = crate::i18n::fmt_raw("Labels for {layer}", &[("layer", name)]);
+    // Egui lays out the whole heading in the direction of its first strong character.
+    // Start with the layer when a left-to-right prefix would reverse its letters.
+    let shown = if back_to_front(name) && !back_to_front(&logical) {
+        crate::i18n::fmt("{layer} · Labels", &[("layer", name)])
+    } else {
+        crate::i18n::display(&logical)
+    };
+    (shown, logical)
+}
+
 /// The label groups edit the class chosen in the Labeling pane, and choose it too (#858).
 fn label_groups(app: &mut RustGisApp, ui: &mut Ui) {
     let Some(layer) = app.session.active_layer.and_then(|id| app.session.map().layer(id)).cloned() else { return };
@@ -6958,7 +7036,9 @@ fn label_groups(app: &mut RustGisApp, ui: &mut Ui) {
     });
     group(ui, "Label Class", |ui| {
         ui.vertical(|ui| {
-            ui.add_space(6.0);
+            let (shown, accessible) = labeling_layer_heading(&layer.name);
+            ui.add_sized(vec2(172.0, 16.0), egui::Label::new(egui::RichText::new(shown).font(semibold(11.5))).truncate().selectable(false))
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &accessible));
             ui.horizontal(|ui| {
                 let input_label = ui.label(egui::RichText::new(tl!("Class")).size(11.5));
                 crate::labelpane::class_combo(app, ui, &layer, &c, 140.0)
@@ -8429,6 +8509,30 @@ mod tests {
         h.run();
         assert_eq!(h.state().ui.right, Some(crate::RightPane::LayerProperties));
         assert_eq!(h.state().ui.layer_properties_tab, crate::layerprops::Topic::Query);
+    }
+
+    #[test]
+    fn the_labeling_heading_draws_a_right_to_left_name_in_order() {
+        let (shown, accessible) = labeling_layer_heading("فارسی");
+        assert!(rustgis_engine::data::display_marks::back_to_front(&shown), "the painted line must start right to left");
+        assert_eq!(crate::i18n::outgoing(&shown), "فارسی · Labels");
+        assert_eq!(accessible, "Labels for فارسی");
+    }
+
+    #[test]
+    fn the_labeling_ribbon_names_the_active_layer() {
+        let mut h = tab_harness(cities(), labeling_tab);
+        assert!(
+            h.query_by_role_and_label(egui::accesskit::Role::Label, "Labels for Cities").is_some(),
+            "the ribbon names the selected layer"
+        );
+        h.state_mut().run("layer.select", json!({"layer": "Countries"})).unwrap();
+        h.run();
+        assert!(
+            h.query_by_role_and_label(egui::accesskit::Role::Label, "Labels for Countries").is_some(),
+            "the ribbon follows the new selection"
+        );
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Label, "Labels for Cities").is_none(), "the previous target is gone");
     }
 
     /// The Labeling tab holds every label group (#897): a feature layer's, then the map's, which
