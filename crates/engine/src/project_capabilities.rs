@@ -4649,8 +4649,8 @@ fn grads_grid_picked(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| r.embedded.is_none() && r.is_grads_pick())
 }
 
-/// A saved step that adds a GrADS grid of a variable, level or time chosen: an older reader says it
-/// ignores them, and adds the first.
+/// A saved step that adds a GrADS grid of a variable, level or time chosen, or repairs a layer to one:
+/// an older reader reads the first.
 fn command_picks_grads_grid(id: &str, params: &Value) -> bool {
     let text = |k: &str| params.get(k).and_then(Value::as_str).map(str::trim);
     // Another file's are ignored by any reader, and blank ones choose nothing.
@@ -4662,6 +4662,11 @@ fn command_picks_grads_grid(id: &str, params: &Value) -> bool {
     match id {
         "layer.addData" | "layer.addUrl" | "layer.addDownload" => {
             grads() && crate::cmd::raster::grads_read(params).is_ok_and(|read| read.pick.text().is_some())
+        }
+        // Its "table" names the grid (`RasterLayer::relinked`); left out, the layer keeps its own.
+        "layer.repairSource" => {
+            use rustgis_data::raster::grads::Pick;
+            grads() && text("table").is_some_and(|t| Pick::of_text(t).is_ok_and(|pick| pick.text().is_some()))
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_picks_grads_grid)),
         _ => false,
@@ -7434,6 +7439,11 @@ mod tests {
             (&["grads-grid"], "layer.addData", json!({"path": "W.ctl", "variable": "rr"})),
             (&["grads-grid"], "layer.addUrl", json!({"url": "https://example.com/W.ctl", "index": {"time": 1}})),
             (&["grads-grid"], "layer.addData", json!({"path": "W.bin", "ctl": "DSET ^W.bin", "variable": "rr"})),
+            (&["grads-grid"], "layer.repairSource", json!({"path": "W.ctl", "table": "rr[time=1]"})),
+            (&["grads-grid"], "layer.repairSource", json!({"path": "W.ctl", "table": "grads:[level=2]"})),
+            (&[], "layer.repairSource", json!({"path": "W.ctl"})),
+            (&[], "layer.repairSource", json!({"path": "W.ctl", "table": " "})),
+            (&[], "layer.repairSource", json!({"path": "W.gpkg", "table": "rr"})),
             (&[], "layer.addData", json!({"path": "W.ctl", "variable": null})),
             (&[], "layer.addData", json!({"path": "W.ctl", "variable": " ", "index": {"level": null}})),
             (&[], "layer.addData", json!({"path": "grid.asc", "variable": "rr"})),
