@@ -6,7 +6,7 @@ use crate::heights::{self, Taken};
 use rustgis_data::loss::{LossCode, LossMessage};
 use rustgis_data::{Coord, Dataset, Geometry, GeometryType, HowMany, RowRef, Zm};
 use rustgis_geom::Extent;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::{borrow::Cow, cmp::Ordering, ops::Range};
 
@@ -679,6 +679,33 @@ struct Offer {
     axis: usize,
     value: f64,
     kept: bool,
+    /// The row's vertex that has the value, or `at` along an edge: the same in every output of the
+    /// row, whose own vertices are each rounded for their piece.
+    place: Coord,
+    /// The row ([`RowRef::place`]), if the tool keeps it for its whole run.
+    row: Option<(usize, usize)>,
+}
+
+/// A value that a row offers at a place where it has several: the row, the place, the dimension
+/// and the value, zeros unsigned.
+type Offered = ((usize, usize), [u64; 2], usize, u64);
+
+/// The values offered by rows cut into several outputs, and whether one of the outputs has each.
+/// A value that one piece leaves out isn't lost while another piece of the row has it.
+#[derive(Clone, Default)]
+struct Shared(BTreeMap<Offered, bool>);
+
+impl Shared {
+    fn add(&mut self, offered: Offered, kept: bool) {
+        *self.0.entry(offered).or_default() |= kept;
+    }
+
+    /// The places where a row lost a value.
+    fn lost(&self) -> usize {
+        let mut previous = None;
+        let places = self.0.iter().filter(|&(_, &kept)| !kept).map(|(&(row, place, ..), _)| (row, place));
+        places.filter(|&at| previous.replace(at) != Some(at)).count()
+    }
 }
 
 fn place_order(a: Coord, b: Coord) -> Ordering {
@@ -693,6 +720,7 @@ fn count_unkept(
     mut offers: Vec<Offer>,
     project: &impl Fn(Coord) -> Coord,
     made_point: Option<Coord>,
+    shared: &mut Shared,
 ) -> Result<usize, RestoreError> {
     if offers.is_empty() {
         return Ok(0);
@@ -719,7 +747,7 @@ fn count_unkept(
             let at = made_point.unwrap_or_else(|| project(c));
             for (axis, list) in [values.z(), values.m()].into_iter().enumerate() {
                 if let Some(&value) = list.and_then(|list| list.get(ordinal)).filter(|v| v.is_finite()) {
-                    let key = Offer { at, axis, value, kept: false };
+                    let key = Offer { at, axis, value, kept: false, place: at, row: None };
                     if let Ok(i) = offers.binary_search_by(|offer| order(offer, &key))
                         && let Some(offer) = offers.get_mut(i)
                     {
@@ -733,7 +761,15 @@ fn count_unkept(
     })?;
     let mut previous = None;
     let mut count = 0;
-    for offer in offers.into_iter().filter(|offer| !offer.kept) {
+    let bits = |v: f64| (v + 0.0).to_bits();
+    for offer in offers {
+        if let Some(row) = offer.row {
+            shared.add((row, [bits(offer.place.x), bits(offer.place.y)], offer.axis, bits(offer.value)), offer.kept);
+            continue;
+        }
+        if offer.kept {
+            continue;
+        }
         if previous != Some(offer.at) {
             previous = Some(offer.at);
             count += 1;
@@ -942,11 +978,16 @@ fn has_blocked_value(blocked: &Zm, kept: [f64; 2], vertex: usize) -> bool {
         .any(|(offered, kept)| !kept.is_finite() && offered.and_then(|values| values.get(vertex)).is_some_and(|v| v.is_finite()))
 }
 
+/// The most values kept to compare the outputs of a row, about 16 MB of them.
+const SHARED_MOST: usize = 1 << 18;
+
 #[derive(Clone, Default)]
 pub(crate) struct Notices {
     interpolated: usize,
     missing: usize,
     coincident: usize,
+    /// The values that count as `coincident` if no output has them.
+    shared: Shared,
     incompatible: usize,
     oversized: usize,
     removed_features: usize,
@@ -997,7 +1038,7 @@ impl<'r, 'a> Restorer<'r, 'a> {
 
 impl Notices {
     pub(crate) fn placed_counts(&self) -> (usize, usize, usize) {
-        (self.interpolated, self.missing, self.coincident)
+        (self.interpolated, self.missing, self.coincident + self.shared.lost())
     }
 
     pub(crate) fn coincident_values_lost(&mut self, n: usize) {
@@ -1034,7 +1075,7 @@ impl Notices {
         match restored {
             None => Ok(None),
             Some(Restored::Done(zm, said)) => {
-                self.add(&said);
+                self.add(said);
                 Ok(zm)
             }
             Some(Restored::Deferred) => {
@@ -1044,21 +1085,29 @@ impl Notices {
         }
     }
 
-    fn add(&mut self, other: &Self) {
+    fn add(&mut self, other: Self) {
         let Self {
             interpolated,
             missing,
             coincident,
+            shared,
             incompatible,
             oversized,
             conflicts,
             removed_features,
             removed_line_vertices,
             removed_polygon_vertices,
-        } = *other;
+        } = other;
         self.interpolated += interpolated;
         self.missing += missing;
         self.coincident += coincident;
+        for (offered, kept) in shared.0 {
+            self.shared.add(offered, kept);
+        }
+        // Past this, what no output has so far is counted as lost, even if a later one has it.
+        if self.shared.0.len() > SHARED_MOST {
+            self.coincident += std::mem::take(&mut self.shared).lost();
+        }
         self.incompatible += incompatible;
         self.oversized += oversized;
         self.removed_features += removed_features;
@@ -1092,8 +1141,9 @@ impl Notices {
             .conflicts
             .filter(|&n| n > 0)
             .map(|n| format!("{n} point(s) keep the first input row's height or measure where the source values disagree"));
-        let coincident = (self.coincident > 0)
-            .then(|| format!("{} point(s) lost a height or measure where coincident source values disagreed", self.coincident));
+        let (.., coincident) = self.placed_counts();
+        let coincident =
+            (coincident > 0).then(|| format!("{coincident} point(s) lost a height or measure where coincident source values disagreed"));
         let incompatible = (self.incompatible > 0).then(|| {
             format!(
                 "{} point(s) could not take a height or measure because the input and overlay vertical systems differ or are unrecorded",
@@ -1329,9 +1379,9 @@ impl Notices {
     }
 
     fn attempt(&mut self, restore: impl FnOnce(&mut Self) -> Result<Option<Zm>, RestoreError>) -> Result<Option<Zm>, RestoreError> {
-        let mut attempt = self.clone();
+        let mut attempt = Self { conflicts: self.conflicts.map(|_| 0), ..Self::default() };
         let values = restore(&mut attempt)?;
-        *self = attempt;
+        self.add(attempt);
         Ok(values)
     }
 
@@ -1374,6 +1424,8 @@ impl Notices {
         ),
     ) -> Result<Option<Zm>, RestoreError> {
         let mut vertices = Vec::new();
+        // Where the vertices of each row that the tool keeps for its whole run start.
+        let mut starts = Vec::new();
         let mut window = None;
         let mut points = None;
         let mut dimensions = [explicit.and_then(Zm::z).is_some(), explicit.and_then(Zm::m).is_some()];
@@ -1447,6 +1499,11 @@ impl Notices {
                 Some(large) => large.runs(&project)?,
                 None => None,
             };
+            if let Input::Row(row) = &input
+                && sources.is_some()
+            {
+                starts.push((vertices.len(), row.place()));
+            }
             Source::add(&mut vertices, &input, ordinates, &project, Window { extent: scope, limit, points: points.as_ref() }, runs)?;
         }
         let whole_dimensions = whole.as_deref().map_or([false; 2], |zm| [zm.z().is_some(), zm.m().is_some()]);
@@ -1465,7 +1522,7 @@ impl Notices {
         }
         self.restore_paths(
             made,
-            (vertices, window.map_or(0, |(budget, _)| budget)),
+            (vertices, &starts, window.map_or(0, |(budget, _)| budget)),
             (dimensions, whole.as_deref(), explicit, blocked),
             (precision, made_point),
             project,
@@ -1510,7 +1567,7 @@ impl Notices {
             part.extend_from_slice(made);
             let geometry = Geometry::Line(vec![part]);
             attempt
-                .restore_paths(&geometry, (vertices, budget), (dimensions, None, None, None), (Precision::Exact, None), project, tool)
+                .restore_paths(&geometry, (vertices, &[], budget), (dimensions, None, None, None), (Precision::Exact, None), project, tool)
                 .map(Some)
         });
         self.finish_restore(result)
@@ -1519,7 +1576,7 @@ impl Notices {
     fn restore_paths(
         &mut self,
         made: &Geometry,
-        (vertices, budget): (Vec<Vertex>, usize),
+        (vertices, starts, budget): (Vec<Vertex>, &[(usize, (usize, usize))], usize),
         (dimensions, whole, explicit, blocked): ([bool; 2], Option<&Zm>, Option<&Zm>, Option<&Zm>),
         (precision, made_point): (Precision, Option<Coord>),
         project: impl Fn(Coord) -> Coord,
@@ -1569,11 +1626,8 @@ impl Notices {
                             if i.is_multiple_of(4096) {
                                 crate::control::check()?;
                             }
-                            let Some(matched) =
-                                source.vertices.get(id).and_then(|v| v.match_at(site, precision)).filter(|m| m.offers_value)
-                            else {
-                                continue;
-                            };
+                            let Some(vertex) = source.vertices.get(id) else { continue };
+                            let Some(matched) = vertex.match_at(site, precision).filter(|m| m.offers_value) else { continue };
                             let Some((&value, &roundoff)) = matched.values.get(axis).zip(matched.roundoff.get(axis)) else { continue };
                             if !value.is_finite() {
                                 continue;
@@ -1584,7 +1638,10 @@ impl Notices {
                             offers.try_reserve(1)?;
                             // Record the match before storing the chosen ordinate without its roundoff.
                             let kept = kept_value.is_finite() && !values_differ(kept_value, value, kept_roundoff, roundoff);
-                            offers.push(Offer { at, axis, value, kept });
+                            let place = if matched.between { at } else { vertex.at };
+                            // A row without vertices near the piece starts where the next one does.
+                            let row = starts.iter().rev().find(|(start, _)| *start == vertex.source).map(|(_, row)| *row);
+                            offers.push(Offer { at, axis, value, kept, place, row });
                         }
                     }
                 }
@@ -1620,7 +1677,7 @@ impl Notices {
             Ok::<_, RestoreError>(())
         })?;
         let values = taken.zm(tool)?;
-        self.coincident += count_unkept(made, &values, offers, &project, made_point)?;
+        self.coincident += count_unkept(made, &values, offers, &project, made_point, &mut self.shared)?;
         Ok(values)
     }
 }
@@ -2047,6 +2104,7 @@ mod tests {
             interpolated: 1,
             missing: 2,
             coincident: 3,
+            shared: Shared::default(),
             incompatible: 4,
             oversized: 5,
             conflicts: Some(6),
@@ -2058,6 +2116,7 @@ mod tests {
             interpolated: 7,
             missing: 8,
             coincident: 9,
+            shared: Shared::default(),
             incompatible: 10,
             oversized: 11,
             conflicts: Some(12),
@@ -2065,13 +2124,39 @@ mod tests {
             removed_line_vertices: 17,
             removed_polygon_vertices: 18,
         };
-        sum.add(&first);
-        sum.add(&second);
+        sum.add(first);
+        sum.add(second);
         assert_eq!(
             (sum.interpolated, sum.missing, sum.coincident, sum.incompatible, sum.oversized, sum.conflicts),
             (8, 10, 12, 14, 16, Some(18))
         );
         assert_eq!((sum.removed_features, sum.removed_line_vertices, sum.removed_polygon_vertices), (29, 31, 33));
+    }
+
+    /// A value left out by one piece of a row is lost only if no other piece of that row has it.
+    #[test]
+    fn pieces_of_a_row_share_what_they_keep() {
+        let said = |row: usize, x: f64, value: f64, kept| {
+            let mut said = Notices::default();
+            said.shared.add(((row, 0), [x.to_bits(), 0], 0, value.to_bits()), kept);
+            said
+        };
+        let lost = |pieces: &[(usize, f64, f64, bool)]| {
+            let mut sum = Notices::default();
+            for &(row, x, value, kept) in pieces {
+                sum.add(said(row, x, value, kept));
+            }
+            let (.., lost) = sum.placed_counts();
+            lost
+        };
+        assert_eq!(lost(&[(1, 0.0, 5.0, false), (1, 0.0, 5.0, true)]), 0);
+        assert_eq!(lost(&[(1, 0.0, 5.0, true), (1, 0.0, 5.0, false)]), 0);
+        // Another row, place or value that is kept doesn't bring it back.
+        for other in [(2, 0.0, 5.0, true), (1, 1.0, 5.0, true), (1, 0.0, 6.0, true)] {
+            assert_eq!(lost(&[(1, 0.0, 5.0, false), other]), 1, "{other:?}");
+        }
+        // One place counts once, however many values it lost.
+        assert_eq!(lost(&[(1, 0.0, 5.0, false), (1, 0.0, 6.0, false), (1, 1.0, 5.0, false)]), 2);
     }
 
     #[test]

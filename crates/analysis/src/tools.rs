@@ -15641,6 +15641,39 @@ mod tests {
         }
     }
 
+    /// A corner that two parts of a feature share at different heights loses neither when each
+    /// output has one of them, and says so when no output has one (#6410).
+    #[test]
+    fn a_height_that_another_output_keeps_is_not_lost() {
+        use rustgis_data::loss::LossCode;
+        let c = Coord::new;
+        let square = |x: f64| vec![c(x, 0.0), c(x + 1.0, 0.0), c(x + 1.0, 1.0), c(x, 1.0), c(x, 0.0)];
+        let mut input = Dataset::new("input", GeometryType::Polygon, vec![]);
+        let zm = Zm::new(Some([[1.0; 5], [50.0; 5]].concat()), None).unwrap();
+        let parts = Geometry::Polygon(vec![vec![square(0.0)], vec![square(1.0)]]);
+        input.push_next_shape(Some(Shape::with_zm(parts, zm).unwrap()), vec![]);
+        for (tool, key) in [("split", "split"), ("intersect", "overlay"), ("identity", "overlay"), ("union", "overlay")] {
+            for (masks, lost) in [(vec![0.0, 1.0], None), (vec![1.0, 0.0], None), (vec![0.0], Some(2)), (vec![1.0], Some(2))] {
+                // Identity and Union write the part outside the mask too.
+                let lost = lost.filter(|_| matches!(tool, "split" | "intersect"));
+                let mut mask = Dataset::new("mask", GeometryType::Polygon, vec![]);
+                for &x in &masks {
+                    mask.push_next(Some(Geometry::Polygon(vec![vec![square(x)]])), vec![]);
+                }
+                let map = Map(HashMap::from([("input".into(), input.clone()), ("mask".into(), mask)]));
+                let result = crate::run(tool, &map, &serde_json::json!({"input": "input", key: "mask"})).unwrap();
+                let said = result.losses.iter().filter(|l| l.code == LossCode::DroppedZm).map(|l| l.text.as_str()).collect::<Vec<_>>();
+                match lost {
+                    None => assert!(said.is_empty(), "{tool} {masks:?}: {said:?}"),
+                    Some(n) => {
+                        let want = format!("{n} point(s) lost a height or measure where coincident source values disagreed");
+                        assert!(matches!(&said[..], [text] if text.contains(&want)), "{tool} {masks:?}: {said:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn overlay_keeps_coincident_point_values_in_a_partial_feature() {
         let c = Coord::new;
