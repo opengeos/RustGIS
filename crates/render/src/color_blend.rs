@@ -126,10 +126,10 @@ fn composite(pm: &mut PixmapMut, at: (i32, i32), over: PixmapRef, opacity: f32, 
     let per = height.div_ceil(threads);
     let bands: Vec<_> = pm.pixels_mut().chunks_mut(per * width).map(std::sync::Mutex::new).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let work = || {
-        while let Some((b, band)) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).and_then(|b| Some((b, bands.get(b)?))) {
-            blend(b * per, &mut band.lock().unwrap_or_else(|e| e.into_inner()));
-        }
+    let work = || loop {
+        let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(band) = bands.get(b) else { break };
+        blend(b * per, &mut band.lock().unwrap_or_else(|e| e.into_inner()));
     };
     std::thread::scope(|scope| {
         for _ in 1..bands.len() {

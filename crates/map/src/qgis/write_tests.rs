@@ -118,10 +118,11 @@ fn every_blend_reads_back_as_written() {
     for (blend, label) in [(Blend::Color, "Color"), (Blend::Luminosity, "Luminosity")] {
         let mut l = layer(GeometryType::Point);
         (l.blend, l.feature_blend) = (blend, blend);
-        let said: Vec<String> = write_style(&l).unwrap().notes.iter().map(|n| n.text.clone()).collect();
+        let said: Vec<_> = write_style(&l).unwrap().notes.iter().map(|n| (n.loss, n.text.clone())).collect();
         let wants =
             ["the layer's blend", "its features' blend"].map(|what| format!("{what}, {label}, which QGIS doesn't have, written as Normal"));
-        assert!(said.len() == 2 && said.iter().zip(&wants).all(|(said, want)| said.contains(want)), "{said:?}");
+        let coded = |loss: Option<LossCode>| loss == Some(LossCode::ApproximatedQgisExport);
+        assert!(said.len() == 2 && said.iter().zip(&wants).all(|((loss, said), want)| coded(*loss) && said.contains(want)), "{said:?}");
         let back = round_trip(&l).0;
         assert_eq!((back.blend, back.feature_blend), (Blend::Normal, Blend::Normal));
     }

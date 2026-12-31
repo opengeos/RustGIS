@@ -1486,6 +1486,26 @@ pub(crate) mod tests {
         // A small pan: the same picture, from the cache.
         let (p, asked) = at(&mut m, 30.0, 300.0);
         assert_eq!((p, asked.len()), ([green; 3], 0));
+        // Blended as tiny-skia doesn't (Color, #3998) with no memory for the picture that takes, it
+        // isn't drawn and says so; in Normal, which takes none, it is, with nothing to say.
+        use rustgis_map::effects::Blend;
+        for (blend, said) in [(Blend::Color, Some("there isn't enough memory to blend its picture")), (Blend::Normal, None)] {
+            m.tiles[0].blend = blend;
+            let view = View {
+                width: 200.0,
+                height: 100.0,
+                pixels_per_point: 2.0,
+                camera: Camera { center: m.to_map(bern).unwrap(), res: 30.0, bearing: 0.0, pitch: 0.0 },
+                sky: false,
+            };
+            let mut pm = tiny_skia::Pixmap::new(400, 200).unwrap();
+            let request = crate::single_image::of(&m.tiles[0], 3857).unwrap();
+            let limit = crate::shadow::PIXMAP_LIMIT.replace(Some(1));
+            let drawn = crate::single_image::draw(&mut pm, &request, &m.tiles[0], &view, &rustgis_map::projection::Flat::Mercator);
+            crate::shadow::PIXMAP_LIMIT.set(limit);
+            assert_eq!(drawn, Some((false, said.map(str::to_string))), "{blend:?}");
+            assert_eq!(pm.pixel(200, 100).unwrap().alpha() == 255, said.is_none(), "{blend:?}");
+        }
         // A view whose picture would pass the most a service draws (1500 points at 2 a point:
         // 5632 pixels with the margin) is asked coarser, and says the resolution it came out at,
         // not the screen's.
