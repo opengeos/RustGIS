@@ -284,7 +284,7 @@ fn a_polygon_overflow_warns_only_in_the_preview_region_that_shows_it() {
     .unwrap();
     for (x, warning) in [(60., false), (0., true)] {
         let mark = s.notice_mark();
-        crate::cmd::layout::layout_png(&mut s, 0, 48., Some([x, 0., 50., 50.])).unwrap();
+        rustgis_engine::cmd::layout::layout_png(&mut s, 0, 48., Some([x, 0., 50., 50.])).unwrap();
         assert_eq!(s.notices_since(mark).iter().any(|n| n.text.contains("Text is cut off")), warning);
     }
 }
@@ -335,7 +335,7 @@ fn polygon_ink_rechecks_only_visible_effects() {
         s.run("layout.update", &change).unwrap();
         assert_eq!(s.notices_since(mark).iter().any(|n| n.text.contains("1 unplaced word")), overflow, "{change}");
         let mark = s.notice_mark();
-        crate::cmd::layout::layout_png(&mut s, 0, 96., None).unwrap();
+        rustgis_engine::cmd::layout::layout_png(&mut s, 0, 96., None).unwrap();
         assert_eq!(s.notices_since(mark).iter().any(|n| n.text.contains("Text is cut off")), overflow, "{change}");
     }
 }
