@@ -319,15 +319,10 @@ async fn fetch_setup(url: &str) -> Result<Vec<u8>, String> {
             *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
         }),
     );
-    for _ in 0..SETUP_WAIT_MS / SETUP_LOOK_MS {
-        if let Some(r) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            return r;
-        }
-        delay(SETUP_LOOK_MS).await?;
-    }
-    // Once more: it may have arrived during the last wait.
-    let last = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-    last.unwrap_or_else(|| Err(rustgis_ui_egui::tl!("it took too long to arrive").into()))
+    let take = || slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let landed = crate::request::landed_within(take, SETUP_WAIT_MS / SETUP_LOOK_MS, || delay(SETUP_LOOK_MS)).await?;
+    // Given up on, the download still ends by itself, and nothing reads it.
+    landed.unwrap_or_else(|| Err(rustgis_ui_egui::tl!("it took too long to arrive").into()))
 }
 
 /// Up to `max` values of a query parameter that may repeat (`?data=a&data=b`), percent-decoded.

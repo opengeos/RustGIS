@@ -35,6 +35,22 @@ pub(crate) async fn prepare_and_send<T, R, F: Future<Output = Result<T, String>>
     Ok(send(prepared))
 }
 
+/// What `take` finds, looking up to `waits` times with a `wait` after each, and once more after the
+/// last: it may have landed during it. `None` when it never does.
+pub(crate) async fn landed_within<T, F: Future<Output = Result<(), String>>>(
+    take: impl Fn() -> Option<T>,
+    waits: i32,
+    wait: impl Fn() -> F,
+) -> Result<Option<T>, String> {
+    for _ in 0..waits {
+        if let Some(landed) = take() {
+            return Ok(Some(landed));
+        }
+        wait().await?;
+    }
+    Ok(take())
+}
+
 /// Formats a fetch failure without exposing the authenticated request's credentials. The
 /// address is sanitized on its own first, so a secret query doesn't take the reason with it.
 pub(crate) fn fetch_error(url: &str, error: String, authenticated: bool) -> String {
@@ -370,6 +386,28 @@ mod tests {
         let err = disallowed_assistant_url_error("http://example.org/v1/models?key=super-secret-key");
         assert!(!err.contains("super-secret-key"), "{err}");
         assert!(err.contains("only HTTPS addresses"), "{err}");
+    }
+
+    /// The clock is the number of waits done. What lands is taken at the next look, also when it
+    /// lands during the last wait; what never does is given up on after them all.
+    #[test]
+    fn what_lands_during_the_last_wait_is_still_taken() {
+        let run = |lands_at: i32| {
+            let clock = Cell::new(0);
+            let take = || (clock.get() >= lands_at).then_some("setup");
+            let wait = || {
+                clock.set(clock.get() + 1);
+                std::future::ready(Ok(()))
+            };
+            let Poll::Ready(landed) = poll(std::pin::pin!(landed_within(take, 3, wait))) else { panic!("it never waits here") };
+            (landed.unwrap(), clock.get())
+        };
+        assert_eq!(run(0), (Some("setup"), 0), "here already: no wait");
+        assert_eq!(run(2), (Some("setup"), 2));
+        assert_eq!(run(3), (Some("setup"), 3), "during the last wait");
+        assert_eq!(run(4), (None, 3), "too late");
+        let failed = poll(std::pin::pin!(landed_within(|| None::<()>, 3, || std::future::ready(Err("no window".to_string())))));
+        assert_eq!(failed, Poll::Ready(Err("no window".into())));
     }
 
     fn poll<F: Future + ?Sized>(f: Pin<&mut F>) -> Poll<F::Output> {
