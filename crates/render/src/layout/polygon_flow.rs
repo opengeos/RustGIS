@@ -549,6 +549,51 @@ mod tests {
         plan.pieces.iter().map(|p| p.drawn.s.as_ref()).collect()
     }
 
+    /// Text in one size breaks and lies as a plain filling of rows of one height has it: each row
+    /// under the last by the line spacing, each span given the words that fit it, and a word too
+    /// wide for a span left for the next one.
+    #[test]
+    fn text_in_one_size_fills_rows_of_one_height() {
+        let text = "Rivers and lakes of the high plateau, their names as the survey of the year wrote them down. ".repeat(6);
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let shapes: [&[Point]; 4] = [
+            &[(0., 0.), (150., 0.), (150., 300.), (0., 300.)],
+            &[(80., 5.), (160., 100.), (160., 300.), (0., 300.), (0., 100.)],
+            &[(0., 0.), (60., 0.), (60., 40.), (90., 40.), (90., 0.), (150., 0.), (150., 300.), (0., 300.)],
+            &[(0., 0.), (150., 0.), (70., 30.), (150., 60.), (150., 300.), (0., 300.)],
+        ];
+        for (p, line_spacing) in shapes.into_iter().flat_map(|p| [(p, 1.), (p, 1.4)]) {
+            let a = sized(p, &text, line_spacing);
+            let (px, spacing) = wrap_px(12., a.style);
+            let fits = |s: &str, width: f64| {
+                let drawn = DrawnText::plain(s, 12.);
+                mm(drawn.words().lines().next().unwrap().0.bounds(px, a.style.face, spacing).unwrap().right()) <= width
+            };
+            let pitch = line_pitch_mm(12.);
+            let top = p.iter().map(|p| p.1).fold(f64::INFINITY, f64::min) + PAD;
+            let mut expected = Vec::new();
+            let (mut at, mut row) = (0, 0);
+            while at < words.len() {
+                let y = top + f64::from(row) * pitch * line_spacing;
+                for (l, r) in spans(p, y - PAD, y + pitch + PAD) {
+                    let width = r - l - 2. * PAD;
+                    let end = (at + 1..=words.len()).take_while(|&end| width > 0. && fits(&words[at..end].join(" "), width)).last();
+                    if let Some(end) = end {
+                        expected.push((words[at..end].join(" "), (l + PAD, y, width, pitch)));
+                        at = end;
+                    }
+                }
+                row += 1;
+            }
+            assert!(a.overflow.is_none() && expected.len() > 4);
+            assert_eq!(texts(&a), expected.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), "{p:?}");
+            for (f, (_, rect)) in a.pieces.iter().zip(expected) {
+                let off = [f.rect.0 - rect.0, f.rect.1 - rect.1, f.rect.2 - rect.2, f.rect.3 - rect.3];
+                assert!(off.iter().all(|d| d.abs() < 1e-4), "{:?}, not {rect:?}", f.rect);
+            }
+        }
+    }
+
     /// A row is as tall as its largest part, as a line in a box is (#5198): the next row starts
     /// under it, and a larger one too tall for what is left of the polygon isn't drawn past it.
     #[test]
@@ -574,10 +619,18 @@ mod tests {
     #[test]
     fn a_larger_word_makes_its_row_taller() {
         let pitch = line_pitch_mm(12.);
-        // Two columns, 28 mm wide, side by side.
-        let p = [(0., 0.), (28., 0.), (28., 45.), (32., 45.), (32., 0.), (60., 0.), (60., 50.), (0., 50.)];
-        let a = sized(&p, "one two three {size=24}Big{/size} four five", 1.);
-        assert_eq!(texts(&a)[..2], ["one two three", "Big four"]);
+        // A column that just holds a text, in whichever font this system draws it with.
+        let column = |source: &str| {
+            let a = sized(&[(0., 0.), (900., 0.), (900., 90.), (0., 90.)], source, 1.);
+            let (px, spacing) = wrap_px(12., a.style);
+            mm(a.pieces[0].drawn.words().lines().next().unwrap().0.bounds(px, a.style.face, spacing).unwrap().right()) + 2. * PAD + 0.5
+        };
+        let (small, big) = (column("one two three"), column("{size=24}Big{/size}"));
+        // Two columns side by side.
+        let (l, r) = (small + 4., small + 4. + small.max(big));
+        let p = [(0., 0.), (small, 0.), (small, 45.), (l, 45.), (l, 0.), (r, 0.), (r, 50.), (0., 50.)];
+        let a = sized(&p, "one two three {size=24}Big{/size}\nfour", 1.);
+        assert_eq!(texts(&a), ["one two three", "Big", "four"]);
         let base = |f: &Fragment| {
             f.rect.1
                 + (0.6 * f64::from(wrap_px(12., a.style).0) + f64::from(crate::text::styled_base(wrap_px(12., a.style).0, a.style.face)))
@@ -589,7 +642,8 @@ mod tests {
         assert!((a.pieces[2].rect.1 - PAD - 2. * pitch).abs() < 1e-6);
         // Wide for one usual row, then too narrow for the larger word.
         let step = 2. * PAD + 1.2 * pitch;
-        let p = [(0., 0.), (60., 0.), (60., step), (24., step), (24., 50.), (0., 50.)];
+        let wide = small + big;
+        let p = [(0., 0.), (wide, 0.), (wide, step), (big, step), (big, 50.), (0., 50.)];
         let a = sized(&p, "one two three {size=24}Big{/size}", 1.);
         assert_eq!(texts(&a), ["one two three", "Big"]);
         assert!((a.pieces[1].rect.1 - PAD - pitch).abs() < 1e-6, "{}", a.pieces[1].rect.1);

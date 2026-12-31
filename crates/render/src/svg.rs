@@ -171,6 +171,8 @@ fn elements(
                 let style = plan.style;
                 let centre = (x + w / 2., y + h / 2.);
                 // With a line in another size in any of its pieces, each piece's baseline is the page's.
+                // (Text in one piece, not wrapped in a polygon, says so by the lines it draws, below:
+                // a larger one past the box's foot moves none of them.)
                 let resized = plan.pieces.len() > 1 && plan.pieces.iter().any(|p| p.drawn.words().lines().any(|(l, _)| l.resized()));
                 // Apply opacity once to the combined halo. Hold the foreground
                 // until all the fragments behind it have been written.
