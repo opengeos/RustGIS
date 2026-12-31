@@ -621,13 +621,16 @@ fn draw_op(band: &mut PixmapMut, k: &Kept, (left, top): (u32, u32), own: &mut Ve
             }
             own.resize(bytes, 0);
             let Some(mut picture) = PixmapMut::from_bytes(own, w, h) else { return false };
+            let mut whole = true;
             for k in ops {
-                // (A feature holds no other: nothing needs memory of its own here.)
-                draw_op(&mut picture, k, (left + x0, top + y0), &mut Vec::new(), came);
+                // (A feature holds no other, but a turned picture in one of `color_blend`'s modes
+                // needs memory of its own.)
+                whole &= draw_op(&mut picture, k, (left + x0, top + y0), &mut Vec::new(), came);
             }
             let Some(picture) = PixmapRef::from_bytes(own, w, h) else { return false };
             let paint = PixmapPaint { blend_mode: *blend, ..PixmapPaint::default() };
             crate::color_blend::place_pixmap(band, x0 as i32, y0 as i32, picture, &paint);
+            return whole;
         }
         Op::Fade { x, y, cell, blend } => {
             // Only the band's rows of it.
@@ -779,6 +782,32 @@ mod tests {
     use super::*;
     use crate::canvas::Canvas;
     use tiny_skia::{Color, LineCap, LineJoin, PathBuilder, StrokeDash};
+
+    /// A turned picture in the Color blend that finds no memory inside a feature leaves the feature
+    /// not drawn whole, and the rest of it drawn.
+    #[test]
+    fn a_picture_left_out_of_a_feature_is_told() {
+        let mut pixmap = Pixmap::new(12, 12).unwrap();
+        pixmap.fill(Color::from_rgba8(200, 60, 40, 255));
+        let paint = PixmapPaint { blend_mode: BlendMode::Color, ..PixmapPaint::default() };
+        let ts = Transform::from_rotate_at(30.0, 16.0, 16.0);
+        let kept = |op| Kept { op, rows: (0.0, 32.0), cols: (0.0, 32.0) };
+        let ops = vec![
+            kept(Op::Rect { rect: Rect::from_xywh(0.0, 0.0, 4.0, 4.0).unwrap(), paint: solid(0, 0, 255, 255), ts: Transform::identity() }),
+            kept(Op::Pixmap { x: 10, y: 10, pixmap: pixmap.into(), paint, ts }),
+        ];
+        let feature = kept(Op::Feature { ops, blend: BlendMode::SourceOver });
+        let drawn = || {
+            let mut pm = Pixmap::new(32, 32).unwrap();
+            let whole = draw_op(&mut pm.as_mut(), &feature, (0, 0), &mut Vec::new(), &mut Made::looking(false));
+            (whole, pm.pixel(1, 1).unwrap().alpha(), pm.pixel(16, 16).unwrap().alpha())
+        };
+        assert_eq!(drawn(), (true, 255, 255));
+        let limit = crate::shadow::PIXMAP_LIMIT.replace(Some(1));
+        let short = drawn();
+        crate::shadow::PIXMAP_LIMIT.set(limit);
+        assert_eq!(short, (false, 255, 0));
+    }
 
     /// A small deterministic generator, 0..1.
     struct Rng(u64);

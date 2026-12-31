@@ -90,8 +90,15 @@ pub(crate) fn drawn_apart(pm: &mut PixmapMut, mode: BlendMode, draw: impl FnOnce
     true
 }
 
-/// Composites `over`, its top left at `at`, on `pm`.
+/// Composites `over`, its top left at `at`, on `pm`, on as many threads as it is worth.
 fn composite(pm: &mut PixmapMut, at: (i32, i32), over: PixmapRef, opacity: f32, mask: Option<&Mask>, bright: Bright) {
+    let covered = (pm.width().min(over.width()) as usize).saturating_mul(pm.height().min(over.height()) as usize);
+    let threads = if cfg!(target_arch = "wasm32") { 1 } else { rustgis_data::threads::for_items(covered / PIXELS_A_THREAD) };
+    composite_on(pm, at, over, opacity, mask, bright, threads);
+}
+
+/// [`composite`] on `threads` threads, at most one a row.
+fn composite_on(pm: &mut PixmapMut, at: (i32, i32), over: PixmapRef, opacity: f32, mask: Option<&Mask>, bright: Bright, threads: usize) {
     // A mask of another size hides everything, as tiny-skia has it.
     if mask.is_some_and(|m| (m.width(), m.height()) != (pm.width(), pm.height())) {
         return;
@@ -116,8 +123,7 @@ fn composite(pm: &mut PixmapMut, at: (i32, i32), over: PixmapRef, opacity: f32, 
             }
         }
     };
-    let covered = width.min(across).saturating_mul(height.min(over.height() as usize));
-    let threads = if cfg!(target_arch = "wasm32") { 1 } else { rustgis_data::threads::for_items(covered / PIXELS_A_THREAD).min(height) };
+    let threads = threads.min(height);
     if threads <= 1 {
         return blend(0, pm.pixels_mut());
     }
@@ -231,23 +237,24 @@ mod tests {
         }
     }
 
-    /// A picture large enough for several threads comes out as one row at a time does.
+    /// A picture drawn on several threads, whatever this machine has, comes out as on one.
     #[test]
     fn threads_change_no_pixel() {
-        let (w, h) = (640, 500);
-        let mut over = Pixmap::new(w - 31, h - 17).unwrap();
+        let (w, h) = (64, 50);
+        let mut over = Pixmap::new(w - 11, h - 7).unwrap();
         for (i, p) in over.pixels_mut().iter_mut().enumerate() {
             let v = |k: usize| (i * k % 251) as u8;
             *p = tiny_skia::ColorU8::from_rgba(v(3), v(7), v(11), v(13)).premultiply();
         }
-        let mut whole = filled(w, h, [200, 60, 40, 255]);
-        let mut rows = whole.clone();
-        composite(&mut whole.as_mut(), (9, -5), over.as_ref(), 0.7, None, Bright::Under);
-        for y in 0..h as i32 {
-            let row = rows.data_mut().chunks_exact_mut(w as usize * 4).nth(y as usize).unwrap();
-            composite(&mut PixmapMut::from_bytes(row, w, 1).unwrap(), (9, -5 - y), over.as_ref(), 0.7, None, Bright::Under);
+        let on = |threads| {
+            let mut pm = filled(w, h, [200, 60, 40, 255]);
+            composite_on(&mut pm.as_mut(), (9, -5), over.as_ref(), 0.7, None, Bright::Under, threads);
+            pm
+        };
+        let one = on(1);
+        for threads in [4, 7, 1000] {
+            assert!(on(threads).data() == one.data(), "{threads}");
         }
-        assert!(whole.data() == rows.data());
     }
 
     /// What is see-through takes and gives its share: over nothing it is itself, nothing over a
