@@ -11530,11 +11530,14 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         };
         if let Some(name) = &package {
             let packages = super::packages::folder(s, url)?;
+            // Read where the download was just waited for, as any other file's. A command that must
+            // not wait (a plugin's in the app) left the download to the app above
+            // (`leave_downloads`), which reads the package off its window.
             let read = super::packages::fetched(name, &bytes, &packages, p, false)?;
             // Unpacked: not held while its data is read.
             drop(bytes);
             let r = super::packages::add_fetched(s, p, name, read)?;
-            return added_download(s, p, r, false, url);
+            return zoomed_to_added(s, p, r);
         }
         let name = match &given {
             Some((name, _)) => name.clone(),
@@ -14494,7 +14497,7 @@ fn add_downloaded_package(s: &mut Session, p: &Value, id: u64, url: &str, name: 
     };
     drop(bytes);
     let r = super::packages::add_fetched(s, p, name, read)?;
-    added_download(s, p, r, false, url)
+    zoomed_to_added(s, p, r)
 }
 
 fn add_download_ready(s: &mut Session, p: &Value, id: u64, url: &str, encoding: Option<&str>, given: Option<(String, &str)>) -> CmdResult {
@@ -14634,7 +14637,7 @@ fn add_download_ready(s: &mut Session, p: &Value, id: u64, url: &str, encoding: 
 
 /// A download added (`r`, the add's result): a service's features or coverage marked as read from
 /// its address, and the map zoomed to them when asked.
-fn added_download(s: &mut Session, p: &Value, mut r: Value, mark_source: bool, url: &str) -> CmdResult {
+fn added_download(s: &mut Session, p: &Value, r: Value, mark_source: bool, url: &str) -> CmdResult {
     // A service's features or coverage: known by the address it came from (Add From Service).
     if mark_source {
         super::service::mark_service_source(s, &r, url);
@@ -14644,10 +14647,15 @@ fn added_download(s: &mut Session, p: &Value, mut r: Value, mark_source: bool, u
             super::service::apply_drawing_info(s, &r, &name, drawing);
         }
     }
-    // `"zoom": true` zooms to everything added, whatever the map held (a link's data); `zoomed`
-    // says whether framing happened now, including the tile archive's own bounds handling. A photo result
-    // says itself whether it framed the photos this download added (`zoom_to_added` would frame the
-    // whole photo layer, earlier photos included), so one that doesn't wasn't framed.
+    zoomed_to_added(s, p, r)
+}
+
+/// `"zoom": true` zooms to everything added (`r`, the add's result), whatever the map held (a link's
+/// data); `zoomed` says whether framing happened now, including the tile archive's own bounds
+/// handling. A photo result says itself whether it framed the photos this download added
+/// ([`zoom_to_added`] would frame the whole photo layer, earlier photos included), so one that
+/// doesn't wasn't framed.
+fn zoomed_to_added(s: &mut Session, p: &Value, mut r: Value) -> CmdResult {
     if b(p, "zoom") == Some(true) {
         let zoomed = r.get("zoomed").and_then(Value::as_bool).unwrap_or_else(|| r.get("photos").is_none() && zoom_to_added(s, &r));
         if let Some(o) = r.as_object_mut() {
