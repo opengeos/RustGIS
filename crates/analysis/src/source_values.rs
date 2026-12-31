@@ -699,7 +699,12 @@ const SHARED_BYTES: u64 = 96;
 
 /// The values offered by rows cut into several outputs, and whether one of the outputs has each.
 /// A value that one piece leaves out isn't lost while another piece of the row has it. There is one
-/// entry for each value at a place where its row has several, however many outputs the row has.
+/// entry for each value at a place where its row has several, however many outputs the row has:
+/// a vertex with one height, or the same one in each part that shares it, has none.
+///
+/// Each output's are gathered on their own, then added to the tool's in the order of the outputs.
+/// So both have room for the same first [`SHARED_FLOOR`] values however many threads there are, and
+/// only past them can the count depend on the memory free, which the notice's "at most" says.
 #[derive(Clone, Default)]
 struct Shared {
     offered: BTreeMap<Offered, bool>,
@@ -1086,10 +1091,17 @@ impl Notices {
     /// Counts what these rows lost, for a tool about to let go of them: another row can then be
     /// kept where one was, and isn't the same row. Rows that stay, such as a mask's, go on being
     /// compared.
-    pub(crate) fn settle<'r>(&mut self, rows: impl Iterator<Item = RowRef<'r>>) {
-        if !self.shared.offered.is_empty() {
-            self.coincident += rows.map(|row| self.shared.forget(row.place())).sum::<usize>();
+    pub(crate) fn settle<'r>(&mut self, rows: impl Iterator<Item = RowRef<'r>>) -> Result<(), crate::control::Cancelled> {
+        if self.shared.offered.is_empty() {
+            return Ok(());
         }
+        for (i, row) in rows.enumerate() {
+            if i.is_multiple_of(4096) {
+                crate::control::check()?;
+            }
+            self.coincident += self.shared.forget(row.place());
+        }
+        Ok(())
     }
 
     pub(crate) fn coincident_values_lost(&mut self, n: usize) {
@@ -2189,6 +2201,29 @@ mod tests {
             (8, 10, 12, 14, 16, Some(18))
         );
         assert_eq!((sum.removed_features, sum.removed_line_vertices, sum.removed_polygon_vertices), (29, 31, 33));
+    }
+
+    /// Only places where a row has several values take room among those shared between outputs.
+    #[test]
+    fn vertices_with_one_value_take_no_shared_room() {
+        let c = Coord::new;
+        let square = |x: f64| vec![c(x, 0.0), c(x + 1.0, 0.0), c(x + 1.0, 1.0), c(x, 1.0), c(x, 0.0)];
+        let own = Geometry::Polygon(vec![vec![square(0.0)], vec![square(1.0)]]);
+        let shared = |heights: [f64; 2]| {
+            let zm = Zm::new(Some(heights.iter().flat_map(|&z| [z; 5]).collect()), None).unwrap();
+            let mut ds = Dataset::new("squares", rustgis_data::GeometryType::Polygon, vec![]);
+            ds.push_next_shape(Some(rustgis_data::Shape::with_zm(own.clone(), zm).unwrap()), vec![]);
+            let (mut said, sources) = (Notices::default(), Sources::default());
+            let window = RestoreWindow { sources: Some(&sources), ..RestoreWindow::default() };
+            // The first part alone, as a tool that cuts the row off along the other's side gives.
+            let made = Geometry::Polygon(vec![vec![square(0.0)]]);
+            let zm = said.restore_rows(&made, ds.features.rows(), own.extent(), window, std::convert::identity, "Split");
+            assert!(zm.is_ok_and(|zm| zm.is_some()));
+            said.shared.offered.len()
+        };
+        assert_eq!(shared([5.0, 5.0]), 0);
+        // Two heights at each of the two corners the parts share, none at the other two.
+        assert_eq!(shared([5.0, 6.0]), 4);
     }
 
     /// A value left out by one piece of a row is lost only if no other piece of that row has it.

@@ -4444,7 +4444,7 @@ fn clip_on_with_budget(
             }
         }
         // The rows of an input read a piece at a time go with the piece, the masks' stay.
-        heights.settle(input_rows.iter().filter_map(|&r| ds.features.row(r)));
+        heights.settle(input_rows.iter().filter_map(|&r| ds.features.row(r)))?;
         Ok(())
     };
     // An input read a piece at a time is clipped a piece at a time: what is held at once is a
@@ -15655,6 +15655,7 @@ mod tests {
         let parts = Geometry::Polygon(vec![vec![square(0.0)], vec![square(1.0)]]);
         input.push_next_shape(Some(Shape::with_zm(parts, zm).unwrap()), vec![]);
         // Under a mask over one part, Identity and Union write the other part too: nothing is lost.
+        // Erase and Update write the other part alone.
         // Clip joins the parts under both masks into one output, which has one value at their corners.
         for (tool, key, both, one_part) in [
             ("split", "split", None, Some(2)),
@@ -15662,6 +15663,8 @@ mod tests {
             ("clip", "clip", Some(2), Some(2)),
             ("identity", "overlay", None, None),
             ("union", "overlay", None, None),
+            ("erase", "erase", None, Some(2)),
+            ("update", "update", None, Some(2)),
         ] {
             for (masks, lost) in [(vec![0.0, 1.0], both), (vec![1.0, 0.0], both), (vec![0.0], one_part), (vec![1.0], one_part)] {
                 let mut mask = Dataset::new("mask", GeometryType::Polygon, vec![]);
