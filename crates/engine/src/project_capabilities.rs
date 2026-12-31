@@ -4225,9 +4225,11 @@ fn script_lines_use(script: &str, check: impl Fn(&str, &Value) -> bool) -> bool 
 /// ([`created_task_steps_use`], #3657), and on the lines of the notebook cell that
 /// `notebook.addCell` and `notebook.editCell` write ([`written_cell`], #4602).
 fn command_uses(uses: &impl Fn(&str, &Value) -> bool, id: &str, params: &Value) -> bool {
-    own_command_uses(uses, id, params)
+    inline_command_uses(uses, id, params)
         || created_task_steps_use(id, params, uses)
-        || written_cell(id, params).is_some_and(|cell| script_lines_use(cell, |id, params| created_task_steps_use(id, params, uses)))
+        || written_cell(id, params).is_some_and(|cell| {
+            script_lines_use(cell, |id, params| inline_command_uses(uses, id, params) || created_task_steps_use(id, params, uses))
+        })
 }
 
 /// [`command_uses`] without the task steps that the command, or a cell it writes, creates.
@@ -4259,11 +4261,10 @@ fn written_cell<'a>(id: &str, params: &'a Value) -> Option<&'a str> {
 
 /// Whether command `id` writes a cell that holds a command line, whatever the line needs. The line
 /// grammar takes any single word as a command, so a cell of text or of another language would
-/// count: only a word shaped as commands are, `group.name`, does.
+/// count: only words joined by dots, as commands are named (`map.theme.add`), do.
 fn writes_a_command_line(id: &str, params: &Value) -> bool {
     let word = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    written_cell(id, params)
-        .is_some_and(|cell| script_lines_use(cell, |id, _| id.split_once('.').is_some_and(|(group, name)| word(group) && word(name))))
+    written_cell(id, params).is_some_and(|cell| script_lines_use(cell, |id, _| id.contains('.') && id.split('.').all(word)))
 }
 
 /// Whether the cell that command `id` writes has a line that writes command lines in a cell again.
@@ -4345,9 +4346,9 @@ fn creates_steps_two_levels_down(id: &str, params: &Value) -> bool {
         let (command, params) = created_step(step);
         match created_script(step) {
             Some(script) => {
-                script_lines_use(script, |id, params| creates_steps(id, params) || written_cell(id, params).is_some_and(&unread_in_cell))
+                script_lines_use(script, |id, params| creates_steps(id, params) || written_cell(id, params).is_some_and(unread_in_cell))
             }
-            None => written_cell(command, params).is_some_and(&unread_in_cell),
+            None => written_cell(command, params).is_some_and(unread_in_cell),
         }
     })
 }
@@ -7129,6 +7130,7 @@ mod tests {
         let script =
             |line: &str| format!("task.new {}", json!({"steps": [{"title": "S", "command": "script.run", "params": {"script": line}}]}));
         everything("notebook.addCell", &json!({"source": script(&nest(3))}));
+        everything("notebook.addCell", &json!({"source": r#"notebook.addCell {"source":"map.theme.add {\"name\":\"Day\"}"}"#}));
         everything("notebook.addCell", &json!({"source": script(&script("map.zoomIn"))}));
         // A cell that a created script writes is read, so it requires no more than its lines do.
         let weigh = r#"labels.placement {"weight":9}"#;
