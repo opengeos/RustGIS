@@ -194,7 +194,8 @@ pub fn is_setup(name: &str) -> bool {
 pub(crate) fn open_file(app: &mut RustGisApp, path: &str) -> Result<(), String> {
     let path = std::path::Path::new(path);
     let text = theme::read_text(path).map_err(|e| cant_open(&path.display().to_string(), &too_large(e)))?;
-    open_text(app, &path.display().to_string(), &text)
+    let file = path.display().to_string();
+    open_text(app, &file, &stem(&file), &text)
 }
 
 /// Why the setup `file` of `size` bytes isn't read, when it is too large: the browser asks before
@@ -226,7 +227,7 @@ pub(crate) fn open_link(app: &mut RustGisApp, url: &str, fetched: Result<Vec<u8>
         return Err(cant_open(&shown, tl!("it is too large to be a setup")));
     }
     let text = std::str::from_utf8(&bytes).map_err(|e| cant_open(&shown, &e.to_string()))?;
-    open_text(app, &shown, text)
+    open_text(app, &shown, &link_stem(url), text)
 }
 
 /// Opens a setup the browser or a phone gave as bytes.
@@ -235,7 +236,7 @@ pub(crate) fn open_bytes(app: &mut RustGisApp, file: &str, bytes: &[u8]) -> Resu
         return Err(why);
     }
     let text = std::str::from_utf8(bytes).map_err(|e| cant_open(file, &e.to_string()))?;
-    open_text(app, file, text)
+    open_text(app, file, &stem(file), text)
 }
 
 fn cant_open(file: &str, reason: &str) -> String {
@@ -255,19 +256,29 @@ fn parse(text: &str) -> Result<Value, String> {
     }
 }
 
-/// Applies the setup in `text` until the app closes, in place of one already in use.
-fn open_text(app: &mut RustGisApp, file: &str, text: &str) -> Result<(), String> {
+/// The name a setup file gives a setup that has none of its own.
+fn stem(file: &str) -> String {
+    std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The same for one at the web address `url`: empty when it names no setup file, as its last part
+/// is then a folder or the host.
+fn link_stem(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    // Its spaces and accents are escaped.
+    if is_setup(path) { rustgis_engine::data::address::percent_decode(&stem(path)) } else { String::new() }
+}
+
+/// Applies the setup in `text` until the app closes, in place of one already in use. It is called
+/// `stem` when it has no name of its own.
+fn open_text(app: &mut RustGisApp, file: &str, stem: &str, text: &str) -> Result<(), String> {
     if app.embedded {
         return Err(tl!("An embedded RustGIS takes no setups").into());
     }
     // Checked whole before anything changes, the setup in use included.
     let setup = parse(text).map_err(|reason| cant_open(file, &reason))?;
-    let stem = || {
-        let stem = std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        // A web address has its spaces and accents escaped.
-        if file.contains("://") { rustgis_engine::data::address::percent_decode(&stem) } else { stem }
-    };
-    let name = setup.get("name").and_then(Value::as_str).map(clean_name).filter(|n| !n.is_empty()).unwrap_or_else(|| clean_name(&stem()));
+    let name = setup.get("name").and_then(Value::as_str).map(clean_name).filter(|n| !n.is_empty());
+    let name = name.or_else(|| Some(clean_name(stem)).filter(|n| !n.is_empty())).unwrap_or_else(|| tl!("Setup").to_string());
     // What the setup before it changed goes first: this one's gaps are the user's own.
     if app.setup.active.is_some() {
         leave(app)?;

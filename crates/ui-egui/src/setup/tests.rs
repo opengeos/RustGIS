@@ -76,6 +76,25 @@ fn the_links_own_language_comes_before_the_setups() {
     assert_eq!(app.ui.language, "ja");
 }
 
+/// A setup with no name of its own isn't named after the folder or the host it came from.
+#[test]
+fn an_address_without_a_setup_file_gives_no_name() {
+    let mut file = lesson();
+    file.as_object_mut().unwrap().remove("name");
+    let bytes = file.to_string().into_bytes();
+    for (url, name) in [
+        ("https://example.org/class/lesson1.rgissetup?key=1", "lesson1"),
+        ("https://example.org/", "Setup"),
+        ("https://example.org", "Setup"),
+        ("https://example.org/class/", "Setup"),
+        ("https://example.org/download?id=3", "Setup"),
+    ] {
+        let mut app = started(&prefs(&[]));
+        super::open_link(&mut app, url, Ok(bytes.clone())).unwrap();
+        assert_eq!(app.setup.name(), Some(name), "{url}");
+    }
+}
+
 /// The app as it starts with `prefs`.
 fn started(prefs: &Prefs) -> RustGisApp {
     let (load, save) = (prefs.clone(), prefs.clone());
