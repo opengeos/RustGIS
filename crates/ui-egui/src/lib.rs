@@ -122,7 +122,7 @@ mod scalelistui;
 mod setup;
 #[cfg(not(target_arch = "wasm32"))]
 pub use readbudgetui::read_budget_save_pending;
-pub use setup::file_too_large as setup_file_too_large;
+pub use setup::{MAX_BYTES as SETUP_MAX_BYTES, file_too_large as setup_file_too_large, is_setup as is_setup_file};
 #[cfg(not(target_arch = "wasm32"))]
 mod readjob;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -5074,6 +5074,16 @@ impl RustGisApp {
         let (basemap, paper) = self.ui.start_basemap.unwrap_or_else(|| (self.theme_basemap(), None));
         (self.session.new_map_basemap, self.session.new_map_paper) = (Some(basemap), paper);
         self.session.new_map_view = setup::new_map_view(self);
+    }
+
+    /// Opens the setup at the web address `url` (the web app's `?setup=`), given what the address
+    /// answered; one that can't be used is said in a notice. Call it before [`Self::start`], so the
+    /// app starts with the setup's map.
+    pub fn open_setup_link(&mut self, url: &str, fetched: Result<Vec<u8>, String>) {
+        i18n::set_current(self.chosen_lang());
+        if let Err(e) = setup::open_link(self, url, fetched) {
+            self.session.notify(e, true);
+        }
     }
 
     /// Sets up the project the app opens with, from the Settings › Start-up preferences; a shell

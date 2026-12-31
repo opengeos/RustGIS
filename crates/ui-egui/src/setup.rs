@@ -187,7 +187,7 @@ fn ask_open(app: &mut RustGisApp) -> Result<Value, String> {
 }
 
 /// Whether a file of this name is a setup.
-pub(crate) fn is_setup(name: &str) -> bool {
+pub fn is_setup(name: &str) -> bool {
     std::path::Path::new(name.trim()).extension().is_some_and(|e| e.eq_ignore_ascii_case(EXT))
 }
 
@@ -201,6 +201,22 @@ pub(crate) fn open_file(app: &mut RustGisApp, path: &str) -> Result<(), String> 
 /// it takes the file's contents into memory.
 pub fn file_too_large(file: &str, size: f64) -> Option<String> {
     (is_setup(file) && size > theme::MAX_THEME_BYTES as f64).then(|| cant_open(file, tl!("it is too large to be a setup")))
+}
+
+/// The most bytes a setup may have: what is asked of a web address.
+pub const MAX_BYTES: usize = theme::MAX_THEME_BYTES as usize;
+
+/// Opens the setup at the web address `url` (the web app's `?setup=`), given what the address
+/// answered.
+pub(crate) fn open_link(app: &mut RustGisApp, url: &str, fetched: Result<Vec<u8>, String>) -> Result<(), String> {
+    // Without the query: a signed address holds its key there.
+    let shown = rustgis_engine::sources::address_in_message(url);
+    let bytes = fetched.map_err(|e| cant_open(&shown, &e))?;
+    if bytes.len() > MAX_BYTES {
+        return Err(cant_open(&shown, tl!("it is too large to be a setup")));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|e| cant_open(&shown, &e.to_string()))?;
+    open_text(app, &shown, text)
 }
 
 /// Opens a setup the browser or a phone gave as bytes.

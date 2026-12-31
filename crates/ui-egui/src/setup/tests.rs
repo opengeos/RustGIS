@@ -23,6 +23,38 @@ fn leaving_a_setup_goes_back_to_the_language_of_the_visit() {
     assert_eq!(app.ui.language, "de");
 }
 
+/// A setup from a web address (`?setup=`) is there as the app starts, named after its file when
+/// it has no name; one that doesn't come, or isn't a setup, is said once and changes nothing.
+#[test]
+fn a_setup_from_a_web_address_is_what_the_app_starts_with() {
+    let url = "https://example.org/class/lesson1.rgissetup?key=s3cret#top";
+    let mut file = lesson();
+    file.as_object_mut().unwrap().remove("name");
+    let mut app = started(&prefs(&[]));
+    app.open_setup_link(url, Ok(file.to_string().into_bytes()));
+    app.start(&crate::Start::default()).unwrap();
+    assert_eq!(app.setup.name(), Some("lesson1"));
+    assert_eq!(app.session.map().basemap, Basemap::Blank);
+    assert!(app.session.map().layers.is_empty(), "the setup starts with a blank map");
+
+    let huge = vec![b' '; crate::SETUP_MAX_BYTES + 1];
+    for (fetched, why) in [
+        (Err("HTTP 404".to_string()), "HTTP 404"),
+        (Ok(b"<html>".to_vec()), "can't be opened"),
+        (Ok(vec![0xff]), "can't be opened"),
+        (Ok(huge), "too large"),
+    ] {
+        let mut app = started(&prefs(&[]));
+        let before = set_now(&app);
+        app.open_setup_link(url, fetched);
+        let said: Vec<&str> = app.session.notices.iter().filter(|n| n.error).map(|n| n.text.as_str()).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(why) && said[0].contains("lesson1.rgissetup"), "{said:?}");
+        assert!(!said[0].contains("s3cret"), "{said:?}");
+        assert_eq!((set_now(&app), app.setup.name()), (before, None));
+    }
+}
+
 /// The app as it starts with `prefs`.
 fn started(prefs: &Prefs) -> RustGisApp {
     let (load, save) = (prefs.clone(), prefs.clone());
