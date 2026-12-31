@@ -2249,6 +2249,7 @@ pub(crate) fn ahead_on_copy_with_sql(
         copy.zones_ahead = Some(super::imagery::ZonesAhead::Recording(Vec::new()));
         copy.points_ahead = Some(super::imagery::PointsAhead::Recording(Vec::new()));
         copy.models_ahead = Some(ModelsAhead::Recording(Vec::new()));
+        copy.geocodes_ahead = Some(super::geocode::Ahead::Recording(Vec::new()));
         rustgis_data::source::duckdb::with_local_passwords(|| {
             let prefix = copy.run(command, &p);
             let mut ran = super::gp::ran_ahead(&mut copy);
@@ -4651,8 +4652,10 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
             return Ok(m);
         }
         // Ground with no data hides nothing, and bilinear heights read the nearest cell beside
-        // it: said, with how many cells it touched. Rays that don't cross the raster's east–west
-        // edge, said too.
+        // it: said, with how many cells it touched (in bilinear mode the reference-plane sweep
+        // propagates these flags conservatively across predecessor dependencies). Rays that don't
+        // cross the raster's east–west edge, said too.
+        let bilinear = heights == rasterops::Heights::Bilinear;
         let then: Then = Box::new(move |s: &mut Session, _: &mut Value| {
             if seam {
                 s.notify(
@@ -4663,16 +4666,22 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
                 );
             }
             if through_gaps > 0 {
-                s.notify(
+                let msg = if bilinear {
+                    format!(
+                        "{dem_name}: up to {through_gaps} cell(s) of the viewshed may depend on ground with no data, taken as hiding nothing"
+                    )
+                } else {
                     format!(
                         "{dem_name}: {through_gaps} cell(s) of the viewshed were seen across ground with no data, taken as hiding nothing"
-                    ),
-                    false,
-                );
+                    )
+                };
+                s.notify(msg, false);
             }
             if read_nearest > 0 {
                 s.notify(
-                    format!("{dem_name}: {read_nearest} cell(s) were worked out with the nearest cell's height next to ground with no data, not between cells"),
+                    format!(
+                        "{dem_name}: up to {read_nearest} cell(s) may have used the nearest cell's height next to ground with no data, not between cells"
+                    ),
                     false,
                 );
             }
