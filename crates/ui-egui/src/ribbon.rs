@@ -4639,8 +4639,24 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
         read_budget_menu(app, ui);
     });
     // The interval setting is for desktop recovery. Phones checkpoint completed edits.
-    if app.services.recovery.is_some() && !app.autosave.phone {
-        group(ui, "Autosave", |ui| autosave_menu(app, ui));
+    let autosave = app.services.recovery.is_some() && !app.autosave.phone;
+    // Only the desktop app asks about unsaved changes as it closes.
+    let exit = app.opens_files();
+    if autosave || exit {
+        group(ui, "Autosave", |ui| {
+            if autosave {
+                autosave_menu(app, ui);
+            }
+            if exit {
+                let mut on = app.ui.ask_on_exit;
+                let tip = tl!(
+                    "Ask whether to save unsaved changes when RustGIS closes. Off, it closes at once: autosave offers the changes back at the next start, but with autosave off they are lost."
+                );
+                if ui.checkbox(&mut on, tl!("Ask to Save on Exit")).on_hover_text(tip).clicked() {
+                    let _ = app.run("ui.askOnExit", json!({"on": on}));
+                }
+            }
+        });
     }
 }
 

@@ -1643,6 +1643,9 @@ pub struct UiState {
     pub ask_layers: bool,
     /// Whether adding an ArcGIS package asks for the folder to unpack it in (#5086).
     pub ask_packages_folder: bool,
+    /// Whether closing the desktop app with unsaved changes asks about them (#6280): on unless
+    /// turned off.
+    pub ask_on_exit: bool,
     /// Whether datum grids a coordinate system needs are downloaded from PROJ's grid server
     /// (#2032 A4): off unless turned on, as it reaches a server.
     pub download_grids: bool,
@@ -2078,6 +2081,7 @@ impl Default for UiState {
             start_with: StartWith::Sample,
             ask_layers: true,
             ask_packages_folder: false,
+            ask_on_exit: true,
             download_grids: false,
             sharp_tiles: true,
             reserved_shortcuts: Vec::new(),
@@ -3027,6 +3031,7 @@ impl RustGisApp {
         self.ui.ask_layers = self.services.load_pref.as_ref().and_then(|load| load("ask_file_layers")).is_none_or(|v| v != "off");
         self.ui.ask_packages_folder =
             self.services.load_pref.as_ref().and_then(|load| load("ask_packages_folder")).is_some_and(|v| v == "on");
+        self.ui.ask_on_exit = self.services.load_pref.as_ref().and_then(|load| load(saveprompt::EXIT_PREF)).is_none_or(|v| v != "off");
         self.ui.download_grids = self.services.load_pref.as_ref().and_then(|load| load("download_datum_grids")).is_some_and(|v| v == "on");
         rustgis_engine::grids::set_enabled(self.ui.download_grids);
         self.ui.sharp_tiles = self.services.load_pref.as_ref().and_then(|load| load("sharp_tiles")).is_none_or(|v| v != "off");
@@ -4912,6 +4917,7 @@ impl RustGisApp {
                 "last_project" => self.ui.last_project = load(self, key).filter(|p| !p.trim().is_empty()),
                 "ask_file_layers" => self.ui.ask_layers = load(self, key).is_none_or(|v| v != "off"),
                 "ask_packages_folder" => self.ui.ask_packages_folder = load(self, key).is_some_and(|v| v == "on"),
+                saveprompt::EXIT_PREF => self.ui.ask_on_exit = load(self, key).is_none_or(|v| v != "off"),
                 "download_datum_grids" => {
                     self.ui.download_grids = load(self, key).is_some_and(|v| v == "on");
                     self.datum_grids_changed();
@@ -7580,6 +7586,18 @@ impl RustGisApp {
                     save("ask_packages_folder", if self.ui.ask_packages_folder { "on" } else { "off" });
                 }
                 return Ok(json!({"on": self.ui.ask_packages_folder}));
+            }
+            // Whether closing with unsaved changes asks about them (#6280).
+            "ui.askOnExit" => {
+                // Without `on` it toggles; a value that isn't true or false is refused.
+                self.ui.ask_on_exit = match p.get("on") {
+                    None | Some(Value::Null) => !self.ui.ask_on_exit,
+                    Some(v) => v.as_bool().ok_or("on must be true or false")?,
+                };
+                if let Some(save) = &self.services.save_pref {
+                    save(saveprompt::EXIT_PREF, if self.ui.ask_on_exit { "on" } else { "off" });
+                }
+                return Ok(json!({"on": self.ui.ask_on_exit}));
             }
             // Whether datum grids are downloaded from PROJ's grid server (#2032 A4).
             "ui.datumGrids" => {

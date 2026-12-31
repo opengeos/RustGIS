@@ -6,7 +6,8 @@
 //! Assistant and attached agents. What the user does in the interface goes through
 //! [`RustGisApp::run_by_user`], which asks first. The desktop app asks, and so does a phone's
 //! shell before a project is replaced; the browser warns before its page is left instead, and
-//! saves by downloading, so it doesn't.
+//! saves by downloading, so it doesn't. Quitting doesn't ask with **Ask to Save on Exit** off
+//! ([`EXIT_PREF`], #6280): what is unsaved is left to autosave's recovery copy.
 
 use egui::vec2;
 use serde_json::Value;
@@ -14,6 +15,9 @@ use serde_json::Value;
 use crate::RustGisApp;
 use crate::theme::{Tokens, semibold};
 use rustgis_engine::render::rustgis_tiles::address::Reach;
+
+/// The preference that quitting asks about unsaved changes (`off` doesn't).
+pub(crate) const EXIT_PREF: &str = "confirm_unsaved_on_exit";
 
 /// The commands that replace the open project.
 const REPLACES: &[&str] = &["project.new", "project.sample", "project.open", "project.openText", "project.fromTemplate"];
@@ -248,7 +252,13 @@ fn unsaved_here(app: &RustGisApp) -> bool {
 /// Shows the dialog for `what`, about the project as it is now. One already showing keeps its
 /// question (the dialog takes the pointer and the keys; a drop that opens a project waits with
 /// the rest of its files). Quitting does replace it, as the user asked for it last.
+///
+/// Quitting goes on at once when the user chose not to be asked then.
 pub(crate) fn ask(app: &mut RustGisApp, what: Discard) {
+    if what == Discard::Quit && !app.ui.ask_on_exit {
+        proceed(app, what);
+        return;
+    }
     if app.save_prompt.asking.is_none() || what == Discard::Quit {
         app.save_prompt.asking = Some(what);
         app.save_prompt.asked = app.session.state();
@@ -321,9 +331,10 @@ pub(crate) fn save_as_ended(app: &mut RustGisApp) {
 
 /// Whether the app ends with unsaved changes the user hasn't agreed to lose: the project has
 /// some, this shell asks, and the dialog wasn't answered with Don't Save (or Save, which leaves
-/// none). Only an end that skipped the close request gets here: macOS's Quit.
+/// none). Only an end that skipped the close request gets here (macOS's Quit), or one the user
+/// chose not to be asked about.
 pub(crate) fn unanswered(app: &RustGisApp) -> bool {
-    unsaved_here(app) && !app.save_prompt.closing
+    unsaved_here(app) && !(app.save_prompt.closing && app.ui.ask_on_exit)
 }
 
 /// Each frame, before anything draws: a request to close the window (its close button, the
@@ -340,7 +351,7 @@ pub(crate) fn close_requested(app: &mut RustGisApp, ctx: &egui::Context) {
     let awaiting_prompt_picker = app.save_prompt.after_save_picker && app.save_prompt.after_save.is_some();
     let awaiting_save_as = app.save_prompt.save_as_picker && !app.save_prompt.after_save_picker;
     let writing = saving(app) || awaiting_prompt_picker || awaiting_save_as;
-    if !writing && !unsaved_here(app) {
+    if !writing && !(unsaved_here(app) && app.ui.ask_on_exit) {
         return;
     }
     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -687,6 +698,36 @@ mod tests {
         assert!(h.state().quit_requested && !asking(&h));
         close_window(&mut h);
         assert!(!close_cancelled(&h), "the window closes");
+    }
+
+    /// With Ask to Save on Exit off (#6280) the window closes at once, whichever way it is asked to,
+    /// while a project still asks before it is replaced; the choice is kept.
+    #[test]
+    fn quitting_does_not_ask_when_told_not_to() {
+        let mut h = launch();
+        let saved = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = saved.clone();
+        h.state_mut().services.save_pref = Some(Box::new(move |k, v| log.lock().unwrap().push((k.to_string(), v.to_string()))));
+        assert!(h.state().ui.ask_on_exit, "asks unless turned off");
+        assert!(h.state_mut().run("ui.askOnExit", json!({"on": "off"})).is_err());
+        assert_eq!(h.state_mut().run("ui.askOnExit", json!({"on": false})).unwrap(), json!({"on": false}));
+        assert_eq!(saved.lock().unwrap().last().cloned(), Some((EXIT_PREF.to_string(), "off".to_string())));
+        edit(&mut h, "Changed");
+        // Replacing the project asks as before.
+        h.state_mut().run_by_user("project.new", Value::Null).unwrap();
+        frames(&mut h, 2);
+        assert!(asking(&h));
+        click(&mut h, "Cancel");
+        close_window(&mut h);
+        assert!(!close_cancelled(&h) && !asking(&h));
+        assert!(unanswered(h.state()), "what is unsaved is left to autosave");
+        // A close that waited for Save As, then cancelled, doesn't ask either, and what is unsaved
+        // is still left to autosave.
+        h.state_mut().save_prompt.close_after_save_as = true;
+        save_as_ended(h.state_mut());
+        frames(&mut h, 1);
+        assert!(!asking(&h) && h.state().save_prompt.closing);
+        assert!(unanswered(h.state()));
     }
 
     /// Save on a project never saved asks where to write it: cancelling that keeps the project
