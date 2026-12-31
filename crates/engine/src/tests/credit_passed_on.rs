@@ -195,6 +195,22 @@ fn years(credits: &[Option<&str>]) -> (Session, Vec<String>) {
     (s, names)
 }
 
+/// The outputs added before one that fails stay on the map, so what changed in their credits is
+/// said then too.
+#[test]
+fn the_credits_changed_are_said_when_a_later_output_fails() {
+    let (mut s, _) = years(&[None]);
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 42.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let mut r = Raster::new("mean", 2, 2, vec![vec![1.0; 4]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    (r.copyright, r.credits) = (Some("Fundação".into()), vec!["Fundação".into()]);
+    let mark = s.notice_mark();
+    let made = [crate::cmd::cube::output_layer(r), Err("the disk is full".to_string())];
+    assert_eq!(crate::cmd::cube::add_each(&mut s, made.into_iter(), 1), Err("the disk is full".to_string()));
+    assert_eq!(shown(&s, "mean").as_deref(), Some("Fundação"));
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.to_string()).collect();
+    assert!(said.iter().any(|t| t.starts_with("mean: ") && t.contains("2 characters as ?")), "{said:?}");
+}
+
 #[test]
 fn a_cubes_outputs_keep_the_credits_of_the_layers_read() {
     let (mut s, names) = years(&[Some("Agency A"), None, Some("Agency B"), Some("Agency A")]);
