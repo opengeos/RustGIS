@@ -3903,6 +3903,12 @@ fn render_tilted(
     })
 }
 
+/// A vertex of a band's mesh in [`drape_terrain`]: its point on screen, in the band's picture, and
+/// its depth.
+type DrapeVertex = ((f64, f64), (f64, f64), f64);
+/// A triangle of [`drape_terrain`]: its depth, its band, and its cell × 2 + which half.
+type DrapeTriangle = (f64, u32, u32);
+
 /// Lays a tilted view's bands, drawn flat, over the ground's relief: each band as a grid of
 /// triangles raised to the ground's height and mapped from its picture, every band keeping to
 /// its own stretch of ground, all drawn far to near so nearer slopes hide what lies behind
@@ -3950,10 +3956,9 @@ fn drape_terrain(
     // settled mesh is fine (`terrain::settled_grid`), and corners copied into each triangle took
     // 112 bytes a triangle against 16 (13 MB against 8 with the grids, for a 1600 × 1100 export
     // at 160 cells).
-    type Vertex = ((f64, f64), (f64, f64), f64);
     let (pw, ph) = (f64::from(pm.width()), f64::from(pm.height()));
-    let mut grids: Vec<(usize, Vec<Option<Vertex>>, Vec<Option<u16>>)> = Vec::with_capacity(bands.len());
-    let mut tris: Vec<(f64, u32, u32)> = Vec::new();
+    let mut grids: Vec<(usize, Vec<Option<DrapeVertex>>, Vec<Option<u16>>)> = Vec::with_capacity(bands.len());
+    let mut tris: Vec<DrapeTriangle> = Vec::new();
     // A block diagram (#1914): each vertex's sides of the box it lies beyond, and the stretches of
     // the box's edge the ground cut to it ends at, for the walls.
     let block = ground.block(map);
@@ -3970,7 +3975,7 @@ fn drape_terrain(
         // Each vertex, and with a block, the sides of its box the vertex lies beyond, from the
         // same map point.
         let points = (nx + 1) * (ny + 1);
-        let mut grid: Vec<Option<Vertex>> = Vec::with_capacity(points);
+        let mut grid: Vec<Option<DrapeVertex>> = Vec::with_capacity(points);
         let mut codes: Vec<Option<u16>> = Vec::with_capacity(if block.is_some() { points } else { 0 });
         for (i, j) in (0..=ny).flat_map(|j| (0..=nx).map(move |i| (i, j))) {
             let (lx, ly) = (v.width * i as f64 / nx as f64, v.height * j as f64 / ny as f64);
@@ -5763,7 +5768,7 @@ fn band_view(view: &View, b: &rustgis_map::camera::Band) -> View {
 
 /// The bytes that drawing `view` of the map on the CPU holds beside its picture: a turned view's
 /// north-up picture of the box around it, or a tilted view's bands, one at a time (all of them on
-/// terrain), and its mask of the pixels they gave a colour. None for the globe, which turns and
+/// terrain, each with its mesh), and its mask of the pixels they gave a colour. None for the globe, which turns and
 /// tilts as it draws. The layers' own needs aren't in it.
 pub fn beside_picture(map: &Map, view: &View) -> u64 {
     let pixels = |view: &View| {
@@ -5777,8 +5782,11 @@ pub fn beside_picture(map: &Map, view: &View) -> u64 {
         0
     } else if view.camera.pitch != 0.0 {
         let bands = view.camera.tilt_bands(view.width, view.height);
-        let bands = bands.iter().map(|b| pixels(&band_view(&view, b)).saturating_mul(4));
         let terrain = map.view.terrain.is_some() && map.projection == rustgis_map::Projection::WebMercator;
+        let bands = bands.iter().map(|b| {
+            let band = band_view(&view, b);
+            pixels(&band).saturating_mul(4).saturating_add(if terrain { mesh_bytes(band.pixel_size()) } else { 0 })
+        });
         let held = if terrain { bands.sum() } else { bands.max().unwrap_or(0) };
         pixels(&view).saturating_add(held)
     } else if view.camera.bearing != 0.0 {
@@ -5786,6 +5794,16 @@ pub fn beside_picture(map: &Map, view: &View) -> u64 {
     } else {
         0
     }
+}
+
+/// The bytes [`drape_terrain`] holds for the mesh of a band whose picture is `picture` pixels, over
+/// ground fine enough for the most cells: a vertex and its block code at each point, and the two
+/// triangles of each cell, in a list that grows by doubling.
+fn mesh_bytes(picture: (u32, u32)) -> u64 {
+    let (nx, ny) = terrain::settled_grid(picture, (None, None));
+    let points = (nx as u64 + 1) * (ny as u64 + 1);
+    let point = size_of::<Option<DrapeVertex>>() + size_of::<Option<u16>>();
+    points * point as u64 + nx as u64 * ny as u64 * 4 * size_of::<DrapeTriangle>() as u64
 }
 
 /// Reads what a tilted view shows of the map's streamed layers, without waiting, as drawing it
@@ -15285,6 +15303,8 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
             map.label_lock = None;
             map.label_lock_line_anchors.clear();
         }
+        // Its picture goes before the next one is made: an export plans for one ([`beside_picture`]).
+        drop(r);
         r = render_cpu(map, view, true, record, failed_source, env)?;
     }
     Some(r)
