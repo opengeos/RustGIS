@@ -15655,7 +15655,7 @@ mod tests {
         let parts = Geometry::Polygon(vec![vec![square(0.0)], vec![square(1.0)]]);
         input.push_next_shape(Some(Shape::with_zm(parts, zm).unwrap()), vec![]);
         // Under a mask over one part, Identity and Union write the other part too: nothing is lost.
-        // Erase and Update write the other part alone.
+        // Erase, Update and Symmetrical Difference write the other part alone.
         // Clip joins the parts under both masks into one output, which has one value at their corners.
         for (tool, key, both, one_part) in [
             ("split", "split", None, Some(2)),
@@ -15663,6 +15663,7 @@ mod tests {
             ("clip", "clip", Some(2), Some(2)),
             ("identity", "overlay", None, None),
             ("union", "overlay", None, None),
+            ("symmetricalDifference", "overlay", None, Some(2)),
             ("erase", "erase", None, Some(2)),
             ("update", "update", None, Some(2)),
         ] {

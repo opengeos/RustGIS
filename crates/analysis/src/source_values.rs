@@ -704,8 +704,9 @@ const SHARED_BYTES: u64 = 96;
 ///
 /// Each output's are gathered on their own, then added to the tool's in the order of the outputs.
 /// So both have room for the same first [`SHARED_FLOOR`] values however many threads there are, and
-/// only past them can the count depend on the memory free, which the notice's "at most" says.
-#[derive(Clone, Default)]
+/// only past them can the count depend on the memory free, which the notice's "at most" says. While
+/// outputs are made, each thread has one for the output it is on, beside the tool's.
+#[derive(Default)]
 struct Shared {
     offered: BTreeMap<Offered, bool>,
     /// The most entries, once there are [`SHARED_FLOOR`]: what the memory there is then can be
@@ -1028,7 +1029,7 @@ fn has_blocked_value(blocked: &Zm, kept: [f64; 2], vertex: usize) -> bool {
         .any(|(offered, kept)| !kept.is_finite() && offered.and_then(|values| values.get(vertex)).is_some_and(|v| v.is_finite()))
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct Notices {
     interpolated: usize,
     missing: usize,
