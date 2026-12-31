@@ -304,6 +304,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-picture-clip",
     BLEND_ADD,
     FEATURE_BLEND,
+    SELECT_TABLE,
 ];
 /// A layer whose features blend with each other (`Layer::feature_blend`, #2521): an older reader
 /// would draw them over one another and save the project again without it.
@@ -314,6 +315,9 @@ pub(crate) const BLEND_ADD: &str = "blend-add";
 /// A standalone table with a definition query (`Table::definition_query`, #4075): an older reader
 /// would open the table without it and save the project again without the query.
 pub(crate) const TABLE_DEFINITION_QUERY: &str = "table-definition-query";
+/// A saved `select.byAttributes` given a standalone table (`"table"`, #4602): an older reader would
+/// ignore it and select in a layer.
+pub(crate) const SELECT_TABLE: &str = "select-table";
 /// A soft shadow on a layout map frame, picture or text with a background (`Element::shadow`,
 /// #3458): an older reader whose rectangles and ellipses alone cast one would drop it on load and
 /// save the layout without it.
