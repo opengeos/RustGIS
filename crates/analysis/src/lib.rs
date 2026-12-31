@@ -1674,6 +1674,13 @@ pub fn reads_layers(tool: &str, p: &Value) -> bool {
     tool != "a5Grid" || p.get("area").and_then(Value::as_str) == Some("Input Layer")
 }
 
+/// Whether the vector layers `spec` makes keep the credits of the layers it reads (#5081): a built-in
+/// tool whose layers are all vector ones. A plugin or a suite doesn't say which of the layers named it read.
+pub fn passes_credits(spec: &ToolSpec) -> bool {
+    let raster = |p: &ParamSpec| matches!(p.kind, ParamKind::RasterLayer | ParamKind::RasterLayers);
+    TOOLS.iter().any(|t| std::ptr::eq(t, spec)) && !spec.params.iter().any(raster)
+}
+
 /// Whether the features of `param` give their geometry to `spec`'s output, rather than serving
 /// only as a mask, query, join or lookup layer whose heights aren't expected in the result, or an
 /// optional layer that the chosen mode doesn't read.

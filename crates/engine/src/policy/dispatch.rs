@@ -52,8 +52,8 @@ impl PreparedCommand {
 pub(crate) struct ToolOp {
     pub(crate) pin: ToolPin,
     pub(crate) params: Value,
-    /// The credit of the layers it reads, taken as it starts.
-    credit: Option<String>,
+    /// The credits of the layers it reads, taken as it starts.
+    credits: Vec<String>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct RasterOp {
@@ -1362,18 +1362,16 @@ impl Session {
     /// Pins schema/runner/load and effective parameters before granting a raw tool token.
     pub(crate) fn authorize_tool(&mut self, tool: &str, params: &Value) -> Result<Authorized<ToolOp>, String> {
         let node = self.tool_node(tool, params)?;
-        // Of the layers named now: an approved plan's own node knows one an earlier step made only
-        // by that step.
-        // As the tool takes the parameters, a choice in any case as one of its own. (One it refuses is
-        // refused below, once admitted.)
+        // Taken now, so a layer an earlier step of an approved plan made is found. A choice is read
+        // as the tool reads it; one it refuses is refused below, once admitted.
         let resolved = match &node.op {
             Op::Tool(pin) => pin.resolved.resolve_params(params).ok(),
             _ => None,
         };
-        let credit = self.inputs_credit(&node, resolved.as_ref().unwrap_or(params));
+        let credits = self.inputs_credits(&node, resolved.as_ref().unwrap_or(params));
         let node = self.admit(node)?;
         let Op::Tool(pin) = &node.op else { return Err("not a tool".into()) };
-        Ok(Authorized { op: ToolOp { pin: pin.clone(), params: pin.resolved.resolve_params(params)?, credit }, node })
+        Ok(Authorized { op: ToolOp { pin: pin.clone(), params: pin.resolved.resolve_params(params)?, credits }, node })
     }
     /// The synthetic clicked-point input uses only the builtin captured by its command plan.
     pub(crate) fn point_tool(&self, params: &Value) -> Result<Authorized<ToolOp>, String> {
@@ -1383,7 +1381,7 @@ impl Session {
         }
         let pin = node.fixed_tool.as_ref().ok_or("the command has no captured buffer tool")?;
         pin.current()?;
-        Ok(Authorized { op: ToolOp { pin: pin.clone(), params: pin.resolved.resolve_params(params)?, credit: None }, node })
+        Ok(Authorized { op: ToolOp { pin: pin.clone(), params: pin.resolved.resolve_params(params)?, credits: Vec::new() }, node })
     }
     /// Runs a pinned tool and records symbolic output identities for later frozen wires.
     pub(crate) fn invoke_tool(&mut self, op: Authorized<ToolOp>, control: &Arc<rustgis_analysis::control::Control>) -> CmdResult {
@@ -1677,33 +1675,21 @@ impl Session {
     }
     /// Copies the admitted tool authority without consulting its public name again.
     pub(crate) fn tool_continuation(&self, op: &Authorized<ToolOp>) -> Result<Continuation, String> {
-        Ok(Continuation { credit: op.op.credit.clone(), ..self.continuation_for(op.node.clone())? })
+        Ok(Continuation { credits: op.op.credits.clone(), ..self.continuation_for(op.node.clone())? })
     }
-    /// The credit of what a tool makes of the layers `node` reads (#5081): theirs, as the map shows
-    /// them now. `None` when none has any.
-    fn inputs_credit(&self, node: &Node, params: &Value) -> Option<String> {
-        if matches!(&node.op, Op::Tool(pin) if !rustgis_analysis::reads_layers(pin.spec().id, params)) {
-            return None;
+    /// The credits of what a vector tool makes of the layers `node` reads (#5081): theirs, as the map
+    /// shows them now, each once. None for another tool.
+    fn inputs_credits(&self, node: &Node, params: &Value) -> Vec<String> {
+        let passes = |pin: &ToolPin| rustgis_analysis::passes_credits(pin.spec()) && rustgis_analysis::reads_layers(pin.spec().id, params);
+        if !matches!(&node.op, Op::Tool(pin) if passes(pin)) {
+            return Vec::new();
         }
         let layer = |target: &Target| match target {
             Target::Layer { key, .. } => key.get(self),
             Target::LayerInMap { map, id, instance, .. } => LayerKey { map: *map, id: *id, instance: *instance }.get(self),
             _ => None,
         };
-        let targets = node.targets.iter().filter_map(layer);
-        // A GeoLibre tool's inputs in its own order. One it lists as a file is no target, but takes a
-        // layer by its name.
-        #[cfg(feature = "geolibre")]
-        let targets = {
-            let names = match &node.op {
-                Op::Tool(pin) if pin.resolved().source() == Some(rustgis_geolibre::SOURCE) => {
-                    rustgis_geolibre::staged_names(pin.spec(), params).unwrap_or_default()
-                }
-                _ => Vec::new(),
-            };
-            names.into_iter().filter_map(|name| self.map().layer_by_name(name)).chain(targets)
-        };
-        rustgis_map::joined_credits(targets.filter_map(rustgis_map::Layer::credit_shown))
+        rustgis_map::distinct_credits(node.targets.iter().filter_map(layer).flat_map(rustgis_map::Layer::credits_shown))
     }
     /// Own private identity snapshots cross workers; display copies never become authority.
     fn continuation_for(&self, node: Arc<Node>) -> Result<Continuation, String> {
@@ -1750,7 +1736,7 @@ impl Session {
             sources,
             time_sources: node_time_sources(&node),
             tables,
-            credit: None,
+            credits: Vec::new(),
             s3: reads.then(|| crate::render::rustgis_tiles::s3::account_identity().map(|identity| vec![identity])).transpose()?,
         })
     }

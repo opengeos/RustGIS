@@ -4,8 +4,6 @@ mod antimeridian_edit;
 mod cut_reshape_trace;
 mod define_projection;
 mod geojson_crs;
-#[cfg(feature = "geolibre")]
-mod geolibre_credit;
 mod geometry_calculator;
 mod kml_duplicate_data;
 mod link_choice;

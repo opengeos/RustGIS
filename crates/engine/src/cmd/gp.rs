@@ -1158,8 +1158,8 @@ pub(crate) struct ToolAhead {
     result: Result<rustgis_analysis::ToolResult, String>,
     full_ids: FullIds,
     millis: u64,
-    /// The credit of the layers it read, which its outputs keep ([`Ran::credit`]).
-    credit: Option<String>,
+    /// The credits of the layers it read, which its outputs keep ([`Ran::credits`]).
+    credits: Vec<String>,
     /// Runtime identities of successfully installed outputs on the worker, in return order.
     grid_outputs: Vec<rustgis_map::Layer>,
     /// The coordinate systems the run converted through, for the loss of the run that takes it.
@@ -1957,7 +1957,7 @@ fn finish(s: &mut Session, p: &Value) -> CmdResult {
     s.resume_gp(&c, landing(&r.result), |s| {
         apply(
             s,
-            Ran { name: r.tool, id: r.tool_id, command: None, started: r.started, credit: c.credit.clone() },
+            Ran { name: r.tool, id: r.tool_id, command: None, started: r.started, credits: c.credits.clone() },
             r.params,
             r.result,
             r.millis,
@@ -6068,8 +6068,13 @@ fn buffer_point(s: &mut Session, p: &Value) -> CmdResult {
     let res = tool.pin.run(&PointInput(ds), &tool.params, &rustgis_analysis::control::Control::new(), &|| c.check());
     s.check_continuation(&c)?;
     let millis = now_ms().saturating_sub(t0);
-    let ran =
-        Ran { name: "Buffer".into(), id: "buffer".into(), command: Some(("gp.bufferPoint".into(), command)), started: t0, credit: None };
+    let ran = Ran {
+        name: "Buffer".into(),
+        id: "buffer".into(),
+        command: Some(("gp.bufferPoint".into(), command)),
+        started: t0,
+        credits: Vec::new(),
+    };
     apply(s, ran, params, res, millis)
 }
 
@@ -6239,7 +6244,7 @@ pub(crate) fn execute(
     let crate::policy::ToolOp { pin, params, .. } = op.op();
     pin.current()?;
     let spec = pin.spec();
-    let run_of = |t0| Ran { name: spec.name.into(), id: spec.id.into(), command: opts.command.clone(), started: t0, credit: None };
+    let run_of = |t0| Ran { name: spec.name.into(), id: spec.id.into(), command: opts.command.clone(), started: t0, credits: Vec::new() };
     let kept = || recorded(Some(spec), opts.record.clone().unwrap_or_else(|| params.clone()));
     #[cfg(not(target_arch = "wasm32"))]
     let recording = matches!(s.tools_ahead, Some(Ahead::Recording(_)));
@@ -6276,11 +6281,11 @@ pub(crate) fn execute(
     }
     #[cfg(not(target_arch = "wasm32"))]
     let replayed_outputs = ran.as_mut().map(|tool| std::mem::take(&mut tool.grid_outputs));
-    // That of the layers a run made ahead read, though one was changed since.
+    // Those of the layers a run made ahead read, though one was changed since.
     #[cfg(not(target_arch = "wasm32"))]
-    let credit = ran.as_ref().map_or_else(|| continuation.credit.clone(), |tool| tool.credit.clone());
+    let credits = ran.as_ref().map_or_else(|| continuation.credits.clone(), |tool| tool.credits.clone());
     #[cfg(target_arch = "wasm32")]
-    let credit = continuation.credit.clone();
+    let credits = continuation.credits.clone();
     #[cfg(not(target_arch = "wasm32"))]
     let ran = ran.map(|tool| {
         // Converted on the copy's thread, the run taking it says them as its own.
@@ -6376,7 +6381,7 @@ pub(crate) fn execute(
                     result: res.clone(),
                     full_ids: ids.clone(),
                     millis,
-                    credit: credit.clone(),
+                    credits: credits.clone(),
                     grid_outputs: Vec::new(),
                     crs_converted,
                     crs_used,
@@ -6389,7 +6394,7 @@ pub(crate) fn execute(
     continuation.check()?;
     let keeps = keeps_selection(spec.id, params);
     fit_to_windows(s, &mut res, &ids, keeps);
-    let ran = Ran { credit, ..run_of(t0) };
+    let ran = Ran { credits, ..run_of(t0) };
     let applied = apply_with(s, ran, kept(), res, millis, opts);
     #[cfg(not(target_arch = "wasm32"))]
     if let Ok((out, _)) = &applied
@@ -6689,8 +6694,9 @@ struct Ran {
     /// When it started, in milliseconds since 1970: the time the history shows, also for a run
     /// finished later (a plugin's, a suite's).
     started: u64,
-    /// The credit of the layers it read ([`crate::policy::Continuation::credit`]), its output layers' too.
-    credit: Option<String>,
+    /// The credits of the layers it read ([`crate::policy::Continuation::credits`]), its vector output
+    /// layers' too.
+    credits: Vec<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6847,13 +6853,11 @@ fn put_table(s: &mut Session, mut t: rustgis_data::Dataset, opts: &RunOpts) -> (
     (n, renamed_from)
 }
 
-/// Gives the layer `id`, a tool's output just added to the map in view, the `credit` of the layers it
-/// was made from (#5081), with the one its own file gives.
-fn pass_credit(s: &mut Session, id: u32, credit: Option<&str>) {
-    let Some(l) = s.map_mut().layer_mut(id).filter(|_| credit.is_some()) else { return };
-    let joined = rustgis_map::joined_credits(l.file_credit().into_iter().chain(credit));
-    if joined.as_deref() != l.file_credit() {
-        l.credit = joined;
+/// Gives the layer `id`, a tool's output just added to the map in view, the `credits` of the layers it
+/// was made from (#5081).
+fn pass_credits(s: &mut Session, id: u32, credits: &[String]) {
+    if let Some(l) = s.map_mut().layer_mut(id) {
+        l.set_credits(credits.to_vec());
     }
 }
 
@@ -6873,7 +6877,7 @@ fn apply_with(
 ) -> Result<(Value, ToolMessages), String> {
     let continuation = s.continuation()?;
     s.check_continuation(&continuation)?;
-    let Ran { name, id, command, started, credit } = ran;
+    let Ran { name, id, command, started, credits } = ran;
     let at = started / 1000;
     let mut result = match res {
         Err(e) => {
@@ -6950,7 +6954,7 @@ fn apply_with(
         }
         Output::Layer(ds) => {
             let id = super::layer::add_dataset(s, ds);
-            pass_credit(s, id, credit.as_deref());
+            pass_credits(s, id, &credits);
             json!({"layer": id})
         }
         output @ (Output::Selection { .. } | Output::SelectionBitmap { .. }) => {
@@ -7008,7 +7012,7 @@ fn apply_with(
                 match o {
                     OutputLayer::Vector(ds) => {
                         let id = super::layer::add_dataset(s, ds);
-                        pass_credit(s, id, credit.as_deref());
+                        pass_credits(s, id, &credits);
                         landed.push((id, s.project.active_map));
                     }
                     OutputLayer::Raster { name, file_name, bytes } => {
@@ -7028,7 +7032,6 @@ fn apply_with(
                         match added {
                             Ok(v) => {
                                 if let Some(id) = v.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()) {
-                                    pass_credit(s, id, credit.as_deref());
                                     landed.push((id, s.project.active_map));
                                 }
                             }
@@ -8145,7 +8148,7 @@ mod file_tests {
                 let bytes = example_with(&Example { size: 16, tile: 16, no_overviews: true, scaled, ..Example::default() });
                 apply(
                     s,
-                    Ran { name: "Raster tool".into(), id: "rasterTool".into(), command: None, started: 1000, credit: None },
+                    Ran { name: "Raster tool".into(), id: "rasterTool".into(), command: None, started: 1000, credits: Vec::new() },
                     p.clone(),
                     Ok(rustgis_analysis::ToolResult {
                         findings: None,
@@ -8193,7 +8196,7 @@ mod file_tests {
         s.registry.commands.push(C::new("test.applyFile", "File export", "Test", |s, p| {
             apply(
                 s,
-                Ran { name: "File export".into(), id: "vectorToPmtiles".into(), command: None, started: 1000, credit: None },
+                Ran { name: "File export".into(), id: "vectorToPmtiles".into(), command: None, started: 1000, credits: Vec::new() },
                 p.clone(),
                 Ok(rustgis_analysis::ToolResult {
                     findings: None,

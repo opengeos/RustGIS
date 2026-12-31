@@ -1,5 +1,5 @@
-//! Layers made from others keep their credits (#5081): a geoprocessing tool's outputs, and those of
-//! `cube.reduce` and `cube.trend`.
+//! Layers made from others keep their credits (#5081): a vector tool's outputs, and those of
+//! `cube.reduce`. Each credit is kept as it was given, whatever its text.
 
 use super::*;
 use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
@@ -28,6 +28,12 @@ fn shown(s: &Session, name: &str) -> Option<String> {
     s.map().layer_by_name(name).unwrap_or_else(|| panic!("no {name}")).credit_shown().map(str::to_string)
 }
 
+/// The credits of the layer `name`, each as it was given.
+fn each(s: &Session, name: &str) -> Vec<String> {
+    let l = s.map().layer_by_name(name).unwrap_or_else(|| panic!("no {name}"));
+    l.credits_shown().into_iter().map(str::to_string).collect()
+}
+
 fn intersect(s: &mut Session, input: &str, overlay: &str, output: &str) {
     let params = json!({"input": input, "overlay": overlay, "output": output});
     s.run("gp.run", &json!({"tool": "intersect", "params": params})).unwrap();
@@ -44,10 +50,11 @@ fn a_tools_output_keeps_the_credits_of_its_inputs() {
     intersect(&mut s, "Zones", "Parcels", "One");
     assert_eq!(shown(&s, "One").as_deref(), Some("Survey Office"));
     // Both, in the parameters' order, then each once in what is made from that.
-    credit(&mut s, "Parcels", "Land\n Registry");
+    credit(&mut s, "Parcels", "Land Registry");
     intersect(&mut s, "Zones", "Parcels", "Both");
     assert_eq!(shown(&s, "Both").as_deref(), Some("Survey Office | Land Registry"));
     intersect(&mut s, "Both", "Parcels", "Again");
+    assert_eq!(each(&s, "Again"), ["Survey Office", "Land Registry"]);
     assert_eq!(shown(&s, "Again").as_deref(), Some("Survey Office | Land Registry"));
     // The inputs keep their own, one set to show none gives none, and Undo takes both away.
     assert_eq!(shown(&s, "Zones").as_deref(), Some("Survey Office"));
@@ -161,9 +168,17 @@ fn the_credit_line_doesnt_repeat_what_an_output_joins() {
     credit(&mut s, "Zones", "Survey Office");
     credit(&mut s, "Parcels", "Land Registry");
     intersect(&mut s, "Zones", "Parcels", "Both");
-    let mut credits = crate::render::map_credits(s.map(), None).credits;
-    credits.sort();
-    assert_eq!(credits, ["Land Registry", "Survey Office"]);
+    let on_the_map = |s: &Session| {
+        let mut credits = crate::render::map_credits(s.map(), None).credits;
+        credits.sort();
+        credits
+    };
+    assert_eq!(on_the_map(&s), ["Land Registry", "Survey Office"]);
+    // From the output alone, too.
+    for l in s.map_mut().layers.iter_mut().filter(|l| l.name != "Both") {
+        l.visible = false;
+    }
+    assert_eq!(on_the_map(&s), ["Land Registry", "Survey Office"]);
 }
 
 /// A session with a small raster layer a year from 2020, each whose file has its credit of `credits`.
@@ -194,13 +209,17 @@ fn a_cubes_outputs_keep_the_credits_of_the_layers_read() {
             let bytes = l.raster.as_ref().unwrap().embedded.clone().unwrap();
             let kept = geotiff::read(std::io::Cursor::new(bytes.to_vec()), "kept").unwrap().copyright;
             assert_eq!(kept.as_deref(), l.credit_shown());
+            assert_eq!(kept.as_deref().map(|k| k.split(" | ").collect::<Vec<_>>()).unwrap_or_default(), l.credits_shown());
             kept
         })
         .collect()
     };
     let all = Some("Agency A | Agency B | Agency C".to_string());
-    assert_eq!(made(&mut s, "cube.reduce", json!({"layers": names, "stat": "mean"})), vec![all.clone()]);
-    assert_eq!(made(&mut s, "cube.trend", json!({"layers": names})), vec![all; 4]);
+    assert_eq!(made(&mut s, "cube.reduce", json!({"layers": names, "stat": "mean"})), [all]);
+    // Set back to the file's, they are still three.
+    let id = s.map().layers.iter().find(|l| l.credits_shown().len() == 3).unwrap().id;
+    s.run("layer.credit", &json!({"layer": id, "credit": null})).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().credits_shown(), ["Agency A", "Agency B", "Agency C"]);
     // Only the layers of the period asked for.
     let early = json!({"layers": names, "stat": "mean", "start": "2020", "end": "2021"});
     assert_eq!(made(&mut s, "cube.reduce", early), [Some("Agency A".to_string())]);
@@ -237,26 +256,94 @@ fn a_zarr_layers_summary_keeps_its_credit() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A bar at a credit's end separates it from nothing, and a tile layer's credit that names several
-/// sources isn't repeated beside a layer's.
+/// A credit is its text, a bar in it or at its end too: `layer.credit` gives it back as typed, the
+/// map and a publication's Sources show it whole, and a layer made from it has it as one credit.
 #[test]
-fn credits_with_bars_are_told_apart() {
+fn a_credit_with_a_bar_is_one_credit_everywhere() {
+    use rustgis_map::layout::ElementKind;
     let mut s = vectors();
-    credit(&mut s, "Zones", "Survey |");
+    for typed in ["Survey | Registry", "Survey |"] {
+        let out = s.run("layer.credit", &json!({"layer": "Zones", "credit": typed})).unwrap();
+        assert_eq!(out["credit"], typed);
+        assert_eq!(shown(&s, "Zones").as_deref(), Some(typed));
+        assert_eq!(each(&s, "Zones"), [typed]);
+    }
+    credit(&mut s, "Zones", "Survey | Registry");
     credit(&mut s, "Parcels", "Registry");
-    intersect(&mut s, "Zones", "Parcels", "Both");
-    assert_eq!(shown(&s, "Both").as_deref(), Some("Survey | Registry"));
-    for attribution in ["Survey |", "Registry | Survey | Atlas", "|"] {
+    credit(&mut s, "Wells", "|");
+    for attribution in ["Survey |", "Registry | Atlas"] {
         let url = "https://example.com/{z}/{x}/{y}.png";
         let mut tiles = rustgis_map::tiles::TileLayer::new(attribution, rustgis_map::tiles::TileKind::Raster, url);
         tiles.attribution = attribution.into();
         s.map_mut().tiles.push(tiles);
     }
-    // A layer's that is only a bar names no source: the layer is one without credit.
-    credit(&mut s, "Both", " | ");
-    let said = crate::render::map_credits(s.map(), None);
-    let mut credits = said.credits;
-    credits.sort();
-    assert_eq!(credits, ["Atlas", "Registry", "Survey", "|"]);
-    assert!(said.uncredited_layers.contains(&"Both".to_string()), "{:?}", said.uncredited_layers);
+    let expected = ["Registry", "Registry | Atlas", "Survey |", "Survey | Registry", "|"];
+    let on_the_map = |s: &Session| {
+        let said = crate::render::map_credits(s.map(), None);
+        assert!(said.uncredited_layers.is_empty(), "{:?}", said.uncredited_layers);
+        let mut credits = said.credits;
+        credits.sort();
+        credits
+    };
+    assert_eq!(on_the_map(&s), expected);
+    // What is made of the two names each as it is, and adds nothing to the line beside them.
+    intersect(&mut s, "Zones", "Parcels", "Both");
+    assert_eq!(shown(&s, "Both").as_deref(), Some("Survey | Registry | Registry"));
+    assert_eq!(each(&s, "Both"), ["Survey | Registry", "Registry"]);
+    assert_eq!(on_the_map(&s), expected);
+    s.run("layout.publication", &json!({"profile": "a4-portrait", "extent": [10.0, 40.0, 13.0, 42.0]})).unwrap();
+    let layout = s.project.layouts.last().unwrap();
+    let sources = layout.elements.iter().find(|e| e.name == "Sources").map(|e| &e.kind);
+    let Some(ElementKind::Text { text, .. }) = sources else { panic!("no Sources") };
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(lines, expected);
+}
+
+/// Which credits a layer's text joins is saved beside it. One set later, or changed where that isn't
+/// known, is one credit, the same text included.
+#[test]
+fn the_credits_joined_are_saved_and_end_with_another_credit() {
+    let mut s = vectors();
+    credit(&mut s, "Zones", "Survey | Registry");
+    credit(&mut s, "Parcels", "Atlas");
+    intersect(&mut s, "Zones", "Parcels", "Both");
+    let joined = "Survey | Registry | Atlas";
+    let saved = serde_json::to_string(&s.project).unwrap();
+    let mut again = Session::new(Project::from_json(&saved).unwrap());
+    assert_eq!(each(&again, "Both"), ["Survey | Registry", "Atlas"]);
+    assert_eq!(shown(&again, "Both").as_deref(), Some(joined));
+    // An older RustGIS drops the list as it saves, and keeps the text.
+    let mut older: Value = serde_json::from_str(&saved).unwrap();
+    for l in older["maps"][0]["layers"].as_array_mut().unwrap() {
+        l.as_object_mut().unwrap().remove("credit_sources");
+    }
+    assert_eq!(each(&Session::new(Project::from_json(&older.to_string()).unwrap()), "Both"), [joined]);
+    let id = again.map().layer_by_name("Both").unwrap().id;
+    again.map_mut().layer_mut(id).unwrap().credit = Some("Changed".into());
+    assert_eq!(each(&again, "Both"), ["Changed"]);
+    credit(&mut s, "Both", joined);
+    assert_eq!(each(&s, "Both"), [joined]);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(each(&s, "Both"), ["Survey | Registry", "Atlas"]);
+    // Nor does a layer file's list outlive the credit it is added with.
+    let path = std::env::temp_dir().join(format!("rustgis-5081-{}.rgislyr", std::process::id()));
+    let path = path.to_str().unwrap();
+    s.run("layer.save", &json!({"layer": "Both", "path": path})).unwrap();
+    let added = s.run("layer.addData", &json!({"path": path, "credit": joined}));
+    let _ = std::fs::remove_file(path);
+    added.unwrap();
+    let last = s.map().layers.iter().max_by_key(|l| l.id).unwrap();
+    assert_eq!((last.name.as_str(), last.credits_shown()), ("Both (2)", vec![joined]));
+}
+
+/// Outside what #5081 names: a trend's rasters have no credit yet, rather than one not followed
+/// through every route.
+#[test]
+fn a_trend_gives_no_credit() {
+    let (mut s, names) = years(&[Some("Agency A"), Some("Agency B"), Some("Agency A"), None]);
+    let out = s.run("cube.trend", &json!({"layers": names})).unwrap();
+    for id in out["layers"].as_array().unwrap() {
+        assert_eq!(s.map().layer(id.as_u64().unwrap() as u32).unwrap().credit_shown(), None);
+    }
 }

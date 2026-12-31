@@ -17703,7 +17703,6 @@ fn plugin_tools_run_off_the_session() {
     use rustgis_plugins::tools::Control;
     let mut s = world();
     plugin("eng-bg", &[]);
-    s.run("layer.credit", &json!({"layer": "Cities", "credit": "Survey Office"})).unwrap();
     // Started: its layers are read now; it runs elsewhere while the project goes on.
     let run = plugin_start(&mut s, "plugin:eng-bg/m", &json!({"input": "Cities"})).unwrap();
     assert_eq!(run.tool, "plugin:eng-bg/m");
@@ -17717,7 +17716,6 @@ fn plugin_tools_run_off_the_session() {
     // Applied as gp.run applies a run: its layer, its history, undo.
     s.run("gp.finish", &json!({"id": id})).unwrap();
     assert_eq!(s.map().layer_by_name("Made").map(|l| l.dataset.features.len()), Some(1));
-    assert_eq!(s.map().layer_by_name("Made").and_then(|l| l.credit_shown()), Some("Survey Office"));
     let h = s.project.gp_history.last().unwrap();
     assert!(h.ok && h.tool == "Make Points" && h.messages == ["made"] && h.params["input"] == "Cities", "{h:?}");
     s.run("edit.undo", &Value::Null).unwrap();

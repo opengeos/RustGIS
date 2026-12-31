@@ -3676,18 +3676,16 @@ enum Labels<'a> {
 /// Labels farther than this (as a fraction of the centre's scale) are left out of a tilted view.
 const LABEL_MIN_DEPTH_SCALE: f64 = 0.3;
 
-/// Adds to `attribution` the credits (`Layer::credit_shown`) of `map`'s layers that `which` takes
+/// Adds to `attribution` the credits (`Layer::credits_shown`) of `map`'s layers that `which` takes
 /// and draw (at any of `scales` when given, else any shown layer), each once and on one line: a
-/// credit typed or read with line breaks is drawn as its words, and that of a layer made from
-/// others ([`rustgis_map::joined_credits`]) as theirs, not repeated where they are shown too.
+/// credit typed or read with line breaks is drawn as its words.
 fn add_layer_credits(attribution: &mut Vec<String>, map: &Map, scales: Option<&[f64]>, which: impl Fn(&rustgis_map::Layer) -> bool) {
     let shown = |l: &rustgis_map::Layer| scales.map_or_else(|| map.shows(l), |ss| ss.iter().any(|&s| map.draws_at(l, s)));
-    let credits = map.layers.iter().filter(|l| which(l) && shown(l)).filter_map(rustgis_map::Layer::credit_shown);
-    // Those already there, whole and as the several a tile layer's can name.
-    let mut named: std::collections::HashSet<String> = attribution.iter().cloned().collect();
-    named.extend(attribution.iter().flat_map(|a| rustgis_map::credits_in(a)));
-    for credit in credits.flat_map(rustgis_map::credits_in) {
-        if named.insert(credit.clone()) {
+    // Looked up, not searched for: a project file can list any number of them.
+    let mut seen: std::collections::HashSet<String> = attribution.iter().cloned().collect();
+    for credit in map.layers.iter().filter(|l| which(l) && shown(l)).flat_map(rustgis_map::Layer::credits_shown) {
+        let credit = credit.split_whitespace().collect::<Vec<_>>().join(" ");
+        if seen.insert(credit.clone()) {
             attribution.push(credit);
         }
     }
@@ -3724,16 +3722,8 @@ pub fn map_credits(map: &Map, scales: Option<&[f64]>) -> MapCredits {
     let mut failed_tiles = Vec::new();
     let mut push_unique = |list: Vec<String>| {
         for credit in list {
-            // Read as a layer's is: of one that names several sources, those not named yet. One
-            // that is only a bar names none, and is shown as it is given.
-            let mut named = rustgis_map::credits_in(&credit);
-            if named.is_empty() {
-                named.push(credit);
-            }
-            for credit in named {
-                if !credits.contains(&credit) {
-                    credits.push(credit);
-                }
+            if !credits.contains(&credit) {
+                credits.push(credit);
             }
         }
     };

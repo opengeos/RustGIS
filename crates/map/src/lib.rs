@@ -419,9 +419,13 @@ pub struct Layer {
     /// Who the data is from, for the map's credit line and a publication's sources: `None` takes
     /// what the file says (a GeoTIFF's Copyright tag), `Some("")` shows none, and other text
     /// replaces it. At most [`MAX_CREDIT`] characters when typed (`layer.credit`); a layer made from
-    /// others has all of theirs ([`joined_credits`]).
+    /// others has all of theirs ([`Self::set_credits`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit: Option<String>,
+    /// The credits of the layers this one was made from, each as it was given, when the credit it
+    /// shows joins several. A credit's own text is never taken apart to find them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credit_sources: Vec<String>,
     /// What the user said is fine in it for Needs attention, with why ([`exclusions`]): shared by
     /// the layer's copies, as the features are, until a command changes it.
     #[serde(default, skip_serializing_if = "exclusions::Exclusions::is_empty")]
@@ -683,6 +687,7 @@ impl Layer {
             connection: _,
             anonymous: _,
             credit: _,
+            credit_sources: _,
             exclusions: _,
             instance_id: _,
             replacement_rev: _,
@@ -1013,6 +1018,7 @@ impl Layer {
             connection: String::new(),
             anonymous: false,
             credit: None,
+            credit_sources: Vec::new(),
             exclusions: Default::default(),
             projected: Default::default(),
             projected_own: false,
@@ -1058,11 +1064,10 @@ impl Layer {
     }
 
     /// The credit the map shows for this layer: its own (`credit`), or else [`Self::file_credit`];
-    /// `None` when there is none, it names none (only the bar that separates several) or it is set
-    /// to show none.
+    /// `None` when there is none or it is set to show none.
     pub fn credit_shown(&self) -> Option<&str> {
         match &self.credit {
-            Some(c) => Some(c.trim()).filter(|c| names_a_credit(c)),
+            Some(c) => Some(c.trim()).filter(|c| !c.is_empty()),
             None => self.file_credit(),
         }
     }
@@ -1070,7 +1075,25 @@ impl Layer {
     /// The credit the layer's file gives: a raster's Copyright tag.
     pub fn file_credit(&self) -> Option<&str> {
         let data = self.raster.as_ref().and_then(|r| r.preview_ok("reading the file's copyright metadata"))?;
-        data.copyright.as_deref().map(str::trim).filter(|c| names_a_credit(c))
+        data.copyright.as_deref().map(str::trim).filter(|c| !c.is_empty())
+    }
+
+    /// The credits the map shows for this layer, each as it was given: those of the layers it was
+    /// made from while its credit still is what they join, or else [`Self::credit_shown`] whole.
+    pub fn credits_shown(&self) -> Vec<&str> {
+        let Some(shown) = self.credit_shown() else { return Vec::new() };
+        let sources = &self.credit_sources;
+        if sources.iter().all(|c| !c.trim().is_empty()) && join_credits(sources).as_deref() == Some(shown) {
+            return sources.iter().map(String::as_str).collect();
+        }
+        vec![shown]
+    }
+
+    /// Gives this layer, made from others, their `credits` ([`distinct_credits`]); none leaves its own.
+    pub fn set_credits(&mut self, credits: Vec<String>) {
+        let Some(joined) = join_credits(&credits) else { return };
+        self.credit = Some(joined);
+        self.credit_sources = if credits.len() > 1 { credits } else { Vec::new() };
     }
 
     /// A graphics layer.
@@ -3802,30 +3825,19 @@ pub struct ServiceChild {
 /// The most characters a layer's credit holds, as a tile layer's (`TileLayer::repair`).
 pub const MAX_CREDIT: usize = 500;
 
-/// Whether `credit` holds any ([`credits_in`]).
-fn names_a_credit(credit: &str) -> bool {
-    credit.split_whitespace().any(|word| word != "|")
+/// Each of `credits` once, in order, as it was given. Two are one when the credit line, which is a
+/// single line, shows them alike.
+pub fn distinct_credits<'a>(credits: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let (mut given, mut shown) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    // Many dates of a cube share one text, which is looked at once.
+    let distinct = credits.into_iter().filter(|c| given.insert(*c));
+    distinct.filter(|c| shown.insert(c.split_whitespace().collect::<Vec<_>>().join(" "))).map(str::to_string).collect()
 }
 
-/// The credits `credit` holds, each on one line: one, or those [`joined_credits`] joined. A bar by
-/// itself, at an end too, separates them.
-pub fn credits_in(credit: &str) -> Vec<String> {
-    let words: Vec<&str> = credit.split_whitespace().collect();
-    words.split(|word| *word == "|").filter(|c| !c.is_empty()).map(|c| c.join(" ")).collect()
-}
-
-/// The credit of data made from data of `credits`: each of them once, on one line. One that joins
-/// several already is taken as those, so data made in several steps doesn't repeat them. `None`
-/// when none has any. It can pass [`MAX_CREDIT`], which bounds a credit typed: cut, it would leave
-/// a source out.
-pub fn joined_credits<'a>(credits: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    let mut joined: Vec<String> = Vec::new();
-    for credit in credits.into_iter().flat_map(credits_in) {
-        if !joined.contains(&credit) {
-            joined.push(credit);
-        }
-    }
-    (!joined.is_empty()).then(|| joined.join(" | "))
+/// The text of `credits` together; `None` for none. It can pass [`MAX_CREDIT`], which bounds a credit
+/// typed: cut, it would leave a source out.
+pub fn join_credits(credits: &[String]) -> Option<String> {
+    (!credits.is_empty()).then(|| credits.join(" | "))
 }
 
 /// Most layer groups a map keeps (files are hostile).
@@ -7026,6 +7038,7 @@ impl Layer {
             connection: _,
             anonymous: _,
             credit: _,
+            credit_sources: _,
             exclusions: _,
             instance_id: _,
             projected: _,
