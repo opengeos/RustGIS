@@ -145,21 +145,33 @@ struct RowMask {
 
 impl RowMask {
     /// The rows of `ds` that `query` keeps, of those with an id in `only` when given, and how many
-    /// of these the query left out.
+    /// of these the query left out. An id of `only` that several rows have is refused: which of
+    /// them was selected isn't known, and counted as rows they would hide a feature that is gone.
     fn new(ds: &Dataset, query: Option<&crate::rows::Query>, only: Option<&HashSet<u64>>) -> Result<(Self, usize)> {
         let len = ds.features.len();
         let words = len.div_ceil(64);
         let mut bits = Vec::new();
         bits.try_reserve_exact(words).map_err(|_| DataError::Format("not enough memory to filter export rows".into()))?;
         bits.resize(words, 0);
+        // The ids found, at most one for each selected.
+        let most = only.map_or(0, HashSet::len);
+        let mut found: Vec<u64> = Vec::new();
+        let room = crate::memory::Kept::new();
+        room.charge(most.saturating_mul(8), "not enough memory to match the selected features; select fewer or export them all")
+            .map_err(DataError::Format)?;
+        found.try_reserve_exact(most).map_err(|_| DataError::Format("not enough memory to match the selected features".into()))?;
         let mut kept = 0usize;
         let mut filtered = 0usize;
         for i in 0..len {
             if i % 4096 == 0 {
                 crate::progress::check()?;
             }
-            if only.is_some_and(|ids| ds.features.row(i).is_none_or(|row| !ids.contains(&row.id()))) {
-                continue;
+            if let Some(ids) = only {
+                let Some(id) = ds.features.row(i).map(|row| row.id()).filter(|id| ids.contains(id)) else { continue };
+                if found.len() == most {
+                    return Err(repeated_id());
+                }
+                found.push(id);
             }
             if query.is_none_or(|query| query.matches_in_chunk(ds, i, 0)) {
                 if let Some(word) = bits.get_mut(i / 64) {
@@ -170,12 +182,22 @@ impl RowMask {
                 filtered += 1;
             }
         }
+        found.sort_unstable();
+        if found.windows(2).any(|pair| matches!(pair, [a, b] if a == b)) {
+            return Err(repeated_id());
+        }
         Ok((Self { bits, kept }, filtered))
     }
 
     fn is_kept(&self, row: usize) -> bool {
         self.bits.get(row / 64).is_some_and(|w| (w & (1u64 << (row % 64))) != 0)
     }
+}
+
+fn repeated_id() -> DataError {
+    DataError::Format(
+        "several features have the same id as a selected one, so which was selected isn't known; export all the features instead".into(),
+    )
 }
 
 /// The rows of `ds` that `keep` does (`None`: all), and what its query left out. A selection with a
@@ -833,6 +855,18 @@ mod tests {
         let gone: HashSet<u64> = only.iter().copied().chain([u64::MAX]).collect();
         assert!(refused(None, &gone, 0).contains("no longer in the source"));
         assert!(refused(None, &gone, 3).contains("1 selected feature(s) could not be exported (3 feature(s)"));
+        // Ids that repeat, as those of inherited tables may, don't stand for a feature that is gone,
+        // nor is it known which of them was selected; those not selected are no matter.
+        ds.features =
+            [1, 1, 2, 5, 5].into_iter().map(|id| crate::Feature::new(id, None, vec![crate::Value::Int(0)])).collect::<Vec<_>>().into();
+        for ids in [HashSet::from([1, 7]), HashSet::from([1]), HashSet::from([1, 2])] {
+            for query in [None, Some("n > 9")] {
+                let e = kept_rows(&ds, Keep { query, ids: Some(&ids), unread: 0 }).err().unwrap().to_string();
+                assert!(e.contains("have the same id as a selected one"), "{ids:?}: {e}");
+            }
+        }
+        let (mask, _) = kept_rows(&ds, Keep { query: None, ids: Some(&HashSet::from([2])), unread: 0 }).unwrap();
+        assert_eq!(kept(&mask.unwrap()), [2]);
         // Without a selection a query may leave no row, as before.
         let (mask, report) = kept_rows(&ds, Some("n > 9").into()).unwrap();
         assert_eq!((mask.unwrap().kept, report.filtered), (0, 5));

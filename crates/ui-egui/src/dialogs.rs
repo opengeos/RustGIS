@@ -1481,7 +1481,8 @@ fn closed(app: &mut RustGisApp, which: &str) {
     // The forms their own modules keep, as their Cancel drops them (a listing on its way with it).
     app.dialogs.geometry = None;
     app.dialogs.repair = None;
-    if which == "addDatabase" {
+    // The password typed.
+    if matches!(which, "addDatabase" | "exportLayer") {
         app.dialogs.b.clear();
     }
     if matches!(which, "addUrl" | "addTiles" | "addService") {
@@ -8969,22 +8970,25 @@ mod tests {
         assert_eq!(h.state().dialogs.open, Some("pgDiscard"));
     }
 
-    /// Closing Add From Database clears any typed password (`b`), and closing Add Delimited Text
-    /// drops the held file (`csv`).
+    /// Closing Add From Database or Export Features clears any typed password (`b`), and closing Add
+    /// Delimited Text drops the held file (`csv`).
     #[test]
     fn closing_database_and_csv_dialogs_clears_transient_state() {
         use egui::accesskit::Role;
         use egui_kittest::kittest::Queryable;
 
-        let mut app = RustGisApp::with_sample();
-        app.run("ui.dialog", json!({"name": "addDatabase"})).unwrap();
-        app.dialogs.b = "ephemeral-secret".into();
-        let mut h = app_harness(app);
-        h.run_steps(3);
-        h.get_by_role_and_label(Role::Button, "Cancel").click();
-        h.run_steps(3);
-        assert_eq!(h.state().dialogs.open, None);
-        assert!(h.state().dialogs.b.is_empty(), "closing addDatabase must clear the password buffer");
+        for dialog in ["addDatabase", "exportLayer"] {
+            let mut app = RustGisApp::with_sample();
+            app.session.active_layer = app.session.map().layers.first().map(|l| l.id);
+            app.run("ui.dialog", json!({"name": dialog})).unwrap();
+            app.dialogs.b = "ephemeral-secret".into();
+            let mut h = app_harness(app);
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::Button, "Cancel").click();
+            h.run_steps(3);
+            assert_eq!(h.state().dialogs.open, None);
+            assert!(h.state().dialogs.b.is_empty(), "closing {dialog} must clear the password buffer");
+        }
 
         let mut app = RustGisApp::with_sample();
         open_csv(&mut app, "points.csv", CsvSource::Bytes(b"lon,lat\n10,50\n".to_vec())).unwrap();

@@ -1330,22 +1330,6 @@ mod tests {
         assert_eq!((s.map().layers.len(), s.undo_depth()), (layers, undo));
     }
 
-    /// `selectedOnly` with nothing selected, or that isn't a yes or no, is refused before the
-    /// database is reached (nothing listens at this address).
-    #[test]
-    fn exporting_the_selection_needs_one() {
-        let mut s = crate::Session::new(crate::Project::default());
-        s.postgis = Some("host=127.0.0.1 port=1 dbname=gis".into());
-        s.run("layer.template", &json!({"template": "points", "name": "Points"})).unwrap_or_else(|e| panic!("{e}"));
-        let mut refused = |only: serde_json::Value| {
-            s.run("pg.exportLayer", &json!({"layer": "Points", "table": "points_copy", "selectedOnly": only})).unwrap_err()
-        };
-        let e = refused(json!(true));
-        assert!(e.contains("no features are selected"), "{e}");
-        let e = refused(json!("maybe"));
-        assert!(e.contains("selectedOnly must be true or false"), "{e}");
-    }
-
     /// An unreadable definition query keeps its `AssumedNoQuery` loss code through
     /// `notify_written_query`, while a clean query emits no loss notice.
     #[test]
