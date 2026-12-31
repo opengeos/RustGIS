@@ -2944,13 +2944,11 @@ pub struct Aligned {
     pub bands: Vec<Vec<f32>>,
     /// How many values were rounded, for images of a whole-number type.
     pub rounded: usize,
-    /// How many values came out equal to the fill, so read as none.
-    pub lost: usize,
 }
 
 /// `bands` bands of `images`, each lying whole cells (columns, rows) from the corner of a grid of
 /// `cols` × `rows`: a cell takes the value `overlap` picks of the images with one there, each band
-/// by itself, or `fill` where none has one. A cell an image's alpha draws see-through has none in
+/// by itself, or NaN where none has one. A cell an image's alpha draws see-through has none in
 /// its colour and alpha bands. The images are of one pixel type; a whole-number one gets whole
 /// numbers, halves rounded away from zero (a resampled image of such a type may hold decimals).
 ///
@@ -2960,16 +2958,15 @@ pub fn mosaic_aligned(
     (cols, rows): (usize, usize),
     bands: usize,
     overlap: Overlap,
-    fill: f32,
 ) -> Result<Aligned, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let mut out = (0..bands).map(|_| new_band(cols, rows, fill)).collect::<Result<Vec<_>, _>>()?;
+    let mut out = (0..bands).map(|_| new_band(cols, rows, f32::NAN)).collect::<Result<Vec<_>, _>>()?;
     let whole = images.first().is_some_and(|(r, _)| rustgis_data::raster::whole_number_type(&r.data_type));
     let cells = cols.saturating_mul(rows);
     let pieces = cells.div_ceil(ALIGNED_PIECE);
     let work = images.iter().map(|(r, _)| r.width as usize * r.height as usize).fold(cells, usize::saturating_add);
     let threads = crate::parallel::threads_for_rows(pieces, work, ALIGNED_PIECE * std::mem::size_of::<Settling>());
-    let (rounded, lost) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let rounded = AtomicUsize::new(0);
     crate::control::begin(pieces.saturating_mul(bands));
     for (b, band) in out.iter_mut().enumerate() {
         crate::parallel::for_each_row(band.chunks_mut(ALIGNED_PIECE), threads, Vec::new, |scratch: &mut Vec<Settling>, piece, out| {
@@ -3010,21 +3007,18 @@ pub fn mosaic_aligned(
                     }
                 }
             }
-            let (mut decimals, mut equal) = (0, 0);
+            let mut decimals = 0;
             for (slot, cell) in out.iter_mut().zip(scratch.iter()) {
                 if let Some(v) = cell.settled(overlap) {
                     let kept = if whole { v.round() } else { v };
                     decimals += usize::from(kept != v);
-                    let v = kept as f32;
-                    equal += usize::from(v == fill);
-                    *slot = v;
+                    *slot = kept as f32;
                 }
             }
             rounded.fetch_add(decimals, Ordering::Relaxed);
-            lost.fetch_add(equal, Ordering::Relaxed);
         })?;
     }
-    Ok(Aligned { bands: out, rounded: rounded.into_inner(), lost: lost.into_inner() })
+    Ok(Aligned { bands: out, rounded: rounded.into_inner() })
 }
 
 /// An error encountered while validating or transforming a polygon geometry.
@@ -4883,8 +4877,8 @@ mod tests {
         let images = [(&a, (0, 100)), (&b, (401, 0)), (&c, (380, 200))];
         assert!(cols * rows > 4 * ALIGNED_PIECE && !ALIGNED_PIECE.is_multiple_of(cols));
         for overlap in [Overlap::Last, Overlap::Mean, Overlap::Min, Overlap::Max] {
-            let Aligned { bands: out, rounded, lost } = mosaic_aligned(&images, (cols, rows), 2, overlap, -1.0).unwrap();
-            assert_eq!((rounded, lost), (0, 0));
+            let Aligned { bands: out, rounded } = mosaic_aligned(&images, (cols, rows), 2, overlap).unwrap();
+            assert_eq!(rounded, 0);
             for (band, i) in (0..2).flat_map(|b| (0..cols * rows).map(move |i| (b, i))) {
                 let (col, row) = ((i % cols) as i64, (i / cols) as i64);
                 let v: Vec<f32> = images
@@ -4894,7 +4888,10 @@ mod tests {
                     .filter_map(|(r, c, rr)| r.value(band, c, rr))
                     .collect();
                 let want = match overlap {
-                    _ if v.is_empty() => -1.0,
+                    _ if v.is_empty() => {
+                        assert!(out[band][i].is_nan(), "{overlap:?}: band {band} at {col}, {row}");
+                        continue;
+                    }
                     Overlap::Last => v[v.len() - 1],
                     Overlap::Mean => (v.iter().map(|v| f64::from(*v)).sum::<f64>() / v.len() as f64) as f32,
                     Overlap::Min => v.iter().copied().fold(f32::INFINITY, f32::min),
@@ -4903,7 +4900,7 @@ mod tests {
                 assert_eq!(out[band][i], want, "{overlap:?}: band {band} at {col}, {row}");
             }
         }
-        assert_eq!(mosaic_aligned(&[], (0, 5), 1, Overlap::Min, 0.0).unwrap().bands, [Vec::<f32>::new()]);
+        assert_eq!(mosaic_aligned(&[], (0, 5), 1, Overlap::Min).unwrap().bands, [Vec::<f32>::new()]);
     }
 
     /// Many images on one piece are stopped among them, not once they are all read.
@@ -4913,7 +4910,7 @@ mod tests {
         let r = Raster::new("i", 256, 256, vec![vec![1.0; 1 << 16]], gt, Crs::Epsg(32633), None, ColorHint::Gray, "Float32").unwrap();
         let images = vec![(&r, (0, 0)); 200];
         let run = |control: &std::sync::Arc<crate::control::Control>| {
-            crate::run_under("Mosaic", control, || mosaic_aligned(&images, (256, 256), 1, Overlap::Last, -1.0).map(drop))
+            crate::run_under("Mosaic", control, || mosaic_aligned(&images, (256, 256), 1, Overlap::Last).map(drop))
         };
         let counting = crate::control::Control::cancelled_at_look(u64::MAX);
         run(&counting).unwrap();

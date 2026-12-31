@@ -122,7 +122,7 @@ pub fn commands() -> Vec<C> {
         C::new("raster.mosaic", "Mosaic Rasters", "Analyze › Raster", raster_mosaic).inputs(mosaic_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).stays_in_project(mosaic_stays_in_project)
             .raster("Mosaic Rasters", mosaic_rasters_work)
             .params(
-            r#"{"inputs": [raster layer or file path, …] (two or more, in one coordinate system and cell size), "operator"?: "first"|"last"|"mean"|"min"|"max" (where they overlap, what a cell takes of the inputs with data there, band by band: the first input's value, the default, the last one's, or their mean (refused for a colour table or class names), least or greatest; with alpha, a see-through cell counts as data only with first; an operator but first takes inputs of one pixel type, and rounds to whole numbers in an integer one, saying how many), "name"?: output, "path"?: GeoTIFF to write the mosaic to, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"inputs": [raster layer or file path, …] (two or more, in one coordinate system and cell size), "operator"?: "first"|"last"|"mean"|"min"|"max" (where they overlap, what a cell takes of the inputs with data there, band by band: the first input's value, the default, the last one's, or their mean (refused for a colour table or class names), least or greatest; with alpha, a see-through cell counts as no data; an operator but first takes inputs of one pixel type, and rounds to whole numbers in an integer one, saying how many), "name"?: output, "path"?: GeoTIFF to write the mosaic to, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         C::new("raster.editPixels", "Pixel Editor", "Imagery › Imagery Tools", edit_pixels).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r#"{"layer": raster name|id, "polygon": [[lon, lat], …], "value"?: number (no-data when omitted), "band"?: 1-based (all when omitted)}"#),
@@ -4313,38 +4313,51 @@ impl Tiles {
             return Err("the mosaic would be empty".into());
         }
         let (w, h) = (w as u32, h as u32);
-        let nodata = first.nodata.or(Some(NODATA as f64));
-        let fill = nodata.map(|v| v as f32).unwrap_or(NODATA);
         let name = if given.is_empty() { format!("{}_mosaic", first.name) } else { given };
         let at: Vec<(usize, usize)> = places.iter().map(|(pc, pr)| ((pc - c0) as usize, (pr - r0) as usize)).collect();
         let size = (w as usize, h as usize);
-        let (bands, lost) = match overlap {
-            None => first_wins(&rs, &at, size, fill)?,
+        let mut bands = match overlap {
+            None => first_wins(&rs, &at, size)?,
             Some(overlap) => {
                 let placed: Vec<(&Raster, (usize, usize))> = rs.iter().map(|r| &**r).zip(at).collect();
-                let rasterops::Aligned { bands, rounded, lost } =
-                    rasterops::mosaic_aligned(&placed, size, first.band_count(), overlap, fill)?;
+                let rasterops::Aligned { bands, rounded } = rasterops::mosaic_aligned(&placed, size, first.band_count(), overlap)?;
                 if rounded > 0 {
                     let text = format!("{name}: {rounded} value(s) rounded to whole numbers, which is what {} holds", first.data_type);
                     losses.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedRounded, text));
                 }
-                (bands, lost)
+                bands
             }
         };
+        let Gaps { nodata, lost, added_alpha, widened } = fill_gaps(&mut bands, first, size, self.max)?;
         if lost > 0 {
+            let fill = nodata.unwrap_or_default() as f32;
             let text = format!("{name}: {lost} value(s) equal {fill}, the mosaic's no-data value ({}'s), and read as no-data", first.name);
             losses.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, text));
         }
+        if widened {
+            let note = format!(
+                "{name}: some cells have no value, and the inputs leave no number from 0 to 255 to mark them, so a GeoTIFF of it is Float32"
+            );
+            notes.push((note.into(), false));
+        }
+        let (color, clash) = mosaic_colours(&rs)?;
+        if let Some(clash) = clash {
+            let text = format!("{name}: {clash}");
+            losses.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedColorTable, text));
+        }
+        let color = if added_alpha { ColorHint::Rgb { alpha: true } } else { color };
         let o = first.transform.to_world(c0 as f64, r0 as f64);
         let gt = GeoTransform { origin_x: o.x, origin_y: o.y, ..first.transform };
-        let mut out = Raster::new(name, w, h, bands, gt, first.crs, nodata, first.color.clone(), first.data_type.clone())
-            .map_err(|e| e.to_string())?;
+        let mut out = Raster::new(name, w, h, bands, gt, first.crs, nodata, color, first.data_type.clone()).map_err(|e| e.to_string())?;
         // Band metadata is the first input's, whichever operator settles the overlaps.
         // A later input's differing metadata is reported below.
         out.bands.iter_mut().zip(&first.bands).for_each(|(o, i)| {
             o.copy_identity_from(i);
             o.classes.clone_from(&i.classes);
         });
+        if added_alpha && let Some(alpha) = out.bands.get_mut(first.band_count()) {
+            alpha.name = "Alpha".into();
+        }
         out.copyright = first.copyright.clone();
         out.white_is_zero = first.white_is_zero;
         out.sample_bits = first.sample_bits.filter(|bits| rs.iter().all(|r| r.sample_bits == Some(*bits)));
@@ -4391,15 +4404,11 @@ impl Tiles {
 }
 
 /// `rs`, each `places` cells from the corner of a grid of `w` × `h`: a cell takes the first one's
-/// value with data there, or `fill`. Also returns how many cells took a value equal to `fill`,
-/// which reads as no-data. Counts the inputs' rows, as [`Tiles::join`] says.
-fn first_wins(rs: &[Arc<Raster>], places: &[(usize, usize)], (w, h): (usize, usize), fill: f32) -> Result<(Vec<Vec<f32>>, usize), String> {
-    // Holds the place of a cell that took a value equal to `fill`, so no later input fills it. A
-    // NaN no input gives, as NaN is never a valid value.
-    const TAKEN: u32 = 0x7fc0_7a6b;
-    let mut lost = 0;
+/// value with data there, or NaN where none has one. A cell an input's alpha draws see-through has
+/// none in its colour and alpha bands. Counts the inputs' rows, as [`Tiles::join`] says.
+fn first_wins(rs: &[Arc<Raster>], places: &[(usize, usize)], (w, h): (usize, usize)) -> Result<Vec<Vec<f32>>, String> {
     let mut bands = (0..rs.first().map_or(0, |r| r.band_count()))
-        .map(|_| raster::filled(w, h, fill))
+        .map(|_| raster::filled(w, h, f32::NAN))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let rows = rs.iter().map(|r| (r.height as usize).saturating_mul(r.band_count())).fold(0, usize::saturating_add);
@@ -4407,7 +4416,12 @@ fn first_wins(rs: &[Arc<Raster>], places: &[(usize, usize)], (w, h): (usize, usi
     for (r, (dc, dr)) in rs.iter().zip(places) {
         let (rows, width) = (r.height as usize, r.width as usize);
         let piece = (MOSAIC_PIECE / width.max(1)).max(1);
-        for (out, b) in bands.iter_mut().zip(&r.bands) {
+        for (index, (out, b)) in bands.iter_mut().zip(&r.bands).enumerate() {
+            let hidden = r
+                .color
+                .alpha(r.band_count())
+                .filter(|(alpha, colour)| index == *alpha || colour.contains(&index))
+                .and_then(|(_, colour)| r.see_through_cells(colour.start));
             for start in (0..rows).step_by(piece) {
                 let end = (start + piece).min(rows);
                 for row in start..end {
@@ -4416,15 +4430,10 @@ fn first_wins(rs: &[Arc<Raster>], places: &[(usize, usize)], (w, h): (usize, usi
                     else {
                         continue;
                     };
-                    for (d, v) in dst.iter_mut().zip(src) {
+                    for (col, (d, v)) in dst.iter_mut().zip(src).enumerate() {
                         // Earlier inputs keep their cells; later ones only fill the gaps.
-                        if (*d == fill || d.is_nan()) && d.to_bits() != TAKEN && r.is_valid(*v) {
-                            if *v == fill {
-                                *d = f32::from_bits(TAKEN);
-                                lost += 1;
-                            } else {
-                                *d = *v;
-                            }
+                        if d.is_nan() && r.is_valid(*v) && !hidden.as_ref().is_some_and(|hidden| hidden(row * width + col)) {
+                            *d = *v;
                         }
                     }
                 }
@@ -4432,15 +4441,170 @@ fn first_wins(rs: &[Arc<Raster>], places: &[(usize, usize)], (w, h): (usize, usi
             }
         }
     }
-    if lost > 0 {
+    Ok(bands)
+}
+
+/// How a mosaic marks its cells without a value ([`fill_gaps`]).
+struct Gaps {
+    nodata: Option<f64>,
+    /// How many values equal the no-data value, so read as none.
+    lost: usize,
+    /// An alpha band was added after the inputs' own.
+    added_alpha: bool,
+    /// The inputs are 8-bit, but no 8-bit value was left to mark the gaps with.
+    widened: bool,
+}
+
+/// Fills the cells of `bands` without a value (NaN) with what says so in the pixel type of `first`,
+/// the mosaic's first input, so that an 8-bit mosaic stays 8-bit:
+/// - its no-data value, when it has one;
+/// - else 0 in every band where the alpha says it, an 8-bit RGB image without one gaining it, as a
+///   clip does ([`clip_window`]), unless that is more than `max` values;
+/// - else, for an 8-bit raster, the greatest value from 0 to 255 no cell holds;
+/// - else -3.4e38.
+///
+/// With no gap, a mosaic of inputs without a no-data value has none either.
+fn fill_gaps(bands: &mut Vec<Vec<f32>>, first: &Raster, (w, h): (usize, usize), max: i64) -> Result<Gaps, String> {
+    let check = || rustgis_data::progress::check().map_err(|e| e.to_string());
+    let fill = |bands: &mut [Vec<f32>], fill: f32| -> Result<usize, String> {
+        let mut equal = 0;
         for piece in bands.iter_mut().flat_map(|band| band.chunks_mut(MOSAIC_PIECE)) {
-            rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            for d in piece.iter_mut().filter(|d| d.to_bits() == TAKEN) {
-                *d = fill;
+            check()?;
+            for v in piece {
+                if v.is_nan() {
+                    *v = fill;
+                } else {
+                    equal += usize::from(*v == fill);
+                }
+            }
+        }
+        Ok(equal)
+    };
+    let marked = |nodata: Option<f64>| Gaps { nodata, lost: 0, added_alpha: false, widened: false };
+    if let Some(nodata) = first.nodata {
+        return Ok(Gaps { lost: fill(bands, nodata as f32)?, ..marked(Some(nodata)) });
+    }
+    let bytes = first.data_type == "UInt8";
+    let mut used = [false; 256];
+    let mut gaps = false;
+    for piece in bands.iter().flat_map(|band| band.chunks(MOSAIC_PIECE)) {
+        check()?;
+        for v in piece {
+            gaps |= v.is_nan();
+            if bytes
+                && v.fract() == 0.0
+                && (0.0..=255.0).contains(v)
+                && let Some(used) = used.get_mut(*v as usize)
+            {
+                *used = true;
             }
         }
     }
-    Ok((bands, lost))
+    if !gaps {
+        return Ok(marked(None));
+    }
+    // Alpha can say it only where every band's gap lies under one of alpha's: under those of the
+    // alpha band there is, or, for one to add, of the first band.
+    let cells = w.saturating_mul(h);
+    let alpha = first.color.alpha(bands.len()).map(|(band, _)| band);
+    let gains = alpha.is_none()
+        && bytes
+        && matches!(first.color, ColorHint::Rgb { .. })
+        && bands.len() == 3
+        && i64::try_from(cells.saturating_mul(4)).is_ok_and(|values| values <= max);
+    if let Some(key) = alpha.or(gains.then_some(0)).and_then(|band| bands.get(band)) {
+        let mut hides = true;
+        for band in &*bands {
+            for (piece, key) in band.chunks(MOSAIC_PIECE).zip(key.chunks(MOSAIC_PIECE)) {
+                check()?;
+                // An alpha to add has to leave a cell with a value in some band as it is, too.
+                hides &= piece.iter().zip(key).all(|(v, key)| if gains { v.is_nan() == key.is_nan() } else { !v.is_nan() || key.is_nan() });
+            }
+        }
+        if hides {
+            if gains {
+                let opaque = raster::alpha_max(&first.data_type);
+                let mut band = raster::grid(w, h).map_err(|e| e.to_string())?;
+                for piece in key.chunks(MOSAIC_PIECE) {
+                    check()?;
+                    band.extend(piece.iter().map(|v| if v.is_nan() { 0.0 } else { opaque }));
+                }
+                bands.push(band);
+            }
+            fill(bands, 0.0)?;
+            return Ok(Gaps { added_alpha: gains, ..marked(None) });
+        }
+    }
+    let free = if bytes { (0..=255u8).rev().find(|v| used.get(usize::from(*v)) == Some(&false)) } else { None };
+    let nodata = free.map_or(NODATA, f32::from);
+    fill(bands, nodata)?;
+    Ok(Gaps { widened: bytes && free.is_none(), ..marked(Some(f64::from(nodata))) })
+}
+
+/// How a mosaic of `rs` is coloured: as its first input, whose colour table also takes the colours
+/// of the values that only later inputs hold. Also what to say of the tables it can't keep: a value
+/// two inputs hold in different colours has the earlier one's, and an input's table goes when the
+/// first has none.
+fn mosaic_colours(rs: &[Arc<Raster>]) -> Result<(ColorHint, Option<String>), String> {
+    let Some(first) = rs.first() else { return Ok((ColorHint::default(), None)) };
+    let table = |r: &Raster| if let ColorHint::Palette(table) = &r.color { Some(table.clone()) } else { None };
+    let named = |names: &[&str]| {
+        // The first few, as there may be thousands of inputs.
+        const SHOWN: usize = 5;
+        let shown = names.iter().take(SHOWN).copied().collect::<Vec<_>>().join(", ");
+        if names.len() > SHOWN { format!("{shown} and {} more", names.len() - SHOWN) } else { shown }
+    };
+    let Some(mut colours) = table(first) else {
+        let with: Vec<&str> = rs.iter().filter(|r| matches!(r.color, ColorHint::Palette(_))).map(|r| r.name.as_str()).collect();
+        let lost = (!with.is_empty()).then(|| format!("the colour table(s) of {} are not kept, as {} has none", named(&with), first.name));
+        return Ok((first.color.clone(), lost));
+    };
+    let differ = rs.iter().any(|r| matches!(&r.color, ColorHint::Palette(table) if *table != colours));
+    if !differ {
+        return Ok((first.color.clone(), None));
+    }
+    // The values an input has already given a colour.
+    let mut given = vec![false; colours.len()];
+    let (mut clashing, mut clashes) = (Vec::new(), vec![false; colours.len()]);
+    for r in rs {
+        let (ColorHint::Palette(own), Some(band)) = (&r.color, r.bands.first()) else { continue };
+        let mut held = vec![false; own.len()];
+        for piece in band.data.chunks(MOSAIC_PIECE) {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            for v in piece.iter().filter(|v| r.is_valid(**v) && **v >= 0.0 && v.fract() == 0.0) {
+                if let Some(held) = held.get_mut(*v as usize) {
+                    *held = true;
+                }
+            }
+        }
+        if own.len() > colours.len() {
+            colours.resize(own.len(), [0, 0, 0, 255]);
+            given.resize(own.len(), false);
+            clashes.resize(own.len(), false);
+        }
+        let mut clash = false;
+        for ((((own, held), colour), given), clashes) in own.iter().zip(held).zip(&mut colours).zip(&mut given).zip(&mut clashes) {
+            if !held {
+                continue;
+            }
+            if !*given {
+                (*colour, *given) = (*own, true);
+            } else if *colour != *own {
+                (clash, *clashes) = (true, true);
+            }
+        }
+        if clash {
+            clashing.push(r.name.as_str());
+        }
+    }
+    let count = clashes.iter().filter(|c| **c).count();
+    let lost = (count > 0).then(|| {
+        format!(
+            "{count} value(s) have other colours in the colour table(s) of {} than in the mosaic's, which keeps the earlier input's",
+            named(&clashing)
+        )
+    });
+    Ok((ColorHint::Palette(colours), lost))
 }
 
 /// About how many cells a mosaic copies between two looks at Cancel: whole rows, one at least.
