@@ -340,7 +340,7 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
         let shown = project.crs_authid.as_deref().map_or_else(String::new, |a| format!(" {a}"));
         let _ = s.run_part("map.projection", &json!({"type": "mercator"}));
         report.lost(
-            "",
+            if arcgis { &project.title } else { "" },
             NoteKind::Approximated,
             LossCode::ApproximatedMapProjection,
             format!("the project's coordinate system{shown} ({err}), drawn in Web Mercator"),
@@ -427,7 +427,12 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
                             if display.alias.is_none() {
                                 continue;
                             }
-                            report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisSetting, "alias for missing field");
+                            report.lost(
+                                &layer.name,
+                                NoteKind::Skipped,
+                                LossCode::DroppedArcgisSetting,
+                                "alias with no matching field in the data",
+                            );
                         }
                     }
                 }

@@ -115,7 +115,7 @@ pub(super) fn quiet(owner: Item<'_>, key: &str, value: Item<'_>) -> bool {
         },
         // Explicit class symbols supply the ink. The ramp seeds new classes.
         "CIMClassBreaksRenderer" | "CIMUniqueValueRenderer" => match key {
-            "heading" => true,
+            "heading" => owner.kind() == "CIMUniqueValueRenderer" || value.text().trim().is_empty(),
             "colorramp" => value.kind().ends_with("ColorRamp") && (!owner.list("groups").is_empty() || !owner.list("breaks").is_empty()),
             _ => false,
         },

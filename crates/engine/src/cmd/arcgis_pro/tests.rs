@@ -195,15 +195,17 @@ fn arcgis_classification_and_expressions() {
             assert_eq!(field, "name")
         }
     }
-    towns["renderer"]["valueExpressionInfo"]["expression"] = json!("Upper($feature.name)");
-    let out = s.run(ID, &f.params(towns)).unwrap();
-    assert!(
-        out["notes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|n| n["layer"] == "Towns" && n["loss"] == "dropped.arcgis-expression" && n["count"] == 1)
-    );
+    for expression in ["Upper($feature.name)", "$feature.n + $feature.n", "$feature.n + $feature.n + ' people'"] {
+        towns["renderer"]["valueExpressionInfo"]["expression"] = json!(expression);
+        let out = s.run(ID, &f.params(towns.clone())).unwrap();
+        assert!(
+            out["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["layer"] == "Towns" && n["loss"] == "dropped.arcgis-expression" && n["count"] == 1)
+        );
+    }
 }
 
 #[test]
@@ -289,7 +291,7 @@ fn arcgis_unsupported_marker_and_clipped_size_are_counted() {
 }
 
 #[test]
-fn arcgis_review_omitted_zero_is_a_break_but_invalid_bounds_are_not() {
+fn arcgis_omitted_zero_is_a_break_but_invalid_bounds_are_not() {
     let f = Folder::new("bounds");
     let mut s = Session::new(Project::default());
     let mut towns = layer();
@@ -311,7 +313,7 @@ fn arcgis_review_omitted_zero_is_a_break_but_invalid_bounds_are_not() {
 }
 
 #[test]
-fn arcgis_review_omitted_minimum_defaults_to_zero() {
+fn arcgis_omitted_minimum_defaults_to_zero() {
     let f = Folder::new("min");
     let mut s = Session::new(Project::default());
     let mut towns = layer();
@@ -319,6 +321,24 @@ fn arcgis_review_omitted_minimum_defaults_to_zero() {
     let out = s.run(ID, &f.params(towns)).unwrap();
     assert_eq!(out["notes"], json!([]));
     assert!(matches!(&s.map().layer_by_name("Towns").unwrap().renderer,Renderer::Graduated{min,..} if *min==0.));
+}
+
+#[test]
+fn arcgis_graduated_legend_heading_is_reported_when_left_out() {
+    let f = Folder::new("graduated-heading");
+    let mut s = Session::new(Project::default());
+    let mut towns = layer();
+    towns["renderer"] = json!({"type":"CIMClassBreaksRenderer","field":"n","breaks":[{"upperBound":10,"symbol":symbol()}]});
+    let clean = s.run(ID, &f.params(towns.clone())).unwrap();
+    assert_eq!(clean["notes"], json!([]));
+    towns["renderer"]["heading"] = json!("Population range");
+    let lossy = s.run(ID, &f.params(towns)).unwrap();
+    assert_eq!(
+        lossy["notes"],
+        json!([{
+            "layer": "Towns", "kind": "skipped", "loss": "dropped.arcgis-setting", "count": 1, "text": "heading"
+        }])
+    );
 }
 
 fn check_visibility_notes(out: &Value, visible: bool) {
@@ -334,7 +354,7 @@ fn check_visibility_notes(out: &Value, visible: bool) {
 }
 
 #[test]
-fn arcgis_review_hidden_default_stays_hidden() {
+fn arcgis_hidden_default_stays_hidden() {
     let f = Folder::new("fallback");
     let mut s = Session::new(Project::default());
     for (use_it, visible) in [(true, false), (false, true), (true, true)] {
@@ -352,7 +372,7 @@ fn arcgis_review_hidden_default_stays_hidden() {
 }
 
 #[test]
-fn arcgis_review_hidden_value_and_break_draw_no_ink() {
+fn arcgis_hidden_value_and_break_draw_no_ink() {
     let f = Folder::new("hidden");
     let mut s = Session::new(Project::default());
     for visible in [false, true] {
@@ -402,7 +422,7 @@ fn arcgis_only_reports_settings_that_affect_drawing() {
 }
 
 #[test]
-fn arcgis_review_neutral_properties_and_active_settings() {
+fn arcgis_neutral_properties_and_active_settings() {
     let f = Folder::new("neutral");
     let mut s = Session::new(Project::default());
     let mut towns = layer();
@@ -428,7 +448,7 @@ fn arcgis_review_neutral_properties_and_active_settings() {
 }
 
 #[test]
-fn arcgis_review_missing_file_geodatabase_has_a_specific_reason() {
+fn arcgis_missing_file_geodatabase_has_a_specific_reason() {
     let f = Folder::new("missinggdb");
     let mut s = Session::new(Project::default());
     let mut towns = layer();
@@ -450,7 +470,7 @@ fn arcgis_review_missing_file_geodatabase_has_a_specific_reason() {
 }
 
 #[test]
-fn arcgis_review_colour_models_preserve_alpha() {
+fn arcgis_colour_models_preserve_alpha() {
     let f = Folder::new("colour-models");
     for (kind, values, want) in [
         ("CIMHSVColor", json!([210, 50, 80, 50]), Rgba::new(102, 153, 204, 128)),
@@ -473,7 +493,7 @@ fn arcgis_review_colour_models_preserve_alpha() {
 }
 
 #[test]
-fn arcgis_review_xml_class_keys_remain_text() {
+fn arcgis_xml_class_keys_remain_text() {
     let f = Folder::new("xml-keys");
     let xml = r#"<CIMLayerDocument xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
     <LayerDefinitions><CIMFeatureLayer><URI>one</URI><Name>Towns</Name>
@@ -493,7 +513,7 @@ fn arcgis_review_xml_class_keys_remain_text() {
 }
 
 #[test]
-fn arcgis_review_wkid_alias_and_unknown_system_keep_layers() {
+fn arcgis_wkid_alias_and_unknown_system_keep_layers() {
     let f = Folder::new("wkid");
     for id in [102100, 102113, 999999] {
         let mut s = Session::new(Project::default());
@@ -503,9 +523,15 @@ fn arcgis_review_wkid_alias_and_unknown_system_keep_layers() {
         assert_eq!(s.map().layer_by_name("Towns").unwrap().dataset.features.len(), 1);
         assert_eq!(s.map().projection, rustgis_map::Projection::WebMercator);
         if id == 999999 {
-            assert_eq!(out["notes"][0]["loss"], "dropped.arcgis-setting");
-            assert_eq!(out["notes"][0]["count"], 1);
-            assert_eq!(out["notes"][0]["layer"], "Places");
+            let notes = out["notes"].as_array().unwrap();
+            assert_eq!(notes.len(), 1, "{out}");
+            assert_eq!(notes[0]["loss"], "approximated.map-projection");
+            assert_eq!(notes[0]["count"], 1);
+            assert_eq!(notes[0]["layer"], "Places");
+            assert!(notes[0]["text"].as_str().unwrap().contains("Web Mercator"));
+            assert!(s.notices.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedMapProjection)
+                && n.text.contains("different map projection")
+                && n.text.contains("Places")));
         } else {
             assert_eq!(out["notes"], json!([]), "{id}");
         }
@@ -513,7 +539,7 @@ fn arcgis_review_wkid_alias_and_unknown_system_keep_layers() {
 }
 
 #[test]
-fn arcgis_review_notices_explain_counts_and_name_layers() {
+fn arcgis_notices_explain_counts_and_name_layers() {
     let f = Folder::new("plain-notices");
     let mut towns = layer();
     towns["popups"] = json!([{"type":"CIMPopupInfo"},{"type":"CIMPopupInfo"}]);
@@ -674,4 +700,91 @@ fn arcgis_plain_numbers_and_hidden_geometry_are_quiet() {
         assert_eq!(notes.len(), count, "{out}");
         assert!(notes.iter().all(|n| n["loss"] == "dropped.arcgis-setting" && n["text"] == "field number format"));
     }
+}
+
+#[test]
+fn arcgis_placeholders_keep_geometry_and_visibility() {
+    let f = Folder::new("missing-geometry");
+    let mut s = Session::new(Project::default());
+    let mut towns = layer();
+    towns["visibility"] = json!(false);
+    let polygon = json!({"type":"CIMSymbolReference","symbol":{"type":"CIMPolygonSymbol","symbolLayers":[
+        {"type":"CIMSolidStroke","width":1,"color":{"type":"CIMRGBColor","values":[10,20,30,100]}}]}});
+    towns["renderer"] = json!({"type":"CIMSimpleRenderer","symbol":polygon});
+    towns["featureTable"]["dataConnection"]["dataset"] = json!("missing.geojson");
+    let result = s.run(ID, &f.params(towns.clone())).unwrap();
+    let imported = s.map().layer_by_name("Towns").unwrap();
+    assert_eq!(imported.geometry_type(), rustgis_data::GeometryType::Polygon);
+    assert!(!imported.visible);
+    assert!(result["notes"].as_array().unwrap().iter().any(|n| n["loss"] == "dropped.arcgis-layer"));
+
+    // A classified layer with an absent connection takes the geometry of its class symbol.
+    towns["featureTable"]["dataConnection"] = Value::Null;
+    towns["renderer"] = json!({"type":"CIMClassBreaksRenderer","field":"n",
+        "breaks":[{"upperBound":10,"symbol":polygon}]});
+    let result = s.run(ID, &f.params(towns)).unwrap();
+    let imported = s.map().layer_by_name("Towns").unwrap();
+    assert_eq!(imported.geometry_type(), rustgis_data::GeometryType::Polygon);
+    assert!(!imported.visible);
+    assert!(result["notes"].as_array().unwrap().iter().any(|n| n["loss"] == "dropped.arcgis-layer"));
+}
+
+#[test]
+fn arcgis_xml_whitespace_does_not_show_hidden_layers() {
+    let f = Folder::new("xml-hidden");
+    let mut s = Session::new(Project::default());
+    let xml = r#"<CIMLayerDocument><LayerDefinitions><CIMFeatureLayer>
+        <Name>Towns</Name><Visibility> false </Visibility>
+        <FeatureTable><DataConnection><WorkspaceFactory>FileSystem</WorkspaceFactory>
+        <WorkspaceConnectionString>DATABASE=.</WorkspaceConnectionString><Dataset>towns.geojson</Dataset>
+        </DataConnection></FeatureTable></CIMFeatureLayer></LayerDefinitions></CIMLayerDocument>"#;
+    let result = s.run(ID, &json!({"text":xml,"dir":f.0})).unwrap();
+    let imported = s.map().layer_by_name("Towns").unwrap();
+    assert_eq!(imported.dataset.features.len(), 1, "{result}");
+    assert!(!imported.visible);
+}
+
+#[test]
+fn arcgis_groups_open_only_when_explicitly_expanded() {
+    let f = Folder::new("collapsed-group");
+    let mut s = Session::new(Project::default());
+    let mut group = json!({"type":"CIMGroupLayer","name":"Cities","uRI":"group","layers":["CIMPATH=map/towns.json"]});
+    for expanded in [false, true] {
+        if expanded {
+            group["expanded"] = json!(true);
+        }
+        let doc = json!({"type":"CIMLayerDocument","layers":["group"],"layerDefinitions":[group,layer()]});
+        s.run(ID, &json!({"text":doc.to_string(),"dir":f.0})).unwrap();
+        assert_eq!(s.map().groups[0].expanded, expanded);
+    }
+}
+
+#[test]
+fn arcgis_shapefile_name_can_equal_its_folder_name() {
+    let f = Folder::new("shapefile-folder");
+    let mut towns = layer();
+    towns["featureTable"]["dataConnection"] = json!({"type":"CIMStandardDataConnection",
+        "workspaceFactory":"Shapefile","workspaceConnectionString":"DATABASE=towns","dataset":"towns"});
+    let mut notes = Report::default();
+    let doc = json!({"type":"CIMLayerDocument","layerDefinitions":[towns]});
+    let parsed = cim::read(doc.to_string().as_bytes(), &f.0.to_string_lossy(), &mut notes).unwrap();
+    let rustgis_map::qgis::Source::File { path, .. } = &parsed.layers[0].source else {
+        panic!("expected Shapefile source");
+    };
+    assert_eq!(std::path::Path::new(path), f.0.join("towns").join("towns.shp"));
+}
+
+#[test]
+fn arcgis_size_refusal_ends_the_pending_undo_merge() {
+    let f = Folder::new("size-refusal-undo");
+    let mut s = Session::new(Project::default());
+    s.run(ID, &f.params(layer())).unwrap();
+    let id = s.map().layer_by_name("Towns").unwrap().id;
+    s.merge_undo("rename");
+    s.run("layer.rename", &json!({"layer":id,"name":"First"})).unwrap();
+    s.merge_undo("rename");
+    assert!(s.run(ID, &json!({"path":"a".repeat(4097)})).is_err());
+    s.run("layer.rename", &json!({"layer":id,"name":"Second"})).unwrap();
+    assert!(s.undo());
+    assert!(s.map().layer_by_name("First").is_some());
 }

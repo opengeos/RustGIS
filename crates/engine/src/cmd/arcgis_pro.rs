@@ -61,7 +61,7 @@ pub(super) fn parse(p: &Value) -> Result<qgis::Parsed, String> {
 
 /// One translated notice per code, with an exact total. The result lists every affected layer.
 pub(super) fn notify(s: &mut Session, report: &Report) {
-    use rustgis_data::loss::LossCode;
+    use rustgis_data::loss::{LossCode, LossKind};
     use std::collections::{BTreeMap, BTreeSet};
     let mut groups = BTreeMap::new();
     for (i, n) in report.notes.iter().enumerate() {
@@ -86,10 +86,20 @@ pub(super) fn notify(s: &mut Session, report: &Report) {
             (LossCode::DroppedArcgisSymbol, _) => "The import skipped {count} symbol details in {names}.",
             (LossCode::ApproximatedArcgisSymbol, 1) => "The import approximated 1 symbol detail in {names}.",
             (LossCode::ApproximatedArcgisSymbol, _) => "The import approximated {count} symbol details in {names}.",
-            (LossCode::ApproximatedMapProjection, 1) => "The import approximated 1 map projection in {names}.",
-            (LossCode::ApproximatedMapProjection, _) => "The import approximated {count} map projections in {names}.",
-            (_, 1) => "The import skipped 1 setting in {names}.",
-            _ => "The import skipped {count} settings in {names}.",
+            (LossCode::ApproximatedMapProjection, 1) => "The import used a different map projection for {names}.",
+            (LossCode::ApproximatedMapProjection, _) => "The import used different map projections for {count} maps in {names}.",
+            (LossCode::DroppedArcgisSetting, 1) => "The import skipped 1 setting in {names}.",
+            (LossCode::DroppedArcgisSetting, _) => "The import skipped {count} settings in {names}.",
+            _ => match (code.spec().kind, count) {
+                (LossKind::Dropped, 1) => "The import left out 1 item in {names}.",
+                (LossKind::Dropped, _) => "The import left out {count} items in {names}.",
+                (LossKind::Changed, 1) => "The import changed 1 item in {names}.",
+                (LossKind::Changed, _) => "The import changed {count} items in {names}.",
+                (LossKind::Approximated, 1) => "The import approximated 1 item in {names}.",
+                (LossKind::Approximated, _) => "The import approximated {count} items in {names}.",
+                (LossKind::Assumed, 1) => "The import made 1 assumption in {names}.",
+                (LossKind::Assumed, _) => "The import made {count} assumptions in {names}.",
+            },
         };
         let names = NoticeText::list_capped(names.into_iter().map(|name| name.chars().take(100).collect::<String>().into()).collect());
         s.notify_loss(code, NoticeText::format(template, [("count", count.to_string().into()), ("names", names)]));
@@ -114,13 +124,10 @@ pub(super) fn source_failure(layer: &rustgis_map::qgis::ProjectLayer) -> &'stati
 /// A missing file must not take the layer and its appearance with it.
 pub(super) fn placeholder(s: &mut Session, layer: &rustgis_map::qgis::ProjectLayer) -> Result<String, String> {
     use rustgis_data::GeometryType;
-    let geometry = match layer.style.renderer.as_ref().map(|r| r.base_symbol()) {
-        Some(sym) if sym.size == 0. && sym.fill.a() == 0 => GeometryType::Polyline,
-        Some(sym) if sym.size == 0. => GeometryType::Polygon,
-        _ => GeometryType::Point,
-    };
+    let geometry = layer.style.geometry_hint.unwrap_or(GeometryType::Point);
     let id = super::layer::add_dataset(s, rustgis_data::Dataset::new(&layer.name, geometry, vec![]));
     let added = s.map_mut().layer_mut(id).ok_or("Missing imported layer")?;
+    added.visible = layer.visible;
     layer.style.apply(added);
     Ok(added.name.clone())
 }

@@ -8594,7 +8594,13 @@ impl RustGisApp {
                     .map(|&(_, cmd, exts, label, purpose)| (cmd, exts, label, purpose))
                     .ok_or_else(|| format!("unknown item '{kind}'"))?;
                 if let Some(open) = &self.services.open_async {
-                    self.ui.pending_open = Some(cmd);
+                    // Browser layer and map documents route by extension. With no pending
+                    // command, cancelling the picker cannot redirect a later drag and drop.
+                    let routes_by_extension = cfg!(target_arch = "wasm32") && matches!(purpose, "arcgisProject" | "qgisProject");
+                    if routes_by_extension && self.embedded {
+                        return Err(tl!("Embedded sessions open peer project JSON only").to_string());
+                    }
+                    self.ui.pending_open = (!routes_by_extension).then_some(cmd);
                     if let Some(snapshot) = &self.services.open_options {
                         snapshot(&self.ui);
                     }

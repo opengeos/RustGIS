@@ -217,6 +217,7 @@ fn expression(text: &str) -> Option<(String, Option<String>)> {
     }
     let mut args = Vec::new();
     let mut field = None;
+    let mut text_prefix = false;
     let mut rest = text.trim();
     loop {
         if args.len() >= 32 {
@@ -234,11 +235,17 @@ fn expression(text: &str) -> Option<(String, Option<String>)> {
             if name.is_empty() {
                 return None;
             }
+            // Arcade may add two fields numerically. Concatenation is only certain
+            // once a quoted literal has made the left-to-right result text.
+            if !text_prefix && !args.is_empty() {
+                return None;
+            }
             field = Some(name.to_string());
             args.push(format!("to_string(\"{}\")", name.replace('"', "\"\"")));
             rest = tail;
         } else {
             let (s, tail) = literal(rest)?;
+            text_prefix = true;
             args.push(format!("'{}'", s.replace('\'', "''")));
             rest = tail;
         }

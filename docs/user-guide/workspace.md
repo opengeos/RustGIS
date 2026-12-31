@@ -341,6 +341,7 @@ the hidden default category use transparent symbols. A notice counts
 each symbol whose original opacity is lost. A class break with an omitted upper bound ends at zero.
 An explicit invalid bound drops that class with a notice. A unique value can come
 from a field or a simple concatenation such as `$feature.city + ", " + $feature.state`.
+A sum of two fields is reported as an unsupported expression.
 A single group's heading is kept over the classes; the headings of several groups are counted.
 Other expressions, marker artwork, labels, pop-ups, tables and raster layers are among
 the details reported in Messages. The returned `notes` give the layer, loss code and count.

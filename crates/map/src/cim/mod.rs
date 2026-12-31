@@ -11,7 +11,7 @@ use rustgis_data::{GeometryType, loss::LossCode};
 use std::collections::{HashMap, HashSet};
 
 pub const MAX_BYTES: usize = 8 << 20;
-pub const TOO_LARGE: &str = "ArcGIS Pro document exceeds the import limits. Export fewer layers in a separate file.";
+pub const TOO_LARGE: &str = "ArcGIS Pro document exceeds the import limits. Simplify the document or export a smaller one.";
 
 pub fn is_file(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case("lyrx") || e.eq_ignore_ascii_case("mapx"))
@@ -104,7 +104,6 @@ impl Coverage<'_> {
             // CIM v2/v3 layer and symbol properties. Ignore only explicit
             // settings equivalent to the imported layer's own defaults.
             match item.kind() {
-                "CIMFeatureLayer" if k.eq_ignore_ascii_case("selectable") && v.is_true() => continue,
                 "CIMFeatureLayer" | "CIMGroupLayer" if k.eq_ignore_ascii_case("refreshRate") && matches!(v.num(), Some(-1. | 0.)) => {
                     continue;
                 }
@@ -190,8 +189,8 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, Str
                         "highPrecision",
                     ],
                 );
-            } else {
-                c.omitted("spatialReference", crs)
+            } else if crs.present() {
+                project.crs_error = Some("the spatial reference does not name a supported coordinate system".into());
             }
             c.rest(map, &["name", "layers", "spatialReference"]);
         } else {
@@ -252,7 +251,7 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, Str
                     project.groups.push(ProjectGroup {
                         name: c.name.clone(),
                         checked,
-                        expanded: v.get("expanded").enabled(),
+                        expanded: v.get("expanded").is_true(),
                         parent,
                         transparency,
                         min_scale: None,
@@ -278,11 +277,18 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, Str
                     let categories_by = renderer.as_ref().and_then(|r| {
                         r.expression().map(|e| qgis::CategoriesBy { qgis: e.to_owned(), first: Some((r.base_symbol(), vec![], vec![])) })
                     });
-                    let style =
-                        Style { field_display: field_display(table, &mut c)?, renderer, categories_by, transparency, ..Default::default() };
+                    let geometry_hint = renderer_geometry(render);
+                    let style = Style {
+                        field_display: field_display(table, &mut c)?,
+                        renderer,
+                        categories_by,
+                        transparency,
+                        geometry_hint,
+                        ..Default::default()
+                    };
                     let source = connection(table.get("dataConnection"), dir, &mut c).unwrap_or_else(|| {
                         c.lost(LossCode::DroppedArcgisLayer, "dataConnection");
-                        empty(render)
+                        empty(geometry_hint.unwrap_or(GeometryType::Point))
                     });
                     project.layers.push(ProjectLayer {
                         id,
@@ -361,12 +367,26 @@ fn field_display(table: Item<'_>, c: &mut Coverage<'_>) -> Result<std::collectio
 }
 
 /// Missing data still leaves an editable layer, including on the web.
-fn empty(render: Item<'_>) -> Source {
-    let geometry = match render.get("symbol").get("symbol").kind() {
-        "CIMPolygonSymbol" => GeometryType::Polygon,
-        "CIMLineSymbol" => GeometryType::Polyline,
-        _ => GeometryType::Point,
+fn renderer_geometry(render: Item<'_>) -> Option<GeometryType> {
+    let geometry = |owner: Item<'_>, key| match owner.get(key).get("symbol").kind() {
+        "CIMPolygonSymbol" => Some(GeometryType::Polygon),
+        "CIMLineSymbol" => Some(GeometryType::Polyline),
+        "CIMPointSymbol" => Some(GeometryType::Point),
+        _ => None,
     };
+    match render.kind() {
+        "CIMUniqueValueRenderer" => render
+            .list("groups")
+            .into_iter()
+            .flat_map(|group| group.list("classes"))
+            .find_map(|class| geometry(class, "symbol"))
+            .or_else(|| geometry(render, "defaultSymbol")),
+        "CIMClassBreaksRenderer" => render.list("breaks").into_iter().find_map(|class| geometry(class, "symbol")),
+        _ => geometry(render, "symbol"),
+    }
+}
+
+fn empty(geometry: GeometryType) -> Source {
     Source::Memory {
         geometry,
         crs: None,
@@ -421,7 +441,9 @@ fn connection(v: Item<'_>, dir: &str, c: &mut Coverage<'_>) -> Option<Source> {
     let table = match v.get("workspaceFactory").text() {
         "FileGDB" | "SQLite" | "GeoPackage" => Some(dataset.to_owned()),
         factory @ ("Shapefile" | "FileSystem" | "DelimitedTextFile" | "") => {
-            if !dataset.is_empty() && !path.to_ascii_lowercase().ends_with(&format!("/{}", dataset.to_ascii_lowercase())) {
+            let lower_path = path.to_ascii_lowercase();
+            let split_shapefile = factory == "Shapefile" && !lower_path.ends_with(".shp");
+            if !dataset.is_empty() && (split_shapefile || !lower_path.ends_with(&format!("/{}", dataset.to_ascii_lowercase()))) {
                 path = std::path::Path::new(&path).join(dataset).to_string_lossy().into_owned();
             }
             if factory == "Shapefile" && !path.to_ascii_lowercase().ends_with(".shp") {

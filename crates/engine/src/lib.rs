@@ -3135,8 +3135,13 @@ impl Session {
     /// project, or reaches a file or a service, goes into the session's log (#797).
     pub fn run(&mut self, id: &str, params: &Value) -> CmdResult {
         // Before the policy plan or the journal makes a copy of inline document text.
-        if id == crate::cmd::arcgis_pro::ID {
-            crate::cmd::arcgis_pro::check_size(params)?;
+        if id == crate::cmd::arcgis_pro::ID
+            && let Err(error) = crate::cmd::arcgis_pro::check_size(params)
+        {
+            if self.depth == 0 {
+                self.merge = None;
+            }
+            return Err(error);
         }
         self.command_epilogue(id, params, |s| {
             let native_maintenance = s.depth == 0 && s.policy_ingress_idle();
