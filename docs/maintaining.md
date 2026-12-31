@@ -310,6 +310,10 @@ without them.
 Projects, map files and layer files with a GrADS descriptor added by path with `"undef": false`
 (#3888) require `grads-undef-kept`: the layer keeps the descriptor's `UNDEF` cells as values, and an
 older reader refuses it instead of reading them as no data and saving it again without the choice.
+The same files with a GrADS descriptor added by path with `"variable"` or `"index"` require
+`grads-grid`, as does a saved `layer.addData`, `layer.addUrl` or `layer.addDownload` command that
+gives either, and a saved `layer.repairSource` whose `"table"` names a grid of a descriptor: an older
+reader would read the first variable, level and time instead.
 By address the grid is kept as a GeoTIFF with no no-data value, which needs nothing. A saved
 `layer.addData`, `layer.addUrl` or `layer.addDownload` command with `"undef"` needs nothing either:
 an older RustGIS says it ignores the key when it runs.
@@ -430,12 +434,25 @@ saving it again without it. Saved `layout.addElement` and `layout.update` comman
 alignment needs nothing. A saved `layout.import` whose `text` has a justified text requires it as
 well, and a layout file (`.rgislayout`) with one lists it in its header.
 
+A text with a polygon boundary requires `layout-text-polygon` in a project, a layout file
+or a layout saved as a report template. The optional `flowPolygon` array holds 3 to 128
+corners in fractions of the text box, measured from its top left. The source stays in
+`text`, including words outside the polygon. Saved `layout.addElement` and `layout.update`
+commands giving a boundary require it, as do inline layouts in `layout.import` and
+`report.existingTemplate`, including in scripts. Omission leaves a boundary unchanged on
+update. An explicit `null` removes it. Rectangular text requires no new capability.
+
 Projects with a layout text whose marks are read (`markup` on a text element, #5198) require
 `layout-text-markup`, so an older reader refuses them instead of drawing the marks as typed and
 saving it again without it. Saved `layout.addElement` and `layout.update` commands with
 `"markup": true` require it too, since an older reader ignores the key; `false` and `null` need
 nothing. A saved `layout.import` whose `text` has such a text requires it as well, and a layout
-file (`.rgislayout`) with one lists it in its header.
+file (`.rgislayout`) with one lists it in its header. A part in a size of its own
+(`{size=8}…{/size}`) requires `layout-text-markup-size` besides, since a reader of the other marks
+draws that one as typed, also with nothing in it: in a layout, a layout file or a saved
+`layout.import`, and in a saved `layout.addElement` with `"markup": true` or `layout.update` without
+`"markup": false` whose `text` has one. A saved `layout.update` with `"markup": true` and no `text`
+requires it too, since the element it changes, known only when it runs, may hold one.
 
 Projects with a layout text drawn as typed (`literal` on a text element, #5303) require
 `layout-text-literal`, so an older reader refuses them instead of filling in its dynamic text and

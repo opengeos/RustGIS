@@ -124,6 +124,7 @@ pub fn start() {
                         host_queue.clone(),
                     ));
                     app.embedded = embedded;
+                    app.web_preview = preview;
                     if let Some(l) = asked {
                         app.ui.language = l.code().to_string();
                     }

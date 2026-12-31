@@ -184,9 +184,21 @@ standard deviation is the population one (divided by n), as in Summary Statistic
 whole numbers is added up exactly, so a sum, minimum or maximum past 2^53 keeps all its digits;
 when a column mixes whole numbers past 2^53 with decimals, a notice says how many were rounded. A
 sum or mean too large for a decimal number is left out, with a notice. A text or date column gives
-its count, distinct values (up to 100,000 entries or 8 MiB of distinct text; beyond either bound, a notice gives the lower bound), and
-first and last in order. The count runs in the background in the desktop app, with progress and
-Cancel. Scripts run `table.statistics` (`"layer"`, `"field"` or `"index"` (the field's zero-based position in dataset order, for columns of the same name; Move Left/Right does not change it), and `"selected"` for the selected rows only), which
+its count, distinct values, and first and last values in order. Column Statistics keeps up to
+100,000 distinct values and 8 MiB of distinct text. Reaching either limit still gives an exact
+count. If another distinct value would exceed either limit, a notice reports the distinct count
+as a lower bound.
+
+For date-times, `distinct` counts the different ways the stored values are written. For example,
+in a field set to `America/Chicago`, `2026-03-05T14:30:00` and `2026-03-05T20:30:00Z` count as
+two distinct values. They represent the same moment, so Summary Statistics counts them once
+with `UNIQUE`.
+
+For `min` and `max`, Column Statistics compares clock times if none of the date-times counted
+have a UTC offset. Otherwise it compares instants. When the rows mix values with and without
+offsets, it reads those without an offset in the field's time zone, or in UTC if no zone is set.
+
+The count runs in the background in the desktop app, with progress and Cancel. Scripts run `table.statistics` (`"layer"`, `"field"` or `"index"` (the field's zero-based position in dataset order, for columns of the same name; Move Left/Right does not change it), and `"selected"` for the selected rows only), which
 answers the same numbers as JSON, with `"definitionQuery"` (whether a query was applied) and
 `"hiddenByQuery"` (how many rows it left out). Headless scripts can call it synchronously. In a desktop
 window, use the column menu or a direct attached-MCP command; synchronous script and embedded
@@ -3180,7 +3192,14 @@ commands described here aren't on the tab or part of the extension, and run whet
   attribute table (which stays open and comes back when the section is left; a table in its own window stays there):
   **Add Row** adds a row (its box switches the point in use or out, a point out is left out of every fit), and each row is the
   column and row in the raster's file and the longitude and latitude, in WGS 84 whatever the map uses, where it
-  belongs. A point is `[column, row, x, y]` or `[column, row, x, y, on]`, with `on` `true`, `false`, `1` or `0`
+  belongs. **Undo Points** and **Redo Points**, beside **Add Row**, take back and bring back the last change of the table, up
+  to 50 steps each way (and up to 8 MB of what they hold: a note under the buttons says when older ones were let go): removing,
+  adding or picking a row, a mark dragged, points loaded, Convert Points, and what was typed in a cell as one. They
+  are the table's own, the project's Undo is not changed by them, and moving the points to another layer ends them. **Keep
+  Numbers** ends them too (the earlier steps' numbers were read in the other system). A transformation chosen on its own is not
+  undone with the rows; a load or Convert Points brings back the transformation and the system it changed, and Undo or Redo
+  refuses to bring back points of a projected system under *Shift and scale only*, which takes degrees. A point
+  is `[column, row, x, y]` or `[column, row, x, y, on]`, with `on` `true`, `false`, `1` or `0`
   (another value is refused), and more than 1000 points are refused, with or without `transform`. The
   **Transformation** list picks the fit (*Shift and scale only*, the default, places the layer itself;
   any other warps it). Applying on a scan laid over the view (a picture with no place of its own, from a
