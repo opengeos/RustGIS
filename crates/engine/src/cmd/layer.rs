@@ -10728,7 +10728,8 @@ fn package_address(url: &str) -> Option<rustgis_data::DataError> {
 pub fn package_name(url: &str) -> Option<String> {
     let full = rustgis_data::address::percent_decode(&url_last_segment(url));
     let held = |c: char| !c.is_control() && !matches!(c, '<' | '>' | '"' | '|' | '*' | '?' | ':' | '/' | '\\');
-    let (name, ext) = bounded_name_parts(&full.chars().map(|c| if held(c) { c } else { '_' }).collect::<String>());
+    let named: String = full.chars().map(|c| if held(c) { c } else { '_' }).collect();
+    let (name, ext) = bounded_name_parts(&named, MAX_FILE_NAME);
     rustgis_data::formats::esri_package(&ext)?;
     Some(name)
 }
@@ -10786,6 +10787,11 @@ fn url_reach(p: &Value) -> crate::policy::Effects {
 /// The longest file name [`url_file_name`] keeps.
 const MAX_URL_FILE_NAME: usize = 120;
 
+/// The longest name a file on this computer has: a package's keeps it, so its folder is the one the
+/// same file added from this computer unpacks to.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_FILE_NAME: usize = 255;
+
 /// The notice to give when [`url_file_name`] cut `url`'s file name, which names the layer unless
 /// `p` gives a `name` (#2639); `command` is the command's title. None when it wasn't cut, a name
 /// is given, or the download (`bytes`) is a zip, whose layers are named by the files in it. A
@@ -10814,19 +10820,19 @@ pub(crate) fn url_name_cut(command: &str, url: &str, p: &Value, bytes: &[u8]) ->
 
 /// The bounded name and original lowercase extension, shared by the reader and capability checks.
 fn url_file_name_parts(url: &str) -> (String, String) {
-    bounded_name_parts(&url_last_segment(url))
+    bounded_name_parts(&url_last_segment(url), MAX_URL_FILE_NAME)
 }
 
-/// The file name `full` cut to [`MAX_URL_FILE_NAME`], and its lowercase extension.
-fn bounded_name_parts(full: &str) -> (String, String) {
+/// The file name `full` cut to `max` characters, and its lowercase extension.
+fn bounded_name_parts(full: &str, max: usize) -> (String, String) {
     let raw_ext = Path::new(full).extension().and_then(|e| e.to_str());
     let ext = raw_ext.map(str::to_ascii_lowercase).unwrap_or_default();
-    // At most 120 characters, keeping an extension shorter than 60 (a long `.shp` name is still one).
+    // An extension shorter than 60 is kept (a long `.shp` name is still one).
     let last: String = match raw_ext {
-        Some(e) if full.chars().count() > MAX_URL_FILE_NAME && e.chars().count() < 60 => {
-            format!("{}.{e}", full.chars().take(MAX_URL_FILE_NAME - 1 - e.chars().count()).collect::<String>())
+        Some(e) if full.chars().count() > max && e.chars().count() < 60 => {
+            format!("{}.{e}", full.chars().take(max - 1 - e.chars().count()).collect::<String>())
         }
-        _ => full.chars().take(MAX_URL_FILE_NAME).collect(),
+        _ => full.chars().take(max).collect(),
     };
     (last, ext)
 }

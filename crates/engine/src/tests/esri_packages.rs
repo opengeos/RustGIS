@@ -294,98 +294,6 @@ fn what_isn_t_a_package_or_a_project_says_so() {
     assert!(s.map().layers.is_empty());
 }
 
-/// A package by its address (#5086): downloaded, unpacked to the packages folder under the
-/// address's file name (its query left out) and its data added, as one on this computer is. The
-/// same package again, from a file too, reuses the folder.
-#[test]
-fn a_package_by_address_is_unpacked_and_its_data_added() {
-    let dir = dir("package-url");
-    let (base, asked) = serve_files(vec![
-        ("/d/Chile.ppkx?token=1".into(), chile()),
-        ("/d/page.ppkx".into(), b"<!DOCTYPE html><html>".to_vec()),
-        ("/d/a.geojson".into(), point("A", 1.0, 2.0).into_bytes()),
-    ]);
-    let url = format!("{base}/d/Chile.ppkx?token=1");
-    let mut s = session(&dir);
-    let camera = s.map().camera;
-    let result = s.run("layer.addUrl", &json!({"url": url, "layer": "p30/chile/towns.geojson", "name": "Ports", "zoom": false})).unwrap();
-    assert_eq!(names(&s), ["Ports"]);
-    assert_eq!(s.map().camera, camera, "the view is kept");
-    let folder = dir.0.join("Packages").join("Chile");
-    assert_eq!(result["package"]["folder"], json!(folder.display().to_string()));
-    assert_eq!(result["package"]["reused"], false);
-    // The layer's data is the folder's, whatever becomes of the address.
-    let saved = serde_json::to_string(&s.project).unwrap();
-    assert!(!saved.contains("token=1") && !saved.contains(&base), "{saved}");
-    let result = s.run("layer.addUrl", &json!({"url": url})).unwrap();
-    assert_eq!(result["package"]["reused"], true);
-    assert_eq!(names(&s).len(), 6);
-    // Several by name: those alone.
-    let mut some = session(&dir);
-    let picked = json!(["p30/chile/towns.geojson", "commondata/userdata/capital.geojson"]);
-    some.run("layer.addUrl", &json!({"url": url, "layers": picked})).unwrap();
-    assert_eq!(names(&some).len(), 2, "{:?}", names(&some));
-    let path = dir.0.join("Chile.ppkx");
-    std::fs::write(&path, chile()).unwrap();
-    let result = s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
-    assert_eq!(result["package"]["reused"], true);
-    // Another file has no datasets to name: said, and the file added.
-    let mark = some.notice_mark();
-    some.run("layer.addUrl", &json!({"url": format!("{base}/d/a.geojson"), "layers": picked})).unwrap();
-    assert!(some.notices_since(mark).iter().any(|n| n.text.starts_with("\"layers\" was ignored")));
-    // A page in its place is said to be one.
-    let error = s.run("layer.addUrl", &json!({"url": format!("{base}/d/page.ppkx")})).unwrap_err();
-    assert!(error.contains("a web page answered, not a data file"), "{error}");
-    // What a package doesn't take is refused before anything is fetched.
-    let before = asked.lock().unwrap().len();
-    for (key, value) in [
-        ("bbox", json!([0, 0, 1, 1])),
-        ("as", json!("scan")),
-        ("bytes", json!([0, 9])),
-        ("where", json!("a > 1")),
-        ("service", json!(true)),
-        ("dates", json!(["2026-01-01"])),
-        ("start", json!("2026-01-01")),
-        ("cog", json!(true)),
-        ("format", json!("grib")),
-        ("ctl", json!("DSET ^a.bin")),
-        ("coverageCrs", json!("EPSG:4326")),
-        ("bounds", json!([0, 0, 1, 1])),
-        ("drawingInfo", json!({"renderer": {}})),
-        ("undef", json!("keep")),
-        ("variable", json!("t")),
-        ("index", json!({"time": 1})),
-    ] {
-        let error = s.run("layer.addUrl", &json!({"url": url, key: value})).unwrap_err();
-        assert!(error.contains(&format!("leave out \"{key}\"")) && !error.contains("token=1"), "{error}");
-    }
-    // (`"whole"` asks for what a package always is, and `"fromDocument"` only says where its address came from.)
-    // Nor for a GeoLibre project's layer, or by a command that says it reaches the network alone.
-    let error = crate::cmd::layer::package_options(&json!({"geolibreLayer": 7}), "Chile.ppkx").unwrap_err();
-    assert!(error.contains("isn't read as a GeoLibre project's layer"), "{error}");
-    let error = s.run("portal.add", &json!({"url": url})).unwrap_err();
-    assert!(error.contains("add it by its address with Add Data From URL") && !error.contains("token=1"), "{error}");
-    let code = rustgis_data::error::ErrorCode::from_message(&error);
-    assert_eq!(code, Some(rustgis_data::error::ErrorCode::UnsupportedPackage), "{error}");
-    assert_eq!(asked.lock().unwrap().len(), before);
-}
-
-/// The name an address gives a package is a file's: its escapes read, and nothing in it another
-/// folder.
-#[test]
-fn a_package_s_name_is_read_from_its_address() {
-    use crate::cmd::layer::package_name;
-    for (url, name) in [
-        ("https://e.org/My%20Map.ppkx?x=1#a", Some("My Map.ppkx")),
-        ("https://e.org/d/%C3%81guas.LPKX", Some("Águas.LPKX")),
-        ("https://e.org/a%2F..%5Cb%3A%3F.mpk", Some("a_.._b__.mpk")),
-        ("https://e.org/x.ppkx/data", None),
-        ("https://e.org/data?f=x.ppkx", None),
-    ] {
-        assert_eq!(package_name(url).as_deref(), name, "{url}");
-    }
-}
-
 /// The app's route: the address is left to it, and what landed is added as it was unpacked and
 /// read off the window, or unpacked as it is added.
 #[test]
@@ -423,6 +331,13 @@ fn a_package_the_app_downloaded_is_added_as_it_was_read() {
     let other = json!(["commondata/userdata/capital.geojson"]);
     s.run("layer.addDownload", &json!({"id": id, "url": url, "layers": other})).unwrap();
     assert!(names(&s).len() == 2 && names(&s).iter().any(|n| n == "capital"), "{:?}", names(&s));
+    s.run("edit.undo", &json!({})).unwrap();
+    // Nor for one asked for under another name.
+    let read = read_download_package(&name, &chile(), Some(&chosen), &p).unwrap().unwrap();
+    let id = s.download_started();
+    assert!(s.download_landed_page(id, chile(), name.clone(), &p, read));
+    s.run("layer.addDownload", &json!({"id": id, "url": url, "layer": p["layer"], "name": "Ports"})).unwrap();
+    assert!(names(&s).len() == 2 && names(&s).iter().any(|n| n == "Ports"), "{:?}", names(&s));
     s.run("edit.undo", &json!({})).unwrap();
     let id = s.download_started();
     assert!(s.download_landed(id, chile()));

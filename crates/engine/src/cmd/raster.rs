@@ -1779,7 +1779,8 @@ pub(crate) struct PreparedDownload {
 #[cfg(not(target_arch = "wasm32"))]
 impl PreparedDownload {
     pub(crate) fn new(name: String, p: &Value, read: DownloadRead) -> Self {
-        let options = DOWNLOAD_READ_OPTIONS.iter().filter_map(|&key| p.get(key).map(|value| (key.to_string(), value.clone()))).collect();
+        let kept = DOWNLOAD_READ_OPTIONS.iter().chain(&["name"]);
+        let options = kept.filter_map(|&key| p.get(key).map(|value| (key.to_string(), value.clone()))).collect();
         Self { name, options, read }
     }
 
@@ -1787,7 +1788,9 @@ impl PreparedDownload {
     pub(super) fn for_request(self, name: &str, p: &Value) -> Option<DownloadRead> {
         // A null is an option not given: the app leaves it out of what it reads with.
         let same = |key: &str| self.options.get(key).filter(|v| !v.is_null()) == p.get(key).filter(|v| !v.is_null());
-        (self.name == name && DOWNLOAD_READ_OPTIONS.iter().all(|key| same(key))).then_some(self.read)
+        // A package's one dataset is read under the name asked for it.
+        let named = !matches!(self.read, DownloadRead::Package(_)) || same("name");
+        (self.name == name && named && DOWNLOAD_READ_OPTIONS.iter().all(|key| same(key))).then_some(self.read)
     }
 }
 

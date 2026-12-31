@@ -8332,7 +8332,8 @@ mod tests {
     }
 
     /// A package whose token moves to a login (#5086): the folder asked for is used though the
-    /// login binds another address to it, and a download that fails brings the form back.
+    /// login binds another address to it, and a download that fails brings the form back,
+    /// unless another dialog was opened meanwhile.
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     #[test]
     fn a_package_with_a_login_keeps_its_folder_and_its_form() {
@@ -8341,30 +8342,40 @@ mod tests {
             return;
         }
         let _turn = crate::fetching::turn();
-        cache::set_fetcher(|_, done| done(Err("offline".into())));
-        let clean = "https://move-ui757.example/Chile.ppkx";
-        let mut h = move_token_dialog("addUrl", &format!("{clean}?token=RGSYNTH_package5086"));
-        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let log = asked.clone();
-        let app = h.state_mut();
-        app.ui.ask_packages_folder = true;
-        app.services.path_picker = true;
-        app.services.open_async = Some(Box::new(move |purpose| log.lock().unwrap().push(purpose.to_string())));
-        choose_move(&mut h);
-        h.get_by_label("Move and Add").click();
-        h.run_steps(3);
-        let app = h.state_mut();
-        assert!(app.dialogs.open.is_none() && app.ui.downloads.is_empty(), "nothing is fetched before the answer");
-        let purpose = asked.lock().unwrap().last().cloned().expect("a folder was asked for");
-        let chosen = std::env::temp_dir().join("rustgis-chosen-5086");
-        assert!(app.answer_path_then(&purpose, std::slice::from_ref(&chosen)));
-        assert_eq!(app.ui.downloads.len(), 1);
-        let id = app.ui.downloads[0].id;
-        assert_eq!(app.ui.package_folders, [(id, chosen)]);
-        app.poll_data_downloads();
-        assert_eq!(app.dialogs.open, Some("addUrl"));
-        assert_eq!(app.dialogs.text, clean);
-        assert!(!app.dialogs.error.as_ref().unwrap().contains("RGSYNTH"));
+        for replaced in [false, true] {
+            cache::set_fetcher(|_, done| done(Err("offline".into())));
+            let clean = "https://move-ui757.example/Chile.ppkx";
+            let mut h = move_token_dialog("addUrl", &format!("{clean}?token=RGSYNTH_package5086"));
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = asked.clone();
+            let app = h.state_mut();
+            app.ui.ask_packages_folder = true;
+            app.services.path_picker = true;
+            app.services.open_async = Some(Box::new(move |purpose| log.lock().unwrap().push(purpose.to_string())));
+            choose_move(&mut h);
+            h.get_by_label("Move and Add").click();
+            h.run_steps(3);
+            let app = h.state_mut();
+            assert!(app.dialogs.open.is_none() && app.ui.downloads.is_empty(), "nothing is fetched before the answer");
+            let purpose = asked.lock().unwrap().last().cloned().expect("a folder was asked for");
+            if replaced {
+                app.run("ui.dialog", json!({"name": "addUrl"})).unwrap();
+                app.dialogs.open = None;
+            }
+            let chosen = std::env::temp_dir().join("rustgis-chosen-5086");
+            assert!(app.answer_path_then(&purpose, std::slice::from_ref(&chosen)));
+            assert_eq!(app.ui.downloads.len(), 1);
+            let id = app.ui.downloads[0].id;
+            assert_eq!(app.ui.package_folders, [(id, chosen)]);
+            app.poll_data_downloads();
+            if replaced {
+                assert!(app.dialogs.open.is_none() && app.dialogs.url_retry.is_none(), "the form replaced doesn't come back");
+                continue;
+            }
+            assert_eq!(app.dialogs.open, Some("addUrl"));
+            assert_eq!(app.dialogs.text, clean);
+            assert!(!app.dialogs.error.as_ref().unwrap().contains("RGSYNTH"));
+        }
     }
 
     #[test]

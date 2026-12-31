@@ -1571,6 +1571,16 @@ mod tests {
         let mut app = RustGisApp::new(Session::new(Project::default()));
         app.ui.ask_packages_folder = true;
 
+        // What a package doesn't take is refused before its folder is asked for.
+        crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(chosen.display().to_string()));
+        for key in ["cog", "cube"] {
+            let mut p = p.clone();
+            p[key] = json!(true);
+            let error = app.run("ui.addUrl", p).unwrap_err();
+            assert!(error.contains(&format!("leave out \"{key}\"")), "{error}");
+        }
+        assert!(app.ui.downloads.is_empty() && crate::dialogs::PICKED.with(|p| p.borrow().is_some()), "no folder was asked for");
+
         crate::dialogs::PICKED.with(|p| *p.borrow_mut() = None);
         app.run("ui.addUrl", p.clone()).unwrap();
         assert!(app.ui.downloads.is_empty(), "cancelled, nothing is fetched");
