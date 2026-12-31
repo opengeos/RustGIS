@@ -343,6 +343,28 @@ fn the_credits_joined_are_saved_and_end_with_another_credit() {
     assert_eq!((last.name.as_str(), last.credits_shown()), ("Both (2)", vec![joined]));
 }
 
+/// Set back to its file's credit, a summary shows what the Copyright tag holds at once, not only once
+/// the project is opened again.
+#[test]
+fn a_summary_set_back_to_its_files_credit_shows_the_tags_text() {
+    let (mut s, names) = years(&[None, None]);
+    credit(&mut s, &names[0], "© Fundação IBGE");
+    credit(&mut s, &names[1], "Agency B");
+    let out = s.run("cube.reduce", &json!({"layers": names, "stat": "mean"})).unwrap();
+    let id = out["layers"][0].as_u64().unwrap() as u32;
+    let credits = |s: &Session| s.map().layer(id).unwrap().credits_shown().into_iter().map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(credits(&s), ["© Fundação IBGE", "Agency B"]);
+    let tag = "(c) Funda??o IBGE | Agency B";
+    assert_eq!(s.run("layer.credit", &json!({"layer": id, "credit": null})).unwrap()["credit"], tag);
+    assert_eq!(credits(&s), [tag]);
+    let saved = serde_json::to_string(&s.project).unwrap();
+    let mut again = new_session(Project::default());
+    again.run("project.openText", &json!({"text": saved})).unwrap();
+    assert_eq!(credits(&again), [tag]);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(credits(&s), ["© Fundação IBGE", "Agency B"]);
+}
+
 /// Outside what #5081 names: a trend's rasters have no credit yet, rather than one not followed
 /// through every route.
 #[test]

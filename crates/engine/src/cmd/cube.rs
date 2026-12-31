@@ -1986,9 +1986,12 @@ pub fn add_outputs(s: &mut Session, rasters: Vec<Raster>, dates: usize) -> CmdRe
 
 /// A trend's (or a summary's) output as the layer it adds, with its name: its GeoTIFF written, so
 /// it is made on any thread.
-pub(crate) fn output_layer(r: Raster) -> Result<(String, rustgis_map::raster::RasterLayer), String> {
+pub(crate) fn output_layer(mut r: Raster) -> Result<(String, rustgis_map::raster::RasterLayer), String> {
     let name = r.name.clone();
     let tif = raster::geotiff::write_all(&r).map_err(|e| e.to_string())?;
+    // The file's credit is what its tag holds, as when the project is opened again: the text it
+    // can't hold is the layer's ([`add_output`]).
+    r.copyright = r.copyright.as_deref().map(raster::tag_text).filter(|c| !c.is_empty());
     let file: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
     let named = class_values(&r);
     let mut layer = rustgis_map::raster::RasterLayer::from_written(r, format!("{file}.tif"), tif);
