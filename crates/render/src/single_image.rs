@@ -293,6 +293,20 @@ fn zoom_res(zoom: u8, tile_size: u32) -> f64 {
 /// crosses the antimeridian, or the service failed to draw it): the layer is drawn in tiles
 /// instead.
 pub(crate) fn draw(pm: &mut Pixmap, req: &Request, t: &TileLayer, view: &View, flat: &Flat) -> Option<(bool, Option<String>)> {
+    let short = std::cell::Cell::new(false);
+    let (pending, error) = draw_noting(pm, req, t, view, flat, &short)?;
+    Some((pending, error.or_else(|| short.get().then(|| "there isn't enough memory to blend its picture".to_string()))))
+}
+
+/// [`draw`], with `short` set when a picture isn't drawn for want of the memory to blend it.
+fn draw_noting(
+    pm: &mut Pixmap,
+    req: &Request,
+    t: &TileLayer,
+    view: &View,
+    flat: &Flat,
+    short: &std::cell::Cell<bool>,
+) -> Option<(bool, Option<String>)> {
     let nothing = Some((false, None));
     // Not closer out than its service draws it (as its tiles).
     let Some(merc) = mercator_res(view, flat) else { return nothing };
@@ -364,13 +378,16 @@ pub(crate) fn draw(pm: &mut Pixmap, req: &Request, t: &TileLayer, view: &View, f
     // would leave it off where the systems bend apart).
     let warped = req.warp;
     let paint = |pm: &mut Pixmap, img: &Pixmap, at: [f64; 4]| {
-        crate::color_blend::drawn_apart(&mut pm.as_mut(), blend, |pm, blend| {
+        let drew = crate::color_blend::drawn_apart(&mut pm.as_mut(), blend, |pm, blend| {
             if warped {
                 paint_warped(pm, img, at, opacity, blend, quality, &place);
             } else {
                 crate::native_tiles::paint_blended(pm, img, at, at, opacity, blend, quality, &place);
             }
         });
+        if !drew {
+            short.set(true);
+        }
     };
     // The units a pixel of a picture at a logical pixel's detail, as on a standard screen.
     let logical_res = logical * (zoom_res(t.max_zoom, t.tile_size) / merc).max(1.0);

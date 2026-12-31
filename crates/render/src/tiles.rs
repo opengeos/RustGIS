@@ -13,7 +13,7 @@ use rustgis_map::layout::TextAlign;
 use rustgis_map::projection::Flat;
 use rustgis_map::{Camera, Map, Rgba, TileKind, TileLayer};
 use rustgis_tiles::{Frame, Kind, Spec};
-use tiny_skia::{Pixmap, PixmapPaint, Transform};
+use tiny_skia::{Pixmap, PixmapPaint};
 
 use crate::gpu_scene::{DrawCmd, MeshTile, TileQuad};
 use crate::raster::Place;
@@ -813,7 +813,7 @@ fn draw_layer(pm: &mut Pixmap, t: &TileLayer, frame: &Frame, labels: bool, scrat
     };
     let d = rustgis_tiles::draw(own, &spec(t), t.opacity, frame, labels);
     let paint = PixmapPaint { blend_mode: crate::blend_mode(t.blend), ..PixmapPaint::default() };
-    crate::color_blend::draw_pixmap(&mut pm.as_mut(), 0, 0, own.as_ref(), &paint, Transform::identity(), None);
+    crate::color_blend::place_pixmap(&mut pm.as_mut(), 0, 0, own.as_ref(), &paint);
     d
 }
 

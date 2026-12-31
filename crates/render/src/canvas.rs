@@ -629,9 +629,13 @@ impl Canvas {
         if self.rec.is_none() || mask.is_some() || blend.is_none() {
             let bounds = Rect::from_xywh(x as f32, y as f32, pixmap.width() as f32, pixmap.height() as f32);
             let bounds = bounds.and_then(|b| b.transform(transform));
+            let mut drew = true;
             self.on_pixels(bounds, |pm, (dx, dy)| {
-                crate::color_blend::draw_pixmap(&mut pm.as_mut(), x, y, pixmap, paint, transform.post_translate(dx, dy), mask);
+                drew = crate::color_blend::draw_pixmap(&mut pm.as_mut(), x, y, pixmap, paint, transform.post_translate(dx, dy), mask);
             });
+            if !drew {
+                self.mark_allocation_failed();
+            }
             return;
         }
         let at = transform.pre_translate(x as f32, y as f32);
@@ -827,7 +831,9 @@ impl Canvas {
             };
             // A padded child's pixels are moved back onto its map, then onto this one's.
             let at = self.moved(transform).pre_translate(-(child.pad.left as f32), -(child.pad.top as f32));
-            crate::color_blend::draw_pixmap(&mut self.pixels().as_mut(), 0, 0, child.pm.as_ref(), &paint, at, mask.as_ref());
+            if !crate::color_blend::draw_pixmap(&mut self.pixels().as_mut(), 0, 0, child.pm.as_ref(), &paint, at, mask.as_ref()) {
+                self.mark_allocation_failed();
+            }
             return;
         }
         let Some(drawing) = child.into_drawing() else {

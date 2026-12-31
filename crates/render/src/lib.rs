@@ -11366,8 +11366,8 @@ fn map_ground_res(view: &View, map: &Map) -> f64 {
     (view.camera.res * map.plane_ground_per_unit(view.camera.center)).max(1e-9)
 }
 
-/// tiny-skia's mode for `b`. Color and Luminosity are drawn by [`color_blend`], for tiny-skia's own
-/// leave dark colours too bright.
+/// tiny-skia's mode for `b`. Color and Luminosity are drawn by [`color_blend`], as tiny-skia's own
+/// ones leave dark colours too bright.
 pub(crate) fn blend_mode(b: rustgis_map::effects::Blend) -> tiny_skia::BlendMode {
     use rustgis_map::effects::Blend;
     match b {

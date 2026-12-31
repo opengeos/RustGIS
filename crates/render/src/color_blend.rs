@@ -3,7 +3,7 @@
 //! strong colour too bright. As the W3C's Compositing and Blending defines them, and as PDF and SVG
 //! viewers draw them.
 
-use tiny_skia::{BlendMode, Mask, PixmapMut, PixmapPaint, PixmapRef, PremultipliedColorU8, Transform};
+use tiny_skia::{BlendMode, Mask, PixmapMut, PixmapPaint, PixmapRef, PremultipliedColorU8, Rect, Transform};
 
 type Rgb = [f32; 3];
 
@@ -22,13 +22,23 @@ fn bright_of(mode: BlendMode) -> Option<Bright> {
     }
 }
 
-/// Whether `mode` is one drawn here: what is drawn with it goes through [`draw_pixmap`] or
-/// [`drawn_apart`], not straight to tiny-skia.
+/// Whether `mode` is one drawn here: what is drawn with it goes through
+/// [`place_pixmap`], [`draw_pixmap`] or [`drawn_apart`], not straight to tiny-skia.
 pub(crate) fn is_own(mode: BlendMode) -> bool {
     bright_of(mode).is_some()
 }
 
-/// `Pixmap::draw_pixmap`, right in every blend mode.
+/// `Pixmap::draw_pixmap` of a picture that lies pixel on pixel, right in every blend mode.
+pub(crate) fn place_pixmap(pm: &mut PixmapMut, x: i32, y: i32, pixmap: PixmapRef, paint: &PixmapPaint) {
+    match bright_of(paint.blend_mode) {
+        Some(bright) => composite(pm, (x, y), pixmap, paint.opacity.clamp(0.0, 1.0), None, bright),
+        None => pm.draw_pixmap(x, y, pixmap, paint, Transform::identity(), None),
+    }
+}
+
+/// `Pixmap::draw_pixmap`, right in every blend mode. `false` when there is no memory for the picture
+/// a turned or resized one is first drawn on, of the part of `pm` it reaches: nothing is drawn.
+#[must_use]
 pub(crate) fn draw_pixmap(
     pm: &mut PixmapMut,
     x: i32,
@@ -37,31 +47,47 @@ pub(crate) fn draw_pixmap(
     paint: &PixmapPaint,
     transform: Transform,
     mask: Option<&Mask>,
-) {
+) -> bool {
     let Some(bright) = bright_of(paint.blend_mode) else {
         pm.draw_pixmap(x, y, pixmap, paint, transform, mask);
-        return;
+        return true;
     };
     // A picture that lies pixel on pixel needs no copy of its own.
-    if transform.is_identity() {
-        composite(pm, (x, y), pixmap, paint.opacity.clamp(0.0, 1.0), mask, bright);
-        return;
+    let whole = |v: f32| (v.fract() == 0.0 && v.abs() < 1e6).then_some(v as i32);
+    let moved = Transform::from_translate(transform.tx, transform.ty) == transform;
+    if let (true, Some(dx), Some(dy)) = (moved, whole(transform.tx), whole(transform.ty)) {
+        composite(pm, (x.saturating_add(dx), y.saturating_add(dy)), pixmap, paint.opacity.clamp(0.0, 1.0), mask, bright);
+        return true;
     }
-    drawn_apart(pm, paint.blend_mode, |pm, blend_mode| {
-        pm.draw_pixmap(x, y, pixmap, &PixmapPaint { blend_mode, ..*paint }, transform, mask);
-    });
+    // The part of `pm` it reaches, with the pixel its smoothing spreads to.
+    let reach = Rect::from_xywh(x as f32, y as f32, pixmap.width() as f32, pixmap.height() as f32).and_then(|r| r.transform(transform));
+    let Some(reach) = reach else { return true };
+    let edge = |v: f32, side: u32| v.clamp(0.0, side as f32) as u32;
+    let (left, top) = (edge(reach.left().floor() - 1.0, pm.width()), edge(reach.top().floor() - 1.0, pm.height()));
+    let (right, bottom) = (edge(reach.right().ceil() + 1.0, pm.width()), edge(reach.bottom().ceil() + 1.0, pm.height()));
+    if right <= left || bottom <= top {
+        return true;
+    }
+    let Some(mut own) = crate::shadow::try_pixmap(right - left, bottom - top) else { return false };
+    let paint = PixmapPaint { blend_mode: BlendMode::SourceOver, ..*paint };
+    own.draw_pixmap(x, y, pixmap, &paint, transform.post_translate(-(left as f32), -(top as f32)), None);
+    composite(pm, (left as i32, top as i32), own.as_ref(), 1.0, mask, bright);
+    true
 }
 
 /// What `draw` draws on `pm` in `mode`, given the mode to draw it in: for the two of this module, on
-/// a clear picture as large, which is then composited.
-pub(crate) fn drawn_apart(pm: &mut PixmapMut, mode: BlendMode, draw: impl FnOnce(&mut PixmapMut, BlendMode)) {
-    let Some(bright) = bright_of(mode) else { return draw(pm, mode) };
-    let Some(mut own) = crate::shadow::try_pixmap(pm.width(), pm.height()) else {
-        log::debug!("no room to blend a {}x{} picture apart: its darkest colours are left too bright", pm.width(), pm.height());
-        return draw(pm, mode);
+/// a clear picture as large, which is then composited. `false`, with nothing drawn, when there is no
+/// memory for it.
+#[must_use]
+pub(crate) fn drawn_apart(pm: &mut PixmapMut, mode: BlendMode, draw: impl FnOnce(&mut PixmapMut, BlendMode)) -> bool {
+    let Some(bright) = bright_of(mode) else {
+        draw(pm, mode);
+        return true;
     };
+    let Some(mut own) = crate::shadow::try_pixmap(pm.width(), pm.height()) else { return false };
     draw(&mut own.as_mut(), BlendMode::SourceOver);
     composite(pm, (0, 0), own.as_ref(), 1.0, None, bright);
+    true
 }
 
 /// Composites `over`, its top left at `at`, on `pm`.
@@ -157,7 +183,7 @@ mod tests {
     fn laid(under: [u8; 4], over: [u8; 4], mode: BlendMode) -> [u8; 4] {
         let mut pm = filled(1, 1, under);
         let paint = PixmapPaint { blend_mode: mode, ..PixmapPaint::default() };
-        draw_pixmap(&mut pm.as_mut(), 0, 0, filled(1, 1, over).as_ref(), &paint, Transform::identity(), None);
+        assert!(draw_pixmap(&mut pm.as_mut(), 0, 0, filled(1, 1, over).as_ref(), &paint, Transform::identity(), None));
         pixel(&pm, 0, 0)
     }
 
@@ -190,25 +216,53 @@ mod tests {
     }
 
     /// Placed off the edges, masked and at an opacity, a picture reaches the same pixels however it
-    /// is drawn: as it lies, or moved on a picture of its own.
+    /// is drawn: as it lies, moved, or halved on a picture of its own no larger than it needs.
     #[test]
     fn a_moved_picture_is_blended_as_one_in_place() {
-        let over = filled(4, 4, [40, 40, 40, 255]);
-        let mut mask = Mask::new(6, 6).unwrap();
-        mask.data_mut().iter_mut().enumerate().for_each(|(i, m)| *m = if i % 6 == 1 { 0 } else { 255 });
+        let (over, twice) = (filled(4, 4, [40, 40, 40, 255]), filled(8, 8, [40, 40, 40, 255]));
+        let mut mask = Mask::new(9, 9).unwrap();
+        mask.data_mut().iter_mut().enumerate().for_each(|(i, m)| *m = if i % 9 == 1 { 0 } else { 255 });
         let paint = PixmapPaint { opacity: 0.5, blend_mode: BlendMode::Luminosity, ..PixmapPaint::default() };
-        let drawn = |(x, y): (i32, i32), ts| {
-            let mut pm = filled(6, 6, [200, 60, 40, 255]);
-            draw_pixmap(&mut pm.as_mut(), x, y, over.as_ref(), &paint, ts, Some(&mask));
+        let drawn = |over: &Pixmap, (x, y): (i32, i32), ts| {
+            let mut pm = filled(9, 9, [200, 60, 40, 255]);
+            let limit = crate::shadow::PIXMAP_LIMIT.replace(Some(36));
+            assert!(draw_pixmap(&mut pm.as_mut(), x, y, over.as_ref(), &paint, ts, Some(&mask)));
+            crate::shadow::PIXMAP_LIMIT.set(limit);
             pm
         };
-        for (x, y) in [(-1, -2), (3, 4), (1, 1)] {
-            let (placed, moved) = (drawn((x, y), Transform::identity()), drawn((0, 0), Transform::from_translate(x as f32, y as f32)));
-            for (i, j) in (0..6).flat_map(|j| (0..6).map(move |i| (i, j))) {
+        for (x, y) in [(-1, -2), (6, 7), (1, 1)] {
+            let (across, down) = (x as f32, y as f32);
+            let ways = [
+                drawn(&over, (x, y), Transform::identity()),
+                drawn(&over, (0, 0), Transform::from_translate(across, down)),
+                drawn(&twice, (0, 0), Transform::from_row(0.5, 0.0, 0.0, 0.5, across, down)),
+            ];
+            for (i, j) in (0..9).flat_map(|j| (0..9).map(move |i| (i, j))) {
                 let inside = (x..x + 4).contains(&(i as i32)) && (y..y + 4).contains(&(j as i32)) && i != 1;
                 let want = if inside { [153, 36, 20, 255] } else { [200, 60, 40, 255] };
-                assert!(near(pixel(&placed, i, j), want) && near(pixel(&moved, i, j), want), "{x} {y}: {i} {j}");
+                assert!(ways.iter().all(|pm| near(pixel(pm, i, j), want)), "{x} {y}: {i} {j}");
             }
         }
+    }
+
+    /// With no memory for the picture it needs, nothing is drawn and that is told.
+    #[test]
+    fn no_memory_to_blend_apart_is_told() {
+        let over = filled(4, 4, [40, 40, 40, 255]);
+        let paint = PixmapPaint { blend_mode: BlendMode::Color, ..PixmapPaint::default() };
+        let limit = crate::shadow::PIXMAP_LIMIT.replace(Some(1));
+        let mut pm = filled(6, 6, [200, 60, 40, 255]);
+        let half = Transform::from_scale(0.5, 0.5);
+        assert!(!draw_pixmap(&mut pm.as_mut(), 0, 0, over.as_ref(), &paint, half, None));
+        assert!(!drawn_apart(&mut pm.as_mut(), BlendMode::Color, |_, _| panic!("drawn")));
+        assert!(drawn_apart(&mut pm.as_mut(), BlendMode::Multiply, |_, _| ()));
+        crate::shadow::PIXMAP_LIMIT.set(limit);
+        assert_eq!(pm, filled(6, 6, [200, 60, 40, 255]));
+        // And a canvas isn't shown as if it were whole.
+        let limit = crate::shadow::PIXMAP_LIMIT.replace(Some(1));
+        let mut canvas = crate::Canvas::new(6, 6).unwrap();
+        canvas.draw_pixmap(0, 0, over.as_ref(), &paint, half, None);
+        crate::shadow::PIXMAP_LIMIT.set(limit);
+        assert!(canvas.allocation_failed());
     }
 }
