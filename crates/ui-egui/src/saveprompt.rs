@@ -260,8 +260,9 @@ fn asks_on_exit(app: &RustGisApp) -> bool {
 }
 
 /// Whether the app may close with its unsaved changes without asking: the user turned the question
-/// off, and what autosave keeps of them, if it is on, is written.
-fn closes_unasked(app: &mut RustGisApp) -> bool {
+/// off, and what autosave keeps of them, if it is on, is written. That is written here, which can
+/// take up to 30 seconds ([`crate::autosave::kept_for_exit`]).
+fn keeps_to_close_unasked(app: &mut RustGisApp) -> bool {
     !asks_on_exit(app) && crate::autosave::kept_for_exit(app)
 }
 
@@ -271,7 +272,7 @@ fn closes_unasked(app: &mut RustGisApp) -> bool {
 ///
 /// Quitting goes on at once when the user chose not to be asked then.
 pub(crate) fn ask(app: &mut RustGisApp, what: Discard) {
-    if what == Discard::Quit && closes_unasked(app) {
+    if what == Discard::Quit && keeps_to_close_unasked(app) {
         app.save_prompt.unasked = true;
         proceed(app, what);
         return;
@@ -368,7 +369,7 @@ pub(crate) fn close_requested(app: &mut RustGisApp, ctx: &egui::Context) {
     let awaiting_prompt_picker = app.save_prompt.after_save_picker && app.save_prompt.after_save.is_some();
     let awaiting_save_as = app.save_prompt.save_as_picker && !app.save_prompt.after_save_picker;
     let writing = saving(app) || awaiting_prompt_picker || awaiting_save_as;
-    if !writing && (!unsaved_here(app) || closes_unasked(app)) {
+    if !writing && (!unsaved_here(app) || keeps_to_close_unasked(app)) {
         return;
     }
     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

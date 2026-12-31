@@ -531,6 +531,9 @@ pub(crate) fn end(app: &mut RustGisApp) {
 /// Writes the copy that a close without asking leaves for the next start, and waits for it: false
 /// when it failed or didn't finish in time, so that closing asks after all. With autosave off there
 /// is no copy to write.
+///
+/// It waits on the UI thread, up to [`DESKTOP_FLUSH_WAIT`]: the shell takes the answer in the frame
+/// that asks to close, and the process, with the writer's thread, ends right after it.
 pub(crate) fn kept_for_exit(app: &mut RustGisApp) -> bool {
     if app.autosave.minutes == 0 {
         return true;
@@ -543,6 +546,8 @@ pub(crate) fn kept_for_exit(app: &mut RustGisApp) -> bool {
         copy_failed(app, error);
     }
     let kept = finished && error.is_none();
+    // Closing asks at once from now on, rather than writing and waiting again.
+    app.autosave.failed |= !kept;
     app.autosave.exit_copy = kept.then_some(app.session.revision);
     kept
 }
@@ -3418,9 +3423,9 @@ mod tests {
         fn clear(&self) {
             self.0.borrow_mut().2 += 1;
         }
-        /// Nothing is in flight.
+        /// Whether no copy is pending: it never waits.
         fn flush_for(&self, _: Duration) -> bool {
-            true
+            !self.1.get().1
         }
         /// Nothing waits.
         fn pending(&self) -> Option<Recovery> {
@@ -3451,6 +3456,23 @@ mod tests {
         fn copy_pending(&self) -> bool {
             self.1.get().1
         }
+    }
+
+    /// Closing without a question waits once for a copy that takes too long, then asks.
+    #[test]
+    fn a_copy_that_takes_too_long_as_the_app_closes_is_waited_for_once() {
+        let store = Counting::default();
+        let mut app = RustGisApp::new(Session::new(Project::default()))
+            .with_services(Services { recovery: Some(Box::new(store.clone())), ..Default::default() });
+        app.session.mark_unsaved();
+        app.autosave.minutes = 5;
+        app.ui.ask_on_exit = false;
+        store.1.set((false, true));
+        assert!(!super::kept_for_exit(&mut app));
+        assert!(super::last_copy_failed(&app));
+        crate::saveprompt::ask(&mut app, crate::saveprompt::Discard::Quit);
+        assert!(crate::saveprompt::waiting(&app));
+        assert_eq!(store.0.borrow().0, 1, "not written and waited for again");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
