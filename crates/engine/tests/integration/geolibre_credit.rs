@@ -1,8 +1,6 @@
 //! What a GeoLibre tool makes keeps the credit of the layers it reads (#5081), one given for an input
-//! its manifest lists as a file among them. Its own process: the tool list given here is
-//! process-wide.
-#![cfg(feature = "geolibre")]
-#![allow(clippy::unwrap_used, clippy::panic, reason = "a test")]
+//! its manifest lists as a file among them. The tool list it gives is the process's: no other test
+//! of this binary reads one.
 
 use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
 use rustgis_engine::Session;

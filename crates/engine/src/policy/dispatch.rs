@@ -1364,7 +1364,13 @@ impl Session {
         let node = self.tool_node(tool, params)?;
         // Of the layers named now: an approved plan's own node knows one an earlier step made only
         // by that step.
-        let credit = self.inputs_credit(&node, params);
+        // As the tool takes the parameters, a choice in any case as one of its own. (One it refuses is
+        // refused below, once admitted.)
+        let resolved = match &node.op {
+            Op::Tool(pin) => pin.resolved.resolve_params(params).ok(),
+            _ => None,
+        };
+        let credit = self.inputs_credit(&node, resolved.as_ref().unwrap_or(params));
         let node = self.admit(node)?;
         let Op::Tool(pin) = &node.op else { return Err("not a tool".into()) };
         Ok(Authorized { op: ToolOp { pin: pin.clone(), params: pin.resolved.resolve_params(params)?, credit }, node })

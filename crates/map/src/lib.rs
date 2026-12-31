@@ -1058,10 +1058,11 @@ impl Layer {
     }
 
     /// The credit the map shows for this layer: its own (`credit`), or else [`Self::file_credit`];
-    /// `None` when there is none or it is set to show none.
+    /// `None` when there is none, it names none (only the bar that separates several) or it is set
+    /// to show none.
     pub fn credit_shown(&self) -> Option<&str> {
         match &self.credit {
-            Some(c) => Some(c.trim()).filter(|c| !c.is_empty()),
+            Some(c) => Some(c.trim()).filter(|c| names_a_credit(c)),
             None => self.file_credit(),
         }
     }
@@ -1069,7 +1070,7 @@ impl Layer {
     /// The credit the layer's file gives: a raster's Copyright tag.
     pub fn file_credit(&self) -> Option<&str> {
         let data = self.raster.as_ref().and_then(|r| r.preview_ok("reading the file's copyright metadata"))?;
-        data.copyright.as_deref().map(str::trim).filter(|c| !c.is_empty())
+        data.copyright.as_deref().map(str::trim).filter(|c| names_a_credit(c))
     }
 
     /// A graphics layer.
@@ -3800,6 +3801,11 @@ pub struct ServiceChild {
 
 /// The most characters a layer's credit holds, as a tile layer's (`TileLayer::repair`).
 pub const MAX_CREDIT: usize = 500;
+
+/// Whether `credit` holds any ([`credits_in`]).
+fn names_a_credit(credit: &str) -> bool {
+    credit.split_whitespace().any(|word| word != "|")
+}
 
 /// The credits `credit` holds, each on one line: one, or those [`joined_credits`] joined. A bar by
 /// itself, at an end too, separates them.

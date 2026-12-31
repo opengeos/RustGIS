@@ -64,8 +64,10 @@ fn a_tools_output_keeps_the_credits_of_its_inputs() {
 fn a_tessellation_has_the_credit_of_the_layer_it_covers_only() {
     let mut s = vectors();
     credit(&mut s, "Zones", "Survey Office");
-    for (area, credited) in [(Some("World"), None), (None, None), (Some("Input Layer"), Some("Survey Office"))] {
-        let output = format!("Cells {}", area.unwrap_or("default"));
+    for (area, credited) in
+        [(Some("World"), None), (None, None), (Some("Input Layer"), Some("Survey Office")), (Some(" input layer "), Some("Survey Office"))]
+    {
+        let output = format!("Cells{}", s.map().layers.len());
         let mut params = json!({"input": "Zones", "resolution": 2, "output": output});
         if let Some(area) = area {
             params["area"] = json!(area);
@@ -250,7 +252,11 @@ fn credits_with_bars_are_told_apart() {
         tiles.attribution = attribution.into();
         s.map_mut().tiles.push(tiles);
     }
-    let mut credits = crate::render::map_credits(s.map(), None).credits;
+    // A layer's that is only a bar names no source: the layer is one without credit.
+    credit(&mut s, "Both", " | ");
+    let said = crate::render::map_credits(s.map(), None);
+    let mut credits = said.credits;
     credits.sort();
     assert_eq!(credits, ["Atlas", "Registry", "Survey", "|"]);
+    assert!(said.uncredited_layers.contains(&"Both".to_string()), "{:?}", said.uncredited_layers);
 }
