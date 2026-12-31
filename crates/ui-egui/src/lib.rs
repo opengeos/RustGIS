@@ -10078,6 +10078,12 @@ impl RustGisApp {
                     q[k] = v.clone();
                 }
             }
+            // Several of a package's datasets: the one kind of address that takes them (#5086).
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(v) = p.get("layers").filter(|v| !v.is_null() && rustgis_engine::cmd::layer::package_name(raw_url.trim()).is_some())
+            {
+                q["layers"] = v.clone();
+            }
             // With "ctl", the read options it doesn't read go on as given, for the command adding
             // the download to say them ignored.
             if given.is_some() {

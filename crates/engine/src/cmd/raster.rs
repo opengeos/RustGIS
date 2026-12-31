@@ -1753,7 +1753,8 @@ const DOWNLOAD_READ_OPTIONS: &[&str] = &[
     "coverage",
     "geolibreProject",
     "geolibreLayer",
-    // What the datasets of an ArcGIS package are read with too.
+    // What the datasets of an ArcGIS package are chosen and read with too.
+    "layers",
     "x",
     "y",
     "wkt",

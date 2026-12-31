@@ -159,10 +159,10 @@ by its path (`p30/city.xml`). The browser has no folder to unpack to,
 and can't open a `.gdb` folder either: open the package in the desktop app, or convert its data
 to a format the browser reads (such as a GeoPackage) and add that.
 
-A package on the web is added by its address, with **From URL…** or `layer.addUrl`, on the desktop
-and the command line: its file name must be in the address (`…/Chile.ppkx`, whatever query follows).
-It is downloaded whole (512 MB at most), unpacked to the packages folder and added as above, all its datasets or the
-one `"layer"` names; **From URL…** doesn't list them to choose from. The project keeps the path of the
+On the desktop and the command line, a package on the web is added by its address, with
+**From URL…** or `layer.addUrl`: its file name must be in the address (`…/Chile.ppkx`, whatever query follows).
+It is downloaded whole (512 MB at most), unpacked to the packages folder and added as above, all its datasets, the
+one `"layer"` names or those `"layers"` lists; **From URL…** doesn't list them to choose from. The project keeps the path of the
 data in that folder, not the address, and the same package downloaded again, or opened from a file,
 reuses the folder.
 

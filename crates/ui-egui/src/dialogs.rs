@@ -8316,6 +8316,21 @@ mod tests {
         }
     }
 
+    /// The datasets a command names of a package go on to its read (#5086), and to no other file's.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    #[test]
+    fn a_package_s_chosen_layers_go_with_its_download() {
+        let layers = json!(["p30/a.geojson", "p30/b.geojson"]);
+        for (file, kept) in [("Chile.ppkx", Some(&layers)), ("towns.geojson", None)] {
+            let _turn = crate::fetching::turn();
+            cache::set_fetcher(|_, _| {});
+            let mut app = RustGisApp::with_sample();
+            app.run("ui.addUrl", json!({"url": format!("https://layers5086.example/{file}"), "layers": layers})).unwrap();
+            assert_eq!(app.ui.downloads.len(), 1, "{file}");
+            assert_eq!(app.ui.downloads[0].params.get("layers"), kept, "{file}");
+        }
+    }
+
     /// A package whose token moves to a login (#5086): the folder asked for is used though the
     /// login binds another address to it, and a download that fails brings the form back.
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]

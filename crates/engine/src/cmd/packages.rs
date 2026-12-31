@@ -713,6 +713,7 @@ fn open_and_read(path: &str, held: Option<&[u8]>, packages: &Path, p: &Value, pr
 /// rest say how the file is fetched, or are the command's own.
 const FOR_DATASETS: &[&str] = &[
     "layer",
+    "layers",
     "name",
     "x",
     "y",
