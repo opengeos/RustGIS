@@ -217,7 +217,10 @@ pub(crate) fn open_link(app: &mut RustGisApp, url: &str, fetched: Result<Vec<u8>
         let said = rustgis_engine::data::error::Fail::from_legacy(said);
         let reason = said.body().strip_prefix(&shown).and_then(|r| r.strip_prefix(": ")).unwrap_or(said.body());
         let text = cant_open(&shown, reason);
-        said.code().map_or(text.clone(), |code| code.message(&text))
+        match said.code() {
+            Some(code) => code.message(text),
+            None => text,
+        }
     })?;
     if bytes.len() > MAX_BYTES {
         return Err(cant_open(&shown, tl!("it is too large to be a setup")));
@@ -259,7 +262,11 @@ fn open_text(app: &mut RustGisApp, file: &str, text: &str) -> Result<(), String>
     }
     // Checked whole before anything changes, the setup in use included.
     let setup = parse(text).map_err(|reason| cant_open(file, &reason))?;
-    let stem = || std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = || {
+        let stem = std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        // A web address has its spaces and accents escaped.
+        if file.contains("://") { rustgis_engine::data::address::percent_decode(&stem) } else { stem }
+    };
     let name = setup.get("name").and_then(Value::as_str).map(clean_name).filter(|n| !n.is_empty()).unwrap_or_else(|| clean_name(&stem()));
     // What the setup before it changed goes first: this one's gaps are the user's own.
     if app.setup.active.is_some() {

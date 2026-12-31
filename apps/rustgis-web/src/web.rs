@@ -128,11 +128,7 @@ pub fn start() {
                         app.ui.language = l.code().to_string();
                     }
                     if let Some((fetched, url)) = setup {
-                        app.open_setup_link(&url, fetched);
-                        // The link's own language comes before the setup's.
-                        if let Some(l) = asked {
-                            app.ui.language = l.code().to_string();
-                        }
+                        app.open_setup_link(&url, fetched, asked);
                     }
                     // Settings › Start-up, unless `?blank`, `?projection=EPSG:3010` (a preset id,
                     // `mercator`, `globe`) or `?extent=minLon,minLat,maxLon,maxLat` says otherwise

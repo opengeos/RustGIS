@@ -32,7 +32,7 @@ fn a_setup_from_a_web_address_is_what_the_app_starts_with() {
     let mut file = lesson();
     file.as_object_mut().unwrap().remove("name");
     let mut app = started(&prefs(&[]));
-    app.open_setup_link(url, Ok(file.to_string().into_bytes()));
+    app.open_setup_link(url, Ok(file.to_string().into_bytes()), None);
     app.start(&crate::Start::default()).unwrap();
     assert_eq!(app.setup.name(), Some("lesson1"));
     assert_eq!(app.session.map().basemap, Basemap::Blank);
@@ -49,7 +49,7 @@ fn a_setup_from_a_web_address_is_what_the_app_starts_with() {
     ] {
         let mut app = started(&prefs(&[]));
         let before = set_now(&app);
-        app.open_setup_link(url, fetched);
+        app.open_setup_link(url, fetched, None);
         let said: Vec<&str> = app.session.notices.iter().filter(|n| n.error).map(|n| n.text.as_str()).collect();
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains(why) && said[0].contains("lesson1.rgissetup"), "{said:?}");
@@ -58,6 +58,22 @@ fn a_setup_from_a_web_address_is_what_the_app_starts_with() {
         assert!(said[0].find("[error.").is_none_or(|at| at == 0), "a code leads the notice: {said:?}");
         assert_eq!((set_now(&app), app.setup.name()), (before, None));
     }
+}
+
+/// The language a link asks for itself is the visit's, whatever the setup says, and still is
+/// once the setup is left. A name taken from the address has its escapes read.
+#[test]
+fn the_links_own_language_comes_before_the_setups() {
+    let mut file = lesson();
+    file.as_object_mut().unwrap().remove("name");
+    assert_eq!(file["settings"]["language"], "pt");
+    let mut app = started(&prefs(&[]));
+    app.ui.language = "ja".into();
+    let url = "https://example.org/Aula%201%20%C3%A1rea.rgissetup";
+    app.open_setup_link(url, Ok(file.to_string().into_bytes()), crate::i18n::Lang::from_code("ja"));
+    assert_eq!((app.ui.language.as_str(), app.setup.name()), ("ja", Some("Aula 1 área")));
+    app.run("ui.setup", json!({"leave": true})).unwrap();
+    assert_eq!(app.ui.language, "ja");
 }
 
 /// The app as it starts with `prefs`.

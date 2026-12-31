@@ -5077,12 +5077,17 @@ impl RustGisApp {
     }
 
     /// Opens the setup at the web address `url` (the web app's `?setup=`), given what the address
-    /// answered; one that can't be used is said in a notice. Call it before [`Self::start`], so the
-    /// app starts with the setup's map.
-    pub fn open_setup_link(&mut self, url: &str, fetched: Result<Vec<u8>, String>) {
+    /// answered; one that can't be used is said in a notice. `lang` is the language the link asks for
+    /// itself (`?lang=`), which comes before the setup's. Call it before [`Self::start`], so the app
+    /// starts with the setup's map.
+    pub fn open_setup_link(&mut self, url: &str, fetched: Result<Vec<u8>, String>, lang: Option<i18n::Lang>) {
         i18n::set_current(self.chosen_lang());
         if let Err(e) = setup::open_link(self, url, fetched) {
             self.session.notify(e, true);
+        }
+        if let Some(lang) = lang.map(i18n::Lang::code).filter(|l| *l != self.ui.language) {
+            self.ui.language = lang.to_string();
+            self.language_changed();
         }
     }
 
