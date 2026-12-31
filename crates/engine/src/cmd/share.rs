@@ -553,6 +553,25 @@ fn fits_pixels(view: &View, turned: bool) -> Result<(), String> {
     Err(format!("{pw} × {ph} pixels{why} is more than the {most} a side an export draws: give a smaller width, height or dpi"))
 }
 
+/// Refuses an export of `view` to be downloaded that takes more memory to draw than the browser is
+/// planned for ([`super::exports::MAX_DOWNLOAD_BYTES`], with the files waiting for download), before
+/// any of it is drawn. `each` is the bytes a pixel takes until the file is made: 4 of the picture,
+/// and for a GeoTIFF 12 more of its bands.
+fn fits_browser(path: &str, view: &View, each: u64, room: Option<super::exports::Room>) -> Result<(), String> {
+    let Some(room) = room.filter(|room| room.bytes != super::exports::NO_DOWNLOAD_LIMIT) else { return Ok(()) };
+    let (w, h) = ((view.width * view.pixels_per_point).round(), (view.height * view.pixels_per_point).round());
+    let takes = (w as u64).saturating_mul(h as u64).saturating_mul(each);
+    let most = super::exports::MAX_DOWNLOAD_BYTES.saturating_sub(room.waiting) as u64;
+    if takes <= most {
+        return Ok(());
+    }
+    Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
+        "{path}: drawing {w} × {h} pixels takes about {} MiB, more than the {} MiB the web app has for a download; give a smaller width, height or dpi, or use the desktop app",
+        takes.div_ceil(1 << 20),
+        most >> 20
+    )))
+}
+
 /// The most characters of the credits a GeoTIFF export's notice shows; its answer has them all.
 const CREDITS_SHOWN: usize = 200;
 
@@ -891,6 +910,12 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
     let export = export_view(map.camera, view_size, width, height, dpi);
     let first_lock = first_export_lock(s);
     let download = s.download_room()?;
+    // Too large a side is refused for that first. A PDF is one picture too where its vectors pass
+    // the drawing limit.
+    if !pdf {
+        fits_pixels(&export, false)?;
+    }
+    fits_browser(&path, &export, 4, download)?;
     Ok(Box::new(move || {
         let mut shadows = Vec::new();
         let mut held = None;
@@ -964,6 +989,7 @@ fn geotiff_work(
     let mut map = m.detached();
     let first_lock = first_export_lock(s);
     let download = s.download_room()?;
+    fits_browser(&path, &view, 16, download)?;
     Ok(Box::new(move || {
         let mut notices = notices;
         let mut gaps = Vec::new();

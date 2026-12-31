@@ -1259,6 +1259,28 @@ fn a_browsers_printed_map_is_held_to_its_room() {
     assert_eq!(std::fs::read(path).unwrap(), whole);
 }
 
+/// A map that takes more memory to draw than the browser is planned for is refused before it is
+/// drawn, less for a GeoTIFF, whose bands are held beside the picture. Written, or with no limit (a
+/// phone), nothing is refused.
+#[test]
+fn a_browsers_map_too_large_to_draw_is_refused() {
+    let files = Files::new();
+    let mut s = session(&files, true);
+    let side = |pixels: u32, file: &str| json!({"width": pixels, "height": pixels, "dpi": 96, "path": file});
+    for (pixels, file, takes) in [(4097, "map.tif", 257), (8000, "map.tif", 977)] {
+        let e = s.run("share.exportMap", &side(pixels, file)).unwrap_err();
+        assert!(e.contains(&format!("takes about {takes} MiB, more than the 256 MiB")), "{e}");
+        assert!(e.contains("smaller width, height or dpi"), "{e}");
+    }
+    let map = |s: &Session, pixels, file| crate::cmd::share::map_work(s, &side(pixels, file)).map(drop);
+    map(&s, 4096, "map.tif").unwrap();
+    map(&s, 8000, "map.png").unwrap();
+    map(&s, 8000, "map.pdf").unwrap();
+    s.offer_files(Some(crate::cmd::exports::NO_DOWNLOAD_LIMIT));
+    map(&s, 8000, "map.tif").unwrap();
+    map(&session(&files, false), 8000, "map.tif").unwrap();
+}
+
 /// An STL's room is for the triangles it keeps: zero-area ones, which it leaves out, take none of
 /// it. A point's cube of next to no height keeps its top and bottom, 284 bytes; a whole cube is
 /// 684.

@@ -7,8 +7,10 @@ the map's credits, or as a GeoTIFF or a PDF. Its menu has the **Resolution** (96
 dpi, 192 at first), the **Size** and the format. **Current view** gives an image that depends on how
 large the map is on the screen; **Custom** takes a width and a height in pixels, up to 8192 a side
 (8000 at 96 dpi). The whole view is fitted in that size, so an image of another shape shows more
-ground on one axis. A GeoTIFF of a turned map is larger than the size typed, as it holds the box
-around the view.
+ground on one axis; where the map can't zoom out that far, the image shows less than the view and the
+export says so. A GeoTIFF of a turned map holds the box around the view, so its size differs from the
+one typed. In the browser a map that takes too much memory to draw, such as a GeoTIFF past about
+4096 pixels a side, is refused before it is drawn.
 
 `share.exportMap` accepts `width` and `height`
 in points, with the whole view fitted in them, and a `dpi` value (96 by default). A point is a

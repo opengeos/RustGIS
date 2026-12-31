@@ -7449,6 +7449,8 @@ mod tests {
         let path = dir.path().join("map.png");
         let mut h = tab_harness(cities(), share_groups);
         let export = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
+            // An export that fails must not leave the file before it to be read.
+            let _ = std::fs::remove_file(&path);
             crate::dialogs::PICKED.with(|c| *c.borrow_mut() = Some(path.display().to_string()));
             h.get_by_label("PNG…").click();
             h.run();
