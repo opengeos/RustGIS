@@ -4443,6 +4443,8 @@ fn clip_on_with_budget(
                 out.push_next_shape(crate::heights::shape(c, zm, "Clip")?, attrs);
             }
         }
+        // The rows of an input read a piece at a time go with the piece.
+        heights.settle();
         Ok(())
     };
     // An input read a piece at a time is clipped a piece at a time: what is held at once is a
@@ -15652,10 +15654,16 @@ mod tests {
         let zm = Zm::new(Some([[1.0; 5], [50.0; 5]].concat()), None).unwrap();
         let parts = Geometry::Polygon(vec![vec![square(0.0)], vec![square(1.0)]]);
         input.push_next_shape(Some(Shape::with_zm(parts, zm).unwrap()), vec![]);
-        for (tool, key) in [("split", "split"), ("intersect", "overlay"), ("identity", "overlay"), ("union", "overlay")] {
-            for (masks, lost) in [(vec![0.0, 1.0], None), (vec![1.0, 0.0], None), (vec![0.0], Some(2)), (vec![1.0], Some(2))] {
-                // Identity and Union write the part outside the mask too.
-                let lost = lost.filter(|_| matches!(tool, "split" | "intersect"));
+        // Under a mask over one part, Identity and Union write the other part too: nothing is lost.
+        // Clip joins the parts under both masks into one output, which has one value at their corners.
+        for (tool, key, both, one_part) in [
+            ("split", "split", None, Some(2)),
+            ("intersect", "overlay", None, Some(2)),
+            ("clip", "clip", Some(2), Some(2)),
+            ("identity", "overlay", None, None),
+            ("union", "overlay", None, None),
+        ] {
+            for (masks, lost) in [(vec![0.0, 1.0], both), (vec![1.0, 0.0], both), (vec![0.0], one_part), (vec![1.0], one_part)] {
                 let mut mask = Dataset::new("mask", GeometryType::Polygon, vec![]);
                 for &x in &masks {
                     mask.push_next(Some(Geometry::Polygon(vec![vec![square(x)]])), vec![]);

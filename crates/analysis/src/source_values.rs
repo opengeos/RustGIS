@@ -676,36 +676,64 @@ impl Placed {
 /// can retain one of these values at the same XY, even when this visit picked a different value.
 struct Offer {
     at: Coord,
-    axis: usize,
     value: f64,
+    /// The source vertex the value comes from ([`Source::vertices`]).
+    vertex: usize,
+    axis: u8,
+    /// Whether the value is from along the vertex's edge, not at the vertex.
+    between: bool,
     kept: bool,
-    /// The row's vertex that has the value, or `at` along an edge: the same in every output of the
-    /// row, whose own vertices are each rounded for their piece.
-    place: Coord,
-    /// The row ([`RowRef::place`]), if the tool keeps it for its whole run.
-    row: Option<(usize, usize)>,
 }
 
-/// A value that a row offers at a place where it has several: the row, the place, the dimension
-/// and the value, zeros unsigned.
-type Offered = ((usize, usize), [u64; 2], usize, u64);
+// An offer's size decides how large a piece keeps its values ([`Notices::restore_paths`]).
+const _: () = assert!(size_of::<Offer>() == 40);
+
+/// A value that a row offers at a place where it has several: the row ([`RowRef::place`]), the
+/// place, the dimension and the value.
+type Offered = ((usize, usize), [u64; 2], u8, u64);
+
+/// About what an entry of [`Shared`] takes, with the room a tree's nodes leave free.
+const SHARED_BYTES: u64 = 96;
+/// The entries of [`Shared`] kept without asking for the memory there is, about 25 MB of them.
+const SHARED_FLOOR: usize = 1 << 18;
 
 /// The values offered by rows cut into several outputs, and whether one of the outputs has each.
-/// A value that one piece leaves out isn't lost while another piece of the row has it.
+/// A value that one piece leaves out isn't lost while another piece of the row has it. There is one
+/// entry for each value at a place where its row has several, however many outputs the row has.
 #[derive(Clone, Default)]
-struct Shared(BTreeMap<Offered, bool>);
+struct Shared {
+    offered: BTreeMap<Offered, bool>,
+    /// The most entries, asked once [`SHARED_FLOOR`] is full.
+    most: Option<usize>,
+}
 
 impl Shared {
-    fn add(&mut self, offered: Offered, kept: bool) {
-        *self.0.entry(offered).or_default() |= kept;
+    /// Whether the value is taken: past the memory planned for them, new ones aren't, and count in
+    /// each output that leaves them out. What is here already goes on being compared.
+    fn add(&mut self, offered: Offered, kept: bool) -> bool {
+        if !self.offered.contains_key(&offered) && !self.has_room() {
+            return false;
+        }
+        *self.offered.entry(offered).or_default() |= kept;
+        true
+    }
+
+    fn has_room(&mut self) -> bool {
+        let len = self.offered.len();
+        len < self.most.unwrap_or(SHARED_FLOOR)
+            || self.most.is_none() && len < *self.most.insert(rustgis_data::memory::planned(SHARED_FLOOR, usize::MAX, SHARED_BYTES))
     }
 
     /// The places where a row lost a value.
     fn lost(&self) -> usize {
-        let mut previous = None;
-        let places = self.0.iter().filter(|&(_, &kept)| !kept).map(|(&(row, place, ..), _)| (row, place));
-        places.filter(|&at| previous.replace(at) != Some(at)).count()
+        lost_places(self.offered.iter().filter(|&(_, &kept)| !kept).map(|(offered, _)| offered))
     }
+}
+
+/// The places of values in the order of [`Shared`].
+fn lost_places<'o>(offered: impl Iterator<Item = &'o Offered>) -> usize {
+    let mut previous = None;
+    offered.map(|&(row, place, ..)| (row, place)).filter(|&at| previous.replace(at) != Some(at)).count()
 }
 
 fn place_order(a: Coord, b: Coord) -> Ordering {
@@ -720,6 +748,7 @@ fn count_unkept(
     mut offers: Vec<Offer>,
     project: &impl Fn(Coord) -> Coord,
     made_point: Option<Coord>,
+    row_of: impl Fn(&Offer) -> Option<((usize, usize), Coord)>,
     shared: &mut Shared,
 ) -> Result<usize, RestoreError> {
     if offers.is_empty() {
@@ -730,7 +759,8 @@ fn count_unkept(
             .then_with(|| a.axis.cmp(&b.axis))
             .then_with(|| if a.value == b.value { Ordering::Equal } else { a.value.total_cmp(&b.value) })
     };
-    offers.sort_unstable_by(order);
+    // Of vertices with the same value, the row's first says the place, whichever output this is.
+    offers.sort_unstable_by(|a, b| order(a, b).then_with(|| a.vertex.cmp(&b.vertex)));
     offers.dedup_by(|a, b| {
         let same = order(a, b).is_eq();
         if same {
@@ -745,9 +775,9 @@ fn count_unkept(
                 crate::control::check()?;
             }
             let at = made_point.unwrap_or_else(|| project(c));
-            for (axis, list) in [values.z(), values.m()].into_iter().enumerate() {
+            for (axis, list) in [(0, values.z()), (1, values.m())] {
                 if let Some(&value) = list.and_then(|list| list.get(ordinal)).filter(|v| v.is_finite()) {
-                    let key = Offer { at, axis, value, kept: false, place: at, row: None };
+                    let key = Offer { at, value, vertex: 0, axis, between: false, kept: false };
                     if let Ok(i) = offers.binary_search_by(|offer| order(offer, &key))
                         && let Some(offer) = offers.get_mut(i)
                     {
@@ -761,13 +791,12 @@ fn count_unkept(
     })?;
     let mut previous = None;
     let mut count = 0;
+    // Adding zero makes -0.0 the 0.0 it equals, so both have the same bits.
     let bits = |v: f64| (v + 0.0).to_bits();
     for offer in offers {
-        if let Some(row) = offer.row {
-            shared.add((row, [bits(offer.place.x), bits(offer.place.y)], offer.axis, bits(offer.value)), offer.kept);
-            continue;
-        }
-        if offer.kept {
+        let shares = row_of(&offer)
+            .is_some_and(|(row, place)| shared.add((row, [bits(place.x), bits(place.y)], offer.axis, bits(offer.value)), offer.kept));
+        if shares || offer.kept {
             continue;
         }
         if previous != Some(offer.at) {
@@ -978,9 +1007,6 @@ fn has_blocked_value(blocked: &Zm, kept: [f64; 2], vertex: usize) -> bool {
         .any(|(offered, kept)| !kept.is_finite() && offered.and_then(|values| values.get(vertex)).is_some_and(|v| v.is_finite()))
 }
 
-/// The most values kept to compare the outputs of a row, about 16 MB of them.
-const SHARED_MOST: usize = 1 << 18;
-
 #[derive(Clone, Default)]
 pub(crate) struct Notices {
     interpolated: usize,
@@ -1039,6 +1065,12 @@ impl<'r, 'a> Restorer<'r, 'a> {
 impl Notices {
     pub(crate) fn placed_counts(&self) -> (usize, usize, usize) {
         (self.interpolated, self.missing, self.coincident + self.shared.lost())
+    }
+
+    /// Counts what the outputs so far lost, for a tool about to let go of its input rows: another
+    /// row can then be kept where one was, and isn't the same row.
+    pub(crate) fn settle(&mut self) {
+        self.coincident += std::mem::take(&mut self.shared).lost();
     }
 
     pub(crate) fn coincident_values_lost(&mut self, n: usize) {
@@ -1101,13 +1133,8 @@ impl Notices {
         self.interpolated += interpolated;
         self.missing += missing;
         self.coincident += coincident;
-        for (offered, kept) in shared.0 {
-            self.shared.add(offered, kept);
-        }
-        // Past this, what no output has so far is counted as lost, even if a later one has it.
-        if self.shared.0.len() > SHARED_MOST {
-            self.coincident += std::mem::take(&mut self.shared).lost();
-        }
+        let untaken: Vec<_> = shared.offered.into_iter().filter(|&(offered, kept)| !self.shared.add(offered, kept) && !kept).collect();
+        self.coincident += lost_places(untaken.iter().map(|(offered, _)| offered));
         self.incompatible += incompatible;
         self.oversized += oversized;
         self.removed_features += removed_features;
@@ -1638,10 +1665,7 @@ impl Notices {
                             offers.try_reserve(1)?;
                             // Record the match before storing the chosen ordinate without its roundoff.
                             let kept = kept_value.is_finite() && !values_differ(kept_value, value, kept_roundoff, roundoff);
-                            let place = if matched.between { at } else { vertex.at };
-                            // A row without vertices near the piece starts where the next one does.
-                            let row = starts.iter().rev().find(|(start, _)| *start == vertex.source).map(|(_, row)| *row);
-                            offers.push(Offer { at, axis, value, kept, place, row });
+                            offers.push(Offer { at, value, vertex: id, axis: axis as u8, between: matched.between, kept });
                         }
                     }
                 }
@@ -1677,7 +1701,17 @@ impl Notices {
             Ok::<_, RestoreError>(())
         })?;
         let values = taken.zm(tool)?;
-        self.coincident += count_unkept(made, &values, offers, &project, made_point, &mut self.shared)?;
+        // The row's own vertex, or the place along an edge: the same in every output of the row, whose
+        // own vertices are each rounded for their piece.
+        let row_of = |offer: &Offer| {
+            let vertex = source.as_ref()?.vertices.get(offer.vertex)?;
+            // The last of those starting here: a row without vertices near the piece starts where the
+            // next one does.
+            let next = starts.partition_point(|(start, _)| *start <= vertex.source);
+            let (_, row) = starts.get(next.checked_sub(1)?).filter(|(start, _)| *start == vertex.source)?;
+            Some((*row, if offer.between { offer.at } else { vertex.at }))
+        };
+        self.coincident += count_unkept(made, &values, offers, &project, made_point, row_of, &mut self.shared)?;
         Ok(values)
     }
 }
@@ -2138,7 +2172,7 @@ mod tests {
     fn pieces_of_a_row_share_what_they_keep() {
         let said = |row: usize, x: f64, value: f64, kept| {
             let mut said = Notices::default();
-            said.shared.add(((row, 0), [x.to_bits(), 0], 0, value.to_bits()), kept);
+            assert!(said.shared.add(((row, 0), [x.to_bits(), 0], 0, value.to_bits()), kept));
             said
         };
         let lost = |pieces: &[(usize, f64, f64, bool)]| {
@@ -2157,6 +2191,33 @@ mod tests {
         }
         // One place counts once, however many values it lost.
         assert_eq!(lost(&[(1, 0.0, 5.0, false), (1, 0.0, 6.0, false), (1, 1.0, 5.0, false)]), 2);
+        // A row let go of isn't the one kept there next.
+        let mut sum = said(1, 0.0, 5.0, false);
+        sum.settle();
+        sum.add(said(1, 0.0, 5.0, true));
+        assert_eq!(sum.placed_counts().2, 1);
+    }
+
+    /// Without room, what is there goes on being compared, and other values count in each output
+    /// that leaves them out.
+    #[test]
+    fn past_the_room_for_shared_values_each_output_counts_its_own() {
+        let said = |values: &[(f64, f64, bool)]| {
+            let mut said = Notices::default();
+            for &(x, value, kept) in values {
+                assert!(said.shared.add(((1, 0), [x.to_bits(), 0], 0, value.to_bits()), kept));
+            }
+            said
+        };
+        let mut sum = Notices { shared: Shared { most: Some(2), ..Shared::default() }, ..Notices::default() };
+        // The first two are taken: the one kept, and the one kept only by the last output.
+        sum.add(said(&[(0.0, 5.0, true), (1.0, 5.0, false)]));
+        assert_eq!(sum.placed_counts().2, 1);
+        // No room for the two at 2.0, one place, nor for the one at 3.0, kept here.
+        sum.add(said(&[(0.0, 5.0, false), (2.0, 5.0, false), (2.0, 6.0, false), (3.0, 5.0, true)]));
+        assert_eq!(sum.placed_counts().2, 2);
+        sum.add(said(&[(1.0, 5.0, true), (3.0, 5.0, false)]));
+        assert_eq!(sum.placed_counts().2, 2, "1.0 is back, 3.0 counts in this output");
     }
 
     #[test]
