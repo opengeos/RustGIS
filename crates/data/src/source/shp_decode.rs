@@ -227,10 +227,10 @@ pub(crate) fn parse_shape_checked(
             };
             let polygons = sizes().count();
             if let Some(check) = workspace {
-                let coord_bytes = decoded.saturating_sub(block(parts.saturating_mul(size_of::<Vec<Coord>>())));
+                let coords_held = decoded.saturating_sub(block(parts.saturating_mul(size_of::<Vec<Coord>>())));
                 let tagged = block(rings.capacity().saturating_mul(size_of::<(Vec<Coord>, bool)>()));
                 let polys = block(polygons.saturating_mul(size_of::<Vec<Vec<Coord>>>()));
-                let held = sizes().fold(coord_bytes.saturating_add(tagged).saturating_add(polys), |n, size| {
+                let held = sizes().fold(coords_held.saturating_add(tagged).saturating_add(polys), |n, size| {
                     n.saturating_add(block(size.saturating_mul(size_of::<Vec<Coord>>())))
                 });
                 check(held)?;
@@ -398,12 +398,12 @@ impl Table {
                 _ => {
                     let (mut was_nonfinite, mut unread) = (false, false);
                     let v = value(c, b, decoder, &mut was_nonfinite, &mut unread);
-                    // Beyond 2^53, even adjacent IDs can decode to the same Double.
-                    // Compare its actual integer digits, not the shortest round-trip spelling.
+                    // Check the whole digits the field actually gives. Zeros
+                    // supplied by an exponent are not part of the written ID.
                     if matches!(c.ty, b'N' | b'F')
-                        && let Value::Float(number) = v
-                        && number.abs() >= 9_007_199_254_740_992.0
-                        && crate::dbf::decimal(trimmed(b)) != crate::dbf::decimal(format!("{number:.0}").as_bytes())
+                        && matches!(v, Value::Float(_))
+                        && let Ok(text) = std::str::from_utf8(trimmed(b))
+                        && crate::query::whole_digits_round(text.trim_start_matches(['-', '+']))
                     {
                         super::unread_date(rounded, k);
                     }

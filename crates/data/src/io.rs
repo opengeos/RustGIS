@@ -10886,8 +10886,8 @@ where
     let mut source_kind = GeometryType::None;
     let mut row = vec![0; table.row_len];
     let mut left_out = 0;
-    // Keep the archive admission limit for deleted records even though we
-    // no longer need a separate list of their positions.
+    // Preserve the archive's limit on how many deleted rows we scan.
+    // It was originally the byte budget for a list of their positions.
     let deleted_limit = usize::try_from(max_bytes()).unwrap_or(usize::MAX) / size_of::<usize>();
     // Each shape is read with its record, a shape that can't be read too: `shapefile`'s own pairing
     // returns a shape's error before reading its record, which shifts every later record. Shapes
@@ -11132,10 +11132,9 @@ pub(crate) fn shapefile_crs(prj: Option<&str>, report: &mut ReadReport) -> Resul
     }
 }
 
-/// A dBASE Numeric column with no decimals declared whose values are all whole numbers
-/// (already exact integers or floats within ±9.0e15) is read as Integer. A column with decimals declared (decimals > 0)
-/// remains Double. The values changed are typed again within `scratch` bytes (if given): what the
-/// read has left.
+/// Infer Integer for zero-decimal dBASE columns containing only exact integers
+/// or whole floats within ±9.0e15. Retype values within the remaining read
+/// budget (`scratch`), when supplied.
 fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8], scratch: Option<usize>) {
     const LIMIT: f64 = 9.0e15;
     for fi in 0..ds.fields.len() {
@@ -20572,6 +20571,31 @@ mod tests {
         assert!(read_path(&path).unwrap_err().to_string().contains("field widths"));
         #[cfg(not(target_arch = "wasm32"))]
         assert!(crate::source::open_path(&path, None).is_err());
+    }
+
+    #[test]
+    fn shapefile_exponent_zeros_are_not_rounded_digits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = three_named_points(dir.path());
+        let dbf_path = path.with_extension("dbf");
+        let mut dbf = std::fs::read(&dbf_path).unwrap();
+        dbf[64 + 11] = b'F';
+        dbf[64 + 17] = 11;
+        for (i, text) in ["1.00000000000e+23", "-1.00000000000e+23"].iter().enumerate() {
+            let end = dbf_record_at(&dbf, i + 1);
+            dbf[end - 18..end].copy_from_slice(format!("{text:>18}").as_bytes());
+        }
+        std::fs::write(dbf_path, dbf).unwrap();
+        let (ds, report) = read_path(&path).unwrap();
+        assert_eq!(ds.value(0, 1), &Value::Float(1e23));
+        assert_eq!(ds.value(1, 1), &Value::Float(-1e23));
+        assert!(report.rounded_dates.is_none(), "{:?}", report.rounded_dates);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let src = crate::source::open_path(&path, None).unwrap();
+            let batch = src.read(&crate::source::Request::all()).unwrap();
+            assert!(batch.rounded_dates.is_empty());
+        }
     }
 
     #[test]
