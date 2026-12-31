@@ -108,9 +108,23 @@ pub fn color_scale(rl: &RasterLayer) -> Option<ColorScale> {
         | RasterRenderer::ShadedRelief { stops: Some(_), .. } => {
             let n = Normalizer::drawn(&style, r, 0, stats);
             let (lo, hi) = (n.lo, n.hi);
-            let colors = (0..RAMP_SAMPLES)
+            let mut colors: Vec<Rgba> = (0..RAMP_SAMPLES)
                 .map(|i| at(lo + (hi - lo) * i as f64 / (RAMP_SAMPLES - 1) as f64).unwrap_or(Rgba::new(0, 0, 0, 0)))
                 .collect();
+            // Stops may stand closer together than the samples, which would step over their colours:
+            // each takes the sample nearest it, or the next one where the stop below has that.
+            let mut free = 0;
+            let own = style.renderer.stops().map_or(&[][..], |s| s.at());
+            for (v, _) in own.iter().filter(|(v, _)| lo < hi && (lo..=hi).contains(v)) {
+                let near = ((v - lo) / (hi - lo) * (RAMP_SAMPLES - 1) as f64).round() as usize;
+                let i = near.max(free);
+                if i <= near + 1
+                    && let (Some(sample), Some(c)) = (colors.get_mut(i), at(*v))
+                {
+                    *sample = c;
+                    free = i + 1;
+                }
+            }
             Some(ColorScale::Ramp { lo, hi, colors })
         }
         RasterRenderer::Classify { breaks, ramp, .. } => {

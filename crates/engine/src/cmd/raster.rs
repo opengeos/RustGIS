@@ -3401,11 +3401,17 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
         let had_stops = cur_stops.is_some();
         let takes_stops = kind == "stretch" || symbology_is_relief(p);
         let replaced = ramp.is_some() || (symbology_is_relief(p) && (b(p, "grey") == Some(true) || relief_tones(p, None)?.is_some()));
-        let stops = color_stops(p, cur_stops.filter(|_| takes_stops && bi == cur_band && !replaced))?;
+        // A ramp given with stops only waits under them, so what is left out ("stepped") is kept.
+        let keeps = takes_stops && bi == cur_band && (!replaced || p.get("stops").is_some());
+        let stops = color_stops(p, cur_stops.filter(|_| keeps))?;
         if stops.is_some() && !takes_stops {
             return Err("\"stops\" color a Stretch or a Shaded Relief: give one of them as \"type\"".into());
         }
-        stops_dropped = had_stops && stops.is_none() && !p.get("stops").is_some_and(Value::is_null);
+        let stops_off = p.get("stops").is_some_and(Value::is_null);
+        stops_dropped = had_stops && stops.is_none() && !stops_off;
+        // The layer's stretch waits under stops as its ramp does, "none" too, and is there again after them.
+        let stretch_waits = (stops.is_some() || (had_stops && stops_off))
+            && matches!(rl.style.renderer, RasterRenderer::Stretch { .. } | RasterRenderer::ShadedRelief { .. });
         // Another Symbology type takes the relief's tones with it: said (#3997).
         if !symbology_is_relief(p) && matches!(rl.style.renderer, RasterRenderer::ShadedRelief { tones: Some(_), .. }) {
             tones_removed = true;
@@ -3691,7 +3697,7 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
             RasterRenderer::Colormap { .. } | RasterRenderer::UniqueValues { .. } | RasterRenderer::Classify { .. }
         ) {
             rl.style.stretch = Stretch::None;
-        } else if rl.style.stretch == Stretch::None && r.data_type != "UInt8" {
+        } else if rl.style.stretch == Stretch::None && r.data_type != "UInt8" && !stretch_waits {
             rl.style.stretch = Stretch::default();
         }
         Ok(())

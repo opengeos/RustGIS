@@ -4,7 +4,7 @@ use crate::layer_ids::with_dem;
 use rustgis_data::loss::LossCode;
 use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
 use rustgis_engine::Session;
-use rustgis_engine::map::raster::{RasterLayer, RasterRenderer, RasterStyle};
+use rustgis_engine::map::raster::{RasterLayer, RasterRenderer, RasterStyle, Stretch};
 use rustgis_engine::map::{
     Ramp,
     layout::{ColorScale, color_scale},
@@ -62,6 +62,31 @@ fn stops_are_kept_until_taken_off_and_null_draws_as_before() {
     }
 }
 
+/// Stops set again with a ramp to wait under them stay stepped, `stepped` left out.
+#[test]
+fn stops_given_with_a_ramp_stay_stepped() {
+    let (mut s, id) = with_dem();
+    s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "stops": two(), "stepped": true})).unwrap();
+    let more = json!([[1, "#000000"], [2, "#FFFFFF"]]);
+    s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "ramp": "Viridis", "stops": more})).unwrap();
+    assert_eq!(stops(&s, id), Some((vec![1.0, 2.0], true)));
+    assert_eq!((style(&s, id).renderer.ramp(), said(&mut s)), (Some(Ramp::Viridis), 0));
+}
+
+/// A stretch of none waits under the stops as the ramp does, and is there once they are taken off.
+#[test]
+fn a_stretch_of_none_is_there_after_the_stops() {
+    for kind in ["stretch", "shadedRelief"] {
+        let (mut s, id) = with_dem();
+        s.run("raster.symbology", &json!({"layer": id, "type": kind})).unwrap();
+        s.run("raster.stretch", &json!({"layer": id, "type": "none"})).unwrap();
+        for own in [two(), Value::Null] {
+            s.run("raster.symbology", &json!({"layer": id, "type": kind, "stops": own})).unwrap();
+            assert_eq!(style(&s, id).stretch, Stretch::None, "{kind} {own}");
+        }
+    }
+}
+
 /// Another way of colouring the raster takes them off, and says so once.
 #[test]
 fn another_colouring_takes_the_stops_off_and_says_so() {
@@ -101,10 +126,22 @@ fn a_colorbar_draws_the_stops_colours_at_its_values() {
         };
         assert!((lo - 200.0).abs() < 0.01 && (hi - 400.0).abs() < 0.01, "{lo} to {hi}");
         let own = style(&s, id).renderer.stops().unwrap();
+        let step = (hi - lo) / (colors.len() - 1) as f64;
         for (i, c) in colors.iter().enumerate() {
-            let v = lo + (hi - lo) * i as f64 / (colors.len() - 1) as f64;
-            assert_eq!(*c, own.color(v as f32), "{v} on a {kind}, stepped {stepped}");
+            let v = lo + step * i as f64;
+            // The sample nearest a stop is in the stop's own colour.
+            let at = own.at().iter().find(|(stop, _)| (stop - v).abs() <= step / 2.0);
+            assert_eq!(*c, at.map_or_else(|| own.color(v as f32), |(_, c)| *c), "{v} on a {kind}, stepped {stepped}");
         }
+
+        // Stops closer together than the samples keep their colours, where they stand.
+        let narrow = json!([[299.9, "#000000"], [300, "#FFFFFF"], [300.1, "#000000"]]);
+        s.run("raster.symbology", &json!({"layer": id, "type": kind, "stops": narrow, "stepped": stepped})).unwrap();
+        let Some(ColorScale::Ramp { colors, .. }) = color_scale(s.map().layer(id).unwrap().raster.as_ref().unwrap()) else {
+            panic!("no scale for {kind}")
+        };
+        let white: Vec<f64> = (0..colors.len()).filter(|i| colors[*i].hex() == "#FFFFFF").map(|i| lo + step * i as f64).collect();
+        assert!(matches!(white[..], [v] if (v - 300.0).abs() < 2.0 * step), "{white:?} on a {kind}, stepped {stepped}");
     }
 }
 
@@ -117,7 +154,7 @@ fn stops_go_with_their_band() {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
         let bands = vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]];
         let r = Raster::new("three", 2, 1, bands, gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
-        let mut s = Session::new(rustgis_engine::Project::default());
+        let mut s = crate::common::new_session(rustgis_engine::Project::default());
         let id = s.map_mut().add_raster("three", RasterLayer::from_path(r, "three.tif"));
         s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "band": 1, "stops": two()})).unwrap();
         let mut p = p;
@@ -164,6 +201,8 @@ fn stops_that_cant_be_read_are_refused_and_change_nothing() {
     s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "stops": two()})).unwrap();
     let e = s.run("raster.setDefaultStyle", &json!({"layer": id, "fromLayer": true})).unwrap_err();
     assert!(e.contains("this raster's own units"), "{e}");
+    let e = s.run("layer.invertRamp", &json!({"layer": id})).unwrap_err();
+    assert!(e.contains("set at fixed values"), "{e}");
 }
 
 /// A preset holds the stops of the relief it is saved from and gives them to another layer; one
@@ -186,6 +225,13 @@ fn relief_presets_save_and_restore_stops() {
     assert_eq!(stops(&s, id), Some((vec![200.0, 900.5], true)));
     assert!(matches!(style(&s, id).renderer, RasterRenderer::ShadedRelief { altitude: 30.0, ramp: Some(Ramp::Magma), .. }));
     assert!(s.notices.is_empty(), "{:?}", s.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
+
+    // Applied again it takes nothing; over other stops of the layer's, it says they were replaced.
+    s.run("raster.reliefPreset", &json!({"layer": id, "preset": "Tinted"})).unwrap();
+    assert_eq!(said(&mut s), 0);
+    s.run("raster.symbology", &json!({"layer": id, "type": "shadedRelief", "stops": [[1, "#000000"], [2, "#FFFFFF"]]})).unwrap();
+    s.run("raster.reliefPreset", &json!({"layer": id, "preset": "Tinted"})).unwrap();
+    assert_eq!((stops(&s, id), said(&mut s)), (Some((vec![200.0, 900.5], true)), 1));
 
     // On a toned relief, the tones the stops take the place of are said once.
     s.run("raster.symbology", &json!({"layer": id, "type": "shadedRelief", "tones": {"flat": "#E8E0D0"}})).unwrap();
@@ -211,7 +257,7 @@ fn a_project_with_stops_says_what_it_requires_and_opens_alike() {
     s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "stops": two()})).unwrap();
     let text = serde_json::to_string(&s.project).unwrap();
     assert!(serde_json::from_str::<Value>(&text).unwrap()["requires"].as_array().unwrap().contains(&json!("raster-color-stops")));
-    let again = Session::new(rustgis_engine::Project::from_json(&text).unwrap());
+    let again = crate::common::new_session(rustgis_engine::Project::from_json(&text).unwrap());
     assert_eq!(style(&again, id).renderer, style(&s, id).renderer);
     assert!(rustgis_engine::Project::from_json(&text.replace("[900.5,", "[100.5,")).unwrap_err().contains("ascending"));
     // A file with tones beside stops, which color the relief too, loses the tones.
@@ -220,14 +266,14 @@ fn a_project_with_stops_says_what_it_requires_and_opens_alike() {
     let relief = layers.iter_mut().find_map(|l| l.pointer_mut("/raster/style/renderer/ShadedRelief")).unwrap();
     (relief["ramp"], relief["tones"]) = (Value::Null, json!({"flat": [1, 2, 3, 255]}));
     toned["requires"].as_array_mut().unwrap().push(json!("shaded-relief-tones"));
-    let mut repaired = Session::new(rustgis_engine::Project::default());
+    let mut repaired = crate::common::new_session(rustgis_engine::Project::default());
     repaired.run("project.openText", &json!({"text": toned.to_string()})).unwrap();
     assert!(repaired.notices.iter().any(|n| n.loss() == Some(LossCode::ChangedRepaired) && n.text.contains("color stops")));
     let renderer = &repaired.map().layers.iter().find_map(|l| l.raster.as_ref()).unwrap().style.renderer;
     assert!(matches!(renderer, RasterRenderer::ShadedRelief { tones: None, stops: Some(_), .. }), "{renderer:?}");
 
     let fixture = include_str!("../../../../schema/fixtures/raster_color_stops.rgis");
-    let opened = Session::new(rustgis_engine::Project::from_json(fixture).unwrap());
+    let opened = crate::common::new_session(rustgis_engine::Project::from_json(fixture).unwrap());
     let layer = opened.map().layers.iter().find(|l| l.raster.is_some()).unwrap();
     assert_eq!(stops(&opened, layer.id), Some((vec![200.0, 1000.0, 2700.0], true)));
 }

@@ -250,6 +250,9 @@ pub fn commands() -> Vec<C> {
             if l.graphics && l.raster.is_none() {
                 return Err("a graphics layer draws each feature in its own style, so it has no color scheme to invert".into());
             }
+            if l.raster.as_ref().is_some_and(|rl| rl.style.renderer.stops().is_some()) {
+                return Err("the layer's colors are set at fixed values, so it has no color scheme to invert: take them off first (\"stops\": null on raster.symbology)".into());
+            }
             let raster = l.raster.is_some();
             let by_expression = !raster && (l.symbol_by.fill.is_some() || l.symbol_by.stroke.is_some());
             let (done, layer_stack) = match &mut l.raster {

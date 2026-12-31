@@ -17406,9 +17406,8 @@ pub(crate) mod tests {
         assert!(h.query_by_role_and_label(Role::SpinButton, "Flat-area size").is_none(), "off again, no size");
     }
 
-    /// A Shaded Relief layer on a small elevation model, the Symbology pane's relief rows drawn
-    /// alone in a window of 420 points (#3999).
-    fn relief_sliders_harness(edit: impl FnOnce(&mut RustGisApp, u32)) -> (egui_kittest::Harness<'static, RustGisApp>, u32) {
+    /// A Shaded Relief layer on a small elevation model, changed by `edit`.
+    fn relief_app(edit: impl FnOnce(&mut RustGisApp, u32)) -> (RustGisApp, u32) {
         use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
         let mut app = RustGisApp::with_sample();
         let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
@@ -17417,6 +17416,12 @@ pub(crate) mod tests {
         app.session.active_layer = Some(id);
         app.run("raster.symbology", json!({"layer": id, "type": "shadedRelief"})).unwrap();
         edit(&mut app, id);
+        (app, id)
+    }
+
+    /// [`relief_app`], the Symbology pane's relief rows drawn alone in a window of 420 points (#3999).
+    fn relief_sliders_harness(edit: impl FnOnce(&mut RustGisApp, u32)) -> (egui_kittest::Harness<'static, RustGisApp>, u32) {
+        let (app, id) = relief_app(edit);
         let mut fonts = false;
         let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 900.0)).build_ui_state(
             move |ui, app: &mut RustGisApp| {
@@ -17497,7 +17502,7 @@ pub(crate) mod tests {
         assert_eq!(h.state().session.undo_depth(), undo_before, "a click is one step");
     }
 
-    /// The pane keeps the stops (#4002) of a relief, on a ramp or grey under them, as its light is
+    /// In the app's own frame, the pane keeps the stops (#4002) of a relief, on a ramp or grey under them, as its light is
     /// changed by a slider or a check box, and says the colours are the stops'; Tint by elevation,
     /// ticked for them, takes them off.
     #[test]
@@ -17506,7 +17511,7 @@ pub(crate) mod tests {
         use egui::{Event, Modifiers, PointerButton};
         use egui_kittest::kittest::Queryable;
         for under in [json!({"ramp": "Viridis"}), json!({"grey": true})] {
-            let (mut h, id) = relief_sliders_harness(|app, id| {
+            let (mut app, id) = relief_app(|app, id| {
                 let mut p = under.clone();
                 p["layer"] = json!(id);
                 p["type"] = json!("shadedRelief");
@@ -17514,6 +17519,16 @@ pub(crate) mod tests {
                 let stops = json!([[0, "#000000"], [3, "#FFFFFF"]]);
                 app.run("raster.symbology", json!({"layer": id, "type": "shadedRelief", "stops": stops})).unwrap();
             });
+            app.ui.open_right(RightPane::Symbology);
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1600.0)).with_max_steps(64).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run_steps(6);
             let stops = |h: &egui_kittest::Harness<'_, RustGisApp>| {
                 let rl = h.state().session.map().layer(id).and_then(|l| l.raster.as_ref()).unwrap();
                 rl.style.renderer.stops().map(|s| s.at().len())

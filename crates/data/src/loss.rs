@@ -416,7 +416,7 @@ loss_codes! {
     DroppedColorStops => (
         "dropped.color-stops",
         Dropped,
-        "A raster layer's colors at fixed values (its stops) were removed because another way of coloring it replaced them: another band, whose values they weren't set for, a color ramp, a grey or toned relief, another Symbology type or a band combination.",
+        "A raster layer's colors at fixed values (its stops) were removed because another way of coloring it replaced them: another band, whose values they weren't set for, a color ramp, a grey or toned relief, another Symbology type, a band combination or the stops a relief preset holds.",
         "Set the stops again on the band they are for (`\"stops\"` on `raster.symbology`), or Undo.",
     ),
     DroppedLegendSetting => (

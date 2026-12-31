@@ -612,7 +612,7 @@ A Shaded Relief's tones (its shadow, flat-ground and highlight colors), its colo
 
 ### `dropped.color-stops` { #dropped.color-stops }
 
-A raster layer's colors at fixed values (its stops) were removed because another way of coloring it replaced them: another band, whose values they weren't set for, a color ramp, a grey or toned relief, another Symbology type or a band combination.
+A raster layer's colors at fixed values (its stops) were removed because another way of coloring it replaced them: another band, whose values they weren't set for, a color ramp, a grey or toned relief, another Symbology type, a band combination or the stops a relief preset holds.
 
 **Where you see it:** choosing a color scheme (`layer.ramp`), another band, ramp, tones or Symbology type (`raster.symbology`), or a band combination (`raster.bands`) for a layer drawn with `"stops"`.
 

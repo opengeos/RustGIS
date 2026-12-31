@@ -329,15 +329,18 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
     }
     // The preset's colours at fixed values, or else the layer's own (#4002).
     let own_stops = renderer.as_ref().and_then(RasterRenderer::stops).cloned();
-    let stops = super::raster::color_stops(&Value::Object(settings.clone()), None)
-        .map_err(|e| format!("relief preset \"{label}\": {e}"))?
-        .or(own_stops);
+    let given =
+        super::raster::color_stops(&Value::Object(settings.clone()), None).map_err(|e| format!("relief preset \"{label}\": {e}"))?;
+    let stops_replaced = given.is_some() && own_stops.is_some() && given != own_stops;
+    let stops = given.or(own_stops);
     match &stops {
         Some(stops) => {
             params.insert("stops".into(), super::raster::stops_json(stops));
             params.insert("stepped".into(), json!(stops.stepped()));
         }
-        None => _ = params.insert("grey".into(), json!(true)),
+        None => {
+            params.insert("grey".into(), json!(true));
+        }
     }
     // A qualitative ramp left for grey is said, and named in the answer.
     let greyed = own
@@ -412,6 +415,12 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
         if let Some(stretch) = stretch.filter(|_| was_relief) {
             rl.style.stretch = stretch;
         }
+    }
+    if stops_replaced {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedColorStops,
+            format!("relief preset \"{label}\": the layer's colors at fixed values were replaced by the preset's").into(),
+        );
     }
     // The light applied lacks them: a loss, with its code, though the preset keeps them.
     if !unknown.is_empty() {
