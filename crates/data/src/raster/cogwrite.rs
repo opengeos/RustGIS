@@ -2058,8 +2058,9 @@ pub struct TileStream<'a, W: Write + Seek> {
     /// Whole numbers 1 to 255 written as bytes, 0 for no value ([`Samples::Hillshade`]); floats
     /// otherwise.
     bytes: bool,
-    /// Classes, whose overviews take a pixel ([`Samples::Classes`], a colour table's indexes).
-    classes: bool,
+    /// Per-band categorical flag: bands whose overviews take a pixel ([`Samples::Classes`], a
+    /// colour table's indexes, or named classes) rather than averaging.
+    classes: Vec<bool>,
     /// A pixel with no value was given that the file's whole numbers can't mark.
     unheld: bool,
     /// The level kept as it is written ([`TileStream::keeping`]), and its rows so far, a band each.
@@ -2125,8 +2126,8 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
                 Self::most_bands()
             )));
         }
-        let mut classes = samples == Samples::Classes;
-        let mut plan = stream_plan(bytes, classes, template.nodata, n, &template.color, template.white_is_zero);
+        let mut classes = vec![samples == Samples::Classes; n];
+        let mut plan = stream_plan(bytes, samples == Samples::Classes, template.nodata, n, &template.color, template.white_is_zero);
         let whole_numbers = match (samples, template.data_type.as_str()) {
             (Samples::Source, "UInt8") => Some(Sample::UInt8),
             (Samples::Source, "UInt16") => Some(Sample::UInt16),
@@ -2143,12 +2144,16 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
         // A copied or float raster's named classes and colour indexes are codes too, as
         // [`write_to`] takes them: their overviews pick one, never an average between two. Not
         // beside alpha or colours, which a pick band by band could mismatch.
-        if matches!(samples, Samples::Source | Samples::Floats)
-            && plan.alpha.is_none()
-            && !plan.rgb
-            && (matches!(template.color, ColorHint::Palette(_)) || template.bands.iter().any(|b| !b.classes.is_empty()))
-        {
-            (plan.categorical, classes) = (true, true);
+        if matches!(samples, Samples::Source | Samples::Floats) && plan.alpha.is_none() && !plan.rgb {
+            let palette = matches!(template.color, ColorHint::Palette(_));
+            for (b, cat) in classes.iter_mut().enumerate() {
+                if (palette && b == 0) || template.bands.get(b).is_some_and(|band| !band.classes.is_empty()) {
+                    *cat = true;
+                }
+            }
+            if classes.iter().all(|&c| c) {
+                plan.categorical = true;
+            }
         }
         // With alpha, alpha says which pixels have a value, as [`write_to`] writes it: no no-data
         // value is written, a pixel with none is see-through, its colours what they are (a black
@@ -2413,7 +2418,7 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
         let (t, given, bytes, spp, holding) = (TILE as usize, self.given_nodata, self.bytes, self.bands(), self.holding());
         // The full image's values, or a classes' overview's, which picks a pixel: a value with
         // none there is one.
-        let full = i == 0 || self.classes;
+        let classes = &self.classes;
         let size = self.plan.sample.bytes();
         let line = t * spp * size;
         let (sample, predictor) = (self.plan.sample, predictor(&self.plan));
@@ -2425,6 +2430,7 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
                 for x in 0..t {
                     let col = tx * t + x;
                     for (b, band) in rows.iter().enumerate() {
+                        let full = i == 0 || classes.get(b).copied().unwrap_or(false);
                         let v = if col < w { band.get(y * w + col).copied().unwrap_or(given) } else { given };
                         let held = holding.of(b, v, full);
                         let mut out = sample.convert_valid(held);
@@ -2471,7 +2477,7 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
                 .iter()
                 .enumerate()
                 .map(|(b, r)| match alpha {
-                    _ if self.classes => pick_rows(r, w, given),
+                    _ if self.classes.get(b).copied().unwrap_or(false) => pick_rows(r, w, given),
                     Some((a, ar)) if b < a => average_by_alpha(r, ar, w, given, if i == 0 { given } else { f32::NAN }),
                     // A see-through pixel's alpha is 0, which an overview's averages in.
                     Some((a, _)) if b == a => {
@@ -2522,7 +2528,8 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
         // on a float's scale, no-data as the file says it.
         let mut data = data;
         for (b, band) in data.iter_mut().enumerate() {
-            band.iter_mut().for_each(|v| *v = holding.of(b, *v, level == 0 || self.classes));
+            let band_classes = self.classes.get(b).copied().unwrap_or(false);
+            band.iter_mut().for_each(|v| *v = holding.of(b, *v, level == 0 || band_classes));
         }
         let (data, kind): (Vec<Vec<f32>>, _) = match self.bytes {
             true => (data.into_iter().map(|b| b.into_iter().map(|v| v.round().clamp(0.0, 255.0)).collect()).collect(), "UInt8"),
@@ -3029,6 +3036,19 @@ mod tests {
             assert_eq!((level.width, level.height, level.data_type.as_str()), (550, 1, kind));
             assert!(level.bands[0].data.iter().all(|v| *v == 1.0), "{kind}: a code of the four, not their mean");
         }
+        // Per-band categorical sampling: class names on band 1 must not stop band 2 from averaging.
+        let continuous: Vec<f32> = (0..w * h).map(|i| if (i % w).is_multiple_of(2) { 10.0 } else { 20.0 }).collect();
+        let mut mixed = utm(1, 1, vec![vec![1.0], vec![10.0]], ColorHint::Gray, "UInt8", None);
+        mixed.bands[0].classes = vec![String::new(), "Water".into(), String::new(), "Land".into()];
+        let mut out = Cursor::new(Vec::new());
+        let mut stream = TileStream::new(&mixed, w, h, Samples::Source, &mut out).unwrap();
+        stream.put_bands(&[data.as_slice(), continuous.as_slice()]).unwrap();
+        stream.finish().unwrap();
+        let bytes = out.into_inner();
+        let level = geotiff::read_limited(geotiff::reader(Cursor::new(&bytes)).unwrap(), "o", 1100, None).unwrap();
+        assert_eq!((level.width, level.height, level.bands.len()), (550, 1, 2));
+        assert!(level.bands[0].data.iter().all(|v| *v == 1.0), "named-class band picks a pixel");
+        assert!(level.bands[1].data.iter().all(|v| *v == 15.0), "unnamed continuous band averages");
     }
 
     /// A classes' overview pixel is a class one of its four pixels is, the first with a value,
