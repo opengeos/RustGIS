@@ -10951,9 +10951,9 @@ pub(crate) fn fixed_download_urls(p: &Value) -> Option<Vec<String>> {
 pub(crate) fn add_url(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(name) = ps(p, "url").and_then(|url| package_name(url.trim())) {
-        return Err(format!(
+        return Err(rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!(
             "{name}: an ArcGIS package is unpacked to a folder on this computer: add it by its address with Add Data From URL (layer.addUrl)"
-        ));
+        )));
     }
     add_url_command(s, p)
 }

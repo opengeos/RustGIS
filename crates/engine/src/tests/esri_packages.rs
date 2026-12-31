@@ -358,6 +358,8 @@ fn a_package_by_address_is_unpacked_and_its_data_added() {
     assert!(error.contains("isn't read as a GeoLibre project's layer"), "{error}");
     let error = s.run("portal.add", &json!({"url": url})).unwrap_err();
     assert!(error.contains("add it by its address with Add Data From URL") && !error.contains("token=1"), "{error}");
+    let code = rustgis_data::error::ErrorCode::from_message(&error);
+    assert_eq!(code, Some(rustgis_data::error::ErrorCode::UnsupportedPackage), "{error}");
     assert_eq!(asked.lock().unwrap().len(), before);
 }
 
