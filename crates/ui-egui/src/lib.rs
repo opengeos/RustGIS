@@ -5502,7 +5502,26 @@ impl RustGisApp {
             annotation::show_grid_result(self, Landed::Ran(result.clone()));
             return result;
         }
-        self.run(id, params)
+        // What is made in a pane is shown there, as the pane's own button does: asked for from
+        // Command Search or a key, a new task or notebook would otherwise be made out of sight.
+        let pane = match id {
+            "task.new" => Some(RightPane::Tasks),
+            "report.new" => Some(RightPane::Report),
+            "presentation.new" => Some(RightPane::Presentation),
+            "notebook.new" => Some(RightPane::Notebook),
+            _ => None,
+        };
+        let result = self.run(id, params);
+        if let (Some(pane), Ok(made)) = (pane, &result) {
+            // The other panes show the project's active item, which the new one is.
+            if let Some(task) = made.get("task").and_then(Value::as_str).filter(|_| pane == RightPane::Tasks) {
+                self.ws.task = task.to_string();
+                self.ws.task_step = 0;
+                self.ws.task_edit = None;
+            }
+            self.ui.open_right(pane);
+        }
+        result
     }
 
     /// Asks for plugin command `id`, which may wait for a server: the window says so first

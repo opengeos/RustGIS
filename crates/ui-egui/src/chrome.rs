@@ -3957,6 +3957,32 @@ mod tests {
         assert!(super::search_disabled(&app, "layer.definitionQuery").is_none(), "offered for a feature layer");
     }
 
+    /// A new task, report, presentation or notebook asked for by the user, from Command Search or
+    /// with a key of their own, opens its pane on what was made (#6402); a script's opens none.
+    #[test]
+    fn a_new_item_opens_its_pane() {
+        use crate::RightPane;
+        for (id, pane) in [
+            ("task.new", RightPane::Tasks),
+            ("report.new", RightPane::Report),
+            ("presentation.new", RightPane::Presentation),
+            ("notebook.new", RightPane::Notebook),
+        ] {
+            let mut app = RustGisApp::with_sample();
+            app.session.run("task.new", &json!({"name": "Before", "steps": []})).unwrap();
+            app.run(id, Value::Null).unwrap();
+            assert_ne!(app.ui.right, Some(pane), "{id} run by a script");
+            app.ui.keymap.assign(crate::keymap::Chord::parse("Alt+Shift+K").unwrap(), id, Value::Null);
+            let mut h = egui_kittest::Harness::builder().build_ui_state(|ui, app| super::shortcuts(app, ui.ctx()), app);
+            h.key_press_modifiers(Modifiers::ALT | Modifiers::SHIFT, Key::K);
+            h.run();
+            let app = h.state();
+            assert_eq!(app.ui.right, Some(pane), "{id} run with a key");
+            let last = app.session.project.tasks.last().map(|t| t.name.clone());
+            assert!(id != "task.new" || Some(&app.ws.task) == last.as_ref(), "the new task is the one shown");
+        }
+    }
+
     /// Command Search's Mosaic Rasters opens its Workflows section (#2907) rather than being greyed
     /// for the inputs it needs.
     #[test]
