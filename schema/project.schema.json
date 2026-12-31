@@ -1550,6 +1550,7 @@
           "layer-tone-mask",
           "layer-joins",
           "layer-credit",
+          "layer-credit-sources",
           "add-data-credit",
           "attention-exclusions",
           "unique-keep-order",
@@ -1615,7 +1616,8 @@
           "shaded-relief-tones",
           "layout-picture-clip",
           "blend-add",
-          "feature-blend"
+          "feature-blend",
+          "blend-tones"
         ],
         "type": "string"
       },
@@ -1836,6 +1838,7 @@
     "layer-tone-mask",
     "layer-joins",
     "layer-credit",
+    "layer-credit-sources",
     "add-data-credit",
     "attention-exclusions",
     "unique-keep-order",
@@ -1901,7 +1904,8 @@
     "shaded-relief-tones",
     "layout-picture-clip",
     "blend-add",
-    "feature-blend"
+    "feature-blend",
+    "blend-tones"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

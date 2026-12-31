@@ -13,6 +13,7 @@ mod block;
 pub mod cancel;
 mod canvas;
 mod chart_pixels;
+mod color_blend;
 mod diagrams;
 mod effects;
 pub mod families;
@@ -3676,14 +3677,16 @@ enum Labels<'a> {
 /// Labels farther than this (as a fraction of the centre's scale) are left out of a tilted view.
 const LABEL_MIN_DEPTH_SCALE: f64 = 0.3;
 
-/// Adds to `attribution` the credits (`Layer::credit_shown`) of `map`'s layers that `which` takes
+/// Adds to `attribution` the credits (`Layer::credits_shown`) of `map`'s layers that `which` takes
 /// and draw (at any of `scales` when given, else any shown layer), each once and on one line: a
 /// credit typed or read with line breaks is drawn as its words.
 fn add_layer_credits(attribution: &mut Vec<String>, map: &Map, scales: Option<&[f64]>, which: impl Fn(&rustgis_map::Layer) -> bool) {
     let shown = |l: &rustgis_map::Layer| scales.map_or_else(|| map.shows(l), |ss| ss.iter().any(|&s| map.draws_at(l, s)));
-    for credit in map.layers.iter().filter(|l| which(l) && shown(l)).filter_map(rustgis_map::Layer::credit_shown) {
+    // Looked up, not searched for: a project file can list any number of them.
+    let mut seen: std::collections::HashSet<String> = attribution.iter().cloned().collect();
+    for credit in map.layers.iter().filter(|l| which(l) && shown(l)).flat_map(rustgis_map::Layer::credits_shown) {
         let credit = credit.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !attribution.contains(&credit) {
+        if seen.insert(credit.clone()) {
             attribution.push(credit);
         }
     }
@@ -11365,6 +11368,8 @@ fn map_ground_res(view: &View, map: &Map) -> f64 {
     (view.camera.res * map.plane_ground_per_unit(view.camera.center)).max(1e-9)
 }
 
+/// tiny-skia's mode for `b`. Color and Luminosity are drawn by [`color_blend`], as tiny-skia's own
+/// ones leave dark colours too bright.
 pub(crate) fn blend_mode(b: rustgis_map::effects::Blend) -> tiny_skia::BlendMode {
     use rustgis_map::effects::Blend;
     match b {
@@ -11373,6 +11378,10 @@ pub(crate) fn blend_mode(b: rustgis_map::effects::Blend) -> tiny_skia::BlendMode
         Blend::Screen => tiny_skia::BlendMode::Screen,
         Blend::Add => tiny_skia::BlendMode::Plus,
         Blend::Overlay => tiny_skia::BlendMode::Overlay,
+        Blend::SoftLight => tiny_skia::BlendMode::SoftLight,
+        Blend::HardLight => tiny_skia::BlendMode::HardLight,
+        Blend::Color => tiny_skia::BlendMode::Color,
+        Blend::Luminosity => tiny_skia::BlendMode::Luminosity,
         Blend::Darken => tiny_skia::BlendMode::Darken,
         Blend::Lighten => tiny_skia::BlendMode::Lighten,
         Blend::Difference => tiny_skia::BlendMode::Difference,
@@ -26649,6 +26658,8 @@ mod mask_union_tests;
 
 #[cfg(test)]
 mod additive_blend_tests;
+#[cfg(test)]
+mod blend_tones_tests;
 #[cfg(test)]
 mod feature_blend_tests;
 
