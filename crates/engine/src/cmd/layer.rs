@@ -200,6 +200,7 @@ pub fn commands() -> Vec<C> {
             let mut class_colors = 0;
             let mut name = String::new();
             let mut tones_off = None;
+            let mut stops_off = None;
             let out = with(s, p, |l| match &mut l.raster {
                 Some(rl) => match &rl.style.renderer {
                     // A relief's tones (#3997) colour it as a ramp does: the ramp takes over.
@@ -213,7 +214,10 @@ pub fn commands() -> Vec<C> {
                         name.clone_from(&l.name);
                         rl.style.set_ramp(r);
                     }
-                    _ => rl.style.set_ramp(r),
+                    renderer => {
+                        stops_off = renderer.stops().map(|_| l.name.clone());
+                        rl.style.set_ramp(r);
+                    }
                 },
                 None => {
                     let g = l.geometry_type();
@@ -227,6 +231,9 @@ pub fn commands() -> Vec<C> {
             })?;
             notify_dropped(s, dropped);
             super::raster::say_dropped_class_style(s, &name, class_colors);
+            if let Some(layer) = stops_off {
+                super::raster::say_dropped_color_stops(s, &layer);
+            }
             if let Some(layer) = tones_off {
                 s.notify_loss(
                     rustgis_data::loss::LossCode::DroppedReliefColor,

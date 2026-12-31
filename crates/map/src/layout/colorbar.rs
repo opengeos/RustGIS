@@ -38,6 +38,10 @@ pub(super) fn ticks() -> usize {
 pub enum ColorScale {
     /// A continuous ramp from `lo` to `hi`, its colours evenly spaced over the values.
     Ramp { lo: f64, hi: f64, colors: Vec<Rgba> },
+    /// A raster's colours at fixed values (#4002). Mixed, its colours are evenly spaced from the
+    /// first of `stops` to the last, each labelled where it stands. `stepped`, a box for each stop,
+    /// all as wide, from its own value up.
+    Stops { stops: Vec<f64>, colors: Vec<Rgba>, stepped: bool },
     /// Classes, each bounded by two of `edges` (one more than there are colours).
     Steps { edges: Vec<f64>, colors: Vec<Rgba> },
     /// A colour per value.
@@ -69,7 +73,10 @@ pub fn colorbar_layer<'a>(map: &'a Map, layer: Option<&str>) -> Option<&'a Layer
         Some(n) => map.layer_by_name(n).filter(|l| colorbar_shows(l)),
         None => map.layers.iter().filter(|l| map.shows(l)).find(|l| {
             l.raster.as_ref().is_some_and(|r| match r.data {
-                None => matches!(r.style.renderer, RasterRenderer::Stretch { .. } | RasterRenderer::ShadedRelief { ramp: Some(_), .. }),
+                None => {
+                    r.style.renderer.stops().is_some()
+                        || matches!(r.style.renderer, RasterRenderer::Stretch { .. } | RasterRenderer::ShadedRelief { ramp: Some(_), .. })
+                }
                 Some(_) => !r.style.renderer.draws_classes() && color_scale(r).is_some(),
             })
         }),
@@ -98,14 +105,22 @@ pub fn color_scale(rl: &RasterLayer) -> Option<ColorScale> {
         _ => None,
     };
     let at = |v: f64| colorizer.key_color(&[v as f32], shade).map(Rgba);
+    let sampled = |lo: f64, hi: f64| -> Vec<Rgba> {
+        (0..RAMP_SAMPLES).map(|i| at(lo + (hi - lo) * i as f64 / (RAMP_SAMPLES - 1) as f64).unwrap_or(Rgba::new(0, 0, 0, 0))).collect()
+    };
     match &style.renderer {
+        renderer if let Some(own) = renderer.stops() => {
+            let stops: Vec<f64> = own.at().iter().map(|(v, _)| *v).collect();
+            let colors = if own.stepped() {
+                own.at().iter().map(|(v, c)| at(*v).unwrap_or(*c)).collect()
+            } else {
+                sampled(*stops.first()?, *stops.last()?)
+            };
+            Some(ColorScale::Stops { stops, colors, stepped: own.stepped() })
+        }
         RasterRenderer::Stretch { .. } | RasterRenderer::ShadedRelief { ramp: Some(_), .. } => {
             let n = Normalizer::drawn(&style, r, 0, stats);
-            let (lo, hi) = (n.lo, n.hi);
-            let colors = (0..RAMP_SAMPLES)
-                .map(|i| at(lo + (hi - lo) * i as f64 / (RAMP_SAMPLES - 1) as f64).unwrap_or(Rgba::new(0, 0, 0, 0)))
-                .collect();
-            Some(ColorScale::Ramp { lo, hi, colors })
+            Some(ColorScale::Ramp { lo: n.lo, hi: n.hi, colors: sampled(n.lo, n.hi) })
         }
         RasterRenderer::Classify { breaks, ramp, .. } => {
             let first = *breaks.first()?;

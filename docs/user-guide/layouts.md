@@ -1215,7 +1215,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   21, the ends included), the labels' **Text size** (4 to 100 points, 8 unless set; the bar makes
   room for them), their **Decimals** (Automatic, or 0 to 6 with the thousands set apart and the
   layout's decimal mark, never shortened to `K` or `M`; too few for the ticks' step repeats a
-  label) and **Reverse** (high values first). Where labels would touch, the first and last
+  label) and **Reverse** (high values first). A raster coloured at fixed values (`stops`) has its
+  own values labelled in place of the ticks, each where it stands along the bar, or, stepped, at
+  the edges of a box for each colour; one that would touch the label before it is left out, and
+  said with the page's cut-off texts. Elsewhere, where labels would touch, the first and last
   that fit in the box are drawn and those between are thinned evenly, as on the scale bar, so an
   end label that doesn't fit gives way to the next one that does; where even those two would
   touch, only the one nearer the left, or the top, is drawn. Labels that don't fit in the box,

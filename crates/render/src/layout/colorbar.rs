@@ -68,7 +68,7 @@ pub(super) struct ColorbarPlan {
     /// How many labels a short or narrow element leaves out that the page's cut-off check says:
     /// those that would spill out of it, or all of them with no room for a bar (#2638), and the
     /// last one where the first and last would touch (#3501). Labels thinned between the two
-    /// aren't counted.
+    /// aren't counted, but for a raster's stops (#4002), whose values follow no step.
     pub(super) spilled: usize,
 }
 
@@ -107,6 +107,14 @@ pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) ->
                 .into_iter()
                 .map(|(v, s)| ((if span > 0.0 { (v - lo) / span } else { 0.5 }) as f32, written(v, s)))
                 .collect();
+            (colors.clone(), labels)
+        }
+        // Each stop's own value, not shortened, where it stands or at its box's lower edge (#4002),
+        // however many ticks are asked for.
+        ColorScale::Stops { stops, colors, stepped } => {
+            let (lo, hi) = (stops.first().copied().unwrap_or(0.0), stops.last().copied().unwrap_or(1.0));
+            let at = |i: usize, v: f64| if *stepped { i as f32 / stops.len() as f32 } else { ((v - lo) / (hi - lo)) as f32 };
+            let labels = stops.iter().enumerate().map(|(i, v)| (at(i, *v), written(*v, rustgis_map::raster::short_num(*v)))).collect();
             (colors.clone(), labels)
         }
         ColorScale::Steps { edges, colors } => {
@@ -206,9 +214,23 @@ pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) ->
     // Where even the first and last would touch, only the first is drawn, never one label over
     // another, and the last is said with the labels that don't fit.
     let ends_touch = matches!((spans.first(), spans.last()), (Some(a), Some(b)) if spans.len() > 1 && a.1 + gap > b.0);
+    let stops = matches!(scale, ColorScale::Stops { .. });
     let kept = if ends_touch {
-        plan.spilled += 1;
+        plan.spilled += if stops { spans.len() - 1 } else { 1 };
         vec![0]
+    } else if stops {
+        // Stops aren't evenly spaced: each label that clears the one kept before it and the last.
+        // One left out is a value the reader can't work out from the others, so it is counted.
+        let last = spans.len().saturating_sub(1);
+        let mut kept: Vec<usize> = Vec::new();
+        for (i, (from, to)) in spans.iter().enumerate() {
+            let after = kept.last().and_then(|k| spans.get(*k)).is_none_or(|(_, end)| end + gap <= *from);
+            if i == last || (after && spans.last().is_some_and(|(end, _)| to + gap <= *end)) {
+                kept.push(i);
+            }
+        }
+        plan.spilled += spans.len() - kept.len();
+        kept
     } else {
         scale_bar_kept(&spans, 0, gap)
     };

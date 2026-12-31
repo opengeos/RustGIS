@@ -413,6 +413,12 @@ loss_codes! {
         "A Shaded Relief's tones (its shadow, flat-ground and highlight colors), its color ramp or its colored light were left out because another way of coloring the relief replaced them: tones replace a color ramp or a colored light, a color ramp or a light color replaces the tones, as a relief takes one of them, and another Symbology type than Shaded Relief replaces the tones with its own colors.",
         "Set the one that was left out again, keeping only tones or a color ramp and colored light on the layer (Undo brings back what the layer held before the command); for a preset's tones, make the relief grey (`\"grey\": true` on `raster.symbology`) and apply the preset again.",
     ),
+    DroppedColorStops => (
+        "dropped.color-stops",
+        Dropped,
+        "A raster layer's colors at fixed values (its stops) were removed because another way of coloring it replaced them: another band, whose values they weren't set for, a color ramp, a grey or toned relief, another Symbology type or a band combination.",
+        "Set the stops again on the band they are for (`\"stops\"` on `raster.symbology`), or Undo.",
+    ),
     DroppedLegendSetting => (
         "dropped.legend-setting",
         Dropped,

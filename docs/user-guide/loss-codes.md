@@ -610,6 +610,14 @@ A Shaded Relief's tones (its shadow, flat-ground and highlight colors), its colo
 
 **What to do:** Set the one that was left out again, keeping only tones or a color ramp and colored light on the layer (Undo brings back what the layer held before the command); for a preset's tones, make the relief grey (`"grey": true` on `raster.symbology`) and apply the preset again.
 
+### `dropped.color-stops` { #dropped.color-stops }
+
+A raster layer's colors at fixed values (its stops) were removed because another way of coloring it replaced them: another band, whose values they weren't set for, a color ramp, a grey or toned relief, another Symbology type or a band combination.
+
+**Where you see it:** choosing a color scheme (`layer.ramp`), another band, ramp, tones or Symbology type (`raster.symbology`), or a band combination (`raster.bands`) for a layer drawn with `"stops"`.
+
+**What to do:** Set the stops again on the band they are for (`"stops"` on `raster.symbology`), or Undo.
+
 ### `dropped.legend-setting` { #dropped.legend-setting }
 
 A legend dropped what it held for a layer, such as its label, its class labels or the classes it
