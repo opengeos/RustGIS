@@ -867,6 +867,9 @@ fn keeping_first_lock(
 pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
     let path = ps(p, "path").ok_or("path is required")?.to_string();
     let (width, height, dpi) = (f(p, "width"), f(p, "height"), f(p, "dpi"));
+    for (key, value) in [("width", width), ("height", height), ("dpi", dpi)] {
+        super::kept(p, key, value, "expected a finite number")?;
+    }
     let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let cog = match p.get("cog") {
         None | Some(Value::Null) => false,
@@ -932,7 +935,9 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
     if !pdf {
         fits_pixels(&export, false)?;
     }
-    fits_memory(&path, &export, 4, rustgis_render::beside_picture(&map, &export), download)?;
+    // A PDF may hold both the canvas and a compressed copy of poorly compressible pixels.
+    let each = if pdf { 8 } else { 4 };
+    fits_memory(&path, &export, each, rustgis_render::beside_picture(&map, &export), download)?;
     Ok(Box::new(move || {
         let mut shadows = Vec::new();
         let mut held = None;
@@ -1649,6 +1654,16 @@ fn same_file(a: &Path, b: &Path) -> bool {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn map_work_refuses_non_numeric_dimensions() {
+        let s = crate::Session::new(crate::Project::default());
+        for key in ["width", "height", "dpi"] {
+            let p = json!({"path": "map.png", (key): "abc"});
+            let error = super::map_work(&s, &p).err().unwrap();
+            assert!(error.contains(key) && error.contains("finite number"), "{error}");
+        }
+    }
 
     /// On the desktop too, an export past the memory there is is refused, with what to do.
     #[test]
