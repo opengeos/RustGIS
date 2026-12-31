@@ -72,7 +72,8 @@ World Atlas sample, a template or a project dropped on the window would replace 
 To close without being asked, turn off **Settings › Autosave › Ask to Save on Exit**
 (`ui.askOnExit={"on": false}`). RustGIS then keeps your changes as a
 [recovery copy](#autosave-and-recovery) and offers them back the next time it starts; with autosave
-off, they are lost. Replacing the project still asks.
+off, they are lost. Replacing the project still asks, and so does closing when RustGIS can't keep a
+recovery copy, as while another copy of it uses the recovery folder.
 
 Commands don't ask: `project.new`, `project.open` and the rest replace the project as they always
 have when a script, a task, the AI Assistant, the command line or an attached agent runs them.

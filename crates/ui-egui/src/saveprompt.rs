@@ -39,6 +39,9 @@ pub(crate) struct SavePromptState {
     pub asking: Option<Discard>,
     /// The user chose to quit: the next close request goes through.
     pub closing: bool,
+    /// Closing went on without the question, as the user chose: what is unsaved is autosave's to
+    /// keep, whatever the preference says by the time the app ends.
+    unasked: bool,
     /// The project's state when asked ([`rustgis_engine::Session::state`]): Don't Save discards
     /// the changes the user was asked about, not ones an agent made while the dialog showed.
     pub asked: u64,
@@ -249,13 +252,21 @@ fn unsaved_here(app: &RustGisApp) -> bool {
     app.session.dirty() && app.opens_files()
 }
 
+/// Whether closing with unsaved changes asks about them: unless the user turned that off, and
+/// always without a recovery folder (another copy has it, or it can't be locked), where nothing
+/// would keep them.
+fn asks_on_exit(app: &RustGisApp) -> bool {
+    app.ui.ask_on_exit || app.services.recovery.is_none()
+}
+
 /// Shows the dialog for `what`, about the project as it is now. One already showing keeps its
 /// question (the dialog takes the pointer and the keys; a drop that opens a project waits with
 /// the rest of its files). Quitting does replace it, as the user asked for it last.
 ///
 /// Quitting goes on at once when the user chose not to be asked then.
 pub(crate) fn ask(app: &mut RustGisApp, what: Discard) {
-    if what == Discard::Quit && !app.ui.ask_on_exit {
+    if what == Discard::Quit && !asks_on_exit(app) {
+        app.save_prompt.unasked = true;
         proceed(app, what);
         return;
     }
@@ -334,7 +345,7 @@ pub(crate) fn save_as_ended(app: &mut RustGisApp) {
 /// none). Only an end that skipped the close request gets here (macOS's Quit), or one the user
 /// chose not to be asked about.
 pub(crate) fn unanswered(app: &RustGisApp) -> bool {
-    unsaved_here(app) && !(app.save_prompt.closing && app.ui.ask_on_exit)
+    unsaved_here(app) && (app.save_prompt.unasked || !app.save_prompt.closing)
 }
 
 /// Each frame, before anything draws: a request to close the window (its close button, the
@@ -351,7 +362,7 @@ pub(crate) fn close_requested(app: &mut RustGisApp, ctx: &egui::Context) {
     let awaiting_prompt_picker = app.save_prompt.after_save_picker && app.save_prompt.after_save.is_some();
     let awaiting_save_as = app.save_prompt.save_as_picker && !app.save_prompt.after_save_picker;
     let writing = saving(app) || awaiting_prompt_picker || awaiting_save_as;
-    if !writing && !(unsaved_here(app) && app.ui.ask_on_exit) {
+    if !writing && !(unsaved_here(app) && asks_on_exit(app)) {
         return;
     }
     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -713,6 +724,14 @@ mod tests {
         assert_eq!(h.state_mut().run("ui.askOnExit", json!({"on": false})).unwrap(), json!({"on": false}));
         assert_eq!(saved.lock().unwrap().last().cloned(), Some((EXIT_PREF.to_string(), "off".to_string())));
         edit(&mut h, "Changed");
+        // With no recovery folder nothing would keep the changes: it still asks.
+        close_window(&mut h);
+        assert!(close_cancelled(&h));
+        frames(&mut h, 2);
+        assert!(asking(&h));
+        click(&mut h, "Cancel");
+        let dir = folder("unasked");
+        h.state_mut().services.recovery = Some(Box::new(crate::FolderStore::open(&dir).unwrap()));
         // Replacing the project asks as before.
         h.state_mut().run_by_user("project.new", Value::Null).unwrap();
         frames(&mut h, 2);
@@ -728,6 +747,11 @@ mod tests {
         frames(&mut h, 1);
         assert!(!asking(&h) && h.state().save_prompt.closing);
         assert!(unanswered(h.state()));
+        // As the app closes, another copy's choice to ask can still be read: it answers nothing.
+        h.state_mut().ui.ask_on_exit = true;
+        assert!(unanswered(h.state()));
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Save on a project never saved asks where to write it: cancelling that keeps the project

@@ -4640,8 +4640,9 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
     });
     // The interval setting is for desktop recovery. Phones checkpoint completed edits.
     let autosave = app.services.recovery.is_some() && !app.autosave.phone;
-    // Only the desktop app asks about unsaved changes as it closes.
-    let exit = app.opens_files();
+    // Only the desktop app asks about unsaved changes as it closes, and always does without a
+    // recovery folder.
+    let exit = app.opens_files() && app.services.recovery.is_some();
     if autosave || exit {
         group(ui, "Autosave", |ui| {
             if autosave {
