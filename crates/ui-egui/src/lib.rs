@@ -119,8 +119,10 @@ mod profilelayout;
 mod publicationwizard;
 mod readbudgetui;
 mod scalelistui;
+mod setup;
 #[cfg(not(target_arch = "wasm32"))]
 pub use readbudgetui::read_budget_save_pending;
+pub use setup::file_too_large as setup_file_too_large;
 #[cfg(not(target_arch = "wasm32"))]
 mod readjob;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -923,8 +925,8 @@ fn read_download(
     let _probe = rustgis_engine::data::progress::install(Some(std::sync::Arc::new(syncmark::Stop(left.clone()))));
     // An ASCII grid's CRS must be text, as an import's is: a number or an object is refused, not read as none.
     let crs = raster::given_crs(p, name, !place)?;
-    // A GrADS descriptor's `UNDEF` cells kept as values when `"undef"` is false (#3888).
-    let undef = raster::grads_undef(p)?;
+    // How a GrADS grid is read: its `UNDEF` cells, and which of its grids (#3888).
+    let grads = raster::grads_read_named(name, p)?;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Some(read) = raster::read_download_package(name, bytes, packages, p) {
             return read;
@@ -936,7 +938,7 @@ fn read_download(
         if raster::reads_rows(name) {
             return raster::read_download_rows(name, bytes.clone(), p);
         }
-        raster::read_download_shared_page(name, bytes.clone(), page, place, layers, crs, undef)
+        raster::read_download_shared_page(name, bytes.clone(), page, place, layers, crs, &grads)
     }))
     .unwrap_or_else(|payload| Err(crate::bug(tl!("Reading the download"), payload.as_ref())))
 }
@@ -2489,6 +2491,8 @@ pub struct RustGisApp {
     pub plugins: pluginsui::PluginsState,
     /// The Extensions window and the saved extension choices (#1752).
     pub extensions: extensionsui::ExtensionsState,
+    /// The setup in use (#5462).
+    pub setup: setup::SetupState,
     /// Help › Check for Updates.
     pub update: update::UpdateState,
     pub reports: reportpane::ReportState,
@@ -2921,6 +2925,7 @@ impl RustGisApp {
             time: timebar::TimeBarState::default(),
             plugins: pluginsui::PluginsState::default(),
             extensions: extensionsui::ExtensionsState::default(),
+            setup: setup::SetupState::default(),
             update: update::UpdateState::default(),
             reports: reportpane::ReportState::default(),
             docs: docpanes::DocState::default(),
@@ -3014,36 +3019,7 @@ impl RustGisApp {
         readbudgetui::load(&mut self, readbudgetui::OnMissing::Keep);
         pointscaleui::load(&mut self);
         scalelistui::load(&mut self);
-        // A stored value that is neither `auto` nor a known worldview means `auto`; `china`, as
-        // earlier versions saved it, is China's view. One this version doesn't know (from a newer
-        // RustGIS) is said, and stays saved until another is chosen.
-        let load = |key: &str| self.services.load_pref.as_ref().and_then(|load| load(key)).map(|v| v.trim().to_ascii_lowercase());
-        let (stored, stored_detail) = (load("worldview"), load("worldview_detail"));
-        if let Some(code) = stored.filter(|c| c != i18n::AUTO) {
-            match rustgis_engine::sample::Worldview::from_code(&code) {
-                Some(w) => self.ui.worldview = w.code().to_string(),
-                None => self.session.notify(
-                    i18n::fmt(
-                        "The saved worldview '{code}' isn't one this version knows, so it is ignored until you choose one",
-                        &[("code", &code)],
-                    ),
-                    false,
-                ),
-            }
-        }
-        if let Some(code) = stored_detail {
-            match rustgis_engine::sample::Detail::from_code(&code) {
-                Some(d) => self.ui.worldview_detail = d.code().to_string(),
-                None => self.session.notify(
-                    i18n::fmt(
-                        "The saved worldview detail '{code}' isn't one this version knows; simplified borders are used",
-                        &[("code", &code)],
-                    ),
-                    false,
-                ),
-            }
-        }
-        self.apply_worldview();
+        self.read_worldview(true);
         self.ui.start_with =
             self.services.load_pref.as_ref().and_then(|load| load("start_project")).map_or(StartWith::Sample, |v| StartWith::from_pref(&v));
         // A shell without file paths (the web app) can't open a file at start.
@@ -3187,8 +3163,7 @@ impl RustGisApp {
                 editpanes::DISTANCE_UNITS.iter().find(|unit| unit.eq_ignore_ascii_case(value.trim())).map(|unit| (*unit).to_owned())
             })
             .unwrap_or_else(|| "Meters".into());
-        self.ui.measurement_imperial =
-            self.services.load_pref.as_ref().and_then(|load| load("measurement_units")).as_deref() == Some("imperial");
+        self.read_measurement_units();
         // The pointer's coordinate format; a missing one reads in the map's coordinates. One this
         // version doesn't know (a newer RustGIS may have saved it) is said and read in the map's
         // coordinates too. It stays saved until the user picks a format (`ui.coordinateFormat`).
@@ -3209,34 +3184,14 @@ impl RustGisApp {
         if let Some(m) = self.services.load_pref.as_ref().and_then(|load| load("ribbon_minimized")) {
             self.ui.ribbon_minimized = m == "true";
         }
-        let list = |s: Option<String>| -> Vec<String> {
-            s.map(|v| v.split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect()).unwrap_or_default()
-        };
         // take_saved_look finds a saved theme only once the folder is read.
         self.load_themes();
         self.take_saved_look();
         // Which extensions are on, before the tabs they add are looked at.
         extensionsui::load(&mut self);
-        self.ui.hidden_tabs = ribbon::current_hidden_tabs(list(self.services.load_pref.as_ref().and_then(|load| load("hidden_tabs"))));
-        if let Some(saved) = self.services.load_pref.as_ref().and_then(|load| load("hidden_groups")) {
-            match serde_json::from_str(&saved) {
-                Ok(groups) => self.ui.hidden_groups = ribbon::groups::current_hidden_groups(groups),
-                Err(_) => {
-                    self.ui.hidden_groups_unreadable = true;
-                    self.session.notify(
-                        tl!("The saved list of hidden ribbon groups can't be read: it is left as it is, every group shows, and groups hidden now stay hidden only until the app closes.").to_string(),
-                        false,
-                    );
-                }
-            }
-        }
-        self.ui.quick_access.clear();
-        for id in list(self.services.load_pref.as_ref().and_then(|load| load("quick_access"))) {
-            let id = keymap::current_id(&id).to_string();
-            if !self.ui.quick_access.contains(&id) {
-                self.ui.quick_access.push(id);
-            }
-        }
+        self.read_hidden_tabs();
+        self.read_hidden_groups(true);
+        self.read_quick_access();
         // The browser's GeoLibre tools, loaded in an earlier visit: load them again (the runner
         // comes from the browser's cache).
         if self.services.load_pref.as_ref().and_then(|load| load("geolibre_web")).as_deref() == Some("on") {
@@ -3256,6 +3211,91 @@ impl RustGisApp {
             log::warn!("{e}");
         }
         self
+    }
+
+    /// The saved worldview and its detail, applied; each is its default when none is saved. `say` one
+    /// this version doesn't know.
+    fn read_worldview(&mut self, say: bool) {
+        self.ui.worldview = i18n::AUTO.into();
+        self.ui.worldview_detail = rustgis_engine::sample::Detail::default().code().into();
+        // A stored value that is neither `auto` nor a known worldview means `auto`; `china`, as
+        // earlier versions saved it, is China's view. One this version doesn't know (from a newer
+        // RustGIS) is said, and stays saved until another is chosen.
+        let load = |key: &str| self.services.load_pref.as_ref().and_then(|load| load(key)).map(|v| v.trim().to_ascii_lowercase());
+        let (stored, stored_detail) = (load("worldview"), load("worldview_detail"));
+        if let Some(code) = stored.filter(|c| c != i18n::AUTO) {
+            match rustgis_engine::sample::Worldview::from_code(&code) {
+                Some(w) => self.ui.worldview = w.code().to_string(),
+                None if !say => {}
+                None => self.session.notify(
+                    i18n::fmt(
+                        "The saved worldview '{code}' isn't one this version knows, so it is ignored until you choose one",
+                        &[("code", &code)],
+                    ),
+                    false,
+                ),
+            }
+        }
+        if let Some(code) = stored_detail {
+            match rustgis_engine::sample::Detail::from_code(&code) {
+                Some(d) => self.ui.worldview_detail = d.code().to_string(),
+                None if !say => {}
+                None => self.session.notify(
+                    i18n::fmt(
+                        "The saved worldview detail '{code}' isn't one this version knows; simplified borders are used",
+                        &[("code", &code)],
+                    ),
+                    false,
+                ),
+            }
+        }
+        self.apply_worldview();
+    }
+
+    /// A preference saved as names between commas.
+    fn saved_list(&self, key: &str) -> Vec<String> {
+        let saved = self.services.load_pref.as_ref().and_then(|load| load(key)).unwrap_or_default();
+        saved.split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect()
+    }
+
+    fn read_hidden_tabs(&mut self) {
+        self.ui.hidden_tabs = ribbon::current_hidden_tabs(self.saved_list("hidden_tabs"));
+    }
+
+    /// The saved hidden groups; `say` that a list that can't be read is left as it is.
+    fn read_hidden_groups(&mut self, say: bool) {
+        self.ui.hidden_groups_unreadable = false;
+        self.ui.hidden_groups.clear();
+        if let Some(saved) = self.services.load_pref.as_ref().and_then(|load| load("hidden_groups")) {
+            match serde_json::from_str(&saved) {
+                Ok(groups) => self.ui.hidden_groups = ribbon::groups::current_hidden_groups(groups),
+                Err(_) => {
+                    self.ui.hidden_groups_unreadable = true;
+                    if !say {
+                        return;
+                    }
+                    self.session.notify(
+                        tl!("The saved list of hidden ribbon groups can't be read: it is left as it is, every group shows, and groups hidden now stay hidden only until the app closes.").to_string(),
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    fn read_quick_access(&mut self) {
+        self.ui.quick_access.clear();
+        for id in self.saved_list("quick_access") {
+            let id = keymap::current_id(&id).to_string();
+            if !self.ui.quick_access.contains(&id) {
+                self.ui.quick_access.push(id);
+            }
+        }
+    }
+
+    fn read_measurement_units(&mut self) {
+        self.ui.measurement_imperial =
+            self.services.load_pref.as_ref().and_then(|load| load("measurement_units")).as_deref() == Some("imperial");
     }
 
     /// The language the interface is drawn in now (see [`Self::chosen_lang`]).
@@ -4086,6 +4126,10 @@ impl RustGisApp {
             pluginsui::received(self, bytes.to_vec(), None);
             return Ok(Value::Null);
         }
+        if setup::is_setup(name) {
+            // Said here: what the browser or a phone gives doesn't come through a command.
+            return setup::open_bytes(self, name, bytes).map(|()| Value::Null).inspect_err(|e| self.session.notify(e.clone(), true));
+        }
         // Project items picked or dropped in the browser.
         let item = [
             (".geolibre", "project.importGeolibre"),
@@ -4856,7 +4900,7 @@ impl RustGisApp {
     /// what changing each does (the language's fonts, sharp tiles redrawn, grids got) but no save.
     pub(crate) fn reload_prefs(&mut self, keys: &[String]) {
         let load = |app: &Self, key: &str| app.services.load_pref.as_ref().and_then(|load| load(key));
-        let mut look = false;
+        let (mut look, mut worldview) = (false, false);
         for key in keys {
             match key.as_str() {
                 // Once for both, and without saying again an interface scale held at start.
@@ -4896,11 +4940,21 @@ impl RustGisApp {
                 }
                 "start_extent" => self.ui.start_extent = load(self, key).and_then(|v| parse_extent(&v)),
                 "start_basemap" => self.ui.start_basemap = load(self, key).and_then(|v| parse_start_basemap(&v)),
+                // Named by a setup (#5462), not dropped by the engine.
+                "worldview" | "worldview_detail" => worldview = true,
+                "measurement_units" => self.read_measurement_units(),
+                "hidden_tabs" => self.read_hidden_tabs(),
+                "hidden_groups" => self.read_hidden_groups(false),
+                "quick_access" => self.read_quick_access(),
+                extensionsui::SETTING => extensionsui::reload(self),
                 _ => {}
             }
         }
         if look {
             self.take_saved_look_with(false);
+        }
+        if worldview {
+            self.read_worldview(false);
         }
         // An agent given the session later in this frame makes its maps on what was read.
         self.set_new_map_look();
@@ -5029,6 +5083,7 @@ impl RustGisApp {
     fn set_new_map_look(&mut self) {
         let (basemap, paper) = self.ui.start_basemap.unwrap_or_else(|| (self.theme_basemap(), None));
         (self.session.new_map_basemap, self.session.new_map_paper) = (Some(basemap), paper);
+        self.session.new_map_view = setup::new_map_view(self);
     }
 
     /// Sets up the project the app opens with, from the Settings › Start-up preferences; a shell
@@ -7323,6 +7378,9 @@ impl RustGisApp {
             // The Georeference section on a raster layer, from its right-click menu; asks before dropping
             // the points of another.
             "ui.georeference" => analysispane::open_georeference(self, p)?,
+            // Undo and Redo of the Georeference points table: its own history, not the project's (#6411).
+            "ui.georeference.undoPoints" => analysispane::step_points(self, false)?,
+            "ui.georeference.redoPoints" => analysispane::step_points(self, true)?,
             // The Labeling pane, on `{"layer": id}` when given (a layer's right-click menu).
             "ui.pane.labeling" => {
                 // The layer given, else the selected one; checked before it is selected, so a
@@ -7630,6 +7688,7 @@ impl RustGisApp {
                 }
                 if let Some(e) = extent {
                     self.ui.start_extent = e.map(|e| [e.min_x, e.min_y, e.max_x, e.max_y]);
+                    self.set_new_map_look();
                     if let Some(save) = &self.services.save_pref {
                         let text = self.ui.start_extent.map(|e| e.map(|x| format!("{x:.6}")).join(",")).unwrap_or_default();
                         save("start_extent", &text);
@@ -7647,6 +7706,7 @@ impl RustGisApp {
                     if let Some(save) = &self.services.save_pref {
                         save("start_projection", &self.ui.start_projection);
                     }
+                    self.set_new_map_look();
                 }
                 return Ok(serde_json::json!({
                     "blank": self.ui.start_with == StartWith::Blank,
@@ -9050,6 +9110,10 @@ impl RustGisApp {
                     save("hidden_tabs", &self.ui.hidden_tabs.join(","));
                 }
             }
+            "ui.setup" => return setup::command(self, p),
+            "ui.setup.open" => return setup::command(self, &json!({"open": true})),
+            "ui.setup.save" => return setup::command(self, &json!({"save": true})),
+            "ui.setup.leave" => return setup::command(self, &json!({"leave": true})),
             "ui.quickAccess" => {
                 let id = p.get("command").and_then(Value::as_str).ok_or("command is required")?;
                 let id = keymap::current_id(id).to_string();
@@ -9195,7 +9259,19 @@ impl RustGisApp {
                     }
                 }
             }
+            "ui.layoutPolygonText" => {
+                let page = self
+                    .session
+                    .active_layout
+                    .and_then(|li| self.session.project.layouts.get(li))
+                    .ok_or_else(|| tl!("Open a layout first.").to_string())?;
+                self.layout.draw_text(page.instance_id());
+                if !layoutview::detached(self) {
+                    self.ui.open_right(RightPane::Format);
+                }
+            }
             "ui.layoutTool" => {
+                self.layout.cancel_tool();
                 self.layout.tool = match p.get("shape").and_then(Value::as_str) {
                     Some("polygon") => Some("polygon"),
                     Some("lasso") => Some("lasso"),
@@ -10056,7 +10132,8 @@ impl RustGisApp {
             // address, such as a plugin's: the dialog gives none of these).
             // "fields": a Parquet table's columns read (#3539); "columns": a GeoParquet's nested
             // columns (#3889); "scaled": a raster's values as stored; "undef": a GrADS grid's UNDEF
-            // cells kept as values, and "ctl": the descriptor a GrADS data file is read with (#3888).
+            // cells kept as values, "variable" and "index": which of its grids, and "ctl": the
+            // descriptor a GrADS data file is read with (#3888).
             for k in [
                 "x",
                 "y",
@@ -10072,6 +10149,8 @@ impl RustGisApp {
                 "columns",
                 "scaled",
                 "undef",
+                "variable",
+                "index",
                 "ctl",
             ] {
                 if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
@@ -12102,6 +12181,7 @@ impl RustGisApp {
         }
         pluginsui::show(self, &ctx);
         extensionsui::show(self, &ctx);
+        setup::show(self, &ctx);
         plugindialog::show(self, &ctx);
         update::show(self, &ctx);
         showme::tick(self, &ctx);
@@ -14365,6 +14445,25 @@ mod record_tests {
         assert_eq!(layer.dataset.features.len(), 1);
         let said: Vec<String> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(said.iter().any(|t| t.contains("1 column asked for isn't in the file: nope")), "{said:?}");
+    }
+
+    /// What chooses a GrADS grid is ignored for a download that isn't one, and said, whatever it is.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_download_that_isnt_grads_ignores_a_grid_chosen() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let grid = b"ncols 2\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n".to_vec();
+        let mut p = json!({"url": "https://example.com/grid.asc", "variable": 3, "index": 2});
+        let left = std::sync::Arc::default();
+        let read = crate::read_download("grid.asc", &std::sync::Arc::new(grid.clone()), (None, true, false), &p, None, &left).unwrap();
+        let id = app.session.download_started();
+        assert!(app.session.download_landed_page(id, grid, "grid.asc".into(), &p, read));
+        let mark = app.session.notice_mark();
+        p["id"] = json!(id);
+        app.run("layer.addDownload", p).unwrap();
+        assert_eq!(app.session.map().layers.len(), 1);
+        let ignored = "\"variable\" and \"index\" given are ignored";
+        assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.text.contains(ignored)).count(), 1);
     }
 
     /// A GrADS data file by its address with its descriptor given as text (`"ctl"`, #3888): the

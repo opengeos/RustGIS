@@ -904,6 +904,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("terrain-method", command_uses_terrain_method),
     ("terrain-edges", command_uses_terrain_edges),
     ("layer-credit", command_sets_layer_credit),
+    ("grads-grid", command_picks_grads_grid),
     ("add-data-credit", command_adds_with_credit),
     (super::ATTENTION_EXCLUSIONS, command_uses_attention_exclusions),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
@@ -919,6 +920,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-element-wrap", command_uses_element_wrap),
     ("layout-text-block", command_uses_text_block),
     ("layout-text-justify", command_justifies_text),
+    ("layout-text-polygon", command_flows_text),
     ("layout-text-markup", command_marks_text),
     ("layout-text-literal", command_keeps_text_literal),
     ("layout-curved-lines", command_curves_line),
@@ -2885,6 +2887,19 @@ fn command_uses_text_block(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A future reader must understand the boundary. Null clears it, leaving a rectangle.
+fn command_flows_text(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("flowPolygon").is_some_and(|v| !v.is_null()),
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_if(id, params, |s| s.contains("flowPolygon") || may_hold_listed_text(s))
+                .is_some_and(|l| l.elements.iter().any(|e| e.kind.flow_polygon().is_some()))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_flows_text)),
+        _ => false,
+    }
+}
+
 /// Whether a layout element is a justified text (#5198): an older reader would ignore `justify`
 /// and draw its lines at the left, unspread, and save it again without it.
 fn justifies(e: &rustgis_map::layout::Element) -> bool {
@@ -4642,6 +4657,36 @@ fn grads_undef_kept(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| r.undef_kept)
 }
 
+/// A GrADS descriptor's layer read at a variable, level or time chosen (#3888): an older reader
+/// would read the first and save the layer again without the choice.
+fn grads_grid_picked(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| r.embedded.is_none() && r.is_grads_pick())
+}
+
+/// A saved step that adds a GrADS grid of a variable, level or time chosen, or repairs a layer to one:
+/// an older reader reads the first.
+fn command_picks_grads_grid(id: &str, params: &Value) -> bool {
+    let text = |k: &str| params.get(k).and_then(Value::as_str).map(str::trim);
+    // Another file's are ignored by any reader, and blank ones choose nothing.
+    let grads = || {
+        params.get("ctl").is_some_and(|v| !v.is_null())
+            || text("path").is_some_and(rustgis_data::raster::grads::is_descriptor_name)
+            || text("url").is_some_and(crate::cmd::layer::is_grads_address)
+    };
+    match id {
+        "layer.addData" | "layer.addUrl" | "layer.addDownload" => {
+            grads() && crate::cmd::raster::grads_read(params).is_ok_and(|read| read.pick.text().is_some())
+        }
+        // Its "table" names the grid (`RasterLayer::relinked`); left out, the layer keeps its own.
+        "layer.repairSource" => {
+            use rustgis_data::raster::grads::Pick;
+            grads() && text("table").is_some_and(|t| Pick::of_text(t).is_ok_and(|pick| pick.text().is_some()))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_picks_grads_grid)),
+        _ => false,
+    }
+}
+
 /// A GeoTIFF layer given its system (#4500), which an older reader would ignore.
 fn geotiff_crs(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| {
@@ -4794,6 +4839,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (ascii_grid_crs(layer), "ascii-grid-crs"),
         (geotiff_crs(layer), "geotiff-crs"),
         (grads_undef_kept(layer), "grads-undef-kept"),
+        (grads_grid_picked(layer), "grads-grid"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -4877,6 +4923,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut raster_class_style = false;
     let mut keyframe_turn = false;
     let mut undef_kept = false;
+    let mut grid_picked = false;
     let mut empty_group_order = false;
     let mut themes = false;
     for map in maps {
@@ -4923,6 +4970,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         ascii_crs |= map.layers.iter().any(ascii_grid_crs);
         tiff_crs |= map.layers.iter().any(geotiff_crs);
         undef_kept |= map.layers.iter().any(grads_undef_kept);
+        grid_picked |= map.layers.iter().any(grads_grid_picked);
         // An older reader doesn't know the MGRS graticule (#1042 piece 8): it refuses the
         // project by name rather than failing to read the type.
         mgrs |= map.graticule_type == rustgis_map::graticule::GraticuleType::Mgrs;
@@ -5100,6 +5148,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (ascii_crs, "ascii-grid-crs"),
         (tiff_crs, "geotiff-crs"),
         (undef_kept, "grads-undef-kept"),
+        (grid_picked, "grads-grid"),
         (keyframe_turn, super::KEYFRAME_TURN),
         (empty_group_order, super::EMPTY_GROUP_ORDER),
         (themes, super::MAP_THEMES),
@@ -5289,6 +5338,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(wraps), "layout-element-wrap"),
         (elements().any(text_blocks), "layout-text-block"),
         (elements().any(justifies), "layout-text-justify"),
+        (elements().any(|e| e.kind.flow_polygon().is_some()), "layout-text-polygon"),
         (elements().any(marks), "layout-text-markup"),
         (elements().any(literal), "layout-text-literal"),
         (elements().any(curves), "layout-curved-lines"),
@@ -7082,6 +7132,7 @@ mod tests {
             (&["layout-element-ink"], "layout.import", json!({"text": ink_layout})),
             (&["layout-element-wrap"], "layout.addElement", json!({"kind": "text", "wrap": true})),
             (&["layout-text-block"], "layout.update", json!({"element": 1, "lineSpacing": 1.5})),
+            (&["layout-text-polygon"], "layout.update", json!({"element":1,"flowPolygon":[[0,0],[1,0],[0,1]]})),
             (&["layout-text-justify"], "layout.update", json!({"element": 1, "align": "justify"})),
             (&["layout-text-markup"], "layout.update", json!({"element": 1, "markup": true})),
             (&["layout-text-literal"], "layout.update", json!({"element": 1, "literal": true})),
@@ -7401,6 +7452,17 @@ mod tests {
             (&["layer-credit"], "layer.credit", json!({"credit": "Example Agency"})),
             (&["layer-credit"], "layer.credit", json!({"credit": ""})),
             (&["layer-credit"], "layer.credit", json!({"credit": null})),
+            (&["grads-grid"], "layer.addData", json!({"path": "W.ctl", "variable": "rr"})),
+            (&["grads-grid"], "layer.addUrl", json!({"url": "https://example.com/W.ctl", "index": {"time": 1}})),
+            (&["grads-grid"], "layer.addData", json!({"path": "W.bin", "ctl": "DSET ^W.bin", "variable": "rr"})),
+            (&["grads-grid"], "layer.repairSource", json!({"path": "W.ctl", "table": "rr[time=1]"})),
+            (&["grads-grid"], "layer.repairSource", json!({"path": "W.ctl", "table": "grads:[level=2]"})),
+            (&[], "layer.repairSource", json!({"path": "W.ctl"})),
+            (&[], "layer.repairSource", json!({"path": "W.ctl", "table": " "})),
+            (&[], "layer.repairSource", json!({"path": "W.gpkg", "table": "rr"})),
+            (&[], "layer.addData", json!({"path": "W.ctl", "variable": null})),
+            (&[], "layer.addData", json!({"path": "W.ctl", "variable": " ", "index": {"level": null}})),
+            (&[], "layer.addData", json!({"path": "grid.asc", "variable": "rr"})),
             (&["add-data-credit"], "layer.addData", json!({"path": "sites.geojson", "credit": "Example Agency"})),
             (&["add-data-credit"], "layer.addData", json!({"path": "sites.geojson", "credit": ""})),
             (&[], "layer.addData", json!({"path": "sites.geojson", "credit": null})),
@@ -9052,6 +9114,45 @@ mod tests {
                 let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
                 let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
                 assert_eq!(requires.contains(&json!("layout-text-justify")), required, "{id} {params}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_polygon_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::ElementKind;
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_text_polygon.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-text-polygon"]));
+        let reread = Project::from_json(&saved.to_string()).unwrap();
+        assert!(reread.layouts[0].elements[1].kind.flow_polygon().is_some());
+        assert!(reread.layouts[0].elements[2].kind.flow_polygon().is_none());
+        let mut clean = fixture;
+        for e in &mut clean.layouts[0].elements {
+            if let ElementKind::Text { text, size, color, bold, .. } = &e.kind {
+                e.kind = ElementKind::text(text.clone(), *size, *color, *bold);
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none() && !base["layouts"].to_string().contains("flowPolygon"), "a plain text needs nothing");
+        for (id, params, required) in [
+            ("layout.import", json!({"text":saved["layouts"][0].to_string()}), true),
+            ("report.existingTemplate", json!({"text":saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text":base["layouts"][0].to_string()}), false),
+            ("layout.addElement", json!({"kind":"text","flowPolygon":[[0,0],[1,0],[0,1]]}), true),
+            ("layout.update", json!({"element":2,"flowPolygon":[[0,0],[1,0],[0,1]]}), true),
+            ("layout.update", json!({"element":2,"flowPolygon":null}), false),
+        ] {
+            let script = format!("{id}= {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Text", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Text", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
+                assert_eq!(requires.contains(&json!("layout-text-polygon")), required, "{id} {params}");
             }
         }
     }

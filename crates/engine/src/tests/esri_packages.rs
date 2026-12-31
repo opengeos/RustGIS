@@ -353,6 +353,8 @@ fn a_package_by_address_is_unpacked_and_its_data_added() {
         ("bounds", json!([0, 0, 1, 1])),
         ("drawingInfo", json!({"renderer": {}})),
         ("undef", json!("keep")),
+        ("variable", json!("t")),
+        ("index", json!({"time": 1})),
     ] {
         let error = s.run("layer.addUrl", &json!({"url": url, key: value})).unwrap_err();
         assert!(error.contains(&format!("leave out \"{key}\"")) && !error.contains("token=1"), "{error}");
