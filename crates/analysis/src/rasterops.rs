@@ -1492,6 +1492,28 @@ fn viewshed_on(
         }
     };
 
+    let q_specs = [(max_s, max_e), (max_s, max_w), (max_n, max_e), (max_n, max_w)];
+    let axis_bytes = max_e
+        .saturating_add(max_w)
+        .saturating_add(max_s)
+        .saturating_add(max_n)
+        .saturating_add(4)
+        .saturating_mul(std::mem::size_of::<SweepCell>());
+    let row_list_bytes = 2usize.saturating_mul(max_n.saturating_add(max_s)).saturating_mul(std::mem::size_of::<&mut [f32]>());
+    let quad_buf_bytes: usize = q_specs
+        .iter()
+        .filter(|&&(rows, cols)| rows > 0 && cols > 0)
+        .map(|&(_, cols)| 2usize.saturating_mul(cols.saturating_add(1)).saturating_mul(std::mem::size_of::<SweepCell>()))
+        .fold(0usize, usize::saturating_add);
+    let total_scratch = axis_bytes.saturating_add(row_list_bytes).saturating_add(quad_buf_bytes);
+    let scratch_limit = rustgis_data::memory::planned(64 << 20, usize::MAX, 1);
+    if total_scratch > scratch_limit {
+        return Err(format!(
+            "not enough memory for viewshed scratch buffers ({} MB needed; use a smaller radius or a smaller raster)",
+            total_scratch.div_ceil(1 << 20)
+        ));
+    }
+
     let mut out = new_band(w, h, NODATA)?;
     if let Some(o) = out.get_mut(or_u * w + oc_u) {
         *o = 1.0;
@@ -1512,8 +1534,10 @@ fn viewshed_on(
     crate::control::begin(1 + q_work_units + q_count_est);
 
     // Sweep the four cardinal axes outward from the observer (O(R) total).
+    let oom = || "not enough memory for viewshed scratch buffers; use a smaller radius or a smaller raster".to_string();
     let mut sweep_axis = |len: usize, col_step: i64, row_step: i64, step_m: f64| -> Result<Vec<SweepCell>, String> {
-        let mut axis = Vec::with_capacity(len + 1);
+        let mut axis = Vec::new();
+        axis.try_reserve_exact(len.saturating_add(1)).map_err(|_| oom())?;
         axis.push(SweepCell::OBSERVER);
         let mut prev = SweepCell::OBSERVER;
         for step in 1..=len {
@@ -1543,15 +1567,19 @@ fn viewshed_on(
     // buffers so all four quadrants can run independently in parallel.
     let (north_buf, rest) = out.split_at_mut(or_u * w);
     let (_, south_buf) = rest.split_at_mut(w);
-    let mut nw_rows: Vec<&mut [f32]> = Vec::with_capacity(max_n);
-    let mut ne_rows: Vec<&mut [f32]> = Vec::with_capacity(max_n);
+    let mut nw_rows: Vec<&mut [f32]> = Vec::new();
+    let mut ne_rows: Vec<&mut [f32]> = Vec::new();
+    nw_rows.try_reserve_exact(max_n).map_err(|_| oom())?;
+    ne_rows.try_reserve_exact(max_n).map_err(|_| oom())?;
     for line in north_buf.chunks_exact_mut(w).rev().take(max_n) {
         let (west_part, east_rest) = line.split_at_mut(oc_u);
         nw_rows.push(west_part);
         ne_rows.push(east_rest.get_mut(1..).unwrap_or(&mut []));
     }
-    let mut sw_rows: Vec<&mut [f32]> = Vec::with_capacity(max_s);
-    let mut se_rows: Vec<&mut [f32]> = Vec::with_capacity(max_s);
+    let mut sw_rows: Vec<&mut [f32]> = Vec::new();
+    let mut se_rows: Vec<&mut [f32]> = Vec::new();
+    sw_rows.try_reserve_exact(max_s).map_err(|_| oom())?;
+    se_rows.try_reserve_exact(max_s).map_err(|_| oom())?;
     for line in south_buf.chunks_exact_mut(w).take(max_s) {
         let (west_part, east_rest) = line.split_at_mut(oc_u);
         sw_rows.push(west_part);
@@ -1560,21 +1588,31 @@ fn viewshed_on(
 
     struct Quadrant<'a> {
         rows: Vec<&'a mut [f32]>,
-        horiz: &'a [SweepCell],
+        prev: Vec<SweepCell>,
+        curr: Vec<SweepCell>,
         vert: &'a [SweepCell],
         col_east: bool,
         row_step: i64,
         max_dc: usize,
     }
-    let quadrants: Vec<Quadrant<'_>> = [
-        Quadrant { rows: se_rows, horiz: &east_axis, vert: &south_axis, col_east: true, row_step: 1, max_dc: max_e },
-        Quadrant { rows: sw_rows, horiz: &west_axis, vert: &south_axis, col_east: false, row_step: 1, max_dc: max_w },
-        Quadrant { rows: ne_rows, horiz: &east_axis, vert: &north_axis, col_east: true, row_step: -1, max_dc: max_e },
-        Quadrant { rows: nw_rows, horiz: &west_axis, vert: &north_axis, col_east: false, row_step: -1, max_dc: max_w },
-    ]
-    .into_iter()
-    .filter(|q| !q.rows.is_empty() && q.max_dc > 0)
-    .collect();
+    let mut quadrants: Vec<Quadrant<'_>> = Vec::with_capacity(4);
+    for (rows, horiz, vert, col_east, row_step, max_dc) in [
+        (se_rows, east_axis.as_slice(), south_axis.as_slice(), true, 1, max_e),
+        (sw_rows, west_axis.as_slice(), south_axis.as_slice(), false, 1, max_w),
+        (ne_rows, east_axis.as_slice(), north_axis.as_slice(), true, -1, max_e),
+        (nw_rows, west_axis.as_slice(), north_axis.as_slice(), false, -1, max_w),
+    ] {
+        if rows.is_empty() || max_dc == 0 {
+            continue;
+        }
+        let mut prev = Vec::new();
+        prev.try_reserve_exact(horiz.len()).map_err(|_| oom())?;
+        prev.extend_from_slice(horiz);
+        let mut curr = Vec::new();
+        curr.try_reserve_exact(max_dc.saturating_add(1)).map_err(|_| oom())?;
+        curr.resize(max_dc.saturating_add(1), SweepCell::OBSERVER);
+        quadrants.push(Quadrant { rows, prev, curr, vert, col_east, row_step, max_dc });
+    }
 
     let approx_cells = (max_n + max_s).saturating_mul(max_e + max_w);
     let q_count = quadrants.len();
@@ -1584,8 +1622,7 @@ fn viewshed_on(
         (std::sync::atomic::AtomicUsize::new(axis_counts.through_gaps), std::sync::atomic::AtomicUsize::new(axis_counts.read_nearest));
     crate::parallel::for_each_row(quadrants.into_iter(), threads, crate::control::Pace::default, |pace, _, q| {
         let mut local = SweepCounts::default();
-        let mut prev: Vec<SweepCell> = q.horiz.to_vec();
-        let mut curr: Vec<SweepCell> = vec![SweepCell::OBSERVER; q.max_dc + 1];
+        let (mut prev, mut curr) = (q.prev, q.curr);
         let total_rows = q.rows.len();
         for (idx_r, out_half) in q.rows.into_iter().enumerate() {
             let dr = idx_r + 1;
