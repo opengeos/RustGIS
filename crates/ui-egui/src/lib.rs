@@ -5511,17 +5511,25 @@ impl RustGisApp {
             "notebook.new" => Some(RightPane::Notebook),
             _ => None,
         };
-        let result = self.run(id, params);
-        if let (Some(pane), Ok(made)) = (pane, &result) {
-            // The other panes show the project's active item, which the new one is.
-            if let Some(task) = made.get("task").and_then(Value::as_str).filter(|_| pane == RightPane::Tasks) {
-                self.ws.task = task.to_string();
-                self.ws.task_step = 0;
-                self.ws.task_edit = None;
-            }
-            self.ui.open_right(pane);
+        match pane {
+            Some(pane) => self.run_in_pane(id, params, pane),
+            None => self.run(id, params),
         }
-        result
+    }
+
+    /// Runs `id`, which makes an item, and opens `pane` on it. The task whose step is being edited
+    /// stays the one shown, so that what is typed isn't lost: the new one is in the pane's list.
+    fn run_in_pane(&mut self, id: &str, params: Value, pane: RightPane) -> rustgis_engine::CmdResult {
+        let made = self.run(id, params)?;
+        // The other panes show the project's active item, which the new one is.
+        if pane == RightPane::Tasks
+            && self.ws.task_edit.is_none()
+            && let Some(task) = made.get("task").and_then(Value::as_str)
+        {
+            workspacepanes::show_task(&mut self.ws, task);
+        }
+        self.ui.open_right(pane);
+        Ok(made)
     }
 
     /// Asks for plugin command `id`, which may wait for a server: the window says so first
@@ -8445,11 +8453,7 @@ impl RustGisApp {
                 }
             }
             "ui.newReport" => {
-                let r = self.run("report.new", Value::Null);
-                if r.is_ok() {
-                    self.ui.open_right(RightPane::Report);
-                }
-                return r;
+                return self.run_in_pane("report.new", Value::Null, RightPane::Report);
             }
             "ui.reportLayoutFile" => {
                 if let Some(open) = &self.services.open_async {
@@ -8839,9 +8843,7 @@ impl RustGisApp {
                             self.session.say(left_out);
                         }
                         if let Some(task) = r.get("task").and_then(Value::as_str) {
-                            self.ws.task = task.to_string();
-                            self.ws.task_step = 0;
-                            self.ws.task_edit = None;
+                            workspacepanes::show_task(&mut self.ws, task);
                             self.ws.task_editing = true;
                         }
                         self.ui.open_right(RightPane::Tasks);
@@ -8950,11 +8952,7 @@ impl RustGisApp {
                 } else {
                     ("notebook.new", RightPane::Notebook)
                 };
-                let r = self.run(cmd, Value::Null);
-                if r.is_ok() {
-                    self.ui.open_right(pane);
-                }
-                return r;
+                return self.run_in_pane(cmd, Value::Null, pane);
             }
             "ui.presentationPicture" => {
                 if let Some(open) = &self.services.open_async {

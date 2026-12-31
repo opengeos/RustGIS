@@ -178,6 +178,16 @@ fn bump_task_run(ws: &mut WorkspaceState) -> u64 {
     ws.task_run_gen
 }
 
+/// Shows the task `name` in the Tasks pane from its first step. A step being edited is closed, and
+/// one still running no longer writes to the pane.
+pub(crate) fn show_task(ws: &mut WorkspaceState, name: &str) {
+    ws.task = name.to_string();
+    ws.task_step = 0;
+    ws.task_edit = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = bump_task_run(ws);
+}
+
 /// Updates the Tasks pane after a background single-step `task.run` lands or is cancelled, only
 /// when the initiating task and request generation still own the pane (#4846).
 #[cfg(not(target_arch = "wasm32"))]
@@ -309,11 +319,7 @@ pub fn tasks(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             .show_ui(ui, |ui| {
                 for t in &tasks {
                     if ui.selectable_label(t.name == app.ws.task, t.name.as_str()).clicked() {
-                        app.ws.task = t.name.clone();
-                        app.ws.task_step = 0;
-                        app.ws.task_edit = None;
-                        #[cfg(not(target_arch = "wasm32"))]
-                        let _ = bump_task_run(&mut app.ws);
+                        show_task(&mut app.ws, &t.name);
                     }
                 }
             })

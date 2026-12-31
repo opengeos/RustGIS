@@ -3983,6 +3983,28 @@ mod tests {
         }
     }
 
+    /// A new task takes the pane from a step that is running, and leaves it to one being edited (#6402).
+    #[test]
+    fn a_new_task_keeps_the_step_being_edited() {
+        let mut app = RustGisApp::with_sample();
+        app.run_by_user("task.new", json!({"name": "First", "steps": []})).unwrap();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.ws.task_run_pending = true;
+            app.ws.message = Some(("Running…".into(), false));
+        }
+        app.run_by_user("task.new", json!({"name": "Second", "steps": []})).unwrap();
+        assert_eq!((app.ws.task.as_str(), &app.ws.message), ("Second", &None));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(!app.ws.task_run_pending);
+        let typed = Some((0, "Title".to_string(), "Typed".to_string()));
+        app.ws.task_edit.clone_from(&typed);
+        app.ui.right = None;
+        app.run_by_user("task.new", json!({"name": "Third", "steps": []})).unwrap();
+        assert_eq!((app.ws.task.as_str(), &app.ws.task_edit), ("Second", &typed));
+        assert_eq!(app.ui.right, Some(crate::RightPane::Tasks));
+    }
+
     /// Command Search's Mosaic Rasters opens its Workflows section (#2907) rather than being greyed
     /// for the inputs it needs.
     #[test]
