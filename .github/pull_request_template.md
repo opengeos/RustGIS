@@ -5,8 +5,8 @@
 ## Surfaces
 
 <!-- On each line, name what the change reaches and say why the rest don't apply (see "Reach every
-     surface" in AGENTS.md). If it reaches none of them, replace the surface lines with
-     "None". -->
+     surface" in AGENTS.md). If it reaches none of them, write "None" instead, but
+     keep the last line. -->
 
 - Desktop, browser, phone:
 - Command line, Python:
