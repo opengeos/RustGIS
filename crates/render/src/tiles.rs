@@ -813,7 +813,7 @@ fn draw_layer(pm: &mut Pixmap, t: &TileLayer, frame: &Frame, labels: bool, scrat
     };
     let d = rustgis_tiles::draw(own, &spec(t), t.opacity, frame, labels);
     let paint = PixmapPaint { blend_mode: crate::blend_mode(t.blend), ..PixmapPaint::default() };
-    pm.draw_pixmap(0, 0, own.as_ref(), &paint, Transform::identity(), None);
+    crate::color_blend::draw_pixmap(&mut pm.as_mut(), 0, 0, own.as_ref(), &paint, Transform::identity(), None);
     d
 }
 

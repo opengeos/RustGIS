@@ -20,6 +20,8 @@ mod layout_removed_layer;
 
 #[path = "tests/additive_blend.rs"]
 mod additive_blend;
+#[path = "tests/blend_tones.rs"]
+mod blend_tones;
 #[path = "tests/drop_shadow.rs"]
 mod drop_shadow;
 #[path = "tests/empty_group_order.rs"]

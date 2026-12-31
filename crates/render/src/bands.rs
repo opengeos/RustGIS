@@ -542,8 +542,13 @@ pub(crate) fn compressed<'c>(cells: impl ExactSizeIterator<Item = &'c Cell>, fad
 
 impl Op {
     /// Has it drawn with `blend`; `false` for one drawn straight on the pixels, which can't be, and
-    /// for a hairline, whose segments tiny-skia draws one by one: they would blend where they cross.
+    /// for a hairline, whose segments tiny-skia draws one by one: they would blend where they cross;
+    /// nor in the modes of [`crate::color_blend`].
     fn blended(&mut self, blend: BlendMode) -> bool {
+        // Those two are composited from a picture.
+        if crate::color_blend::is_own(blend) {
+            return false;
+        }
         match self {
             Op::Stroke { paint, stroke, ts, .. } if hairline(paint, stroke, *ts) => return false,
             // In floating point: on the layer's transparent picture, tiny-skia's 8-bit pipeline
@@ -584,10 +589,10 @@ fn draw_op(band: &mut PixmapMut, k: &Kept, (left, top): (u32, u32), own: &mut Ve
         Op::Rect { rect, paint, ts } => band.fill_rect(*rect, paint, ts.post_translate(back, up), None),
         Op::Pixmap { x, y, pixmap, paint, ts } if ts.is_identity() => {
             let (x, y) = (x.saturating_sub_unsigned(left), y.saturating_sub_unsigned(top));
-            band.draw_pixmap(x, y, Pixmap::as_ref(pixmap), paint, Transform::identity(), None)
+            crate::color_blend::draw_pixmap(band, x, y, Pixmap::as_ref(pixmap), paint, Transform::identity(), None)
         }
         Op::Pixmap { x, y, pixmap, paint, ts } => {
-            band.draw_pixmap(*x, *y, Pixmap::as_ref(pixmap), paint, ts.post_translate(back, up), None)
+            crate::color_blend::draw_pixmap(band, *x, *y, Pixmap::as_ref(pixmap), paint, ts.post_translate(back, up), None)
         }
         Op::Pixels(p) => p.apply(band, (left, top)),
         // On a picture of the part of the band it reaches.
@@ -622,7 +627,7 @@ fn draw_op(band: &mut PixmapMut, k: &Kept, (left, top): (u32, u32), own: &mut Ve
             }
             let Some(picture) = PixmapRef::from_bytes(own, w, h) else { return false };
             let paint = PixmapPaint { blend_mode: *blend, ..PixmapPaint::default() };
-            band.draw_pixmap(x0 as i32, y0 as i32, picture, &paint, Transform::identity(), None);
+            crate::color_blend::draw_pixmap(band, x0 as i32, y0 as i32, picture, &paint, Transform::identity(), None);
         }
         Op::Fade { x, y, cell, blend } => {
             // Only the band's rows of it.

@@ -364,11 +364,13 @@ pub(crate) fn draw(pm: &mut Pixmap, req: &Request, t: &TileLayer, view: &View, f
     // would leave it off where the systems bend apart).
     let warped = req.warp;
     let paint = |pm: &mut Pixmap, img: &Pixmap, at: [f64; 4]| {
-        if warped {
-            paint_warped(pm, img, at, opacity, blend, quality, &place);
-        } else {
-            crate::native_tiles::paint_blended(pm, img, at, at, opacity, blend, quality, &place);
-        }
+        crate::color_blend::drawn_apart(&mut pm.as_mut(), blend, |pm, blend| {
+            if warped {
+                paint_warped(pm, img, at, opacity, blend, quality, &place);
+            } else {
+                crate::native_tiles::paint_blended(pm, img, at, at, opacity, blend, quality, &place);
+            }
+        });
     };
     // The units a pixel of a picture at a logical pixel's detail, as on a standard screen.
     let logical_res = logical * (zoom_res(t.max_zoom, t.tile_size) / merc).max(1.0);
@@ -560,7 +562,7 @@ const WARP_CELLS: u32 = 16;
 /// A cell `place` turns over or stretches far past the others (across a projection's fold or
 /// wrap) isn't drawn, rather than smeared over the map.
 fn paint_warped(
-    pm: &mut Pixmap,
+    pm: &mut tiny_skia::PixmapMut,
     img: &Pixmap,
     at: [f64; 4],
     opacity: f32,
@@ -658,9 +660,9 @@ mod tests {
         let at = [0.0, 0.0, 64.0, 64.0];
         let shift = |c: Coord| Some(((c.x + 10.0) as f32, (74.0 - c.y) as f32));
         let (mut a, mut b) = (Pixmap::new(100, 100).unwrap(), Pixmap::new(100, 100).unwrap());
-        paint_warped(&mut a, &img, at, 1.0, tiny_skia::BlendMode::SourceOver, tiny_skia::FilterQuality::Bilinear, &shift);
+        paint_warped(&mut a.as_mut(), &img, at, 1.0, tiny_skia::BlendMode::SourceOver, tiny_skia::FilterQuality::Bilinear, &shift);
         crate::native_tiles::paint_blended(
-            &mut b,
+            &mut b.as_mut(),
             &img,
             at,
             at,
@@ -682,7 +684,7 @@ mod tests {
         let bend = |c: Coord| Some(((c.x + 10.0 + c.x * c.y / 64.0) as f32, (266.0 - c.y) as f32));
         let mut pm = Pixmap::new(1300, 280).unwrap();
         paint_warped(
-            &mut pm,
+            &mut pm.as_mut(),
             &ramp,
             [0.0, 0.0, 256.0, 256.0],
             1.0,
@@ -711,7 +713,7 @@ mod tests {
         let wrap = |c: Coord| Some(((if c.x > 200.0 { c.x + 1000.0 } else { c.x }) as f32, (256.0 - c.y) as f32));
         let mut pm = Pixmap::new(1400, 256).unwrap();
         paint_warped(
-            &mut pm,
+            &mut pm.as_mut(),
             &ramp,
             [0.0, 0.0, 256.0, 256.0],
             1.0,
@@ -723,7 +725,7 @@ mod tests {
         assert!(pm.pixel(100, 128).unwrap().alpha() == 255 && pm.pixel(1240, 128).unwrap().alpha() == 255);
         // Nothing drawn where `place` can't put the picture.
         let mut none = Pixmap::new(10, 10).unwrap();
-        paint_warped(&mut none, &img, at, 1.0, tiny_skia::BlendMode::SourceOver, tiny_skia::FilterQuality::Bilinear, &|_| None);
+        paint_warped(&mut none.as_mut(), &img, at, 1.0, tiny_skia::BlendMode::SourceOver, tiny_skia::FilterQuality::Bilinear, &|_| None);
         assert!(none.pixels().iter().all(|p| p.alpha() == 0));
     }
 
