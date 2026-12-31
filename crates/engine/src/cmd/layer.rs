@@ -10707,8 +10707,28 @@ pub fn package_name(url: &str) -> Option<String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn package_options(p: &Value, name: &str) -> Result<(), String> {
     const NOT_WITH: &[&str] = &[
-        "bbox", "where", "cellSize", "bytes", "format", "as", "cog", "window", "cube", "dates", "start", "end", "unit", "interval", "ctl",
-        "service", "allPages", "coverage",
+        "bbox",
+        "where",
+        "cellSize",
+        "bytes",
+        "format",
+        "as",
+        "cog",
+        "window",
+        "cube",
+        "dates",
+        "start",
+        "end",
+        "unit",
+        "interval",
+        "ctl",
+        "service",
+        "allPages",
+        "coverage",
+        "coverageCrs",
+        "bounds",
+        "drawingInfo",
+        "undef",
     ];
     // Its datasets would come beside the layer the project reserved, which would stay empty.
     if ["geolibreProject", "geolibreLayer"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))) {
@@ -10939,12 +10959,6 @@ pub(crate) fn fixed_download_urls(p: &Value) -> Option<Vec<String>> {
     Some(urls)
 }
 
-/// Downloads data from a web address and adds it (the command line, MCP and the assistant; the
-/// app downloads off the frame and adds the bytes). In the browser, where nothing may wait, the
-/// request is kept for the app ([`Session::request_url`]), which downloads and adds it as its own
-/// Home › Add › Add Data › From URL does, so a plugin, a script or the assistant can add data by address too.
-/// Its errors quote addresses without their keys: the assistant's and MCP's tools return them as
-/// they are.
 /// Adds the file at an address for another command (a portal's resource, a STAC asset). An Esri
 /// package is refused: it is unpacked to a folder on this computer, and those commands say they
 /// reach the network alone ([`url_reach`]).
@@ -10958,6 +10972,12 @@ pub(crate) fn add_url(s: &mut Session, p: &Value) -> CmdResult {
     add_url_command(s, p)
 }
 
+/// Downloads data from a web address and adds it (the command line, MCP and the assistant; the
+/// app downloads off the frame and adds the bytes). In the browser, where nothing may wait, the
+/// request is kept for the app ([`Session::request_url`]), which downloads and adds it as its own
+/// Home › Add › Add Data › From URL does, so a plugin, a script or the assistant can add data by address too.
+/// Its errors quote addresses without their keys: the assistant's and MCP's tools return them as
+/// they are.
 fn add_url_command(s: &mut Session, p: &Value) -> CmdResult {
     let owner = s.continuation()?;
     let p = paged_params(p);

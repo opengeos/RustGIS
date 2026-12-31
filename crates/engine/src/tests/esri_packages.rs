@@ -349,10 +349,15 @@ fn a_package_by_address_is_unpacked_and_its_data_added() {
         ("cog", json!(true)),
         ("format", json!("grib")),
         ("ctl", json!("DSET ^a.bin")),
+        ("coverageCrs", json!("EPSG:4326")),
+        ("bounds", json!([0, 0, 1, 1])),
+        ("drawingInfo", json!({"renderer": {}})),
+        ("undef", json!("keep")),
     ] {
         let error = s.run("layer.addUrl", &json!({"url": url, key: value})).unwrap_err();
         assert!(error.contains(&format!("leave out \"{key}\"")) && !error.contains("token=1"), "{error}");
     }
+    // (`"whole"` asks for what a package always is, and `"fromDocument"` only says where its address came from.)
     // Nor for a GeoLibre project's layer, or by a command that says it reaches the network alone.
     let error = crate::cmd::layer::package_options(&json!({"geolibreLayer": 7}), "Chile.ppkx").unwrap_err();
     assert!(error.contains("isn't read as a GeoLibre project's layer"), "{error}");
