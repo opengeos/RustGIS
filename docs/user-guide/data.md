@@ -2012,8 +2012,9 @@ limit only their optional display caches.
 
 This is a budget for installed interaction caches, not a process-RSS or GPU-memory cap.
 Provider decoding scratch, in-flight reads, shared snapshots and explicit full reads are
-outside it. The generic provider adapter probes a small sample and trims the returned
-window; it does not bound the provider's transient decoding allocations. Blocking map
+outside it. GeoPackage, FlatGeobuf and ArcGIS layers count each feature they keep against the
+budget as they read, a curve by its segments. A window from another provider is trimmed after it
+is read, which does not bound the provider's transient decoding allocations. Blocking map
 exports retain their original row limits and reread instead of reusing a budget-reduced
 interaction window. Full-source loading, analysis, editing, data exports and project
 serialization continue to use the original source data and existing read limits.

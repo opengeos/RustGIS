@@ -2564,6 +2564,32 @@ mod tests {
         }
     }
 
+    /// A view of curves is kept within its budget through the index, by a scan and in the browser.
+    #[test]
+    fn a_view_keeps_curves_within_its_budget() {
+        let (_dir, path) = fixture();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM roads", []).unwrap();
+        for i in 0..20 {
+            let mut blob = circles(0.0, 20);
+            if i == 1 {
+                // The point count, after the header, the envelope, the byte order and the type: an arc cut short.
+                blob[8 + 32 + 5] -= 1;
+            }
+            conn.execute("INSERT INTO roads (geom) VALUES (?1)", [blob]).unwrap();
+        }
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE rtree_roads_geom USING rtree(id, minx, maxx, miny, maxy);
+             INSERT INTO rtree_roads_geom SELECT fid, 0, 1, -0.5, 0.5 FROM roads;",
+        )
+        .unwrap();
+        for source in both_readers(&path).map(Arc::from) {
+            for extent in [None, Some(Extent::new(0.0, -1.0, 1.0, 1.0))] {
+                crate::source::memory::assert_curves_kept_within_budget(&source, extent);
+            }
+        }
+    }
+
     /// An edited or removed shape stops the whole save when the stored one is a curve, even one whose
     /// points lie in a line, which no notice counts. Other edits and deletions are saved, and leave stored
     /// curves as they are.

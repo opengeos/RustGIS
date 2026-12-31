@@ -457,18 +457,7 @@ impl ArcgisSource {
         Ok(())
     }
 
-    /// [`FeatureSource::read`], keeping the features read within `bytes` as they come: a read
-    /// whose page answers are too large is read again in shorter pages.
-    fn read_within(&self, req: &Request, bytes: usize) -> Result<Batch> {
-        loop {
-            match self.read_pass(req, bytes) {
-                Err(e) if remote::is_too_large(&e) => self.shorten()?,
-                done => return done,
-            }
-        }
-    }
-
-    /// One [`ArcgisSource::read_within`] at the page length of the moment.
+    /// One [`FeatureSource::read_within`] at the page length of the moment.
     fn read_pass(&self, req: &Request, bytes: usize) -> Result<Batch> {
         let page_len = self.page();
         let view = match req.extent {
@@ -587,9 +576,13 @@ impl ArcgisSource {
                         if counted % stride != 0 {
                             continue;
                         }
-                        kept_bytes = kept_bytes.saturating_add(cost(&f));
+                        let size = cost(&f);
+                        if size > bytes {
+                            return Err(super::over_view_budget());
+                        }
+                        kept_bytes = kept_bytes.saturating_add(size);
                         features.push(f);
-                        while kept_bytes > bytes && features.len() > 1 {
+                        while kept_bytes > bytes {
                             super::memory::halve(&mut features);
                             kept_bytes = features.iter().map(cost).fold(0, usize::saturating_add);
                             stride = stride.saturating_mul(2);
@@ -721,14 +714,21 @@ impl FeatureSource for ArcgisSource {
         self.read_within(req, usize::MAX)
     }
 
+    /// A read whose page answers are too large is read again in shorter pages.
+    fn read_within(&self, req: &Request, bytes: usize) -> Result<Batch> {
+        loop {
+            match self.read_pass(req, bytes) {
+                Err(e) if remote::is_too_large(&e) => self.shorten()?,
+                done => return done,
+            }
+        }
+    }
+
     /// A read, kept within `bytes` as it is read: a sample is asked for once, at the size the view
     /// takes, not probed first, as each size asks the service for other pages.
     fn read_budgeted(&self, req: &Request, bytes: usize) -> Result<Batch> {
         let mut batch = self.read_within(req, bytes)?;
         batch.features.shrink_to_fit();
-        if batch.features.len() == 1 && super::memory::features_bytes(&batch.features) > bytes {
-            return Err(DataError::Format("one feature exceeds the view memory budget; load it explicitly for full processing".into()));
-        }
         Ok(batch)
     }
 

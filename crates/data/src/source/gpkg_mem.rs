@@ -486,9 +486,13 @@ impl FeatureSource for GpkgMemSource {
         self.reproject.crs()
     }
 
+    fn read(&self, req: &Request) -> Result<Batch> {
+        self.read_within(req, usize::MAX)
+    }
+
     /// Keeps rows without geometry in whole reads; they have no location to match an extent.
     /// Counts scanned records and checks Cancel between them.
-    fn read(&self, req: &Request) -> Result<Batch> {
+    fn read_within(&self, req: &Request, bytes: usize) -> Result<Batch> {
         let limit = clamp_limit(req.limit);
         let native = self.reproject.request_box(req);
         // Preserve ordinary candidate counts; a refused view needs a geometry scan to count.
@@ -496,7 +500,8 @@ impl FeatureSource for GpkgMemSource {
             return Err(super::unbounded_count());
         }
         // A whole read knows its count; an extent, bounded natively or not, is matched as it goes.
-        let mut sample = if req.extent.is_none() { Sampler::with_total(limit, self.info.count.unwrap_or(0)) } else { Sampler::new(limit) };
+        let mut sample =
+            if req.extent.is_none() { Sampler::with_total(limit, self.info.count.unwrap_or(0)) } else { Sampler::new(limit) }.within(bytes);
         let mut skipped = 0;
         let mut failed = None;
         let mut seq = 0i64;
@@ -519,7 +524,10 @@ impl FeatureSource for GpkgMemSource {
                                 Ok(Some(id)) => {
                                     let mut lost = Lost::default();
                                     let attrs = self.attrs(r, &mut lost.unread_dates, &mut lost.rounded_dates, &mut lost.not_utf8);
-                                    sample.keep((Feature::new(id, None, attrs), lost.of_feature()));
+                                    if let Err(e) = sample.keep_feature(Feature::new(id, None, attrs), lost) {
+                                        failed = Some(e);
+                                        return ControlFlow::Break(());
+                                    }
                                 }
                                 Ok(None) => skipped += 1,
                                 Err(e) => {
@@ -547,7 +555,7 @@ impl FeatureSource for GpkgMemSource {
                     return ControlFlow::Continue(());
                 }
                 let known = req.extent.is_none() || (native.is_some() && envelope.is_some());
-                if known && !sample.wants() {
+                if known && !(sample.wants() && sample.has_room(body)) {
                     return ControlFlow::Continue(());
                 }
                 let plain = match wkb::straight(body) {
@@ -592,7 +600,10 @@ impl FeatureSource for GpkgMemSource {
                     }
                 };
                 let attrs = self.attrs(r, &mut lost.unread_dates, &mut lost.rounded_dates, &mut lost.not_utf8);
-                sample.keep((Feature::with_shape(id, Some(shape), attrs), lost.of_feature()));
+                if let Err(e) = sample.keep_feature(Feature::with_shape(id, Some(shape), attrs), lost) {
+                    failed = Some(e);
+                    return ControlFlow::Break(());
+                }
                 ControlFlow::Continue(())
             })
             .map_err(err)?;

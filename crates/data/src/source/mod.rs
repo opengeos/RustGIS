@@ -1125,13 +1125,20 @@ pub trait FeatureSource: Send + Sync {
     /// [`remote::NEED`] until the bytes the read needs are fetched: run it with
     /// [`remote::drive`] (see [`FeatureSource::remote`]).
     fn read(&self, req: &Request) -> Result<Batch>;
+    /// [`FeatureSource::read`] for a view, with its features kept within `bytes` as each is decoded,
+    /// thinned evenly where they don't fit. A source that can't bound itself reads as `read` does,
+    /// so the caller still measures what it gets.
+    fn read_within(&self, req: &Request, _bytes: usize) -> Result<Batch> {
+        self.read(req)
+    }
     /// A disposable view window bounded by allocated row/geometry/attribute bytes. Providers
     /// can enforce this during decoding; the fallback probes a small uniform sample before
     /// sizing the actual read. Full materialization deliberately continues to use `read`.
     fn read_budgeted(&self, req: &Request, bytes: usize) -> Result<Batch> {
         let mut request = *req;
         request.limit = clamp_limit(req.limit).min(128);
-        let mut batch = self.read(&request)?;
+        // A count keeps no feature, so none is too large for it.
+        let mut batch = self.read_within(&request, if req.limit == 0 { usize::MAX } else { bytes })?;
         if req.limit == 0 {
             batch.features.clear();
             batch.features.shrink_to_fit();
@@ -1151,13 +1158,13 @@ pub trait FeatureSource: Send + Sync {
             if next > request.limit {
                 request.limit = next;
                 drop(batch);
-                batch = self.read(&request)?;
+                batch = self.read_within(&request, bytes)?;
             }
         }
         batch.features.shrink_to_fit();
         while memory::features_bytes(&batch.features) > bytes {
             if batch.features.len() <= 1 {
-                return Err(DataError::Format("one feature exceeds the view memory budget; load it explicitly for full processing".into()));
+                return Err(over_view_budget());
             }
             memory::halve(&mut batch.features);
             batch.complete = false;
@@ -3139,6 +3146,10 @@ pub(crate) fn stride(matched: u64, limit: usize) -> u64 {
 /// overflows.
 pub(crate) struct Sampler<T> {
     limit: usize,
+    /// The most memory the features of a [`FeatureSampler`] may take, and what they take, without
+    /// the few counts of what each lost.
+    bytes: usize,
+    held: usize,
     step: u64,
     seen: u64,
     pub(crate) items: Vec<T>,
@@ -3152,12 +3163,17 @@ impl<T> Sampler<T> {
     /// A sampler for a stream of about `total` items: it starts at the step that fits them.
     pub(crate) fn with_total(limit: usize, total: u64) -> Self {
         let limit = limit.max(1);
-        Sampler { limit, step: stride(total, limit), seen: 0, items: Vec::new() }
+        Sampler { limit, bytes: usize::MAX, held: 0, step: stride(total, limit), seen: 0, items: Vec::new() }
     }
 
     /// Counts a match; whether it would be kept (so the caller decodes only those).
     pub(crate) fn wants(&mut self) -> bool {
         self.seen += 1;
+        self.wanted()
+    }
+
+    /// Whether the match counted last is one the step keeps.
+    fn wanted(&self) -> bool {
         (self.seen - 1).is_multiple_of(self.step)
     }
 
@@ -3165,13 +3181,17 @@ impl<T> Sampler<T> {
     pub(crate) fn keep(&mut self, item: T) {
         self.items.push(item);
         if self.items.len() > self.limit {
-            let mut i = 0;
-            self.items.retain(|_| {
-                i += 1;
-                (i - 1) % 2 == 0
-            });
-            self.step = self.step.saturating_mul(2);
+            self.halve();
         }
+    }
+
+    fn halve(&mut self) {
+        let mut i = 0;
+        self.items.retain(|_| {
+            i += 1;
+            (i - 1) % 2 == 0
+        });
+        self.step = self.step.saturating_mul(2);
     }
 
     /// Matches counted so far.
@@ -3292,11 +3312,61 @@ impl Lost {
     }
 }
 
-impl Sampler<(Feature, Option<Box<Lost>>)> {
+/// A sample of features, each with what it lost.
+pub(crate) type FeatureSampler = Sampler<(Feature, Option<Box<Lost>>)>;
+
+impl FeatureSampler {
+    /// The sampler, holding its features to `bytes` as well.
+    pub(crate) fn within(self, bytes: usize) -> Self {
+        Sampler { bytes, ..self }
+    }
+
+    /// Thins the sample until the feature [`Sampler::wants`] asked for fits beside it, before the
+    /// geometry in `body` (WKB) is converted: whether the thinner sample still wants the feature.
+    pub(crate) fn has_room(&mut self, body: &[u8]) -> bool {
+        // Without a budget, the geometry isn't measured.
+        if self.bytes == usize::MAX {
+            return true;
+        }
+        // Converting an arc takes about four times the memory of the segments it leaves. For other
+        // shapes a quarter is rougher, and `keep_feature` counts what they really take. A guess past
+        // the whole budget thins nothing, as that call refuses a feature that large.
+        let Some(room) = self.bytes.checked_sub(crate::wkb::decode_workspace(body) / 4) else { return true };
+        while self.held > room && self.wanted() {
+            self.thin();
+        }
+        self.wanted()
+    }
+
+    /// Keeps a feature `wants` asked for, thinning the sample until it fits. A feature larger than
+    /// the whole budget is an error, so it doesn't silently disappear from the view.
+    pub(crate) fn keep_feature(&mut self, feature: Feature, lost: Lost) -> Result<()> {
+        let size = Self::size(&feature);
+        if size > self.bytes {
+            return Err(over_view_budget());
+        }
+        self.held = self.held.saturating_add(size);
+        self.items.push((feature, lost.of_feature()));
+        while self.items.len() > self.limit || self.held > self.bytes {
+            self.thin();
+        }
+        Ok(())
+    }
+
+    fn thin(&mut self) {
+        self.halve();
+        self.held = self.items.iter().fold(0, |n, (f, _)| n.saturating_add(Self::size(f)));
+    }
+
+    /// A feature's memory, its place in a list that fits its length included.
+    fn size(feature: &Feature) -> usize {
+        std::mem::size_of::<Feature>().saturating_add(memory::feature_bytes(feature))
+    }
+
     /// The features kept, and what those lost: nothing of one a full sample left out again.
     pub(crate) fn features(self) -> (Vec<Feature>, Lost) {
         let mut lost = Lost::default();
-        let features = self
+        let mut features: Vec<Feature> = self
             .items
             .into_iter()
             .map(|(feature, own)| {
@@ -3306,8 +3376,13 @@ impl Sampler<(Feature, Option<Box<Lost>>)> {
                 feature
             })
             .collect();
+        features.shrink_to_fit();
         (features, lost)
     }
+}
+
+fn over_view_budget() -> DataError {
+    DataError::Format("one feature exceeds the view memory budget; load it explicitly for full processing".into())
 }
 
 /// The limit a request may use.

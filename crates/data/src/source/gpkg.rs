@@ -1109,6 +1109,22 @@ impl GpkgSource {
     }
 }
 
+/// The envelope and WKB of a row's geometry, which is its second column: neither for a row without one.
+fn stored_geometry<'a>(r: &'a rusqlite::Row<'_>) -> (Option<Extent>, &'a [u8]) {
+    match r.get_ref(1) {
+        Ok(ValueRef::Blob(b)) => split_blob(b).unwrap_or_default(),
+        _ => Default::default(),
+    }
+}
+
+/// What a feature lost: its geometry, and the values counted in `own` as it was read.
+fn lost(own: Batch, geometry: GeometryLost) -> Lost {
+    let Batch { unread_dates, rounded_dates, not_utf8, .. } = own;
+    let mut lost = Lost { unread_dates, rounded_dates, not_utf8, ..Lost::default() };
+    lost.geometry(geometry);
+    lost
+}
+
 enum Row {
     /// The feature, and what its geometry lost.
     Feature(Feature, GeometryLost),
@@ -1183,9 +1199,13 @@ impl FeatureSource for GpkgSource {
         Some(self.read_clip_area(req, usize::try_from(budget.bytes()).unwrap_or(usize::MAX), Some((bytes, visit))))
     }
 
+    fn read(&self, req: &Request) -> Result<Batch> {
+        self.read_within(req, usize::MAX)
+    }
+
     /// Samples native-envelope matches, or decoded view matches when the native box is refused.
     /// Scans count records and check Cancel between them.
-    fn read(&self, req: &Request) -> Result<Batch> {
+    fn read_within(&self, req: &Request, bytes: usize) -> Result<Batch> {
         if self.temp.is_none()
             && let Some((path, id)) = &self.file
             && file_identity(path) == *id
@@ -1206,8 +1226,7 @@ impl FeatureSource for GpkgSource {
         // A read rolls nothing back.
         let _read = req.extent.filter(|_| conn.is_autocommit()).map(|_| conn.unchecked_transaction().map_err(err)).transpose()?;
         let mut out = Batch::default();
-        let mut part_kept = 0usize;
-        match (native, &self.rtree, &self.pk) {
+        let sample = match (native, &self.rtree, &self.pk) {
             // A count alone (`limit` 0) fetches no rows, so it needs no order: the index counts it.
             (Some(e), Some(rt), Some(pk)) if limit == 0 || !matches!(self.row_order, RowOrder::Scan) => {
                 // The index gives the matching ids; an evenly spread sample of them is fetched.
@@ -1239,6 +1258,8 @@ impl FeatureSource for GpkgSource {
                     _ => quote(pk),
                 };
                 picked.sort_unstable();
+                let mut sample = Sampler::new(limit).within(bytes);
+                let mut read = 0;
                 for chunk in picked.chunks(CHUNK) {
                     let marks = vec!["?"; chunk.len()].join(",");
                     let sql = format!("SELECT {} FROM {table} WHERE {by} IN ({marks}) ORDER BY {by}", self.select_list());
@@ -1246,26 +1267,31 @@ impl FeatureSource for GpkgSource {
                     let mut rows = st.query(params_from_iter(chunk.iter())).map_err(err)?;
                     // Rows that share a key can be more than the limit. The rest aren't read, so what
                     // they lose isn't counted.
-                    while out.features.len() < limit
+                    while read < limit
                         && let Some(r) = rows.next().map_err(err)?
                     {
                         crate::progress::check()?;
-                        match self.feature(r, &self.info.fields, true, false, native.as_ref(), req, &mut out)? {
-                            Row::Feature(f, GeometryLost { part, infinite, curved, .. }) => {
-                                part_kept += usize::from(part);
-                                out.notes.count_infinite_zm(infinite.into());
-                                out.notes.count_curves(curved.into());
-                                out.features.push(f);
+                        if !(sample.wants() && sample.has_room(stored_geometry(r).1)) {
+                            read += 1;
+                            continue;
+                        }
+                        let mut own = Batch::default();
+                        match self.feature(r, &self.info.fields, true, false, native.as_ref(), req, &mut own)? {
+                            Row::Feature(f, geometry) => {
+                                read += 1;
+                                sample.keep_feature(f, lost(own, geometry))?;
                             }
                             Row::Skip => {}
                             Row::Bad => out.skipped += 1,
                         }
                     }
-                    if out.features.len() >= limit {
+                    if read >= limit {
                         out.complete = false;
                         break;
                     }
                 }
+                out.complete &= sample.complete();
+                sample
             }
             _ => {
                 // A scan: the envelope in each geometry's header tests the extent before decoding.
@@ -1278,47 +1304,40 @@ impl FeatureSource for GpkgSource {
                     Sampler::with_total(limit, self.info.count.unwrap_or(0))
                 } else {
                     Sampler::new(limit)
-                };
+                }
+                .within(bytes);
                 crate::progress::begin(self.progress_total());
                 while let Some(r) = rows.next().map_err(err)? {
                     crate::progress::step(1)?;
                     // With an extent, the envelope in the geometry's header says whether the row
                     // matches before anything is decoded; without an envelope, only the decoded
                     // geometry can, so the match is counted after it.
-                    let envelope = match (&native, r.get_ref(1)) {
-                        (Some(_), Ok(ValueRef::Blob(b))) => split_blob(b).and_then(|(e, _)| e),
-                        _ => None,
-                    };
+                    let (envelope, body) = stored_geometry(r);
                     if let (Some(q), Some(e)) = (&native, envelope)
                         && !e.intersects(q)
                     {
                         continue;
                     }
                     let known = req.extent.is_none() || (native.is_some() && envelope.is_some());
-                    if known && !sample.wants() {
+                    if known && !(sample.wants() && sample.has_room(body)) {
                         continue;
                     }
                     // Counted apart, as the sample may leave the feature out again.
                     let mut own = Batch::default();
                     match self.feature(r, &self.info.fields, true, false, native.as_ref(), req, &mut own)? {
-                        Row::Feature(f, geometry) if known || sample.wants() => {
-                            let Batch { unread_dates, rounded_dates, not_utf8, .. } = own;
-                            let mut lost = Lost { unread_dates, rounded_dates, not_utf8, ..Lost::default() };
-                            lost.geometry(geometry);
-                            sample.keep((f, lost.of_feature()));
-                        }
+                        Row::Feature(f, geometry) if known || sample.wants() => sample.keep_feature(f, lost(own, geometry))?,
                         Row::Feature(..) | Row::Skip => {}
                         Row::Bad => out.skipped += 1,
                     }
                 }
                 out.matched = sample.seen();
                 out.complete = sample.complete();
-                let (features, lost) = sample.features();
-                out.features = features;
-                lost.say(&mut out);
+                sample
             }
-        }
-        out.notes.extend(super::part_kept_note(part_kept));
+        };
+        let (features, lost) = sample.features();
+        out.features = features;
+        lost.say(&mut out);
         if req.extent.is_some() && out.complete {
             out.every_row = Some(!self.has_rows_past(conn, out.features.len() as u64));
         }
