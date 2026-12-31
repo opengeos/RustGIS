@@ -904,6 +904,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("terrain-method", command_uses_terrain_method),
     ("terrain-edges", command_uses_terrain_edges),
     ("layer-credit", command_sets_layer_credit),
+    ("grads-grid", command_picks_grads_grid),
     ("add-data-credit", command_adds_with_credit),
     (super::ATTENTION_EXCLUSIONS, command_uses_attention_exclusions),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
@@ -919,7 +920,9 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-element-wrap", command_uses_element_wrap),
     ("layout-text-block", command_uses_text_block),
     ("layout-text-justify", command_justifies_text),
+    ("layout-text-polygon", command_flows_text),
     ("layout-text-markup", command_marks_text),
+    ("layout-text-markup-size", command_sizes_text_parts),
     ("layout-text-literal", command_keeps_text_literal),
     ("layout-curved-lines", command_curves_line),
     ("layout-chart-data", command_uses_chart_data),
@@ -2885,6 +2888,19 @@ fn command_uses_text_block(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A future reader must understand the boundary. Null clears it, leaving a rectangle.
+fn command_flows_text(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("flowPolygon").is_some_and(|v| !v.is_null()),
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_if(id, params, |s| s.contains("flowPolygon") || may_hold_listed_text(s))
+                .is_some_and(|l| l.elements.iter().any(|e| e.kind.flow_polygon().is_some()))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_flows_text)),
+        _ => false,
+    }
+}
+
 /// Whether a layout element is a justified text (#5198): an older reader would ignore `justify`
 /// and draw its lines at the left, unspread, and save it again without it.
 fn justifies(e: &rustgis_map::layout::Element) -> bool {
@@ -2961,6 +2977,33 @@ fn command_marks_text(id: &str, params: &Value) -> bool {
                 .is_some_and(|l| l.elements.iter().any(marks))
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_marks_text)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a text with a size mark that is read (#5198): a reader of its other
+/// marks alone would draw `{size=…}` as typed.
+fn sizes_parts(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.text_sizes_parts()
+}
+
+/// A layout command that may leave a text with a size mark that is read (#5198), as
+/// [`command_marks_text`] is for `markup`. An update gives only a half of it at times: a text with
+/// the mark, whose element may have its marks read already, or `markup`, whose element may hold the
+/// mark already. Which element it is can be known only when it runs, so either counts.
+fn command_sizes_text_parts(id: &str, params: &Value) -> bool {
+    let text = || params.get("text").and_then(Value::as_str);
+    let sized = || text().is_some_and(rustgis_map::layout::marks_size);
+    let markup = || params.get("markup").and_then(crate::cmd::bool_value);
+    match id {
+        "layout.addElement" => markup() == Some(true) && sized(),
+        "layout.update" if text().is_none() => markup() == Some(true),
+        "layout.update" => markup() != Some(false) && sized(),
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_if(id, params, |text| text.contains("\"markup\"") || may_hold_listed_text(text))
+                .is_some_and(|l| l.elements.iter().any(sizes_parts))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sizes_text_parts)),
         _ => false,
     }
 }
@@ -4642,6 +4685,36 @@ fn grads_undef_kept(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| r.undef_kept)
 }
 
+/// A GrADS descriptor's layer read at a variable, level or time chosen (#3888): an older reader
+/// would read the first and save the layer again without the choice.
+fn grads_grid_picked(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| r.embedded.is_none() && r.is_grads_pick())
+}
+
+/// A saved step that adds a GrADS grid of a variable, level or time chosen, or repairs a layer to one:
+/// an older reader reads the first.
+fn command_picks_grads_grid(id: &str, params: &Value) -> bool {
+    let text = |k: &str| params.get(k).and_then(Value::as_str).map(str::trim);
+    // Another file's are ignored by any reader, and blank ones choose nothing.
+    let grads = || {
+        params.get("ctl").is_some_and(|v| !v.is_null())
+            || text("path").is_some_and(rustgis_data::raster::grads::is_descriptor_name)
+            || text("url").is_some_and(crate::cmd::layer::is_grads_address)
+    };
+    match id {
+        "layer.addData" | "layer.addUrl" | "layer.addDownload" => {
+            grads() && crate::cmd::raster::grads_read(params).is_ok_and(|read| read.pick.text().is_some())
+        }
+        // Its "table" names the grid (`RasterLayer::relinked`); left out, the layer keeps its own.
+        "layer.repairSource" => {
+            use rustgis_data::raster::grads::Pick;
+            grads() && text("table").is_some_and(|t| Pick::of_text(t).is_ok_and(|pick| pick.text().is_some()))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_picks_grads_grid)),
+        _ => false,
+    }
+}
+
 /// A GeoTIFF layer given its system (#4500), which an older reader would ignore.
 fn geotiff_crs(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| {
@@ -4794,6 +4867,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (ascii_grid_crs(layer), "ascii-grid-crs"),
         (geotiff_crs(layer), "geotiff-crs"),
         (grads_undef_kept(layer), "grads-undef-kept"),
+        (grads_grid_picked(layer), "grads-grid"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -4877,6 +4951,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut raster_class_style = false;
     let mut keyframe_turn = false;
     let mut undef_kept = false;
+    let mut grid_picked = false;
     let mut empty_group_order = false;
     let mut themes = false;
     for map in maps {
@@ -4923,6 +4998,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         ascii_crs |= map.layers.iter().any(ascii_grid_crs);
         tiff_crs |= map.layers.iter().any(geotiff_crs);
         undef_kept |= map.layers.iter().any(grads_undef_kept);
+        grid_picked |= map.layers.iter().any(grads_grid_picked);
         // An older reader doesn't know the MGRS graticule (#1042 piece 8): it refuses the
         // project by name rather than failing to read the type.
         mgrs |= map.graticule_type == rustgis_map::graticule::GraticuleType::Mgrs;
@@ -5100,6 +5176,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (ascii_crs, "ascii-grid-crs"),
         (tiff_crs, "geotiff-crs"),
         (undef_kept, "grads-undef-kept"),
+        (grid_picked, "grads-grid"),
         (keyframe_turn, super::KEYFRAME_TURN),
         (empty_group_order, super::EMPTY_GROUP_ORDER),
         (themes, super::MAP_THEMES),
@@ -5289,7 +5366,9 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(wraps), "layout-element-wrap"),
         (elements().any(text_blocks), "layout-text-block"),
         (elements().any(justifies), "layout-text-justify"),
+        (elements().any(|e| e.kind.flow_polygon().is_some()), "layout-text-polygon"),
         (elements().any(marks), "layout-text-markup"),
+        (elements().any(sizes_parts), "layout-text-markup-size"),
         (elements().any(literal), "layout-text-literal"),
         (elements().any(curves), "layout-curved-lines"),
         (elements().any(charts_data), "layout-chart-data"),
@@ -7082,8 +7161,11 @@ mod tests {
             (&["layout-element-ink"], "layout.import", json!({"text": ink_layout})),
             (&["layout-element-wrap"], "layout.addElement", json!({"kind": "text", "wrap": true})),
             (&["layout-text-block"], "layout.update", json!({"element": 1, "lineSpacing": 1.5})),
+            (&["layout-text-polygon"], "layout.update", json!({"element":1,"flowPolygon":[[0,0],[1,0],[0,1]]})),
             (&["layout-text-justify"], "layout.update", json!({"element": 1, "align": "justify"})),
-            (&["layout-text-markup"], "layout.update", json!({"element": 1, "markup": true})),
+            (&["layout-text-markup"], "layout.update", json!({"element": 1, "markup": true, "text": "**a**"})),
+            (&["layout-text-markup", "layout-text-markup-size"], "layout.update", json!({"element": 1, "markup": true})),
+            (&["layout-text-markup-size"], "layout.update", json!({"element": 1, "text": "{size=8}a{/size}"})),
             (&["layout-text-literal"], "layout.update", json!({"element": 1, "literal": true})),
             (&["layout-curved-lines"], "layout.update", json!({"element": 1, "points": [[10, 10], [30, 20]]})),
             (&["layout-chart-data"], "layout.addElement", json!({"kind": "chart", "group": "Region"})),
@@ -7401,6 +7483,17 @@ mod tests {
             (&["layer-credit"], "layer.credit", json!({"credit": "Example Agency"})),
             (&["layer-credit"], "layer.credit", json!({"credit": ""})),
             (&["layer-credit"], "layer.credit", json!({"credit": null})),
+            (&["grads-grid"], "layer.addData", json!({"path": "W.ctl", "variable": "rr"})),
+            (&["grads-grid"], "layer.addUrl", json!({"url": "https://example.com/W.ctl", "index": {"time": 1}})),
+            (&["grads-grid"], "layer.addData", json!({"path": "W.bin", "ctl": "DSET ^W.bin", "variable": "rr"})),
+            (&["grads-grid"], "layer.repairSource", json!({"path": "W.ctl", "table": "rr[time=1]"})),
+            (&["grads-grid"], "layer.repairSource", json!({"path": "W.ctl", "table": "grads:[level=2]"})),
+            (&[], "layer.repairSource", json!({"path": "W.ctl"})),
+            (&[], "layer.repairSource", json!({"path": "W.ctl", "table": " "})),
+            (&[], "layer.repairSource", json!({"path": "W.gpkg", "table": "rr"})),
+            (&[], "layer.addData", json!({"path": "W.ctl", "variable": null})),
+            (&[], "layer.addData", json!({"path": "W.ctl", "variable": " ", "index": {"level": null}})),
+            (&[], "layer.addData", json!({"path": "grid.asc", "variable": "rr"})),
             (&["add-data-credit"], "layer.addData", json!({"path": "sites.geojson", "credit": "Example Agency"})),
             (&["add-data-credit"], "layer.addData", json!({"path": "sites.geojson", "credit": ""})),
             (&[], "layer.addData", json!({"path": "sites.geojson", "credit": null})),
@@ -9056,6 +9149,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn text_polygon_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::ElementKind;
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_text_polygon.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-text-polygon"]));
+        let reread = Project::from_json(&saved.to_string()).unwrap();
+        assert!(reread.layouts[0].elements[1].kind.flow_polygon().is_some());
+        assert!(reread.layouts[0].elements[2].kind.flow_polygon().is_none());
+        let mut clean = fixture;
+        for e in &mut clean.layouts[0].elements {
+            if let ElementKind::Text { text, size, color, bold, .. } = &e.kind {
+                e.kind = ElementKind::text(text.clone(), *size, *color, *bold);
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none() && !base["layouts"].to_string().contains("flowPolygon"), "a plain text needs nothing");
+        for (id, params, required) in [
+            ("layout.import", json!({"text":saved["layouts"][0].to_string()}), true),
+            ("report.existingTemplate", json!({"text":saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text":base["layouts"][0].to_string()}), false),
+            ("layout.addElement", json!({"kind":"text","flowPolygon":[[0,0],[1,0],[0,1]]}), true),
+            ("layout.update", json!({"element":2,"flowPolygon":[[0,0],[1,0],[0,1]]}), true),
+            ("layout.update", json!({"element":2,"flowPolygon":null}), false),
+        ] {
+            let script = format!("{id}= {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Text", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Text", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
+                assert_eq!(requires.contains(&json!("layout-text-polygon")), required, "{id} {params}");
+            }
+        }
+    }
+
     /// A line curved through points is required where it is saved (#5199), so an older reader refuses
     /// the project instead of drawing it straight and saving it again without them; so is a saved
     /// command that gives a line points. A map frame's points and a straight line need nothing.
@@ -9141,6 +9273,57 @@ mod tests {
                 let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
                 assert_eq!(requires.contains(&json!("layout-text-markup")), required, "{id} {params}");
             }
+        }
+    }
+
+    /// A part in a size of its own is required where it is saved (#5198), so a reader of the other
+    /// marks refuses the project instead of drawing `{size=…}` as typed; so is a saved command that
+    /// gives a text one, or turns on the marks of a text it doesn't hold. A size that isn't read, or
+    /// isn't for marks, needs nothing.
+    #[test]
+    fn a_sized_part_capability_follows_saved_layouts_and_commands() {
+        const SIZE: &str = "layout-text-markup-size";
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_text_markup_size.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-text-markup", SIZE]));
+        // In a polygon too, which has a capability of its own.
+        let mut flowing = fixture;
+        let sizes = flowing.layouts[0].elements.iter_mut().find(|e| e.kind.text_sizes_parts()).unwrap();
+        if let rustgis_map::layout::ElementKind::Text { flow_polygon, .. } = &mut sizes.kind {
+            *flow_polygon = rustgis_map::layout::FlowPolygon::new(vec![(0., 0.), (1., 0.), (0., 1.)]).ok();
+        }
+        let requires = serde_json::to_value(&flowing).unwrap()["requires"].clone();
+        for needed in ["layout-text-markup", SIZE, "layout-text-polygon"] {
+            assert!(requires.as_array().unwrap().contains(&json!(needed)), "{requires}");
+        }
+        let sized = "{size=8}a{/size}";
+        let marks = include_str!("../../../schema/fixtures/layout_text_markup.rgis");
+        let marks = serde_json::to_value(Project::from_json(marks).unwrap()).unwrap()["layouts"][0].to_string();
+        for (id, params, required) in [
+            ("layout.addElement", json!({"kind": "text", "text": sized, "markup": true}), true),
+            ("layout.addElement", json!({"kind": "text", "text": sized}), false),
+            ("layout.addElement", json!({"kind": "text", "text": "{size=8}a", "markup": true}), false),
+            ("layout.addElement", json!({"kind": "text", "text": "**a**", "markup": true}), false),
+            ("layout.update", json!({"element": 2, "text": sized}), true),
+            ("layout.update", json!({"element": 2, "text": sized, "markup": false}), false),
+            ("layout.update", json!({"element": 2, "text": "a{size=8}{/size}b"}), true),
+            ("layout.addElement", json!({"kind": "text", "text": "a{size=8}{/size}b", "markup": true}), true),
+            // The text it turns the marks of on may hold one, whichever it is when it runs.
+            ("layout.update", json!({"element": 2, "markup": true}), true),
+            ("layout.update", json!({"markup": "true", "text": null}), true),
+            ("layout.update", json!({"markup": true, "text": "**a**"}), false),
+            ("layout.update", json!({"markup": false}), false),
+            ("script.run", json!({"script": "layout.update= {\"markup\": true}"}), true),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("report.existingTemplate", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": marks}), false),
+            ("script.run", json!({"script": format!("layout.update= {}", json!({"element": 2, "text": sized}))}), true),
+        ] {
+            let mut document = serde_json::to_value(Project::default()).unwrap();
+            document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Text", "command": id, "params": params}]}]);
+            let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+            let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
+            assert_eq!(requires.contains(&json!(SIZE)), required, "{id} {params}");
         }
     }
 

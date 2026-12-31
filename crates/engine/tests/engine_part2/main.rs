@@ -50,6 +50,8 @@ mod scaled_tiles;
 mod scene_export_fixture;
 #[cfg(not(target_arch = "wasm32"))]
 mod scene_losses;
+mod service_discovery;
+mod service_feature_reads;
 #[cfg(not(target_arch = "wasm32"))]
 mod sources_own;
 #[path = "../common/symbology_dem.rs"]
@@ -57,6 +59,8 @@ mod symbology_dem;
 mod terrain_edges;
 mod tile_fetch_error;
 mod tile_json_zoom;
+mod transparent_export;
+mod unplaced_read_coded;
 #[cfg(not(target_arch = "wasm32"))]
 mod wfs_cut_answers;
 mod zip_geotiff;
@@ -9405,7 +9409,7 @@ fn a_pdf_is_added_back_as_a_raster() {
             place,
             layers,
             None,
-            true,
+            &Default::default(),
         )
         .unwrap();
         let id = s.download_started();
@@ -9515,7 +9519,7 @@ fn an_uploaded_or_downloaded_pdf_with_layers_is_added_as_a_group_of_them() {
         place,
         layers_wanted,
         None,
-        true,
+        &Default::default(),
     )
     .unwrap();
     let mut d = new_session(Project::default());

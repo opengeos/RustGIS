@@ -5,6 +5,7 @@ mod common;
 
 mod antimeridian_edit;
 mod change_notices;
+mod command_params;
 mod cut_reshape_trace;
 mod define_projection;
 mod field_time_zone;
@@ -19,6 +20,8 @@ mod measurement_units;
 mod move_shared_vertex;
 mod never_silent_reading;
 mod never_silent_roundtrip;
+#[cfg(not(target_arch = "wasm32"))]
+mod package_text_case;
 mod planetary_export;
 mod polar_edits;
 mod portable_projects;

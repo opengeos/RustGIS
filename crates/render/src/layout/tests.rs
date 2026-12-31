@@ -4776,6 +4776,7 @@ fn a_wrapped_text_past_its_last_drawn_line_is_reported_cut() {
     assert_eq!(
         loss,
         vec![TextLoss {
+            flow: None,
             id,
             name: "Note".into(),
             left_out: 1,
@@ -4805,6 +4806,7 @@ fn a_text_counts_the_lines_left_out_of_its_box() {
     assert_eq!(
         loss,
         vec![TextLoss {
+            flow: None,
             id,
             name: "Note".into(),
             left_out: 3,
@@ -4868,6 +4870,7 @@ fn a_text_past_the_pages_edge_is_told_with_its_advice() {
     }
     // A text that doesn't cross says nothing, whatever else is lost.
     let inside = TextLoss {
+        flow: None,
         id,
         name: "Note".into(),
         left_out: 1,
@@ -4938,6 +4941,7 @@ fn a_long_text_counts_every_line_left_out() {
     assert_eq!(
         loss,
         vec![TextLoss {
+            flow: None,
             id,
             name: "Note".into(),
             left_out: 2999,
@@ -4958,6 +4962,7 @@ fn a_long_text_counts_every_line_left_out() {
     assert_eq!(
         loss,
         vec![TextLoss {
+            flow: None,
             id,
             name: "Note".into(),
             left_out: 50,
@@ -4979,6 +4984,7 @@ fn a_long_text_counts_every_line_left_out() {
     assert_eq!(
         text_losses(&l, &[], 96.0, &info),
         vec![TextLoss {
+            flow: None,
             id,
             name: "Note".into(),
             left_out: 1,
@@ -5379,9 +5385,10 @@ fn a_text_cut_at_the_most_lines_it_draws_starts_at_the_top() {
 ",
         )
     };
-    assert_eq!(text_shift(TextVAlign::Bottom, 5000.0, 10.0, &text(201), 1.0), 0.0);
-    assert_eq!(text_shift(TextVAlign::Bottom, 5000.0, 10.0, &text(200), 1.0), block_shift(TextVAlign::Bottom, 5000.0, 10.0, 200, 1.0));
-    assert!(text_shift(TextVAlign::Bottom, 5000.0, 10.0, &text(200), 1.0) > 0.0);
+    let shift = |n| text_shift(TextVAlign::Bottom, 5000.0, 10.0, Words::plain(&text(n)), 1.0);
+    assert_eq!(shift(201), 0.0);
+    assert_eq!(shift(200), block_shift(TextVAlign::Bottom, 5000.0, 10.0, 200.0));
+    assert!(shift(200) > 0.0);
 }
 
 /// The cut-off check steps by the spaced pitch, as the page draws: a wider spacing leaves lines
@@ -5510,9 +5517,9 @@ fn hostile_text_block_settings_draw_clamped() {
         (TextVAlign::Bottom, f64::INFINITY, 10.0, 1.0),
         (TextVAlign::Invalid, 100.0, 10.0, 1.0),
     ] {
-        assert_eq!(block_shift(v, box_h, px, 3, ls), 0.0, "{v:?} {box_h} {px} {ls}");
+        assert_eq!(block_shift(v, box_h, px, 1.0 + 2.0 * ls), 0.0, "{v:?} {box_h} {px} {ls}");
     }
-    assert_eq!(block_shift(TextVAlign::Bottom, 100.0, 10.0, 0, 1.0), 0.0, "no line");
+    assert_eq!(block_shift(TextVAlign::Bottom, 100.0, 10.0, 0.0), 0.0, "no line");
     let info = PageInfo::default();
     let draw = |v, ls| render(&block_page("one\ntwo", 60.0, &|k| set_block(k, v, ls, TextCase::Invalid)), &mut [], 96.0, &info).unwrap();
     assert_eq!(draw(TextVAlign::Invalid, f64::NAN).data(), draw(TextVAlign::Top, 1.0).data());
@@ -9317,6 +9324,7 @@ fn a_shortened_or_left_out_unit_label_is_said() {
     // Not even a letter of it fits after the bar's last label in a box this narrow.
     assert_eq!(cut(20.0, Some(&long), UnitLabelPosition::AfterLabels), Some(UnitLabelCut::LeftOut));
     let loss = |name: &str, unit_label| TextLoss {
+        flow: None,
         id: 1,
         name: name.into(),
         left_out: 0,
