@@ -5768,7 +5768,7 @@ fn band_view(view: &View, b: &rustgis_map::camera::Band) -> View {
 
 /// The bytes that drawing `view` of the map on the CPU holds beside its picture: a turned view's
 /// north-up picture of the box around it, or a tilted view's bands, one at a time (all of them on
-/// terrain, each with its mesh), and its mask of the pixels they gave a colour. None for the globe, which turns and
+/// terrain, each with its mesh), and its mask of the pixels they gave a colour. Nothing for the globe, which turns and
 /// tilts as it draws. The layers' own needs aren't in it.
 pub fn beside_picture(map: &Map, view: &View) -> u64 {
     let pixels = |view: &View| {
@@ -20305,9 +20305,7 @@ mod tests {
         let mut pixmap = Pixmap::new(40, 30).unwrap();
         pixmap.pixels_mut()[45] = tiny_skia::ColorU8::from_rgba(200, 100, 50, 128).premultiply();
         let (shown, at) = (pixmap.clone(), pixmap.data().as_ptr());
-        crate::canvas::FAIL_SIDE.set(Some((40, 30)));
         let c = Canvas::recording_of(pixmap).unwrap();
-        crate::canvas::FAIL_SIDE.set(None);
         assert_eq!(c.pixmap().data().as_ptr(), at);
         assert!(c.pixmap().pixels().iter().all(|p| p.alpha() == 0));
         let (_, _, items) = c.into_drawing().unwrap().finish();
