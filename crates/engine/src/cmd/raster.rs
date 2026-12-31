@@ -20,6 +20,9 @@ use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 use rustgis_data::raster::pam::Scaling;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod export_full;
+
 /// Largest file opened from its contents in the browser, in bytes.
 pub const MAX_BROWSER_UPLOAD_BYTES: usize = 256 << 20;
 
@@ -211,10 +214,27 @@ pub fn commands() -> Vec<C> {
             {
                 return Err(format!("{}: {OVERVIEW_PENDING}", l.name));
             }
+            // A file read again at full size isn't read on the window's thread.
+            #[cfg(not(target_arch = "wasm32"))]
+            if s.on_window_thread
+                && super::tile_export::target(s, p)?.is_none()
+                && let Some(l) = s.layer_id(p).ok().and_then(|id| s.map().layer(id))
+                && let Some(rl) = l.raster.as_ref()
+                && export_full::file_of(rl).is_some()
+                // An overview still being read isn't waited for here either: it would be
+                // followed by the whole file.
+                && (rl.overview_reading()
+                    || rl.preview_ok("checking whether its export reads the file").is_some_and(|r| r.overview.is_some()))
+            {
+                return Err(format!(
+                    "{}: its full raster is read from its file, which would hold the window here: run Export Raster from the ribbon",
+                    l.name
+                ));
+            }
             super::exports::write_here(s, p, "share.exportRaster")
         })
         .export("Export Raster", export_work).view().when(need_exportable).inputs(export_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
-            r#"{"layer"?, "path": "*.tif", "band"?: a whole band number from 1 | "all" (rasters that aren't colour ones: one band, the first by default, or "all" for every band in one file, with their names and the layer's no-data value, not with "cog"; a colour raster writes its colour bands), "cog"?: bool (a cloud-optimised GeoTIFF: 512 px tiles, Deflate, overviews; default false, an untiled GeoTIFF), "dataType"?: "UInt8"|"Int16"|"UInt16"|"Int32"|"Float32"|"Float64" (pixel type of the exported GeoTIFF or COG; integer types round to the nearest whole number, clip to the type's range, report the counts and fit NoData to the type; left out, the writer keeps its default type), "noData"?: number (NoData value to write into the file; must fit the exported pixel type; left out, the layer's NoData is kept when it fits and no valid cell uses it, or an unused value is chosen), "tiles"?: "a tile layer's name, or its index (0 = top): its raster tiles (XYZ, WMTS, WMS, a raster archive) put together as an RGBA GeoTIFF in Web Mercator; by default the tile layer picked in the Layers pane, when no layer is given or active", "bbox"?: "[west, south, east, north] in degrees, for a tile layer (default: the view's)", "zoom"?: "0..30, the tiles' zoom (default: about the zoom the view shows at one pixel a point, as on a standard-density screen); at most 1024 tiles and 8192 pixels a side"}"#,
+            r#"{"layer"?, "path": "*.tif", "band"?: a whole band number from 1 | "all" (rasters that aren't colour ones: one band, the first by default, or "all" for every band in one file, with their names and the layer's no-data value, not with "cog"; a colour raster writes its colour bands), "cog"?: bool (a cloud-optimised GeoTIFF: 512 px tiles, Deflate, overviews; default false, an untiled GeoTIFF), "dataType"?: "UInt8"|"Int16"|"UInt16"|"Int32"|"Float32"|"Float64" (pixel type of the exported GeoTIFF or COG; integer types round to the nearest whole number, clip to the type's range, report the counts and fit NoData to the type; left out, the writer keeps its default type), "noData"?: number (NoData value to write into the file; must fit the exported pixel type; left out, the layer's NoData is kept when it fits and no valid cell uses it, or an unused value is chosen), "tiles"?: "a tile layer's name, or its index (0 = top): its raster tiles (XYZ, WMTS, WMS, a raster archive) put together as an RGBA GeoTIFF in Web Mercator; by default the tile layer picked in the Layers pane, when no layer is given or active", "bbox"?: "[west, south, east, north] in degrees, for a tile layer (default: the view's)", "zoom"?: "0..30, the tiles' zoom (default: about the zoom the view shows at one pixel a point, as on a standard-density screen); at most 1024 tiles and 8192 pixels a side"} — a GeoTIFF on this computer held only as an overview is written at full size from its file, except on the window's thread (a script step, the Assistant, an attached agent, the phone's Export), where it is refused"#,
         ),
     ]
 }
@@ -1683,7 +1703,7 @@ pub(crate) fn pdf_page(path: &str, p: &Value) -> Result<Option<String>, String> 
 
 /// Whether a whole file downloaded from `url` is read off the frame before it is added
 /// (`layer.addDownload` with `p`): a PDF page, GRIB or HDF4 raster, ASCII grid, Parquet, FlatGeobuf,
-/// GeoPackage or point cloud.
+/// GeoPackage, point cloud or ArcGIS package ([`read_download_package`]).
 /// Returns its file name, page (or HDF4 raster), whether it is placed by its coordinates, and whether to read
 /// a PDF page as its layers (#3442).
 /// `None` for anything else, or a page that can't be read here, which `layer.addDownload` reads
@@ -1695,6 +1715,9 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
         .all(|k| p.get(k).is_none_or(|v| v.is_null() || v.as_bool() == Some(false)));
     if !plain {
         return None;
+    }
+    if let Some(name) = super::layer::package_name(url) {
+        return Some((name, None, true, false));
     }
     // A GrADS data file with its descriptor given as text (#3888), read by [`read_download_given`].
     // A failing `"ctl"` or an HTML error page returns `None` instead of scheduling an unused read.
@@ -1729,6 +1752,9 @@ pub enum DownloadRead {
     Rows(Box<super::layer::OpenedRead>),
     #[cfg(not(target_arch = "wasm32"))]
     Gpkg(Box<super::layer::GpkgBytesRead>),
+    /// An ArcGIS package unpacked, with its datasets' reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    Package(Box<super::packages::PackageRead>),
 }
 
 /// Options used by download admission and by the worker to decode a whole file. The resolved
@@ -1750,6 +1776,17 @@ const DOWNLOAD_READ_OPTIONS: &[&str] = &[
     "coverage",
     "geolibreProject",
     "geolibreLayer",
+    // What an ArcGIS package's datasets are chosen and read with, and other files too: a prepared read
+    // is kept, whatever the file, only for a request that gives each of these the same value.
+    "layers",
+    "x",
+    "y",
+    "wkt",
+    "encoding",
+    "delimiter",
+    "paperSpace",
+    "blocks",
+    "scaled",
 ];
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1762,13 +1799,22 @@ pub(crate) struct PreparedDownload {
 #[cfg(not(target_arch = "wasm32"))]
 impl PreparedDownload {
     pub(crate) fn new(name: String, p: &Value, read: DownloadRead) -> Self {
-        let options = DOWNLOAD_READ_OPTIONS.iter().filter_map(|&key| p.get(key).map(|value| (key.to_string(), value.clone()))).collect();
+        let kept = DOWNLOAD_READ_OPTIONS.iter().chain(&["name"]);
+        let options = kept.filter_map(|&key| p.get(key).map(|value| (key.to_string(), value.clone()))).collect();
         Self { name, options, read }
     }
 
     /// Use the prepared data only for the file name and read options it was opened with.
     pub(super) fn for_request(self, name: &str, p: &Value) -> Option<DownloadRead> {
-        (self.name == name && DOWNLOAD_READ_OPTIONS.iter().all(|&key| self.options.get(key) == p.get(key))).then_some(self.read)
+        let package = matches!(self.read, DownloadRead::Package(_));
+        // A null is an option not given: the app leaves it out of what it reads with. So is a
+        // package's blank name or layer.
+        let blank = |key: &str, v: &Value| package && ["name", "layer"].contains(&key) && v.as_str().is_some_and(|s| s.trim().is_empty());
+        let given = |key: &str, of: Option<&Value>| of.filter(|v| !v.is_null() && !blank(key, v)).cloned();
+        let same = |key: &str| given(key, self.options.get(key)) == given(key, p.get(key));
+        // A package's one dataset is read under the name asked for it.
+        let named = !package || same("name");
+        (self.name == name && named && DOWNLOAD_READ_OPTIONS.iter().all(|key| same(key))).then_some(self.read)
     }
 }
 
@@ -1793,6 +1839,20 @@ pub fn read_download_rows(name: &str, bytes: Arc<Vec<u8>>, p: &Value) -> Result<
         super::layer::open_read(name, bytes, fields.as_deref(), params.as_ref())
     };
     opened.map(|read| DownloadRead::Rows(Box::new(read))).map_err(|e| e.with_context(name))
+}
+
+/// Unpacks a downloaded ArcGIS package named `name` in the folder `packages`
+/// ([`crate::Session::packages_folder_for`] its address) and reads its datasets, off the frame
+/// ([`download_page`]). `None` for any other file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_download_package(name: &str, bytes: &[u8], packages: Option<&Path>, p: &Value) -> Option<Result<DownloadRead, String>> {
+    if !super::packages::has_package_name(name) {
+        return None;
+    }
+    let read = super::layer::package_options(p, name)
+        .and_then(|()| packages.ok_or_else(|| super::packages::no_folder(name)))
+        .and_then(|packages| super::packages::fetched(name, bytes, packages, p, true));
+    Some(read.map(|read| DownloadRead::Package(Box::new(read))))
 }
 
 /// Draws a downloaded PDF's page (as its PDF layers when `layers`), or reads a downloaded GRIB
@@ -3100,7 +3160,7 @@ pub(crate) fn add_named_bytes_read(
             }
             Some(DownloadRead::Page(r)) => Some(r),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(DownloadRead::Rows(_) | DownloadRead::Gpkg(_)) => None,
+            Some(DownloadRead::Rows(_) | DownloadRead::Gpkg(_) | DownloadRead::Package(_)) => None,
             Some(DownloadRead::Written(..)) | None => None,
         };
         let mut r = match drawn {
@@ -4939,7 +4999,9 @@ pub fn geotiff_bytes(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), St
             s.say(n);
         }
     } else {
-        if !note.is_empty() {
+        if r.overview.is_some() {
+            s.notify_loss(rustgis_data::loss::LossCode::ApproximatedOverview, format!("Exported {file_name}{note}").into());
+        } else if !note.is_empty() {
             s.notify(format!("Exported {file_name}{note}"), false);
         }
         if let Some(note) = (!cog).then(|| color_table_note(&r, bi, every)).flatten() {
@@ -4982,10 +5044,17 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
         let cog = b(p, "cog") == Some(true);
         let params = p.clone();
         let download = s.download_room()?;
+        let id = s.layer_id(p)?;
+        let name = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
         let mut layer = layer.clone();
         return Ok(Box::new(move || {
             let pixels = layer.wait_for_overview()?;
             let raster = pixels.preview_ok("the export reports the reduced resolution of the file it writes");
+            if download.is_none()
+                && let Some(full) = export_full::of(id, &name, &layer, raster)
+            {
+                return full.write(&params, cog, options, &path);
+            }
             let (bi, every) = export_band(&params, raster, cog)?;
             export_pixels(raster, bi, every, cog, options, &path, download)
         }));
@@ -4994,6 +5063,15 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
     let cog = b(p, "cog") == Some(true);
     let (bi, every) = export_band(p, &r, cog)?;
     let download = s.download_room()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if download.is_none()
+        && let Some(l) = s.map().layer(id)
+        && let Some(rl) = l.raster.as_ref()
+        && let Some(full) = export_full::of(id, &l.name, rl, &r)
+    {
+        let params = p.clone();
+        return Ok(Box::new(move || full.write(&params, cog, options, &path)));
+    }
     if let Some(bytes) = written_export(s, id, &r, bi, cog).filter(|_| !every && options.is_none()) {
         return Ok(Box::new(move || {
             // One write of bytes the layer holds, with no look at Cancel inside it: looked at before.
@@ -5040,7 +5118,7 @@ fn export_pixels(
         let wrote = wrote_geotiff(r, bi, every, path, cog_info, hint, summary.as_ref())?;
         Ok(super::exports::Wrote { download: Some(Arc::new(bytes)), ..wrote })
     } else if every {
-        let most = rustgis_data::memory::planned(256 << 20, usize::MAX, 1);
+        let most = plain_room();
         let (bytes, summary) = match options {
             Some(opts) => {
                 let (bytes, summary) = every_band_bytes_as(r, opts, path, most)?;
@@ -5056,7 +5134,7 @@ fn export_pixels(
                 raster::cogwrite::write_file_as(r, bi, opts, Path::new(path)).map_err(|e| super::exports::data_error(&e, path))?;
             (Some(info), summary)
         } else {
-            let (bytes, summary) = raster::geotiff::write_as(r, bi, opts).map_err(|e| super::exports::data_error(&e, path))?;
+            let (bytes, summary) = plain_export(path, |limit| raster::geotiff::write_as_within(r, bi, opts, limit))?;
             rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
             (None, summary)
         };
@@ -5067,9 +5145,7 @@ fn export_pixels(
 }
 
 /// The file of every band of `r`, encoded in memory for `path` and held to `most` bytes (what the
-/// memory plans for: [`rustgis_data::memory::planned`]): about the layer's own size again, as the
-/// single-band file `write_geotiff` buffers is, so a raster too large for it is refused, not
-/// left to run the computer out of memory. Cancel is looked at as each strip is encoded.
+/// memory plans for: [`plain_room`]). Cancel is looked at as each strip is encoded.
 pub(crate) fn every_band_bytes(r: &Raster, path: &str, most: usize) -> Result<Vec<u8>, String> {
     let limit = Limit::new(most);
     raster::geotiff::write_all_within(r, &limit).map_err(|why| {
@@ -5079,7 +5155,7 @@ pub(crate) fn every_band_bytes(r: &Raster, path: &str, most: usize) -> Result<Ve
                 super::exports::mib(most)
             )
         } else {
-            why.code().map_or_else(|| why.to_string(), |code| code.message(&why))
+            super::exports::data_error(&why, path)
         }
     })
 }
@@ -5105,7 +5181,7 @@ pub(crate) fn plain_bytes(r: &Raster, path: &str, most: usize) -> Result<(Vec<u8
     })
 }
 
-/// What the memory plans for a plain file encoded in memory: about the raster's own size again.
+/// The available memory share for the encoded file, with a floor of 256 MiB.
 pub(crate) fn plain_room() -> usize {
     #[cfg(test)]
     if let Some(room) = PLAIN_ROOM.with(std::cell::Cell::get) {
@@ -5135,7 +5211,24 @@ fn every_band_bytes_as(
                 super::exports::mib(most)
             )
         } else {
-            why.code().map_or_else(|| why.to_string(), |code| code.message(&why))
+            super::exports::data_error(&why, path)
+        }
+    })
+}
+
+/// A plain file holds its encoded bytes until they can be written. Unlike a warp, an
+/// export or mosaic can deliberately write just the selected band or the colour bands.
+fn plain_export<T>(path: &str, encode: impl FnOnce(&Limit) -> rustgis_data::Result<T>) -> Result<T, String> {
+    let most = plain_room();
+    let limit = Limit::new(most);
+    encode(&limit).map_err(|why| {
+        if limit.passed() {
+            rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
+                "{path}: a plain GeoTIFF would take more than the {} MiB there is memory for. Write a smaller raster or export the layer as a cloud-optimised GeoTIFF with share.exportRaster (\"cog\": true).",
+                super::exports::mib(most)
+            ))
+        } else {
+            super::exports::data_error(&why, path)
         }
     })
 }
@@ -5167,7 +5260,7 @@ pub(super) fn write_geotiff_with_guidance(
         // Tiles go to the file as they are made: the whole file is never held in memory.
         Some(raster::cogwrite::write_file(r, bi, Path::new(path)).map_err(|e| super::exports::data_error(&e, path))?)
     } else {
-        let bytes = raster::geotiff::write(r, bi).map_err(|e| super::exports::data_error(&e, path))?;
+        let bytes = plain_export(path, |limit| raster::geotiff::write_within(r, bi, limit))?;
         rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
         None
     };
@@ -5225,8 +5318,8 @@ pub(crate) fn write_plain_staged(
     use std::io::Write;
     let bytes: std::borrow::Cow<'_, [u8]> = match encoded {
         Some(bytes) => bytes.into(),
-        None if every => raster::geotiff::write_all(r).map_err(|e| super::exports::data_error(&e, path))?.into(),
-        None => raster::geotiff::write(r, bi).map_err(|e| super::exports::data_error(&e, path))?.into(),
+        None if every => every_band_bytes(r, path, plain_room())?.into(),
+        None => plain_export(path, |limit| raster::geotiff::write_within(r, bi, limit))?.into(),
     };
     let look = || rustgis_data::progress::check().map_err(std::io::Error::other);
     let (staged, ()) = rustgis_data::io::stage_streamed(Path::new(path), |w| {
@@ -5286,9 +5379,18 @@ fn export_notes(path: &str, r: &Raster, note: &str, summary: Option<&raster::Exp
         notes.push(loss.prefixed(path));
     }
     let Some(s) = summary else {
-        notes.push(format!("Exported {path}{note}"));
+        notes.push(match r.overview {
+            Some(_) => Note::loss(LossCode::ApproximatedOverview, format!("Exported {path}{note}")),
+            None => Note::plain(format!("Exported {path}{note}")),
+        });
         return notes;
     };
+    if let Some((fw, fh)) = r.overview {
+        notes.push(Note::loss(
+            LossCode::ApproximatedOverview,
+            format!("{path}: it holds the {} × {} overview, not the full {fw} × {fh} raster", r.width, r.height),
+        ));
+    }
     let dt = s.data_type.name();
     let rounding = if s.rounded_cells > 0 {
         Some(format!(
@@ -5723,6 +5825,119 @@ pub(crate) fn say_scaled(s: &mut Session, what: &str, counts: raster::ScaleCount
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod plain_files {
+        use super::*;
+
+        fn bands() -> Raster {
+            Raster::new(
+                "bands",
+                2,
+                2,
+                vec![vec![10., 11., 12., 13.], vec![201., 202., 203., 204.]],
+                raster::GeoTransform { origin_x: 10., origin_y: 20., pixel_width: 1., pixel_height: -1. },
+                raster::Crs::LonLat,
+                None,
+                raster::ColorHint::Gray,
+                "UInt8",
+            )
+            .unwrap()
+        }
+
+        fn check_write(
+            name: &str,
+            band: usize,
+            options: Option<raster::ExportOptions>,
+            write: impl Fn(&Raster, &str) -> Result<(), String>,
+        ) {
+            let dir = std::env::temp_dir().join(format!("rustgis-plain-{name}-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join(name);
+            let text = path.display().to_string();
+            std::fs::write(&path, b"earlier").unwrap();
+            let r = bands();
+            let with_room = |most| {
+                let old = PLAIN_ROOM.replace(Some(most));
+                let result = write(&r, &text);
+                PLAIN_ROOM.set(old);
+                result
+            };
+            let error = with_room(1).unwrap_err();
+            assert!(error.starts_with("[error.memory-budget-exceeded]") && error.contains(name), "{error}");
+            assert!(error.contains("smaller") && error.contains("cloud-optimised"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"earlier");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no partial output");
+
+            with_room(1 << 20).unwrap();
+            let (expected, kind) = match options {
+                Some(opts) => (raster::geotiff::write_as(&r, band, opts).unwrap().0, "UInt16"),
+                None => (raster::geotiff::write(&r, band).unwrap(), "UInt8"),
+            };
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+            let back = raster::read_path(&path).unwrap();
+            assert_eq!((back.band_count(), back.data_type.as_str()), (1, kind));
+            assert_eq!(back.bands[0].data, r.bands[band].data);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_plain_export_holds_to_room_and_keeps_the_selected_band() {
+            check_write("selected.tif", 1, None, |r, path| write_geotiff(r, 1, false, path).map(|_| ()));
+        }
+
+        #[test]
+        fn a_plain_export_with_a_pixel_type_holds_to_room_before_writing() {
+            let options = Some(raster::ExportOptions { data_type: Some(raster::PixelType::UInt16), nodata: None });
+            check_write("typed.tif", 1, options, |r, path| export_pixels(r, 1, false, false, options, path, None).map(|_| ()));
+        }
+
+        #[test]
+        fn all_band_writes_refuse_before_replacing_or_staging_a_file() {
+            let dir = std::env::temp_dir().join(format!("rustgis-all-bands-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("all.tif");
+            let text = path.display().to_string();
+            std::fs::write(&path, b"earlier").unwrap();
+            let r = bands();
+            let old = PLAIN_ROOM.replace(Some(1));
+            let staged = write_plain_staged(&r, 0, true, &text, RESULT_BAND, None).map(|_| ());
+            let direct = export_pixels(&r, 0, true, false, None, &text, None).map(|_| ());
+            PLAIN_ROOM.set(old);
+            for result in [staged, direct] {
+                let error = result.unwrap_err();
+                assert!(error.contains(&text) && error.contains("every band") && error.contains("smaller raster"), "{error}");
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), b"earlier");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn all_band_encoding_errors_keep_the_destination() {
+            let mut r = bands();
+            r.transform.pixel_height = 1.0;
+            let path = "south-up.tif";
+            let options = Some(raster::ExportOptions { data_type: Some(raster::PixelType::UInt16), nodata: None });
+            let staged = write_plain_staged(&r, 0, true, path, RESULT_BAND, None).map(|_| ());
+            let typed = export_pixels(&r, 0, true, false, options, path, None).map(|_| ());
+            for result in [staged, typed] {
+                let error = result.unwrap_err();
+                assert!(error.contains(path) && error.contains("north-up"), "{error}");
+            }
+        }
+
+        #[test]
+        fn a_plain_mosaic_holds_to_room_before_staging_its_first_band() {
+            check_write("mosaic.tif", 0, None, |r, path| {
+                // A mosaic that writes only one of its bands has no encoded file to reuse.
+                let (_, staged) = write_plain_staged(r, 0, false, path, RESULT_BAND, None)?;
+                assert_eq!(std::fs::read(path).unwrap(), b"earlier");
+                staged.commit().unwrap();
+                Ok(())
+            });
+        }
+    }
 
     /// A GeoParquet's bytes read ahead for one geometry column (`"layer"`) or system (`"crs"`) are
     /// never taken for another: the key holds both.

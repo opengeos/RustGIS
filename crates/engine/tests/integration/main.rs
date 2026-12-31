@@ -3,6 +3,10 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod command_limits;
+mod layer_references;
+mod workflow_commands;
+
 mod antimeridian_edit;
 mod change_notices;
 mod command_params;
@@ -21,6 +25,8 @@ mod measurement_units;
 mod move_shared_vertex;
 mod never_silent_reading;
 mod never_silent_roundtrip;
+#[cfg(not(target_arch = "wasm32"))]
+mod package_by_address;
 #[cfg(not(target_arch = "wasm32"))]
 mod package_text_case;
 mod planetary_export;

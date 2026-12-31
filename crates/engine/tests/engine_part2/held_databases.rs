@@ -676,6 +676,56 @@ impl Drop for ExportDb {
     }
 }
 
+/// A shape edit must not replace a stored curve type with the segments drawn on the map (#6167).
+/// Exercise the command path in the live PostGIS job, including an attribute-only save.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_save_preserves_curves_live() {
+    let Some(mut live) = ExportDb::open(&["curve_edits"]) else { return };
+    let table = format!("public.{}", live.tables[0]);
+    live.db.batch_execute(&format!("CREATE TABLE {table} (id int PRIMARY KEY, name text, geom geometry(Geometry, 4326))")).unwrap();
+    for (wkt, approximated) in [
+        ("CIRCULARSTRING(0 0,1 1,2 0)", true),
+        ("CIRCULARSTRING(0 0,1 0,2 0)", false),
+        ("COMPOUNDCURVE((0 0,1 0),(1 0,2 0))", false),
+        ("MULTICURVE((0 0,1 0))", false),
+        ("CURVEPOLYGON((0 0,1 0,1 1,0 0))", false),
+        ("MULTISURFACE(((0 0,1 0,1 1,0 0)))", false),
+        ("GEOMETRYCOLLECTION(MULTICURVE((0 0,1 0)))", false),
+        ("CIRCULARSTRING(0 0,1 0,2 0,3 0.000001,4 0)", true),
+        ("CIRCULARSTRING(0 0,1 0,0 0)", true),
+        ("CURVEPOLYGON(CIRCULARSTRING(0 0,1 1,2 0,1 -1,0 0))", true),
+        ("GEOMETRYCOLLECTION(MULTICURVE(CIRCULARSTRING(0 0,1 1,2 0)))", true),
+        ("COMPOUNDCURVE((0 0,0 1,0 2),CIRCULARSTRING(0 2,1 3,2 2))", true),
+    ] {
+        live.db.batch_execute(&format!("TRUNCATE {table}; INSERT INTO {table} VALUES (1, 'Curve', 'SRID=4326;{wkt}')")).unwrap();
+        let mut s = live.session();
+        let mark = s.notice_mark();
+        s.run("pg.addLayer", &json!({"table": table, "name": "Shapes"})).unwrap();
+        let curves: Vec<_> = s
+            .notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedCurve))
+            .map(|n| n.text.clone())
+            .collect();
+        assert_eq!(curves.len(), usize::from(approximated), "{wkt}: {curves:?}");
+        if approximated {
+            assert!(curves[0].contains("1 feature had curves"), "{wkt}: {curves:?}");
+        }
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        s.run("edit.setValue", &json!({"layer": "Shapes", "row": 0, "field": "name", "value": "Bend"})).unwrap();
+        s.run("pg.saveEdits", &json!({"layer": "Shapes"})).unwrap();
+        s.run("edit.vertex", &json!({"layer": "Shapes", "row": 0, "action": "move", "index": 0, "lon": -0.1, "lat": 0})).unwrap();
+        let refused = s.run("pg.saveEdits", &json!({"layer": "Shapes"})).unwrap_err();
+        assert!(refused.contains("curve type"), "{wkt}: {refused}");
+        let sql = format!("SELECT name, ST_AsEWKB(geom) = ST_AsEWKB(ST_GeomFromText($1, 4326)) FROM {table} WHERE id = 1");
+        let row = live.db.query_one(&sql, &[&wkt]).unwrap();
+        assert_eq!(row.get::<_, String>(0), "Bend", "{wkt}");
+        assert!(row.get::<_, bool>(1), "{wkt}");
+    }
+}
+
 /// What opening a table loses is said when it is loaded for editing and when its rows are read
 /// again: the system assumed when none is given, a shift its `crs` gives that isn't applied, the rows
 /// in another system than the first (#5426). Heights are kept, so nothing is said of them (#726).
@@ -1441,6 +1491,35 @@ fn postgis_export_layer_round_trips_live() {
     for (a, b) in was.dataset.features.rows().zip(back.dataset.features.rows()) {
         assert_eq!(a.geometry(), b.geometry());
     }
+}
+
+/// `selectedOnly` writes the selected features alone, less those the layer's query leaves out;
+/// without it all are written, and the selection left unused is said.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_export_layer_writes_the_selection_live() {
+    let Some(mut live) = ExportDb::open(&["export_selected", "export_whole"]) else { return };
+    let (table, whole) = (live.tables[0].clone(), live.tables[1].clone());
+    let mut s = live.session();
+    squares(&mut s, "Squares", "name", &["a", "b", "c", "d"]);
+    s.run("select.byAttributes", &json!({"layer": "Squares", "where": "n >= 10"})).unwrap();
+    s.run("layer.definitionQuery", &json!({"layer": "Squares", "where": "n <= 20"})).unwrap();
+    let r = s.run("pg.exportLayer", &json!({"layer": "Squares", "table": table, "selectedOnly": true})).unwrap();
+    assert_eq!(r["features"].as_u64(), Some(2), "{r}");
+    let names: String =
+        live.db.query_one(&format!("SELECT string_agg(name, ',' ORDER BY name) FROM public.\"{table}\""), &[]).unwrap().get(0);
+    assert_eq!(names, "b,c");
+    let mark = s.notice_mark();
+    s.run("pg.exportLayer", &json!({"layer": "Squares", "table": whole})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("was not used: selectedOnly")));
+    assert_eq!(live.count(&whole), 3);
+    // A query that leaves out all that is selected doesn't replace a table by an empty one.
+    s.run("layer.definitionQuery", &json!({"layer": "Squares", "where": "n < 10"})).unwrap();
+    let replace = json!({"layer": "Squares", "table": whole, "selectedOnly": true, "replace": true});
+    let e = s.run("pg.exportLayer", &replace).unwrap_err();
+    assert!(e.contains("leaves out every selected feature"), "{e}");
+    assert_eq!(live.count(&whole), 3);
 }
 
 /// A name already taken is refused with the table unchanged; `replace` replaces a table that

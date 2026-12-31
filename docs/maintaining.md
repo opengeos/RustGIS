@@ -579,6 +579,15 @@ require it too, so an older reader refuses them instead of ignoring `"table"` an
 active layer. A project whose tables and saved commands use neither omits the field and requires
 nothing for it.
 
+A saved `select.byAttributes` with a non-null `"table"` (#4254, #4602) requires `select-table`, so
+an older reader refuses the project instead of ignoring `"table"` and selecting in a layer. A
+`"layer"` that names a standalone table requires nothing: the saved command doesn't say which it is.
+
+The cell that a saved `notebook.addCell` or `notebook.editCell` writes requires what its command
+lines would where they are saved themselves (#4602). A cell added as text requires nothing. A cell
+whose lines write command lines in another cell isn't followed: it requires every capability, as
+created task steps that create steps again do.
+
 Projects with a layout table whose columns are chosen (`fields` on a table element), whose text
 isn't 8 points (`text_size`) or whose header is off (`header`) require `layout-table-look`, so an
 older reader refuses them instead of drawing the whole table and saving it again without (#3409).
@@ -1061,9 +1070,8 @@ saved presentation with one in a map page's title requires it too, and so does a
 `presentation.mapPage` or `presentation.updatePage` whose `title` holds one, or a saved
 `presentation.import` whose `text` has such a map page (a blank page's text is drawn with no map
 frame, so no figure fills in there). Other braces (`{scale}`, `{foo}`, `{count:}`) need nothing.
-Files read by `path` are not looked into, as for every other layout capability, and a
-presentation file (`.rgispres`) has no header to list a capability in, so an older reader opens one
-with the token printed as written.
+Files read by `path` are not looked into, as for every other layout capability. A presentation file
+(`.rgispres`) with one in a map page's title lists it in its header.
 
 Projects, map files and layer files with a layer or table held in a coordinate system of its own
 (`Dataset::held_in`: a file's system, kept since #2580) save its features in that system, exactly,
