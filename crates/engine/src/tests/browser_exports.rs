@@ -1260,8 +1260,7 @@ fn a_browsers_printed_map_is_held_to_its_room() {
 }
 
 /// A map that takes more memory to draw than the browser is planned for is refused before it is
-/// drawn, less for a GeoTIFF, whose bands are held beside the picture. Written, or with no limit (a
-/// phone), nothing is refused.
+/// drawn, less for a GeoTIFF, whose bands are held beside the picture.
 #[test]
 fn a_browsers_map_too_large_to_draw_is_refused() {
     let files = Files::new();
@@ -1276,9 +1275,16 @@ fn a_browsers_map_too_large_to_draw_is_refused() {
     map(&s, 4096, "map.tif").unwrap();
     map(&s, 8000, "map.png").unwrap();
     map(&s, 8000, "map.pdf").unwrap();
+    // A turned map is turned from a north-up picture of the box around it, held beside it.
+    s.run("map.setBearing", &json!({"bearing": 45})).unwrap();
+    let e = map(&s, 6000, "map.png").unwrap_err();
+    assert!(e.contains("takes about 394 MiB, more than the 256 MiB the web app has"), "{e}");
+    map(&s, 4000, "map.png").unwrap();
+    s.run("map.setBearing", &json!({"bearing": 0})).unwrap();
+    // Written, or with no limit to the download (a phone), the browser's limit doesn't hold.
     s.offer_files(Some(crate::cmd::exports::NO_DOWNLOAD_LIMIT));
-    map(&s, 8000, "map.tif").unwrap();
-    map(&session(&files, false), 8000, "map.tif").unwrap();
+    map(&s, 4200, "map.tif").unwrap();
+    map(&session(&files, false), 4200, "map.tif").unwrap();
 }
 
 /// An STL's room is for the triangles it keeps: zero-area ones, which it leaves out, take none of

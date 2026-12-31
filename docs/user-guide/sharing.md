@@ -9,8 +9,8 @@ large the map is on the screen; **Custom** takes a width and a height in pixels,
 (8000 at 96 dpi). The whole view is fitted in that size, so an image of another shape shows more
 ground on one axis; where the map can't zoom out that far, the image shows less than the view and the
 export says so. A GeoTIFF of a turned map holds the box around the view, so its size differs from the
-one typed. In the browser a map that takes too much memory to draw, such as a GeoTIFF past about
-4096 pixels a side, is refused before it is drawn.
+one typed. A map that takes more memory to draw than there is is refused before it is drawn: in the
+browser a GeoTIFF past about 4096 pixels a side, on the desktop only when memory is short.
 
 `share.exportMap` accepts `width` and `height`
 in points, with the whole view fitted in them, and a `dpi` value (96 by default). A point is a

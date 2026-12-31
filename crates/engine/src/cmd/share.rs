@@ -553,20 +553,42 @@ fn fits_pixels(view: &View, turned: bool) -> Result<(), String> {
     Err(format!("{pw} × {ph} pixels{why} is more than the {most} a side an export draws: give a smaller width, height or dpi"))
 }
 
-/// Refuses an export of `view` to be downloaded that takes more memory to draw than the browser is
-/// planned for ([`super::exports::MAX_DOWNLOAD_BYTES`], with the files waiting for download), before
-/// any of it is drawn. `each` is the bytes a pixel takes until the file is made: 4 of the picture,
-/// and for a GeoTIFF 12 more of its bands.
-fn fits_browser(path: &str, view: &View, each: u64, room: Option<super::exports::Room>) -> Result<(), String> {
-    let Some(room) = room.filter(|room| room.bytes != super::exports::NO_DOWNLOAD_LIMIT) else { return Ok(()) };
-    let (w, h) = ((view.width * view.pixels_per_point).round(), (view.height * view.pixels_per_point).round());
-    let takes = (w as u64).saturating_mul(h as u64).saturating_mul(each);
-    let most = super::exports::MAX_DOWNLOAD_BYTES.saturating_sub(room.waiting) as u64;
+/// Refuses an export of `view` that takes more memory to draw than there is, before any of it is
+/// drawn. In the browser that is [`super::exports::MAX_DOWNLOAD_BYTES`], less the files waiting for
+/// download; elsewhere what a job can plan for now ([`rustgis_data::memory::planned`]), and never
+/// less than the browser has. `each` is the bytes a pixel takes until the file is made: 4 of the
+/// picture, and for a GeoTIFF 12 more of its bands.
+fn fits_memory(path: &str, view: &View, each: u64, room: Option<super::exports::Room>) -> Result<(), String> {
+    use super::exports::{MAX_DOWNLOAD_BYTES, NO_DOWNLOAD_LIMIT};
+    match room.filter(|room| room.bytes != NO_DOWNLOAD_LIMIT) {
+        Some(room) => {
+            let most = MAX_DOWNLOAD_BYTES.saturating_sub(room.waiting);
+            fits_bytes(path, view, each, most, "the web app has for a download", ", or use the desktop app")
+        }
+        None => {
+            let most = rustgis_data::memory::planned(MAX_DOWNLOAD_BYTES, usize::MAX, 1);
+            fits_bytes(path, view, each, most, "RustGIS can plan for on this device now", "")
+        }
+    }
+}
+
+/// [`fits_memory`] with `most` bytes: `whose` they are, and what else than a smaller export helps.
+fn fits_bytes(path: &str, view: &View, each: u64, most: usize, whose: &str, instead: &str) -> Result<(), String> {
+    let pixels = |points: f64| (points * view.pixels_per_point).round();
+    let (w, h) = (pixels(view.width), pixels(view.height));
+    let mut drawn = (w as u64).saturating_mul(h as u64);
+    if is_turned(view.camera.bearing) {
+        // The picture is turned from a north-up one of the box around the view, held beside it.
+        let (bw, bh) = view.camera.rotated_size(view.width, view.height);
+        let side = |points: f64| pixels(points).min(f64::from(rustgis_render::MAX_SIDE)) as u64;
+        drawn = drawn.saturating_add(side(bw).saturating_mul(side(bh)));
+    }
+    let (takes, most) = (drawn.saturating_mul(each), most as u64);
     if takes <= most {
         return Ok(());
     }
     Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
-        "{path}: drawing {w} × {h} pixels takes about {} MiB, more than the {} MiB the web app has for a download; give a smaller width, height or dpi, or use the desktop app",
+        "{path}: drawing {w} × {h} pixels takes about {} MiB, more than the {} MiB {whose}; give a smaller width, height or dpi{instead}",
         takes.div_ceil(1 << 20),
         most >> 20
     )))
@@ -915,7 +937,7 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
     if !pdf {
         fits_pixels(&export, false)?;
     }
-    fits_browser(&path, &export, 4, download)?;
+    fits_memory(&path, &export, 4, download)?;
     Ok(Box::new(move || {
         let mut shadows = Vec::new();
         let mut held = None;
@@ -989,7 +1011,7 @@ fn geotiff_work(
     let mut map = m.detached();
     let first_lock = first_export_lock(s);
     let download = s.download_room()?;
-    fits_browser(&path, &view, 16, download)?;
+    fits_memory(&path, &view, 16, download)?;
     Ok(Box::new(move || {
         let mut notices = notices;
         let mut gaps = Vec::new();
@@ -1632,6 +1654,19 @@ fn same_file(a: &Path, b: &Path) -> bool {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use serde_json::json;
+
+    /// On the desktop too, an export past the memory there is is refused, with what to do.
+    #[test]
+    fn a_map_past_the_memory_there_is_is_refused() {
+        let camera = crate::Session::new(crate::Project::default()).map().camera;
+        let view = super::export_view(camera, (800.0, 600.0), Some(2000.0), Some(1000.0), Some(192.0));
+        let fits = |each, most| super::fits_bytes("map.png", &view, each, most, "RustGIS can plan for on this device now", "");
+        fits(4, 32_000_000).unwrap();
+        let e = fits(4, 31_999_999).unwrap_err();
+        assert!(e.contains("drawing 4000 × 2000 pixels takes about 31 MiB, more than the 30 MiB RustGIS can plan for"), "{e}");
+        assert!(e.contains("give a smaller width, height or dpi"), "{e}");
+        assert!(fits(16, 32_000_000).is_err(), "a GeoTIFF's bands count");
+    }
 
     #[test]
     fn filtered_streamed_export_ignores_excluded_high_latitude_vertices_in_notices() {

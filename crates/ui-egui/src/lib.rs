@@ -2349,12 +2349,17 @@ fn map_export_params(p: &Value) -> Result<(Option<&'static str>, Value), String>
     Ok((format, args))
 }
 
-/// `path` as picked for a file of `format`, with the format's extension where it has none: a dialog
-/// that adds none (on Linux) would leave the file a PNG. The dialog didn't ask about replacing that
-/// file, so one that exists is refused.
+/// `path` as picked for a file of `format`, with the format's extension unless it ends in one: a
+/// dialog that adds none (on Linux) would leave the file a PNG, as it would a name whose last dot
+/// starts something else (`Estate map v1.5`). The dialog didn't ask about replacing that file, so one
+/// that exists is refused.
 #[cfg(not(target_arch = "wasm32"))]
 fn with_map_extension(path: String, format: Option<&str>) -> Result<String, String> {
-    let Some(ext) = format.filter(|_| std::path::Path::new(&path).extension().is_none()) else { return Ok(path) };
+    let Some(ext) = format else { return Ok(path) };
+    let typed = std::path::Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    if typed.eq_ignore_ascii_case(ext) || ext == "tif" && typed.eq_ignore_ascii_case("tiff") {
+        return Ok(path);
+    }
     let path = format!("{path}.{ext}");
     if std::path::Path::new(&path).exists() {
         return Err(crate::i18n::fmt("{file} already exists: choose it by name to replace it", &[("file", &path)]));
@@ -16451,6 +16456,11 @@ mod download_service_tests {
         assert_eq!(named(&bare, Some("pdf")).unwrap(), format!("{bare}.pdf"));
         assert_eq!(named(&bare, None).unwrap(), bare);
         assert_eq!(named(&format!("{bare}.tiff"), Some("tif")).unwrap(), format!("{bare}.tiff"));
+        assert_eq!(named(&format!("{bare}.PDF"), Some("pdf")).unwrap(), format!("{bare}.PDF"));
+        for other in ["map v1.5", "map.png", "map.tiff"] {
+            let typed = dir.path().join(other).display().to_string();
+            assert_eq!(named(&typed, Some("pdf")).unwrap(), format!("{typed}.pdf"));
+        }
         std::fs::write(format!("{bare}.pdf"), "kept").unwrap();
         assert!(named(&bare, Some("pdf")).unwrap_err().contains("map.pdf already exists"));
     }
