@@ -139,6 +139,9 @@ pub(super) fn collections(s: &mut Session, p: &Value) -> CmdResult {
                 let _ = b(p, "anonymous");
                 read?
             }
+            // Nothing was read ahead: the command line, Python and a standalone MCP server have no window to
+            // hold. A line of a desktop script does, on the window's thread and without Cancel, as its
+            // read-ahead doesn't cover it yet (#6442).
             None => ListAsk::of(s, p)?.read()?,
         };
         Ok(listed.say(s))
@@ -684,6 +687,8 @@ fn add_asset(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(target_arch = "wasm32")]
     let read: Option<Result<AssetRead, String>> = None;
     let ahead = read.is_some();
+    // Not read ahead, the item is read here, for the same callers as `collections`' list: a desktop script's
+    // line holds the window for it (#6442).
     let AssetRead { item: i, key, href } = read.unwrap_or_else(|| AssetRead::of(p, anonymous))?;
     // Codes for a failed retrieval (JAXA Earth's `dn.error`), which a data cube skips but a
     // single file draws as values: of the asset `asset_href` picked, by the same selector.
