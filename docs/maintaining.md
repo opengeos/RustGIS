@@ -1142,6 +1142,31 @@ it instead of drawing the active map in the inset. One written in a `language` o
 (#3740) requires `layout-publication-language`, so an older reader refuses it instead of writing
 the sheet's words in English. `null` needs none of them.
 
+### Saved-file compatibility
+
+`crates/engine/src/project.rs::FORMAT` is the saved-document compatibility version that
+RustGIS writes, separate from the application release version; `READ_FORMAT` is the newest it
+reads. Project, map, layer and style imports check a top-level `format`, and a top-level
+`requires` (the capabilities a document needs, `CAPABILITIES` listing those this RustGIS knows),
+before interpreting their payloads. Missing metadata remains supported legacy content. A style
+file is the bare array of styles unless a style uses a capability; then it is an object holding
+`format`, `requires` and the array as `styles`. Current companion writers keep their existing output.
+Every project serialization, including templates and packages, writes the current `FORMAT`,
+even when the project was loaded from an older supported file.
+These reader checks prepare for future writers; they do not protect already released readers
+or detect new information in files that omit the required version.
+
+When a future change would cause an older reader to misinterpret or lose meaningful saved
+information on resaving, name it in the document's `requires` and add the name to `CAPABILITIES`
+where it is read; a format beyond `READ_FORMAT` is for a change a capability can't describe. This
+includes additive fields that parse successfully but disappear when an older writer saves. Task,
+presentation and notebook (`.rgisnb`) documents follow the same rule; a notebook saved as `.ipynb` has no
+`requires`, and none is checked when it is read. A style file needing
+metadata is written as that object, never as the legacy array, which can't hold it.
+A payload or wrapper for such a new format belongs in that future change. Keep existing legacy
+readers and test that unsupported versions fail before typed deserialization, normalization or
+source reopening, including alternate import and package paths.
+
 ## New dependencies
 
 A proposal for a dependency answers:
@@ -1154,9 +1179,37 @@ A proposal for a dependency answers:
 
 ## The release quality pass
 
-One maintainer takes the [release quality pass](contributing.md#releases) for each release and
+One maintainer takes the [release quality pass](#releases) for each release and
 says so in the version-bump pull request. Each point left for the pass is fixed, filed as an issue,
 or dropped with a reply on its comment; none carries into a second release unrecorded.
+
+## Releases
+
+1. Handle the review points left for the release quality pass since the last pass, in a few pull
+   requests.
+2. Bump `version` in the workspace `Cargo.toml` and merge it.
+3. Refresh third-party notices if dependencies changed (`cargo xtask notices`).
+4. Run the **Release dry run** workflow, which checks the version and builds the desktop/CLI
+   packages without publishing anything:
+   `gh workflow run release-dry-run.yml -R opengeos/RustGIS --ref main -f version=<version>`
+5. When it passes, publish a GitHub release tagged `v<version>` (the tag must match `Cargo.toml`).
+
+The **Release** workflow then builds and attaches the Windows installers, zip and MSIX, the
+macOS DMGs, the Linux tarballs, `.deb` and `.rpm` packages and AppImages, the MCP bundles
+(`.mcpb`) and `SHA256SUMS`.
+The **Docker images** workflow publishes the web app and command line images for the release, then
+lists its version in the MCP Registry (**MCP Registry** workflow, from `server.json` plus the
+release's MCP bundles, which it waits for; not for pre-releases). Nothing needs doing for that; if
+the listing fails, rerun the failed job, or run
+`gh workflow run mcp-registry.yml -R opengeos/RustGIS --ref main -f version=<version>`, which
+publishes the `server.json` of that release's tag. The listing records each bundle's checksum, so
+don't replace a `.mcpb` on a release once it's listed: clients would refuse the new file. Fix it in
+a new release instead. To try the packaging locally:
+
+```sh
+cargo build --release --locked -p rustgis -p rustgis-cli
+packaging/package.sh <version>  # writes dist/ for the host platform
+```
 
 ## Review outcomes
 
