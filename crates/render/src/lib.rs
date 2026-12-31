@@ -3683,9 +3683,11 @@ const LABEL_MIN_DEPTH_SCALE: f64 = 0.3;
 fn add_layer_credits(attribution: &mut Vec<String>, map: &Map, scales: Option<&[f64]>, which: impl Fn(&rustgis_map::Layer) -> bool) {
     let shown = |l: &rustgis_map::Layer| scales.map_or_else(|| map.shows(l), |ss| ss.iter().any(|&s| map.draws_at(l, s)));
     let credits = map.layers.iter().filter(|l| which(l) && shown(l)).filter_map(rustgis_map::Layer::credit_shown);
+    // Those already there, whole and as the several a tile layer's can name.
+    let mut named: std::collections::HashSet<String> = attribution.iter().cloned().collect();
+    named.extend(attribution.iter().flat_map(|a| rustgis_map::credits_in(a)));
     for credit in credits.flat_map(rustgis_map::credits_in) {
-        // A tile layer's can name several too.
-        if !attribution.iter().any(|a| *a == credit || rustgis_map::credits_in(a).contains(&credit)) {
+        if named.insert(credit.clone()) {
             attribution.push(credit);
         }
     }

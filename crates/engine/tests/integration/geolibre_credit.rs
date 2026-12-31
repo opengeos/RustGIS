@@ -1,4 +1,4 @@
-//! What a GeoLibre tool makes keeps the credit of the layers it reads (#5081), one given for an input
+//! What a GeoLibre tool makes keeps the credit of the layers it reads, in its order (#5081), one given for an input
 //! its manifest lists as a file among them. The tool list it gives is the process's: no other test
 //! of this binary reads one.
 
@@ -20,8 +20,8 @@ fn a_layer_given_for_a_file_input_passes_its_credit_on() {
     use base64::Engine;
     let mut s = Session::new(Project::default());
     let manifests = json!([{"id": "blend", "display_name": "Blend", "category": "Raster", "params": [
-        {"name": "input", "io_role": "input", "data_kind": "raster", "required": true},
         {"name": "mask", "io_role": "input", "data_kind": "file", "required": true},
+        {"name": "input", "io_role": "input", "data_kind": "raster", "required": true},
         {"name": "output", "io_role": "output", "data_kind": "raster", "schema": {"kind": "output"}},
     ]}]);
     rustgis_geolibre::set_manifests(&manifests.to_string()).unwrap();
@@ -33,5 +33,5 @@ fn a_layer_given_for_a_file_input_passes_its_credit_on() {
     external_complete(&mut s, run.id, Ok((vec![("output.tif".into(), grid("made", None))], Vec::new()))).unwrap();
     let out = s.run("gp.finish", &json!({"id": run.id})).unwrap();
     let id = u32::try_from(out["layers"][0].as_u64().unwrap()).unwrap();
-    assert_eq!(s.map().layer(id).unwrap().credit_shown(), Some("Agency A | Agency B"));
+    assert_eq!(s.map().layer(id).unwrap().credit_shown(), Some("Agency B | Agency A"));
 }

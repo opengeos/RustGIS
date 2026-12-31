@@ -1691,7 +1691,8 @@ impl Session {
             _ => None,
         };
         let targets = node.targets.iter().filter_map(layer);
-        // An input a GeoLibre tool lists as a file is no target, but takes a layer by its name.
+        // A GeoLibre tool's inputs in its own order. One it lists as a file is no target, but takes a
+        // layer by its name.
         #[cfg(feature = "geolibre")]
         let targets = {
             let names = match &node.op {
@@ -1700,7 +1701,7 @@ impl Session {
                 }
                 _ => Vec::new(),
             };
-            targets.chain(names.into_iter().filter_map(|name| self.map().layer_by_name(name)))
+            names.into_iter().filter_map(|name| self.map().layer_by_name(name)).chain(targets)
         };
         rustgis_map::joined_credits(targets.filter_map(rustgis_map::Layer::credit_shown))
     }
