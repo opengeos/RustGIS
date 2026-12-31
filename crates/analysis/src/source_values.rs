@@ -692,31 +692,37 @@ const _: () = assert!(size_of::<Offer>() <= 40);
 /// place, the dimension and the value.
 type Offered = ((usize, usize), [u64; 2], u8, u64);
 
-/// The most entries of [`Shared`], at about 96 bytes each with the room a tree's nodes leave free:
-/// 25 MB for a whole run. The same whatever memory is free, so a run always gives the same notice.
-const SHARED_MOST: usize = 1 << 18;
+/// The fewest entries of [`Shared`] there is always room for, 25 MB of them.
+const SHARED_FLOOR: usize = 1 << 18;
+/// The bytes of an entry of [`Shared`], with the room a tree's nodes leave free.
+const SHARED_BYTES: u64 = 96;
 
 /// The values offered by rows cut into several outputs, and whether one of the outputs has each.
 /// A value that one piece leaves out isn't lost while another piece of the row has it. There is one
 /// entry for each value at a place where its row has several, however many outputs the row has.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Shared {
     offered: BTreeMap<Offered, bool>,
-    /// The most entries: [`SHARED_MOST`], and fewer in a test.
-    most: usize,
-}
-
-impl Default for Shared {
-    fn default() -> Self {
-        Self { offered: BTreeMap::new(), most: SHARED_MOST }
-    }
+    /// The most entries, once there are [`SHARED_FLOOR`]: what the memory there is then can be
+    /// planned for ([`rustgis_data::memory::planned`]), asked once.
+    most: Option<usize>,
+    /// A value wasn't taken for want of room, so the places lost can be fewer than counted.
+    full: bool,
 }
 
 impl Shared {
-    /// Whether the value is taken: past [`SHARED_MOST`], new ones aren't, and count in each output
-    /// that leaves them out. What is here already goes on being compared.
+    /// Whether there is no room for another entry.
+    fn is_full(&mut self) -> bool {
+        let entries = self.offered.len();
+        let most = || rustgis_data::memory::planned(SHARED_FLOOR, usize::MAX, SHARED_BYTES);
+        entries >= self.most.unwrap_or(SHARED_FLOOR) && entries >= *self.most.get_or_insert_with(most)
+    }
+
+    /// Whether the value is taken: without room new ones aren't, and count in each output that
+    /// leaves them out. What is here already goes on being compared.
     fn add(&mut self, offered: Offered, kept: bool) -> bool {
-        if self.offered.len() >= self.most && !self.offered.contains_key(&offered) {
+        if self.is_full() && !self.offered.contains_key(&offered) {
+            self.full = true;
             return false;
         }
         *self.offered.entry(offered).or_default() |= kept;
@@ -1146,6 +1152,7 @@ impl Notices {
         self.interpolated += interpolated;
         self.missing += missing;
         self.coincident += coincident;
+        self.shared.full |= shared.full;
         let untaken: Vec<_> = shared.offered.into_iter().filter(|&(offered, kept)| !self.shared.add(offered, kept) && !kept).collect();
         self.coincident += lost_places(untaken.iter().map(|(offered, _)| offered));
         self.incompatible += incompatible;
@@ -1182,8 +1189,11 @@ impl Notices {
             .filter(|&n| n > 0)
             .map(|n| format!("{n} point(s) keep the first input row's height or measure where the source values disagree"));
         let (.., coincident) = self.placed_counts();
-        let coincident =
-            (coincident > 0).then(|| format!("{coincident} point(s) lost a height or measure where coincident source values disagreed"));
+        let coincident = (coincident > 0).then(|| {
+            // Too many values to follow each from output to output.
+            let most = if self.shared.full { "at most " } else { "" };
+            format!("{most}{coincident} point(s) lost a height or measure where coincident source values disagreed")
+        });
         let incompatible = (self.incompatible > 0).then(|| {
             format!(
                 "{} point(s) could not take a height or measure because the input and overlay vertical systems differ or are unrecorded",
@@ -1714,9 +1724,9 @@ impl Notices {
             Ok::<_, RestoreError>(())
         })?;
         let values = taken.zm(tool)?;
-        // The row's own vertex, the same in every output of the row, whose own vertices are each
-        // rounded for their piece. Along an edge there is only the output's vertex: outputs that
-        // round it differently each count what they leave out there.
+        // The place of a vertex's offer is the input vertex's own place in the plane, so it is the
+        // same in every output of the row. Along an edge the place is this output's point, so outputs
+        // that cut the edge at different points each count what they leave out there.
         let row_of = |offer: &Offer| {
             let vertex = source.as_ref()?.vertices.get(offer.vertex)?;
             // The last of those starting here: a row without vertices near the piece starts where the
@@ -2245,15 +2255,21 @@ mod tests {
             }
             said
         };
-        let mut sum = Notices { shared: Shared { most: 2, ..Shared::default() }, ..Notices::default() };
+        let mut sum = Notices { shared: Shared { most: Some(2), ..Shared::default() }, ..Notices::default() };
+        let text = |sum: &Notices| sum.dropped("Split").unwrap().text;
         // The first two are taken: the one kept, and the one kept only by the last output.
         sum.add(said(&[(0.0, 5.0, true), (1.0, 5.0, false)]));
         assert_eq!(sum.placed_counts().2, 1);
+        assert!(text(&sum).contains("Split: 1 point(s) lost"), "{}", text(&sum));
         // No room for the two at 2.0, one place, nor for the one at 3.0, kept here.
         sum.add(said(&[(0.0, 5.0, false), (2.0, 5.0, false), (2.0, 6.0, false), (3.0, 5.0, true)]));
         assert_eq!(sum.placed_counts().2, 2);
         sum.add(said(&[(1.0, 5.0, true), (3.0, 5.0, false)]));
         assert_eq!(sum.placed_counts().2, 2, "1.0 is back, 3.0 counts in this output");
+        // The notice says that the count can be high, also once it is added to another's.
+        let mut all = Notices::default();
+        all.add(sum);
+        assert!(text(&all).contains("at most 2 point(s) lost"), "{}", text(&all));
     }
 
     #[test]

@@ -15687,6 +15687,7 @@ mod tests {
     #[test]
     fn a_mask_height_kept_in_another_piece_is_not_lost() {
         use rustgis_data::loss::LossCode;
+        // The input: whole, or empty with its pieces beside it. Then the mask.
         struct Pieced(Dataset, Vec<Dataset>, Dataset);
         impl Inputs for Pieced {
             fn dataset(&self, layer: &str) -> Option<&Dataset> {
@@ -15715,7 +15716,7 @@ mod tests {
         let zm = Zm::new(Some([[1.0; 5], [50.0; 5]].concat()), None).unwrap();
         mask.push_next_shape(Some(Shape::with_zm(Geometry::Polygon(vec![vec![square(0.0)], vec![square(1.0)]]), zm).unwrap()), vec![]);
         let lost = |input: &[f64], pieces: &[&[f64]]| {
-            let map = Pieced(layer(input), pieces.iter().map(|xs| layer(xs)).collect(), mask.clone());
+            let map = Pieced(layer(if pieces.is_empty() { input } else { &[] }), pieces.iter().map(|xs| layer(xs)).collect(), mask.clone());
             let result = crate::run("clip", &map, &serde_json::json!({"input": "input", "clip": "mask"})).unwrap();
             let Output::Layer(out) = &result.output else { panic!("a layer") };
             let heights: Vec<_> = out.features.rows().map(|row| row.zm().unwrap().z().unwrap().to_vec()).collect();
@@ -15723,9 +15724,9 @@ mod tests {
         };
         let whole = lost(&[0.0, 1.0], &[]);
         assert_eq!(whole, (vec![vec![1.0; 5], vec![50.0; 5]], vec![]));
-        assert_eq!(lost(&[0.0, 1.0], &[&[0.0], &[1.0]]), whole);
+        assert_eq!(lost(&[], &[&[0.0], &[1.0]]), whole);
         // With one of the squares alone, the other's height at the two corners is lost.
-        let one = lost(&[0.0], &[&[0.0]]);
+        let one = lost(&[], &[&[0.0]]);
         assert!(matches!(&one.1[..], [text] if text.contains("2 point(s) lost a height")), "{one:?}");
     }
 
