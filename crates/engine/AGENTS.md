@@ -33,8 +33,8 @@ These rules add to the root [AGENTS.md](../../AGENTS.md).
   `long_commands` (`src/tests/cancellation.rs`). Passing shows the work looks at Cancel, not that it
   looks often.
 - Before applying a background result, check that the project, layer and data it was asked for are
-  still the same, or drop it with a notice. If only the recording has ended, keep the result and
-  don't record the step.
+  still the same. If not, fit it to the change where that is safe (`fit_to_changes`) or drop it with
+  a notice. If only the recording has ended, keep the result and don't record the step.
 - In the browser, GeoLibre tools run asynchronously (`external_start` → `Services::geolibre_run` →
   `gp.finish`), never as a blocking call.
 

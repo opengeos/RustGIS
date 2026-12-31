@@ -86,8 +86,9 @@ Say in the pull request which of these the change reaches, and why the rest don'
 browser, command line, Python, phone; ribbon, shortcuts, command search; the Assistant and MCP,
 including their tool descriptions; plugins; and the way back (undo, remove, reopen).
 
-**Fix the same thing everywhere.** Some code does the same job in several places. When you change
-one, check whether the others need it too, and say which you checked:
+## Fix the same thing everywhere
+Some code does the same job in several places. When you change one, check whether the others need it
+too, and say which you checked:
 - the ways a format is read: `layer.addData` by path or linked, `layer.addDataBytes`,
   `layer.addDataText`, `layer.addDownload`, a zip, GDAL, DuckDB;
 - the overlay tools in `crates/analysis/src/tools.rs`;
