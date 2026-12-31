@@ -708,6 +708,27 @@ fn the_texture_draws_the_layers_listed_hidden_or_not_and_no_others() {
     assert!(none != hidden);
     assert!(texture(&exported(&mut s, "by-id.glb", json!({"layers": [units]}))) == hidden);
     assert!(texture(&exported(&mut s, "no-layers.glb", json!({"layers": []}))) == none);
+    // One wholly transparent, itself or by its group, is said, but not one that draws its labels.
+    let transparent = |s: &mut crate::Session| {
+        let mark = s.notice_mark();
+        exported(s, "transparent.glb", json!({"layers": [units, "Clear"]}));
+        let coded = |n: &&crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::DroppedLayer);
+        s.notices_since(mark).iter().filter(coded).map(|n| n.text.rsplit(": ").next().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let mut clear = rustgis_map::TileLayer::new("Clear", rustgis_map::TileKind::Raster, "https://example.org/{z}/{x}/{y}.png");
+    clear.opacity = 0.0;
+    s.map_mut().tiles.push(clear);
+    assert_eq!(transparent(&mut s), ["Clear"]);
+    s.run("group.set", &json!({"group": "Geology", "transparency": 100})).unwrap();
+    assert_eq!(transparent(&mut s), [format!("{name}, Clear")]);
+    s.run("group.set", &json!({"group": "Geology", "transparency": 0})).unwrap();
+    s.run("layer.transparency", &json!({"layer": units, "value": 100})).unwrap();
+    assert_eq!(transparent(&mut s), [format!("{name}, Clear")]);
+    s.map_mut().layer_mut(units).unwrap().labels.enabled = true;
+    assert_eq!(transparent(&mut s), ["Clear"]);
+    s.map_mut().layer_mut(units).unwrap().labels.enabled = false;
+    s.run("layer.transparency", &json!({"layer": units, "value": 50})).unwrap();
+    s.map_mut().tiles.pop();
     // One that its scale range leaves out is said, with its code.
     s.map_mut().layer_mut(units).unwrap().max_scale = Some(1e9);
     let mark = s.notice_mark();

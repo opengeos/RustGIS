@@ -332,14 +332,15 @@ file; a path ending in `.gltf` gives the same model as glTF's JSON with everythi
 model has three meshes: **Ground**, the ground inside the block's box on the grid the settled view
 lays it on, with the map drawn top down over the box as its texture (its layers, symbology and
 labels, without the scale bar or the credits, at `"texture"` pixels on the box's longer side,
-default 4096, 256 to 8192; `"layers"`, as `["Soils", "Roads"]`, names the layers it draws in place
-of the visible ones, over the built-in basemap (Paper, Ocean and so on): a basemap from the web is
-a tile layer, drawn only when listed, by its name); **Walls**, the box's four sides from the ground's edge down to the
+default 4096, 256 to 8192); **Walls**, the box's four sides from the ground's edge down to the
 base, in the walls' colour, or, when a polygon layer colours them (`"walls": {"layer": …}`), each
 side with a picture of the classes, hatches and contacts the map shows on it, unlit and at the
 ground texture's pixel size; and **Base**, flat at the block's base. The texture holds no light:
 the 3D viewer lights the model, so a hillshade layer shown on the map is the one light baked in;
-leave it out by listing the other layers in `"layers"`. The model also has a camera, **View**, that
+leave it out by listing the other layers in `"layers"`. That key, as `["Soils", "Roads"]`, names the
+layers the texture draws in place of the visible ones, over the built-in basemap (Paper, Ocean and
+so on). A basemap from the web is a tile layer, so it is drawn only when its name is listed. A layer
+listed but not drawn is said. The model also has a camera, **View**, that
 frames it as the map's view does (its bearing, pitch, scale and field of view), and a directional
 light, **Sun**, from the azimuth and altitude of the first Shaded Relief layer the view draws
 (315° and 45° without one), or from where the sun is at the view's time when it has one (by night,

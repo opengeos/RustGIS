@@ -213,22 +213,6 @@ pub fn cached_zoom_error(spec: &Spec) -> Option<String> {
     cached_notices(spec, Source::zoom_error)
 }
 
-/// The coarsest and finest zoom, and the tile size of picture tiles, of the one source a layer's
-/// address was resolved to (a TileJSON, an archive or a GeoTIFF has its own range), from the
-/// resolution already used for drawing. `None` for a style, which may have several, and before a
-/// draw has read it.
-pub fn cached_range(spec: &Spec) -> Option<(u8, u8, Option<u32>)> {
-    if spec.kind == Kind::Style {
-        return None;
-    }
-    let r = resolved().lock().unwrap_or_else(|e| e.into_inner()).get(&spec.key()).cloned()?;
-    r.style.sources.iter().find_map(|(_, src)| match src {
-        Source::Raster { min_zoom, max_zoom, tile_size, .. } => Some((*min_zoom, *max_zoom, Some(*tile_size))),
-        Source::Vector { min_zoom, max_zoom, .. } => Some((*min_zoom, *max_zoom, None)),
-        _ => None,
-    })
-}
-
 /// What is known of a tile source's attribution without starting network fetches or waiting on I/O.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KnownAttribution {
@@ -353,6 +337,22 @@ pub fn resolve(spec: &Spec) -> Resolve {
     }
     let anew = resolve_anew(spec, key.clone(), epoch);
     cache::if_archive_current(&spec.url, epoch, || settle(anew, cached, spec, key)).unwrap_or(Resolve::Pending)
+}
+
+/// The coarsest and finest zoom, and the tile size of picture tiles, of the one source a layer's
+/// address resolves to (a TileJSON, an archive or a GeoTIFF has its own range). `None` for a style,
+/// which may have several, and for one not read yet or that can't be. Resolved as a draw does it,
+/// so it is known after one however many other layers' resolutions were kept since.
+pub fn range(spec: &Spec) -> Option<(u8, u8, Option<u32>)> {
+    if spec.kind == Kind::Style {
+        return None;
+    }
+    let Resolve::Ready(r) = resolve(spec) else { return None };
+    r.style.sources.iter().find_map(|(_, src)| match src {
+        Source::Raster { min_zoom, max_zoom, tile_size, .. } => Some((*min_zoom, *max_zoom, Some(*tile_size))),
+        Source::Vector { min_zoom, max_zoom, .. } => Some((*min_zoom, *max_zoom, None)),
+        _ => None,
+    })
 }
 
 /// What resolving `spec` again (`anew`) gives, with `cached`, the expired one under `key`.
@@ -1468,6 +1468,25 @@ mod tests {
         // The layer's own credit stands in place of the document's.
         let Resolve::Ready(own) = resolved_after_waiting(&spec(Kind::Raster, document)) else { panic!("the TileJSON must resolve") };
         assert_eq!(own.attribution, ["© OSM"]);
+    }
+
+    /// The range is a TileJSON's own, and still known once other layers' resolutions took its place
+    /// among those kept.
+    #[test]
+    fn a_tilejsons_range_outlasts_its_kept_resolution() {
+        let _turn = cache::turn();
+        cache::set_fetcher(|_, done| {
+            done(Ok(json!({"tiles": ["https://range.example/{z}/{x}/{y}.png"], "minzoom": 22, "maxzoom": 23}).to_string().into_bytes()));
+        });
+        let layer = spec(Kind::Raster, "https://range.example/fine.json");
+        assert!(matches!(resolved_after_waiting(&layer), Resolve::Ready(_)));
+        assert_eq!(range(&layer).map(|(min, max, _)| (min, max)), Some((22, 23)));
+        for i in 0..=MAX_RESOLVED {
+            assert!(matches!(resolve(&spec(Kind::Raster, &format!("https://other{i}.example/{{z}}/{{x}}/{{y}}.png"))), Resolve::Ready(_)));
+        }
+        assert!(!resolved().lock().unwrap().contains_key(&layer.key()), "its resolution is no longer kept");
+        assert_eq!(range(&layer).map(|(min, max, _)| (min, max)), Some((22, 23)));
+        assert_eq!(range(&spec(Kind::Style, "https://range.example/fine.json")), None);
     }
 
     #[test]

@@ -88,9 +88,9 @@ fn zooming_to_an_anonymous_raster_tilejson_layer_reads_its_document_unsigned() {
     }
 }
 
-/// Export Block says the web layers it was asked for that its texture lacks: one whose TileJSON
-/// starts at a finer zoom, known only once it is read, and one whose every tile failed, but not
-/// one that drew.
+/// Export Block names, with its code, the web layer it was asked for whose TileJSON starts at a
+/// finer zoom than its texture, known only once it is read, but not one that drew. One whose tiles
+/// failed is said with why.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn export_block_says_which_listed_web_layers_its_texture_lacks() {
@@ -127,7 +127,6 @@ fn export_block_says_which_listed_web_layers_its_texture_lacks() {
     let notices = s.notices_since(mark);
     let dropped: Vec<_> = notices.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedLayer)).collect();
     assert_eq!(dropped.len(), 1, "{notices:?}");
-    assert!(dropped[0].text.contains("2 of the layers listed") && dropped[0].text.ends_with(": Broken, Fine"), "{}", dropped[0].text);
-    // Why the tiles failed is still said.
+    assert!(dropped[0].text.contains("1 of the layers listed") && dropped[0].text.ends_with(": Fine"), "{}", dropped[0].text);
     assert!(notices.iter().any(|n| n.text.contains("Broken: ") && n.text.contains("500")), "{notices:?}");
 }

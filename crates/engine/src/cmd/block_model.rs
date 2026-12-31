@@ -119,8 +119,8 @@ impl Listed {
     }
 
     /// The names of these layers that `map`, showing them, didn't draw in a view of `camera` just
-    /// rendered: outside their scale or zoom range, or a tile layer off its date or none of whose
-    /// tiles could be read. What was drawn only in part is the render's to say.
+    /// rendered: wholly transparent, outside their scale or zoom range, or a tile layer off its date
+    /// or whose archive can't be read. Tiles that couldn't be read are the render's to say.
     fn undrawn(&self, map: &rustgis_map::Map, camera: &rustgis_map::Camera) -> Vec<String> {
         use rustgis_render::rustgis_tiles::template::{style_zoom, zoom_for};
         let scale = map.ground_res_at(camera) / rustgis_geom::PIXEL_M;
@@ -130,15 +130,18 @@ impl Listed {
             let range = if super::tiles::takes_zoom_range(t) {
                 Some((t.min_zoom, t.max_zoom, (t.kind != rustgis_map::TileKind::Vector).then_some(t.tile_size)))
             } else {
-                rustgis_render::rustgis_tiles::source::cached_range(&rustgis_render::tile_spec(t))
+                rustgis_render::tile_source_range(t)
             };
             range.is_some_and(|(min, max, size)| {
                 let z = size.map_or(style_zoom(camera.res).floor() as u8, |size| zoom_for(camera.res, size, max));
                 z < min || style_zoom(camera.res) + 0.5 < f32::from(min)
             })
         };
-        let left_out = |t: &rustgis_map::TileLayer| !t.draws() || too_far(t) || rustgis_render::tile_fetch_error(t).is_some();
-        let layers = map.layers.iter().filter(|l| self.layers.contains(&l.id) && !map.draws_at(l, scale)).map(|l| l.name.clone());
+        let left_out = |t: &rustgis_map::TileLayer| !t.draws() || t.opacity <= 0.0 || too_far(t);
+        // A wholly transparent layer still draws its labels and its selection.
+        let unseen = |l: &rustgis_map::Layer| map.layer_opacity(l) <= 0.0 && !l.labels.enabled && l.selection.is_empty();
+        let layers =
+            map.layers.iter().filter(|l| self.layers.contains(&l.id) && (!map.draws_at(l, scale) || unseen(l))).map(|l| l.name.clone());
         let tiles = map.tiles.iter().enumerate().filter(|(i, t)| self.tiles.contains(i) && left_out(t));
         layers.chain(tiles.map(|(_, t)| t.name.clone())).collect()
     }
@@ -283,7 +286,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
                     said.push((
                         Some(rustgis_data::loss::LossCode::DroppedLayer),
                         NoticeText::format(
-                            "{path}: {count} of the layers listed aren't in the texture (outside their scale or zoom range at its size, off their date, or their tiles can't be read): {layers}",
+                            "{path}: {count} of the layers listed aren't in the texture (wholly transparent, outside their scale or zoom range at its size, off their date, or their archive can't be read): {layers}",
                             [
                                 ("path", path.clone().into()),
                                 ("count", undrawn.len().to_string().into()),

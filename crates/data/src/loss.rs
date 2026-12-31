@@ -566,8 +566,8 @@ loss_codes! {
     DroppedLayer => (
         "dropped.layer",
         Dropped,
-        "A layer or a basemap was left out of a map published to a server, because the server can't show it, doesn't host its tiles or has no matching basemap; or a layer asked for by name couldn't be drawn in an exported picture, outside its scale or zoom range there, off its date or with tiles that can't be read.",
-        "Publish the layer's data on its own, add the tiles to the map on the server, or pick a basemap the server offers there. For a picture, widen the layer's scale or zoom range, export it larger, or see why its tiles fail.",
+        "A layer or a basemap was left out of a map published to a server, because the server can't show it, doesn't host its tiles or has no matching basemap; or a layer asked for by name couldn't be drawn in an exported picture, wholly transparent, outside its scale or zoom range there, off its date or in an archive that can't be read.",
+        "Publish the layer's data on its own, add the tiles to the map on the server, or pick a basemap the server offers there. For a picture, lower the layer's transparency, widen its scale or zoom range, export the picture larger, or repair its archive's path.",
     ),
     DroppedTable => (
         "dropped.table",
