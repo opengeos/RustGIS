@@ -301,6 +301,46 @@ fn a_colour_mosaics_gaps_are_see_through() {
     }
 }
 
+/// What isn't bytes is kept as it is: decimals a later tile brings under an 8-bit first one, in colour
+/// and in grey, with a gap and without; and a gap in a band beside the colours, which their alpha
+/// doesn't cover, stays one.
+#[test]
+fn decimals_and_gaps_beside_the_colours_are_kept() {
+    let colour = |mut r: Raster, alpha: bool| {
+        r.color = ColorHint::Rgb { alpha };
+        r
+    };
+    let [whole, half, clear] = [[1.0, 2.0], [10.5, 20.0], [255.0, 255.0]];
+    let rgb = |v: [f32; 2]| [v; 3];
+    let bands = |v: &[[f32; 2]]| v.to_vec();
+    let made = |name: &str, at: usize, v: Vec<[f32; 2]>, data_type: &str| {
+        tile(name, at, 2, &v.iter().map(|b| &b[..]).collect::<Vec<_>>(), None, data_type)
+    };
+    let five = |v: [f32; 2]| bands(&[v, v, v, clear, v]);
+    let mut s = session([
+        colour(made("bytes", 0, bands(&rgb(whole)), "UInt8"), false),
+        colour(made("beside", 2, bands(&rgb(half)), "Float32"), false),
+        colour(made("apart", 3, bands(&rgb(half)), "Float32"), false),
+        made("grey", 0, bands(&[whole]), "UInt8"),
+        made("greybeside", 2, bands(&[half]), "Float32"),
+        made("greyapart", 3, bands(&[half]), "Float32"),
+        colour(made("five", 0, five(whole), "UInt8"), true),
+        colour(made("fiveapart", 3, five([3.0, 4.0]), "UInt8"), true),
+    ]);
+    for inputs in [["bytes", "beside"], ["bytes", "apart"], ["grey", "greybeside"], ["grey", "greyapart"]] {
+        let (file, layer) = written(&mut s, &inputs, "first");
+        for m in [&file, &layer] {
+            assert_eq!(values(m, 0)[m.width as usize - 2..], [Some(10.5), Some(20.0)], "{inputs:?}");
+        }
+        assert_eq!((file.data_type.as_str(), file.band_count()), ("Float32", if inputs[0] == "bytes" { 3 } else { 1 }), "{inputs:?}");
+    }
+    for operator in OPERATORS {
+        let m = mosaic(&mut s, &["five", "fiveapart"], operator);
+        assert_eq!(values(&m, 4), [Some(1.0), Some(2.0), None, Some(3.0), Some(4.0)], "{operator}");
+        assert!(m.see_through_cells(0).unwrap()(2), "{operator}");
+    }
+}
+
 /// A colour table takes the colours of the values only a later tile holds. A value two tiles hold in
 /// different colours keeps the first one's, and is said, as is a table the first tile has no place for.
 #[test]
@@ -325,9 +365,15 @@ fn colour_tables_are_joined_and_a_clash_is_said() {
     };
     assert_eq!(made(&mut s, &["a", "more"]), (ColorHint::Palette(vec![black, red, green]), vec![]));
     assert_eq!(made(&mut s, &["a", "a"]), (ColorHint::Palette(vec![black, red]), vec![]));
-    assert_eq!(made(&mut s, &["a", "grey"]), (ColorHint::Palette(vec![black, red]), vec![]));
+    // A tile without a table is drawn in the first one's colours: no value is lost, but it is said.
+    let bare = "first: grey have no colour table, so their values are drawn in the colours of a's";
+    for (inputs, times) in [(["a", "grey"], 1), (["a", "more"], 0)] {
+        let mark = s.notice_mark();
+        assert_eq!(made(&mut s, &inputs).1, Vec::<String>::new());
+        assert_eq!(s.notices_since(mark).iter().filter(|n| n.loss().is_none() && n.text == bare).count(), times, "{inputs:?}");
+    }
     let clash =
-        "first: 1 value(s) have other colours in the colour table(s) of other than in the mosaic's, which keeps the earlier input's";
+        "first: 1 class value(s) have other colours in the colour table(s) of other than in the mosaic's, which keeps the earlier input's";
     assert_eq!(made(&mut s, &["a", "other"]), (ColorHint::Palette(vec![black, red]), vec![clash.to_string()]));
     let gone = "first: the colour table(s) of a are not kept, as grey has none";
     assert_eq!(made(&mut s, &["grey", "a"]), (ColorHint::Gray, vec![gone.to_string()]));
@@ -375,10 +421,9 @@ fn first_says_a_value_that_comes_out_as_no_data_and_keeps_its_cell() {
     assert!(said.is_empty(), "{said:?}");
 }
 
-/// So is one equal to the no-data value a mosaic with a gap takes when the first input has none; without
-/// a gap it takes none, and the value stays.
+/// So is one equal to the no-data value the mosaic takes when the first input has none.
 #[test]
-fn a_value_equal_to_the_no_data_a_gap_brings_is_said() {
+fn a_value_equal_to_the_no_data_a_mosaic_takes_is_said() {
     let least = -3.4e38_f32;
     let mut s = session([
         tile("least", 0, 2, &[&[least, 0.5]], None, "Float32"),
@@ -390,7 +435,8 @@ fn a_value_equal_to_the_no_data_a_gap_brings_is_said() {
         for (inputs, want, lost) in [
             (["least", "apart"], vec![None, Some(0.5), None, Some(2.5)], 1),
             (["plain", "apart"], vec![Some(1.5), Some(0.5), None, Some(2.5)], 0),
-            (["least", "beside"], vec![Some(least), Some(0.5), Some(2.5)], 0),
+            (["least", "beside"], vec![None, Some(0.5), Some(2.5)], 1),
+            (["plain", "beside"], vec![Some(1.5), Some(0.5), Some(2.5)], 0),
         ] {
             let said = losses(&mut s, LossCode::DroppedValue, |s| {
                 assert_eq!(values(&mosaic(s, &inputs, operator), 0), want, "{operator} {inputs:?}");

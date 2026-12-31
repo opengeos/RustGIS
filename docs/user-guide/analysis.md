@@ -3362,10 +3362,10 @@ commands described here aren't on the tab or part of the extension, and run whet
   halves away from zero, and said with a count; a raster resampled in RustGIS may hold decimals
   under such a type, so make it Float32 too to keep them. A see-through cell of an image with
   alpha counts as no data, and a value that comes out equal to the no-data value is said with a
-  count. When the first input has no no-data value, neither has a mosaic without gaps; one with gaps
-  marks them see-through in a colour image with alpha (an 8-bit colour image without alpha gains
-  it), with a number from 0 to 255 no cell holds in other 8-bit rasters, and with -3.4e38 otherwise
-  (an 8-bit mosaic that needs it says that its GeoTIFF is Float32). Its colour table is the first
+  count. When the first input is 8-bit with no no-data value, and every cell is a whole number from 0
+  to 255, the mosaic stays 8-bit: it has no no-data value without gaps, and marks them see-through
+  in a colour image (one without alpha gains it), or else with a number no cell holds. When none is
+  left it takes -3.4e38, as other types do, and says that its GeoTIFF is Float32. Its colour table is the first
   input's with the colours of the values only later inputs hold; a value that two inputs hold in
   different colours keeps the earlier one's, and that is said. Its section in the
   Workflows pane (Analyze › Workflows, or Command Search) lists them in that order: **Add** puts a
