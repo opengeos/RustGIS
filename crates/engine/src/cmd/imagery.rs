@@ -4344,8 +4344,10 @@ impl Tiles {
         let bare: Vec<&str> = rs.iter().filter(|r| !matches!(r.color, ColorHint::Palette(_))).map(|r| r.name.as_str()).collect();
         if matches!(first.color, ColorHint::Palette(_)) && !bare.is_empty() {
             // Their values are kept, so nothing is lost, but they may not be the table's classes.
-            let note =
-                format!("{name}: {} have no colour table, so their values are drawn in the colours of {}'s", first_few(&bare), first.name);
+            let note = format!(
+                "{name}: some inputs have no colour table, so their values are drawn in the mosaic's colours: {}",
+                first_few(&bare)
+            );
             notes.push((note.into(), false));
         }
         let (color, clash) = mosaic_colours(&rs)?;
@@ -4526,14 +4528,16 @@ fn fill_gaps(bands: &mut Vec<Vec<f32>>, first: &Raster, (w, h): (usize, usize), 
 
 /// Whether alpha can say where the 8-bit `bands` of a mosaic have no value (NaN), as it does only when
 /// every such cell is one in the alpha band too and no band beside the colours has one: `Some(false)`
-/// by the alpha band there is, `Some(true)` by one added after an RGB image's three.
+/// by the alpha band there is, `Some(true)` by one added after an RGB image's three. Never for a grey
+/// image, whose GeoTIFF is written without its alpha: its gaps would be zeros there.
 fn hide_gaps(bands: &mut Vec<Vec<f32>>, first: &Raster, (w, h): (usize, usize), max: i64) -> Result<Option<bool>, String> {
     let check = || rustgis_data::progress::check().map_err(|e| e.to_string());
+    if !matches!(first.color, ColorHint::Rgb { .. }) {
+        return Ok(None);
+    }
     let alpha = first.color.alpha(bands.len());
-    let gains = alpha.is_none()
-        && matches!(first.color, ColorHint::Rgb { .. })
-        && bands.len() == 3
-        && i64::try_from(w.saturating_mul(h).saturating_mul(4)).is_ok_and(|values| values <= max);
+    let gains =
+        alpha.is_none() && bands.len() == 3 && i64::try_from(w.saturating_mul(h).saturating_mul(4)).is_ok_and(|values| values <= max);
     if alpha.is_none() && !gains {
         return Ok(None);
     }
@@ -4626,7 +4630,7 @@ fn mosaic_colours(rs: &[Arc<Raster>]) -> Result<(ColorHint, Option<String>), Str
     let count = clashes.iter().filter(|c| **c).count();
     let lost = (count > 0).then(|| {
         format!(
-            "{count} class value(s) have other colours in the colour table(s) of {} than in the mosaic's, which keeps the earlier input's",
+            "{count} class value(s) have different colours in different inputs, and the mosaic keeps the earlier input's; other colours are in: {}",
             first_few(&clashing)
         )
     });

@@ -301,6 +301,29 @@ fn a_colour_mosaics_gaps_are_see_through() {
     }
 }
 
+/// A grey image's GeoTIFF holds no alpha, so its gaps are marked with a byte no cell holds: in the
+/// file they are none too, not 0.
+#[test]
+fn a_grey_mosaics_gaps_are_none_in_its_file() {
+    let grey = |name: &str, at: usize, v: &[f32]| {
+        let mut r = tile(name, at, 2, &[v, &[255.0, 255.0]], None, "UInt8");
+        r.color = ColorHint::GrayAlpha;
+        r
+    };
+    let mut s = session([grey("a", 0, &[0.0, 7.0]), grey("beside", 2, &[5.0, 6.0]), grey("apart", 3, &[5.0, 6.0])]);
+    for operator in OPERATORS {
+        let (file, layer) = written(&mut s, &["a", "apart"], operator);
+        for m in [&file, &layer] {
+            assert_eq!((m.data_type.as_str(), m.nodata), ("UInt8", Some(254.0)), "{operator}");
+            assert_eq!(values(m, 0), [Some(0.0), Some(7.0), None, Some(5.0), Some(6.0)], "{operator}");
+        }
+        assert_eq!(layer.color, ColorHint::GrayAlpha, "{operator}");
+        let (file, _) = written(&mut s, &["a", "beside"], operator);
+        assert_eq!((file.data_type.as_str(), file.nodata), ("UInt8", None), "{operator}");
+        assert_eq!(values(&file, 0), [Some(0.0), Some(7.0), Some(5.0), Some(6.0)], "{operator}");
+    }
+}
+
 /// What isn't bytes is kept as it is: decimals a later tile brings under an 8-bit first one, in colour
 /// and in grey, with a gap and without; and a gap in a band beside the colours, which their alpha
 /// doesn't cover, stays one.
@@ -357,6 +380,8 @@ fn colour_tables_are_joined_and_a_clash_is_said() {
         classes("more", 2, &[0.0, 2.0], &[black, blue, green]),
         classes("other", 2, &[0.0, 1.0], &[black, blue]),
         tile("grey", 2, 2, &[&[0.0, 1.0]], None, "UInt8"),
+        // 1 is red here, but no cell holds it.
+        classes("zeros", 0, &[0.0, 0.0], &[black, red]),
     ]);
     let made = |s: &mut Session, inputs: &[&str]| {
         let mut colour = None;
@@ -366,15 +391,18 @@ fn colour_tables_are_joined_and_a_clash_is_said() {
     assert_eq!(made(&mut s, &["a", "more"]), (ColorHint::Palette(vec![black, red, green]), vec![]));
     assert_eq!(made(&mut s, &["a", "a"]), (ColorHint::Palette(vec![black, red]), vec![]));
     // A tile without a table is drawn in the first one's colours: no value is lost, but it is said.
-    let bare = "first: grey have no colour table, so their values are drawn in the colours of a's";
+    let bare = "first: some inputs have no colour table, so their values are drawn in the mosaic's colours: grey";
     for (inputs, times) in [(["a", "grey"], 1), (["a", "more"], 0)] {
         let mark = s.notice_mark();
         assert_eq!(made(&mut s, &inputs).1, Vec::<String>::new());
         assert_eq!(s.notices_since(mark).iter().filter(|n| n.loss().is_none() && n.text == bare).count(), times, "{inputs:?}");
     }
-    let clash =
-        "first: 1 class value(s) have other colours in the colour table(s) of other than in the mosaic's, which keeps the earlier input's";
+    let clash = "first: 1 class value(s) have different colours in different inputs, and the mosaic keeps the earlier input's; other colours are in: other";
     assert_eq!(made(&mut s, &["a", "other"]), (ColorHint::Palette(vec![black, red]), vec![clash.to_string()]));
+    // Said of the mosaic's colours, as a value may take its colour from a later table.
+    let mark = s.notice_mark();
+    assert_eq!(made(&mut s, &["zeros", "grey", "other"]), (ColorHint::Palette(vec![black, blue]), vec![]));
+    assert_eq!(s.notices_since(mark).iter().filter(|n| n.loss().is_none() && n.text == bare).count(), 1);
     let gone = "first: the colour table(s) of a are not kept, as grey has none";
     assert_eq!(made(&mut s, &["grey", "a"]), (ColorHint::Gray, vec![gone.to_string()]));
     // Its GeoTIFF holds the table.
