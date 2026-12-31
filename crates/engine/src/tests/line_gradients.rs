@@ -321,3 +321,63 @@ fn a_qgis_interpolated_line_fades() {
     assert!(needs(&s));
     assert_eq!(r.to_string().matches(note).count(), 1, "{r}");
 }
+
+/// The fixture's gradient expression reads back as written, and the project requires
+/// `line-gradient-expressions` for it, so an older reader refuses it rather than drawing every line
+/// alike and saving it without the expression.
+#[test]
+fn a_gradient_expression_reads_back_and_is_required() {
+    let text = include_str!("../../../../schema/fixtures/line_gradient_expressions.rgis");
+    let mut fixture = Project::from_json(text).unwrap();
+    assert!(fixture.take_read_notices(&crate::project::ALL_PARTS).is_empty());
+    let kept = |p: &Project| p.maps[0].layers[0].symbol_by.gradient_to.clone();
+    let want = Some("if(@map_scale > 1e6, '#E53935', '#1E88E5')".to_string());
+    assert_eq!(kept(&fixture), want);
+    let saved = serde_json::to_value(&fixture).unwrap();
+    assert_eq!(saved["requires"], json!([crate::project::LINE_GRADIENTS, crate::project::LINE_GRADIENT_EXPRESSIONS]));
+    assert_eq!(kept(&Project::from_json(&saved.to_string()).unwrap()), want);
+    // So does a layer file.
+    let file = crate::project::layer_file_bytes(&fixture.maps[0].layers[0]).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&file).unwrap()["requires"], saved["requires"]);
+    fixture.maps[0].layers[0].symbol_by.gradient_to = None;
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!([crate::project::LINE_GRADIENTS]));
+}
+
+/// `layer.symbolBy` sets each end of a line's gradient by expression and takes it off, says when no
+/// stroke has a gradient to take it, and refuses one on another kind of layer. Deleting the field
+/// one reads removes it, said.
+#[test]
+fn a_gradients_ends_are_set_by_expression() {
+    let mut s = Session::new(crate::sample::world_project());
+    let said = |s: &mut Session, cmd: &str, p: Value| {
+        let mark = s.notice_mark();
+        let r = s.run(cmd, &p).unwrap();
+        (r, s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>())
+    };
+    let by = |s: &Session| s.map().layer_by_name("Rivers").unwrap().symbol_by.clone();
+    let undrawn = "Rivers: the gradient colours are kept but not drawn: none of its strokes is drawn with a gradient";
+    let (r, notes) = said(&mut s, "layer.symbolBy", json!({"layer": "Rivers", "gradientFrom": "'red'"}));
+    assert_eq!((r["gradientFrom"].as_str(), r["gradientTo"].as_str(), notes), (Some("'red'"), None, vec![undrawn.to_string()]));
+    // A gradient that an arrow leaves undrawn takes none either.
+    let ends = json!({"from": "#FF0000", "to": "#0000FF"});
+    s.run("layer.lineStrokes", &json!({"layer": "Rivers", "strokes": [{"gradient": ends, "arrow": {}}]})).unwrap();
+    let (_, notes) = said(&mut s, "layer.symbolBy", json!({"layer": "Rivers", "gradientFrom": "'red'"}));
+    assert_eq!(notes, [undrawn]);
+    s.run("layer.lineStrokes", &json!({"layer": "Rivers", "strokes": [{"gradient": ends}]})).unwrap();
+    let field = s.map().layer_by_name("Rivers").unwrap().dataset.fields[0].name.clone();
+    let to = format!("if(\"{field}\" IS NULL, 'red', 'blue')");
+    let (_, notes) = said(&mut s, "layer.symbolBy", json!({"layer": "Rivers", "gradientFrom": null, "gradientTo": to}));
+    assert_eq!((by(&s).gradient_from, by(&s).gradient_to, notes), (None, Some(to), Vec::new()));
+    for (p, says) in [
+        (json!({"layer": "Cities", "gradientTo": "'red'"}), "gradientTo works on line layers"),
+        (json!({"layer": "Countries", "gradientFrom": "'red'"}), "gradientFrom works on line layers"),
+        (json!({"layer": "Rivers", "gradientTo": "nosuch + 1"}), "gradientTo: "),
+    ] {
+        let e = s.run("layer.symbolBy", &p).unwrap_err();
+        assert!(e.contains(says), "{p}: {e}");
+    }
+    let (_, notes) = said(&mut s, "edit.deleteField", json!({"layer": "Rivers", "field": field}));
+    assert_eq!(by(&s).gradient_to, None);
+    let gone = format!("Rivers: its symbol's gradient's last colour expression read the deleted field {field}, so it is removed");
+    assert!(notes.contains(&gone), "{notes:?}");
+}
