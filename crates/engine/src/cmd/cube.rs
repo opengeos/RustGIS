@@ -1963,6 +1963,7 @@ pub fn add_outputs(s: &mut Session, rasters: Vec<Raster>, dates: usize) -> CmdRe
         let (name, layer) = output_layer(r)?;
         layers.push(add_output(s, &name, layer)?);
     }
+    say_credits_changed(s, &layers);
     Ok(json!({ "layers": layers, "dates": dates }))
 }
 
@@ -1994,6 +1995,7 @@ pub(crate) fn add_output_layers(s: &mut Session, made: &[(String, rustgis_map::r
     for (name, layer) in made {
         layers.push(add_output(s, name, layer.clone())?);
     }
+    say_credits_changed(s, &layers);
     Ok(json!({ "layers": layers, "dates": dates }))
 }
 
@@ -2017,6 +2019,20 @@ fn add_output(s: &mut Session, name: &str, layer: rustgis_map::raster::RasterLay
         }
     }
     Ok(id)
+}
+
+/// Says what the GeoTIFFs of the outputs `ids` changed of their credits, as Export Raster does: once
+/// a run, with the first one's changes and how many more there are. The layers show them whole.
+fn say_credits_changed(s: &mut Session, ids: &[Value]) {
+    let layers = ids.iter().filter_map(|id| s.map().layer(u32::try_from(id.as_u64()?).ok()?));
+    // One of them has a credit on the layer only where its tag can't hold it as it is.
+    let mut changed = layers.filter_map(|l| Some((l.name.clone(), raster::tag_text_loss(l.credit.as_deref()?)?)));
+    let Some((name, note)) = changed.next() else { return };
+    let named = match changed.count() {
+        0 => name,
+        more => format!("{name} and {more} more"),
+    };
+    s.say(note.map_text(|text| format!("{named}: in the GeoTIFF kept with the project, {text}; the layer's credit is whole")));
 }
 
 /// The values held by a raster's first band when it names its classes (firstDate's dates), in

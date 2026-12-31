@@ -231,7 +231,24 @@ fn a_cubes_outputs_keep_the_credits_of_the_layers_read() {
     // One a TIFF tag can't hold whole is on the layer too, so the project opens again with it.
     let (mut s, names) = years(&[None, None]);
     credit(&mut s, &names[1], "© Fundação IBGE");
+    let mark = s.notice_mark();
     let out = s.run("cube.reduce", &json!({"layers": names, "stat": "mean"})).unwrap();
+    // Which is said, once a run however many outputs it has.
+    let said = |s: &Session, mark| {
+        let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.to_string()).filter(|t| t.contains("Copyright")).collect();
+        notices
+    };
+    let [notice] = &said(&s, mark)[..] else { panic!("{:?}", said(&s, mark)) };
+    assert!(notice.contains("1 © or ® as (c) or (R), 2 characters as ?"), "{notice}");
+    let mark = s.notice_mark();
+    credit(&mut s, &names[0], "Fundação");
+    s.run("cube.reduce", &json!({"layers": names, "stat": "mean", "by": "year"})).unwrap();
+    assert!(matches!(&said(&s, mark)[..], [one] if one.contains(" and 1 more: ")), "{:?}", said(&s, mark));
+    credit(&mut s, &names[0], "Agency A");
+    credit(&mut s, &names[1], "Agency B");
+    let mark = s.notice_mark();
+    s.run("cube.reduce", &json!({"layers": names, "stat": "mean"})).unwrap();
+    assert_eq!(said(&s, mark), [""; 0]);
     let id = out["layers"][0].as_u64().unwrap() as u32;
     let saved = serde_json::to_string(&s.project).unwrap();
     let mut again = Session::new(Project::default());
