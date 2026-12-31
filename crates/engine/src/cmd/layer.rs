@@ -4910,9 +4910,13 @@ fn materialize_copy(
             use rustgis_data::source::FeatureSource as _;
             let shared = rustgis_data::source::Shared(std::sync::Arc::clone(&bytes));
             let name = src.info().name.as_str();
+            let probe = rustgis_data::progress::current();
+            let bytes_slice = bytes.as_slice();
             let (read_res, hash_res) = std::thread::scope(|scope| {
-                let hash_handle =
-                    std::thread::Builder::new().spawn_scoped(scope, || rustgis_data::sync::FileSync::of_bytes(Path::new(path), &bytes));
+                let hash_handle = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _probe = rustgis_data::progress::install(probe);
+                    rustgis_data::sync::FileSync::of_bytes(Path::new(path), bytes_slice)
+                });
                 let read_res = match rustgis_data::source::parquet::ParquetSource::open_shared(shared, name) {
                     Ok(again) => {
                         let mut info = again.info().clone();
@@ -4929,17 +4933,22 @@ fn materialize_copy(
                     Err(_) => (materialize(src), Unrecorded::Unread),
                 };
                 let hash_res = match hash_handle.map(std::thread::ScopedJoinHandle::join) {
-                    Ok(Ok(sync)) => Some(sync),
+                    Ok(Ok(res)) => res,
                     Ok(Err(panic)) => std::panic::resume_unwind(panic),
-                    Err(_) => Some(rustgis_data::sync::FileSync::of_bytes(Path::new(path), &bytes)),
+                    Err(_) => rustgis_data::sync::FileSync::of_bytes(Path::new(path), bytes_slice),
                 };
                 (read_res, hash_res)
             });
+            let hash_res = match hash_res {
+                Ok(sync) => Some(sync),
+                Err(rustgis_data::DataError::Cancelled) => return Err(rustgis_data::DataError::Cancelled),
+                Err(_) => None,
+            };
             // Transfer provenance onto the calling thread: `FileSync::of_bytes` ran on a worker
             // thread without thread-local capture, and `open_shared` leaves path attribution unset.
             rustgis_data::provenance::path(Path::new(path));
-            if let Some(sha256) = hash_res.as_ref().and_then(rustgis_data::sync::FileSync::primary_sha256) {
-                rustgis_data::provenance::hashed(Path::new(path), meta.as_ref(), sha256.to_string());
+            if let Some(sync) = &hash_res {
+                sync.record_provenance(Path::new(path), meta.as_ref());
             }
             (read_res, hash_res)
         } else {

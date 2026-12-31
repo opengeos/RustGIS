@@ -1973,7 +1973,7 @@ impl ParquetSource {
                         let chunk_bound: usize =
                             chunk_geoms.iter().flatten().map(|b| wkb::shape_workspace_bound(b)).fold(0usize, usize::saturating_add);
                         let fits_chunk = chunk_bound <= crate::memory::thread_scratch()
-                            && workspace.is_none_or(|check| check(decoder.saturating_add(chunk_bound)).is_ok());
+                            && workspace.is_none_or(|check| check(decoder.saturating_add(chunk_bound.saturating_mul(2))).is_ok());
                         if fits_chunk {
                             let workers = threads.min(chunk_len.div_ceil(512)).max(1);
                             let slice_len = chunk_len.div_ceil(workers);
@@ -1983,6 +1983,9 @@ impl ParquetSource {
                                 let hi = (lo + slice_len).min(chunk_len);
                                 let mut results = Vec::with_capacity(hi - lo);
                                 for j in lo..hi {
+                                    if (j - lo) & 63 == 0 {
+                                        crate::progress::check()?;
+                                    }
                                     let Some(encoded) = chunk_geoms.get(j).and_then(|o| o.as_deref()) else {
                                         results.push(Ok((None, false, false, false)));
                                         continue;
@@ -2005,6 +2008,16 @@ impl ParquetSource {
                                 }
                                 Ok(results)
                             })?;
+                            let mut pending_shapes: usize = if workspace.is_some() {
+                                decoded_chunks
+                                    .iter()
+                                    .flatten()
+                                    .filter_map(|item| item.as_ref().ok())
+                                    .map(|(geom, ..)| geom.heap_bytes(&block))
+                                    .fold(0usize, usize::saturating_add)
+                            } else {
+                                0
+                            };
                             for (offset, item) in decoded_chunks.into_iter().flatten().enumerate() {
                                 let idx = k + offset;
                                 crate::progress::step(1)?;
@@ -2023,15 +2036,18 @@ impl ParquetSource {
                                         continue;
                                     }
                                 };
+                                let geom_bytes = if workspace.is_some() { geometry.heap_bytes(&block) } else { 0 };
+                                pending_shapes = pending_shapes.saturating_sub(geom_bytes);
                                 out.notes.count_infinite_zm(infinite.into());
                                 let lossy = if keep_lossy { raw } else { None };
                                 if let Some(check) = workspace {
                                     let encoded_sz = lossy.as_ref().map_or(0, |b| block(b.capacity()));
                                     check(
                                         decoder
+                                            .saturating_add(pending_shapes)
                                             .saturating_add(encoded_sz)
                                             .saturating_add(slots)
-                                            .saturating_add(geometry.heap_bytes(&block)),
+                                            .saturating_add(geom_bytes),
                                     )?;
                                 }
                                 let mut values = Vec::new();
@@ -2048,7 +2064,9 @@ impl ParquetSource {
                                 }
                                 let feature = Feature::with_shape(start.saturating_add(idx as u64 + 1), geometry, values);
                                 out.matched += 1;
-                                let row_decoder = decoder.saturating_add(lossy.as_ref().map_or(0, |b| block(b.capacity())));
+                                let row_decoder = decoder
+                                    .saturating_add(pending_shapes)
+                                    .saturating_add(lossy.as_ref().map_or(0, |b| block(b.capacity())));
                                 part_kept +=
                                     usize::from(super::split::push(&mut sink, feature, part, lossy.as_deref(), row_decoder, true)?);
                             }
@@ -4900,18 +4918,45 @@ fn write_unconverted_layer_on<W: std::io::Write + Send>(
         };
         ds.features.row(idx).map_or(0, |r| group_row_bytes_with_coords(r, r.coord_count(), &text, width))
     };
-    let mut ranges: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+    let mut ranges: Vec<(std::ops::Range<usize>, usize, usize)> = Vec::new();
     let mut start = 0;
     while start < len {
         crate::progress::check()?;
         let end = group_end(start, len, row_size);
         let held = (start..end).map(row_size).fold(0usize, usize::saturating_add);
-        ranges.push((start..end, held));
+        let widest = if text.is_empty() {
+            0
+        } else {
+            let mut col_text = vec![0usize; text.len()];
+            for i in start..end {
+                let idx = match order {
+                    Some(order) => match order.get(i) {
+                        Some(&idx) => idx,
+                        None => continue,
+                    },
+                    None => i,
+                };
+                if let Some(row) = ds.features.row(idx) {
+                    for (slot, &k) in col_text.iter_mut().zip(text.iter()) {
+                        if let crate::ValueRef::Text(s) = row.value(k) {
+                            *slot = slot.saturating_add(s.len());
+                        }
+                    }
+                }
+            }
+            col_text.into_iter().max().unwrap_or(0)
+        };
+        let encoder_each = (end - start).saturating_mul(COLUMN_ROW_BYTES).saturating_add(widest).max(1);
+        ranges.push((start..end, held, encoder_each));
         start = end;
     }
-    if ranges.len() <= 1 {
+    let scratch_budget = crate::memory::thread_scratch();
+    // Fall back to `write_groups_on` when there is at most one group or any single group's encoded
+    // columns plus one active column encoder cannot fit in `thread_scratch`: `write_groups_on`
+    // streams columns serially when needed and produces bit-identical output.
+    if ranges.len() <= 1 || ranges.iter().any(|(_, held, each)| held.saturating_add(*each) > scratch_budget) {
         return write_groups_on(threads, laid, ds.geometry_type, &ds.fields, crs, out, &mut |_, add| {
-            for (range, _) in &ranges {
+            for (range, _, _) in &ranges {
                 add(&DatasetSlice { features: &ds.features, order, range: range.clone() })?;
             }
             Ok(())
@@ -4920,7 +4965,7 @@ fn write_unconverted_layer_on<W: std::io::Write + Send>(
 
     let mut date_layout = DateLayout::default();
     if ds.fields.iter().any(|f| f.ty == FieldType::DateTime) {
-        for (range, _) in &ranges {
+        for (range, _, _) in &ranges {
             let slice = DatasetSlice { features: &ds.features, order, range: range.clone() };
             for s in (0..slice.len()).step_by(BATCH) {
                 date_layout.add(&ds.fields, (s..slice.len().min(s.saturating_add(BATCH))).filter_map(|i| slice.row(i)))?;
@@ -4929,29 +4974,36 @@ fn write_unconverted_layer_on<W: std::io::Write + Send>(
     }
     let mut state = ParquetWriterState::new(laid, ds.geometry_type, &ds.fields, &date_layout, crs, out)?;
     let parts = state.group.parts();
-    let scratch_budget = crate::memory::thread_scratch();
+    let n_parts = parts.len();
     let mut at = 0;
     while at < ranges.len() {
         crate::progress::check()?;
-        // Choose how many row groups fit in the thread scratch budget (at least one, at most `threads`).
+        // Choose how many row groups fit in `thread_scratch` together with the active column
+        // encoders' working buffers (at least one group, at most `threads`).
         let mut batch_end = at + 1;
-        let mut batch_bytes = ranges.get(at).map_or(0, |(_, b)| *b).max(1);
+        let (mut batch_held, mut max_each) = ranges.get(at).map_or((0, 1), |(_, h, e)| (*h, *e));
         while batch_end < ranges.len() && batch_end - at < threads {
-            let next_bytes = ranges.get(batch_end).map_or(0, |(_, b)| *b).max(1);
-            if batch_bytes.saturating_add(next_bytes) > scratch_budget {
+            let (next_held, next_each) = ranges.get(batch_end).map_or((0, 1), |(_, h, e)| (*h, *e));
+            let cand_held = batch_held.saturating_add(next_held);
+            let cand_each = max_each.max(next_each);
+            let cand_tasks = (batch_end + 1 - at).saturating_mul(n_parts);
+            let cand_workers = threads.min(cand_tasks).max(1);
+            if cand_held.saturating_add(cand_workers.saturating_mul(cand_each)) > scratch_budget {
                 break;
             }
-            batch_bytes = batch_bytes.saturating_add(next_bytes);
+            batch_held = cand_held;
+            max_each = cand_each;
             batch_end += 1;
         }
         let batch = ranges.get(at..batch_end).unwrap_or_default();
         let slices: Vec<DatasetSlice<'_>> =
-            batch.iter().map(|(r, _)| DatasetSlice { features: &ds.features, order, range: r.clone() }).collect();
+            batch.iter().map(|(r, _, _)| DatasetSlice { features: &ds.features, order, range: r.clone() }).collect();
         let total_rows: usize = slices.iter().map(GroupRows::len).sum();
         crate::progress::step(total_rows)?;
-        let n_parts = parts.len();
         let total_tasks = slices.len().saturating_mul(n_parts);
-        let worker_count = threads.min(total_tasks).max(1);
+        let encoder_budget = scratch_budget.saturating_sub(batch_held);
+        let max_workers = (encoder_budget / max_each.max(1)).max(1);
+        let worker_count = threads.min(total_tasks).min(max_workers).max(1);
         let encoded = on_threads(total_tasks, worker_count, &|task| {
             let g_idx = task / n_parts;
             let p_idx = task % n_parts;
@@ -5360,15 +5412,7 @@ impl GroupWriter<'_> {
                 let (bytes, mut closed) =
                     self.column(0, &mut |c| c.typed::<ByteArrayType>().write_batch(&vals, Some(&defs), None).map(drop))?;
                 if self.native {
-                    use parquet::geospatial::{bounding_box::BoundingBox, statistics::GeospatialStatistics};
-                    let mut sorted_types = types.clone();
-                    sorted_types.sort_unstable();
-                    let bbox = (!extent.is_empty()).then(|| {
-                        let xy = BoundingBox::new(extent.min_x, extent.max_x, extent.min_y, extent.max_y);
-                        let xyz = heights.0.map_or(xy.clone(), |(low, high)| xy.with_zrange(low, high));
-                        measures.0.map_or(xyz.clone(), |(low, high)| xyz.with_mrange(low, high))
-                    });
-                    let stats = Box::new(GeospatialStatistics::new(bbox, (!sorted_types.is_empty()).then_some(sorted_types)));
+                    let stats = Box::new(build_geo_statistics(extent, heights, measures, types.clone()));
                     closed.metadata = closed.metadata.into_builder().set_geo_statistics(stats).build().map_err(err)?;
                 }
                 Ok(Encoded { columns: vec![(bytes, closed)], unfit: 0, geom_meta: Some(GeomMeta { types, extent, heights, measures }) })
@@ -5532,6 +5576,24 @@ pub(crate) fn encode_columns(
         .collect()
 }
 
+/// Builds Parquet `GeospatialStatistics` from an accumulated bounding box, Z/M ranges, and WKB
+/// type codes.
+fn build_geo_statistics(
+    extent: Extent,
+    heights: Range,
+    measures: Range,
+    mut types: Vec<i32>,
+) -> parquet::geospatial::statistics::GeospatialStatistics {
+    use parquet::geospatial::{bounding_box::BoundingBox, statistics::GeospatialStatistics};
+    types.sort_unstable();
+    let bbox = (!extent.is_empty()).then(|| {
+        let xy = BoundingBox::new(extent.min_x, extent.max_x, extent.min_y, extent.max_y);
+        let xyz = heights.0.map_or(xy.clone(), |(low, high)| xy.with_zrange(low, high));
+        measures.0.map_or(xyz.clone(), |(low, high)| xyz.with_mrange(low, high))
+    });
+    GeospatialStatistics::new(bbox, (!types.is_empty()).then_some(types))
+}
+
 /// A row group's statistics of its geometry column (Parquet's GEOMETRY type): the box of its
 /// geometries that aren't empty, and the ISO WKB codes of the types of all of them, as written
 /// (each given with its geometry, and the heights and measures written with it). Set on the column
@@ -5542,7 +5604,6 @@ pub(crate) fn encode_columns(
 pub(crate) fn geo_statistics<'g, G: std::borrow::Borrow<crate::Geometry>>(
     geometries: impl Iterator<Item = (G, Option<Cow<'g, Zm>>, i32)>,
 ) -> parquet::geospatial::statistics::GeospatialStatistics {
-    use parquet::geospatial::{bounding_box::BoundingBox, statistics::GeospatialStatistics};
     let mut extent = Extent::EMPTY;
     let mut types: Vec<i32> = Vec::new();
     let (mut heights, mut measures) = (Range::default(), Range::default());
@@ -5554,13 +5615,7 @@ pub(crate) fn geo_statistics<'g, G: std::borrow::Borrow<crate::Geometry>>(
             types.push(code);
         }
     }
-    types.sort_unstable();
-    let bbox = (!extent.is_empty()).then(|| {
-        let xy = BoundingBox::new(extent.min_x, extent.max_x, extent.min_y, extent.max_y);
-        let xyz = heights.0.map_or(xy.clone(), |(low, high)| xy.with_zrange(low, high));
-        measures.0.map_or(xyz.clone(), |(low, high)| xyz.with_mrange(low, high))
-    });
-    GeospatialStatistics::new(bbox, (!types.is_empty()).then_some(types))
+    build_geo_statistics(extent, heights, measures, types)
 }
 
 /// The least and greatest of the heights, or of the measures, given to it: `None` until one that is
@@ -5785,6 +5840,12 @@ mod tests {
                 assert!(many == one, "{threads} threads wrote different bytes ({layout:?})");
                 assert_eq!(unfit, unfit1);
             }
+            // Tight thread_scratch (1 share) forces fallback to `write_groups_on` with bit-identical output.
+            crate::threads::within_share(4, 1, || {
+                let (fallback, unfit, _) = write(4);
+                assert!(fallback == one, "tight-scratch fallback wrote different bytes ({layout:?})");
+                assert_eq!(unfit, unfit1);
+            });
             // Round-trip through `visit_rows_on` with explicit >1 threads (so parallel WKB decode
             // runs even on a 1-core runner) and compare against 1-thread decode.
             let src = ParquetSource::open_bytes(one, "polys").unwrap();
@@ -5909,6 +5970,40 @@ mod tests {
             src.visit_rows_on(4, None, crate::source::chunk_memory::ReadRows::Chunks(chunks), None).unwrap();
         });
         assert_eq!(chunked_rows, expected);
+
+        // 3) Callback `decoder` byte count includes undelivered decoded shapes in the 4096-row
+        //    parallel chunk, so the first row reports more pending bytes than the 4096th row.
+        let mut decoder_counts = Vec::new();
+        {
+            let check = |_: usize| Ok(());
+            let mut visit = |_: Feature, decoder_bytes: usize| {
+                decoder_counts.push(decoder_bytes);
+                Ok(())
+            };
+            let sink = crate::source::chunk_memory::ReadRows::Whole {
+                check_workspace: &check,
+                workspace_left: None,
+                visit: &mut visit,
+                split: None,
+            };
+            src.visit_rows_on(4, None, sink, None).unwrap();
+        }
+        assert_eq!(decoder_counts.len(), n);
+        assert!(
+            decoder_counts[0] > decoder_counts[4095],
+            "first delivered row ({}) should count more pending decoded shapes than row 4095 ({})",
+            decoder_counts[0],
+            decoder_counts[4095],
+        );
+
+        // 4) Cancelling inside parallel WKB decode stops with `DataError::Cancelled`.
+        let cancelled_probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(1), ..Default::default() });
+        let _guard = crate::progress::install(Some(cancelled_probe));
+        let check = |_: usize| Ok(());
+        let mut visit = |_: Feature, _: usize| Ok(());
+        let sink =
+            crate::source::chunk_memory::ReadRows::Whole { check_workspace: &check, workspace_left: None, visit: &mut visit, split: None };
+        assert!(matches!(src.visit_rows_on(4, None, sink, None), Err(DataError::Cancelled)));
     }
 
     /// A row group ends at [`WRITE_GROUP_ROWS`] rows or before the row that would take it past

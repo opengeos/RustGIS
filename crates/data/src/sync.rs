@@ -1285,19 +1285,28 @@ mod native {
         }
 
         /// The record of a single-file source (such as a GeoParquet) from the exact bytes already
-        /// read from `path`. Does not touch thread-local provenance; callers computing on a worker
-        /// thread should record the digest on the calling thread via [`FileSync::primary_sha256`]
-        /// and [`crate::provenance::hashed`].
-        pub fn of_bytes(path: &Path, bytes: &[u8]) -> FileSync {
+        /// read from `path`, checking Cancel every 1 MiB. Does not touch thread-local provenance;
+        /// callers computing on a worker thread should record the digest on the calling thread via
+        /// [`FileSync::record_provenance`].
+        pub fn of_bytes(path: &Path, bytes: &[u8]) -> Result<FileSync> {
             use sha2::Digest;
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let sha256: String = sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
-            FileSync { every_spelling: false, files: vec![(name, Some(FileStamp { len: bytes.len() as u64, sha256 }))] }
+            let mut hasher = sha2::Sha256::new();
+            for chunk in bytes.chunks(1 << 20) {
+                crate::progress::check()?;
+                hasher.update(chunk);
+            }
+            crate::progress::check()?;
+            let sha256: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            Ok(FileSync { every_spelling: false, files: vec![(name, Some(FileStamp { len: bytes.len() as u64, sha256 }))] })
         }
 
-        /// The SHA-256 digest of the source's primary file, when present in this record.
-        pub fn primary_sha256(&self) -> Option<&str> {
-            self.files.first().and_then(|(_, stamp)| stamp.as_ref()).map(|stamp| stamp.sha256.as_str())
+        /// Records the primary file's digest in the calling thread's provenance capture, using the
+        /// metadata captured when its bytes were read.
+        pub fn record_provenance(&self, path: &Path, metadata: Option<&std::fs::Metadata>) {
+            if let Some(stamp) = self.files.first().and_then(|(_, stamp)| stamp.as_ref()) {
+                crate::provenance::hashed(path, metadata, stamp.sha256.clone());
+            }
         }
 
         /// Runs `read`, which reads the source at `path`, and returns with its result the files
@@ -2036,5 +2045,20 @@ mod tests {
                 assert_eq!(fast, expected, "mismatch for row {} order {order:?}", row.id());
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn file_sync_of_bytes_honors_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.parquet");
+        let payload = vec![0xABu8; (1 << 20) + 17];
+        std::fs::write(&path, &payload).unwrap();
+        let from_file = FileSync::read(&path).unwrap();
+        let from_bytes = FileSync::of_bytes(&path, &payload).unwrap();
+        assert_eq!(from_bytes, from_file);
+
+        let _guard = crate::progress::install(Some(crate::progress::tests::Counted::cancelling_after(0)));
+        assert!(matches!(FileSync::of_bytes(&path, &payload), Err(crate::DataError::Cancelled)));
     }
 }
