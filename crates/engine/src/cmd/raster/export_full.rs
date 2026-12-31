@@ -24,14 +24,20 @@ pub(super) struct Full {
     size: (u32, u32),
 }
 
-/// The file `rl` (called `name`) holds an overview of, when it is read as it lies in the file: a
-/// GeoTIFF on this computer that was given no system, place, turn or fit of its own.
-pub(super) fn of(id: u32, name: &str, rl: &RasterLayer, held: &Arc<Raster>) -> Option<Full> {
-    let size = held.overview?;
+/// `rl`'s file, when it is one read again at full size where the layer holds only an overview of
+/// it: a GeoTIFF on this computer that was given no system, place, turn or fit of its own.
+pub(super) fn file_of(rl: &RasterLayer) -> Option<&str> {
     let path = rl.path.as_deref().filter(|p| !p.contains("://"))?;
     let tiff = Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"));
     let as_filed = rl.subdataset.is_none() && rl.crs.is_none() && rl.placement.is_none() && rl.turn.is_none() && rl.georef.is_none();
-    (tiff && as_filed && !rl.in_place && rl.embedded.is_none() && rl.time_zarr.is_none()).then(|| Full {
+    (tiff && as_filed && !rl.in_place && rl.embedded.is_none() && rl.time_zarr.is_none()).then_some(path)
+}
+
+/// The full raster of the file `rl` (called `name`) holds an overview of ([`file_of`]).
+pub(super) fn of(id: u32, name: &str, rl: &RasterLayer, held: &Arc<Raster>) -> Option<Full> {
+    let size = held.overview?;
+    let path = file_of(rl)?;
+    Some(Full {
         input: Input::of_file(id, name, held.clone(), path, rl.open_guard.clone()),
         layer: name.to_string(),
         path: path.to_string(),
@@ -74,9 +80,15 @@ impl Full {
                 "{too_many} for a cloud-optimised GeoTIFF: leave out cog (the file is still tiled, with overviews), or clip it to a smaller area first"
             ));
         }
-        if options.is_some_and(|o| o.nodata.is_some() || o.data_type.is_some_and(|t| t.name() != held.data_type)) {
+        // The type a block at a time writes, unless a pixel with no value can't be marked in it.
+        let written = match held.data_type.as_str() {
+            kept @ ("UInt8" | "UInt16" | "Int16") => kept,
+            _ => "Float32",
+        };
+        let asked = options.and_then(|o| o.data_type);
+        if options.is_some_and(|o| o.nodata.is_some()) || asked.is_some_and(|t| t.name() != written) {
             return Err(format!(
-                "{too_many} to change their type or NoData: leave out dataType and noData, or clip it to a smaller area first"
+                "{too_many} to change their type or NoData (they are written as {written}): leave out dataType and noData, or clip it to a smaller area first"
             ));
         }
         if raster::world::beside(Path::new(&self.path)).is_some() {
@@ -100,6 +112,11 @@ impl Full {
             let mut needs_floats = false;
             let (made, notes) = noting_reads(|| self.stage(&wanted, samples, out, &mut needs_floats));
             if needs_floats && samples == cogwrite::Samples::Source {
+                if asked.is_some() {
+                    return Err(format!(
+                        "{name}: {written} can't mark its pixels with no value: leave out dataType to write Float32, or clip it to a smaller area first"
+                    ));
+                }
                 samples = cogwrite::Samples::Floats;
                 continue;
             }

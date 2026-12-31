@@ -2331,8 +2331,11 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
             return Err(err("rows must be whole rows of the image's width"));
         }
         // Whole numbers with no no-data value (and no alpha) have no way to say a pixel is empty.
-        if !self.plan.sample.is_float() && !self.bytes && self.nodata.is_nan() && self.alpha_scale.is_none() {
-            let empty = rows.iter().any(|r| r.iter().any(|v| v.is_nan() || *v == self.given_nodata));
+        // Alpha marks the colour bands before it, not the bands after. Only the full image is
+        // looked at: an overview is made from its values.
+        if i == 0 && !self.plan.sample.is_float() && !self.bytes && self.nodata.is_nan() {
+            let unmarked = self.alpha_scale.map_or(0, |(a, _)| a + 1);
+            let empty = rows.iter().skip(unmarked).any(|r| r.iter().any(|v| v.is_nan() || *v == self.given_nodata));
             if empty {
                 self.unheld = true;
                 return Err(err("a pixel with no value can't be marked in this pixel type"));
@@ -2667,7 +2670,8 @@ fn pick_rows(rows: &[f32], w: usize, nodata: f32) -> Vec<f32> {
 
 /// `rows` of `w` pixels made half the size each way: each pixel the mean of the up to four it
 /// covers that have a finite value (not `nodata`), else `nodata`; an odd last row or column
-/// covers itself alone.
+/// covers itself alone. A mean that comes to `nodata` is the next value from it, so it isn't taken
+/// for a pixel with none.
 fn average_rows(rows: &[f32], w: usize, nodata: f32) -> Vec<f32> {
     let h = rows.len() / w.max(1);
     let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
@@ -2687,7 +2691,13 @@ fn average_rows(rows: &[f32], w: usize, nodata: f32) -> Vec<f32> {
                     n += 1;
                 }
             }
-            out.push(if n > 0 { (sum / f64::from(n)) as f32 } else { nodata });
+            let mean = (sum / f64::from(n.max(1))) as f32;
+            out.push(match n {
+                0 => nodata,
+                _ if mean != nodata => mean,
+                _ if mean < f32::MAX => mean.next_up(),
+                _ => mean.next_down(),
+            });
         }
     }
     out
@@ -2927,6 +2937,53 @@ mod tests {
         let mut stream = TileStream::new(&template("Int16", None), 3, 2, Samples::Source, &mut out).unwrap();
         assert!(stream.put(&[1.0, f32::NAN, 2.0, 3.0, 4.0, 5.0]).is_err());
         assert!(stream.needs_floats());
+
+        // Alpha marks the grey band before it, not a band after it: that one needs floats.
+        let grey_alpha = Raster::new("t", 3, 2, vec![vec![1.0; 6]; 3], gt, Crs::LonLat, Some(99.0), ColorHint::GrayAlpha, "UInt8").unwrap();
+        let (opaque, plain, holed) = (vec![255.0; 6], vec![1.0; 6], vec![1.0, 99.0, 2.0, 3.0, 4.0, 5.0]);
+        let mut out = Cursor::new(Vec::new());
+        let mut stream = TileStream::new(&grey_alpha, 3, 2, Samples::Source, &mut out).unwrap();
+        stream.put_bands(&[&holed, &opaque, &plain]).unwrap();
+        stream.finish().unwrap();
+        let mut out = Cursor::new(Vec::new());
+        let mut stream = TileStream::new(&grey_alpha, 3, 2, Samples::Source, &mut out).unwrap();
+        assert!(stream.put_bands(&[&plain, &opaque, &holed]).is_err());
+        assert!(stream.needs_floats());
+    }
+
+    /// An overview's mean that comes to the no-data value of a whole-number file, or past it at a
+    /// coarser level, stays a value; four pixels with none stay without.
+    #[test]
+    fn an_overview_mean_equal_to_no_data_is_not_empty() {
+        let (w, h) = (1100u32, 1100u32);
+        let data: Vec<f32> = (0..h)
+            .flat_map(|y| {
+                (0..w).map(move |x| {
+                    if x < 4 && y < 4 {
+                        0.0
+                    } else if x % 2 == 0 {
+                        -1.0
+                    } else {
+                        1.0
+                    }
+                })
+            })
+            .collect();
+        let template = utm(1, 1, vec![vec![0.0]], ColorHint::Gray, "Int16", Some(0.0));
+        let mut out = Cursor::new(Vec::new());
+        let mut stream = TileStream::new(&template, w, h, Samples::Source, &mut out).unwrap();
+        stream.put(&data).unwrap();
+        stream.finish().unwrap();
+        let bytes = out.into_inner();
+        for (lw, lh, empty) in [(550u32, 550u32, 2), (275, 275, 1)] {
+            let level = geotiff::read_limited(geotiff::reader(Cursor::new(&bytes)).unwrap(), "o", (lw * lh) as usize, None).unwrap();
+            assert_eq!((level.width, level.height), (lw, lh));
+            for y in 0..i64::from(lh) {
+                for x in 0..i64::from(lw) {
+                    assert_eq!(level.value(0, x, y).is_none(), x < empty && y < empty, "{lw}: {x},{y}");
+                }
+            }
+        }
     }
 
     /// An overview's pixel is the mean of the pixels with a value it covers: none, NaN or infinite

@@ -218,11 +218,13 @@ pub fn commands() -> Vec<C> {
             #[cfg(not(target_arch = "wasm32"))]
             if s.on_window_thread
                 && super::tile_export::target(s, p)?.is_none()
-                && let Ok(id) = s.layer_id(p)
-                && let Some(l) = s.map().layer(id)
+                && let Some(l) = s.layer_id(p).ok().and_then(|id| s.map().layer(id))
                 && let Some(rl) = l.raster.as_ref()
-                && let Some(held) = rl.preview_ok("checking whether its export reads the file")
-                && export_full::of(id, &l.name, rl, held).is_some()
+                && export_full::file_of(rl).is_some()
+                // An overview still being read isn't waited for here either: it would be
+                // followed by the whole file.
+                && (rl.overview_reading()
+                    || rl.preview_ok("checking whether its export reads the file").is_some_and(|r| r.overview.is_some()))
             {
                 return Err(format!(
                     "{}: its full raster is read from its file, which would hold the window here: run Export Raster from the ribbon",

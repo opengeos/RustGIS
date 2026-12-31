@@ -3374,6 +3374,7 @@ fn export_raster_of_a_tiled_file_writes_its_full_raster() {
         assert_eq!((made.width, made.height, made.overview), (1000, 1000, None), "{name}");
         assert_eq!(made.data_type, "UInt8", "{name}");
         assert_eq!(made.transform, source.transform, "{name}");
+        assert_eq!(made.bands.len(), source.bands.len(), "{name}");
         for (a, b) in made.bands.iter().zip(source.bands.iter()) {
             assert!(a.data == b.data, "{name}: the file's pixels");
         }
@@ -3416,4 +3417,58 @@ fn export_raster_of_a_tiled_file_writes_its_full_raster() {
     s.run("share.exportRaster", &json!({"layer": "held", "path": d.0.join("held.tif").display().to_string()})).unwrap();
     let losses: Vec<_> = s.notices_since(mark).iter().filter_map(|n| n.loss()).collect();
     assert_eq!(losses, vec![LossCode::ApproximatedOverview], "{:?}", said(&s, mark));
+}
+
+/// A block at a time writes the file's own type, or Float32: a `dataType` it wouldn't write is
+/// refused, never silently replaced, both for a type it never writes and for one that can't mark
+/// the file's empty pixels.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_block_export_never_writes_another_type_than_asked() {
+    use rustgis_data::raster::cogwrite::{Samples, TileStream};
+    let d = dir("export-type");
+    const N: u32 = 1100;
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.001, pixel_height: -0.001 };
+    let values: Vec<f32> = (0..N * N).map(|i| (i % 50) as f32).collect();
+
+    let int32 = d.0.join("int32.tif");
+    let r = Raster::new("int32", N, N, vec![values.clone()], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let options = rustgis_data::raster::ExportOptions { data_type: Some(rustgis_data::raster::PixelType::Int32), nodata: None };
+    rustgis_data::raster::cogwrite::write_file_as(&r, 0, options, &int32).unwrap();
+
+    // Grey, alpha and a further band with no-data 99 and a pixel with it. Written as three plain
+    // bands, then the second marked as alpha: ExtraSamples [0, 0] made [2, 0] at each level.
+    let marked = d.0.join("alpha.tif");
+    let mut data = values.clone();
+    data[5] = 99.0;
+    let template = Raster::new("alpha", 1, 1, vec![vec![0.0]; 3], gt, Crs::LonLat, Some(99.0), ColorHint::Gray, "UInt8").unwrap();
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut stream = TileStream::new(&template, N, N, Samples::Source, &mut out).unwrap();
+    stream.put_bands(&[&values, &vec![255.0; values.len()], &data]).unwrap();
+    stream.finish().unwrap();
+    let mut bytes = out.into_inner();
+    let extra = [0x52, 0x01, 3, 0, 2, 0, 0, 0, 0, 0, 0, 0];
+    let found: Vec<usize> = bytes.windows(extra.len()).enumerate().filter(|(_, w)| *w == extra).map(|(i, _)| i).collect();
+    assert!(!found.is_empty(), "no ExtraSamples to mark");
+    for i in found {
+        bytes[i + 8] = 2;
+    }
+    std::fs::write(&marked, bytes).unwrap();
+
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": int32})).unwrap();
+    s.run("layer.addData", &json!({"path": marked})).unwrap();
+    assert!(raster(&s, "int32").tiled && raster(&s, "alpha").tiled);
+    let _blocks = BlocksPast::at(100_000);
+    let out = d.0.join("out.tif");
+    for (layer, asked, what) in [("int32", "Int32", "written as Float32"), ("alpha", "UInt8", "can't mark its pixels")] {
+        let e = s.run("share.exportRaster", &json!({"layer": layer, "path": out, "dataType": asked, "band": "all"})).unwrap_err();
+        assert!(e.contains(what), "{layer}: {e}");
+        assert!(!out.exists(), "{layer}");
+    }
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "alpha", "path": out, "band": "all"})).unwrap();
+    assert!(said(&s, mark).join("\n").contains("UInt8 written as Float32"), "{:?}", said(&s, mark));
+    assert_eq!(rustgis_data::raster::read_path(&out).unwrap().data_type, "Float32");
 }
