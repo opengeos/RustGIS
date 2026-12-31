@@ -3194,6 +3194,8 @@ pub(crate) struct GeometryLost {
     pub(crate) infinite: bool,
     /// Whether it had an arc, read as straight segments ([`crate::wkb::straight`]).
     pub(crate) curved: bool,
+    /// Whether it is a curve type or holds one, with an arc or without: writing the segments replaces it.
+    pub(crate) curve_type: bool,
 }
 
 /// What reading one feature lost, or several: how many of each, those of a field counted as

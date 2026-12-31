@@ -514,7 +514,7 @@ impl FgbSource {
             crate::progress::step(1)?;
             n += 1;
             let id = numbers.as_ref().and_then(|v| v.get(usize::try_from(n - 1).unwrap_or(usize::MAX)).copied()).unwrap_or(n);
-            let Some((geometry, zm, GeometryLost { part, infinite, curved })) =
+            let Some((geometry, zm, GeometryLost { part, infinite, curved, .. })) =
                 self.place_feature(f, kind, req, area, &mut out.skipped, &mut unlocated)?
             else {
                 continue;
@@ -1261,7 +1261,7 @@ fn take_sample(sample: Sampler<(Feature, Option<Box<Lost>>)>, out: &mut Batch) {
 /// `None` when it can't be read: also when it doesn't hold what the reader indexes
 /// ([`geometry_fits`]). `kind` is the file's geometry type and `dims` what its geometries have, from
 /// its header. Reads and the date pass all convert through this, so they skip the same features.
-/// No memory for the heights or a curve's segments is an error, not a feature to skip.
+/// No memory for the heights or a curve's segments, or Cancel, is an error, not a feature to skip.
 fn geometry_of(feature: &flatgeobuf::FgbFeature, kind: GeometryKind, dims: Dims) -> Result<Option<(Shape, GeometryLost)>> {
     if !geometry_fits(feature, kind) {
         return Ok(None);
@@ -1283,7 +1283,8 @@ fn area_geometry(feature: &flatgeobuf::FgbFeature, kind: GeometryKind, dims: Dim
         let Some(geometry) = decoded else { return Ok(Some(None)) };
         let part = wkb::drops_members(&plain.bytes, &geometry);
         let (shape, infinite) = wkb::shape(geometry, &plain.bytes)?;
-        return Ok(Some(Some((shape, GeometryLost { part, infinite, curved: plain.curved }))));
+        let lost = GeometryLost { part, infinite, curved: plain.curved, curve_type: plain.curve_type() };
+        return Ok(Some(Some((shape, lost))));
     }
     // The geometry converter requires coordinate or part vectors even for these empty shapes.
     let empty = match kind {

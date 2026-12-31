@@ -35,12 +35,13 @@ pub(crate) fn decode_with_empty(bytes: &[u8]) -> Option<Option<Geometry>> {
 }
 
 /// A stored geometry with its heights and measures, its curves as straight segments, and what it
-/// lost. `None` when it can't be read, and an error when there is no memory for it.
+/// lost. `None` when it can't be read, and an error when there is no memory for it or the run is
+/// cancelled.
 pub(crate) fn read(bytes: &[u8]) -> crate::Result<Option<(Shape, GeometryLost)>> {
     let Some(plain) = straight(bytes)? else { return Ok(None) };
     let Some((geometry, part)) = decode_parts(&plain.bytes) else { return Ok(None) };
     let (shape, infinite) = shape(geometry, &plain.bytes)?;
-    Ok(Some((shape, GeometryLost { part, infinite, curved: plain.curved })))
+    Ok(Some((shape, GeometryLost { part, infinite, curved: plain.curved, curve_type: plain.curve_type() })))
 }
 
 /// `geometry`, which [`decode`] read from `bytes`, with the heights and measures `bytes` gives its
@@ -467,16 +468,11 @@ fn part_count(g: &Geometry) -> usize {
 
 /// The box around every coordinate stored for a geometry [`decode`] reads, with those of the parts
 /// it doesn't keep ([`drops_members`]), as a spatial index of the stored geometry holds it. A curve's
-/// is that of its segments. `None` when it can't be read, and an error when there is no memory for it.
-pub(crate) fn stored_extent(bytes: &[u8]) -> crate::Result<Option<Extent>> {
-    let Some(plain) = straight(bytes)? else { return Ok(None) };
-    let bytes = &*plain.bytes;
-    let Some((kept, part)) = decode_parts(bytes) else { return Ok(None) };
-    if !part {
-        return Ok(Some(kept.extent()));
-    }
+/// is that of its segments, measured without holding them, so that a curve too large to read has one.
+/// `None` when it can't be read.
+pub(crate) fn stored_extent(bytes: &[u8]) -> Option<Extent> {
     let mut all = Extent::EMPTY;
-    Ok(Reader::new(bytes).expand(0, &mut all).map(|()| all))
+    Reader::new(bytes).expand(0, &mut all)?.then_some(all)
 }
 
 /// Encoded width: 16 bytes per coordinate, 4 per count and 5 per geometry head.
@@ -900,30 +896,70 @@ impl<'a> Reader<'a> {
         Some(filled)
     }
 
-    /// Grows `extent` by the next geometry's finite coordinates. `None` when malformed.
-    fn expand(&mut self, depth: usize, extent: &mut Extent) -> Option<()> {
+    /// Grows `extent` by the next geometry's finite coordinates, a curve's as segments, and gives whether
+    /// [`decode`] keeps any of its parts. `None` when malformed.
+    fn expand(&mut self, depth: usize, extent: &mut Extent) -> Option<bool> {
         if depth > MAX_DEPTH {
             return None;
         }
         let h = self.head()?;
-        let runs = match h.ty {
-            3 => self.count(h, 4)?,
-            4..=7 => {
-                for _ in 0..self.count(h, 5)? {
-                    self.expand(depth + 1, extent)?;
+        let mut kept = false;
+        match h.ty {
+            1 => {
+                let c = self.coord(h)?;
+                extent.expand(c);
+                kept = c.is_finite();
+            }
+            2 | 8 | 9 => {
+                let (points, finite) = self.expand_run(h, extent)?;
+                kept = finite && points >= 2;
+            }
+            3 => {
+                for i in 0..self.count(h, 4)? {
+                    let (points, finite) = self.expand_run(Head { ty: 2, ..h }, extent)?;
+                    kept |= i == 0 && finite && points >= 3;
                 }
-                0
             }
-            1 | 2 => 1,
+            10 => {
+                for i in 0..self.count(h, 5)? {
+                    let ring = self.head()?;
+                    let (points, finite) = self.expand_run(ring, extent)?;
+                    // [`straight`] refuses both.
+                    if (ring.z, ring.m) != (h.z, h.m) || points == 1 {
+                        return None;
+                    }
+                    kept |= i == 0 && finite && points >= 3;
+                }
+            }
+            4..=7 | 11 | 12 => {
+                for _ in 0..self.count(h, 5)? {
+                    self.member(h.ty)?;
+                    kept |= self.expand(depth + 1, extent)?;
+                }
+            }
             _ => return None,
-        };
-        for _ in 0..runs {
-            let n = if h.ty == 1 { 1 } else { self.count(h, h.dims * 8)? };
-            for _ in 0..n {
-                extent.expand(self.coord(h)?);
-            }
         }
-        Some(())
+        Some(kept)
+    }
+
+    /// [`Self::expand`] of a line or curve whose head `h` was read: how many vertices it has as segments,
+    /// and whether every one is finite.
+    fn expand_run(&mut self, h: Head, extent: &mut Extent) -> Option<(usize, bool)> {
+        let (mut points, mut finite) = (0usize, true);
+        let mut add = |c: Coord| {
+            extent.expand(c);
+            points += 1;
+            finite &= c.is_finite();
+        };
+        // `each_vertex` refuses a line of one vertex, which [`Self::geometry`] only leaves out.
+        if h.ty == 2 {
+            for _ in 0..self.count(h, h.dims * 8)? {
+                add(self.coord(h)?);
+            }
+        } else {
+            self.each_vertex(h, &mut add)?;
+        }
+        Some((points, finite))
     }
 
     /// Passes over a coordinate sequence, giving how many coordinates it held.
@@ -1099,7 +1135,7 @@ mod tests {
                 let (kept, part) = decode_parts(&body).unwrap();
                 assert!(matches!(&kept, Geometry::Polygon(p) if p.len() == 1 && p[0].len() == rings), "{kept:?}");
                 assert_eq!(part, dropped, "{body:?}");
-                assert_eq!(stored_extent(&body).unwrap(), Some(Extent::new(0.0, 0.0, 9.0, top)));
+                assert_eq!(stored_extent(&body), Some(Extent::new(0.0, 0.0, 9.0, top)));
             }
         }
     }
@@ -1118,12 +1154,17 @@ mod tests {
         assert_eq!(decode_with_empty(&encode(&Geometry::Point(Coord::new(nan, nan)))), Some(None));
         assert_eq!(decode_with_empty(&encode(&Geometry::Polygon(vec![]))), Some(None));
         assert_eq!(decode_with_empty(&encode(&Geometry::MultiPoint(vec![]))), Some(None));
-        // Coordinates that make no shape: unreadable.
-        assert_eq!(decode_with_empty(&line(&[(1.0, 1.0)])), None);
-        assert_eq!(decode_with_empty(&line(&[(1.0, 1.0), (nan, 2.0)])), None);
-        assert_eq!(decode_with_empty(&encode(&Geometry::Point(Coord::new(1.0, nan)))), None);
+        // Coordinates that make no shape: unreadable, so without a box.
         let thin = vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)];
-        assert_eq!(decode_with_empty(&encode(&Geometry::Polygon(vec![vec![thin]]))), None);
+        let hole = vec![Coord::new(0.0, 0.0), Coord::new(1.0, 0.0), Coord::new(1.0, 1.0), Coord::new(0.0, 0.0)];
+        for bytes in [
+            line(&[(1.0, 1.0)]),
+            line(&[(1.0, 1.0), (nan, 2.0)]),
+            encode(&Geometry::Point(Coord::new(1.0, nan))),
+            encode(&Geometry::Polygon(vec![vec![thin, hole]])),
+        ] {
+            assert_eq!((decode_with_empty(&bytes), stored_extent(&bytes)), (None, None), "{bytes:?}");
+        }
         assert!(decode_with_empty(&line(&[(1.0, 1.0), (2.0, 2.0)])).is_some_and(|g| g.is_some()));
     }
 

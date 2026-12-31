@@ -109,6 +109,9 @@ pub struct Saved {
     pub deleted: usize,
     /// The version of each row inserted or updated, as saved.
     pub versions: Vec<(u64, i64)>,
+    /// The keys of the rows read back from a GeoPackage, and whether each one's stored geometry holds
+    /// more than the feature does: parts that weren't read, or a curve.
+    pub not_whole: Vec<(u64, bool)>,
     /// Differences read back after the writes, by the written row.
     pub read_back: std::collections::HashMap<SavedRow, StoredChange>,
     pub read_notes: crate::loss::Notes,

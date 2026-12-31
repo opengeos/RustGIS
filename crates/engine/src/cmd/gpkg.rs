@@ -182,6 +182,7 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
                 writable: editable.writable,
                 limit,
                 versions,
+                not_whole: Some(editable.not_whole.into()),
             });
         }
         if empty_before && let Some(e) = s.map().layer(id).map(|l| l.extent()).filter(|e| !e.is_empty()) {
@@ -348,6 +349,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         let unread_dates = saved_rows.unread_dates;
         let part_kept = saved_rows.part_kept;
         let zm_written_over = saved_rows.zm_written_over;
+        let bounds_exact = saved_rows.bounds_exact;
         let read_back = saved_rows.notes;
         let rows_written = (saved_rows.rows_added, saved_rows.rows_removed);
         let mut without_zm = saved_rows.zm_left_out;
@@ -427,6 +429,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
             }
             let baseline = versions_of(l.dataset.features.rows(), &edit.versions, &versions);
             if let Some(g) = &mut l.gpkg {
+                g.not_whole = rustgis_map::source::not_whole_after(edit.not_whole.as_ref(), &baseline, &saved);
                 g.versions = baseline;
                 g.revision = saved_rows.revision;
             }
@@ -446,6 +449,12 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
             ),
             false,
         );
+        if !bounds_exact {
+            s.notify(
+                format!("{name}: {table} has a geometry RustGIS can't read, so the extent the file gives for the table may be missing or not exact"),
+                false,
+            );
+        }
         if !saved.skipped_fields.is_empty() {
             // Their values aren't in the table: lost from the save.
             s.say(rustgis_data::loss::Note::loss(
@@ -543,6 +552,7 @@ pub(super) fn read_candidate(name: &str, edit: &rustgis_map::source::GpkgEdit) -
         revision: editable.revision,
         writable: editable.writable,
         versions: versions_of(ds.features.rows(), &Default::default(), &read),
+        not_whole: Some(editable.not_whole.into()),
         ..edit.clone()
     };
     let mut notes = info.notes.clone();

@@ -420,7 +420,7 @@ impl GpkgMemSource {
                     match env {
                         Some(x) => e = e.union(&x),
                         None => {
-                            if let Ok(Some(x)) = wkb::stored_extent(body) {
+                            if let Some(x) = wkb::stored_extent(body) {
                                 e = e.union(&x);
                             }
                         }
@@ -578,7 +578,7 @@ impl FeatureSource for GpkgMemSource {
                     }
                 };
                 let mut lost = Lost::default();
-                lost.geometry(GeometryLost { part, infinite, curved: plain.curved });
+                lost.geometry(GeometryLost { part, infinite, curved: plain.curved, curve_type: plain.curve_type() });
                 // Integer keys, negative ones too, map to distinct ids.
                 let id = match self.row_id(row_key, r) {
                     Ok(Some(id)) => id,

@@ -849,7 +849,8 @@ used to guess whether a new row was saved before.
 
 Spatial indexes use the final stored geometry after table triggers run. Bounds are refreshed
 from the whole table's readable native extents after inserts, geometry edits or deletes; they
-can shrink, and become NULL when no readable nonempty geometry remains. Attribute-only saves
+can shrink, and become NULL when no readable nonempty geometry remains. While a row's geometry
+can't be read, they only grow, unknown ones stay NULL, and a notice says so. Attribute-only saves
 keep known bounds unless a trigger writes feature rows. Such trigger writes require a whole-table
 spatial rebuild in the transaction; unreadable nonempty geometry, including a body hidden behind
 a valid header envelope, makes that rebuild refuse the entire save rather than guess its index
@@ -876,8 +877,11 @@ Single-part columns reject multipart features; collection, curve and surface col
 receive geometry writes. Geometry writes that would lose existing Z/M dimensions, or insert
 geometry into a table requiring them, are refused, as are those to a row loaded with only some of
 its geometry's parts (a collection of a point and a polygon loads with the parts of its first type,
-with a notice) or stored with curves, which load as straight segments; attribute-only edits and
-deletes can still be saved.
+with a notice) or stored as a curve type, even one that holds only straight lines, since it loads as
+straight segments; attribute-only edits and deletes can still be saved. Merge, Split, Explode, Cut
+Polygon and Cut refuse such a feature too, since a later save could delete the only copy of those
+parts or curves. In a project saved without the list of these features, they refuse every loaded row
+until **Discard Edits** loads the table again.
 Read-only files cannot be saved. These editing commands are desktop-only; normal GeoPackage
 reading remains available in the browser.
 

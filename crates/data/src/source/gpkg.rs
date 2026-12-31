@@ -888,7 +888,7 @@ impl GpkgSource {
                     return Err(area_too_large());
                 }
                 match self.feature(r, fields, true, true, Some(&e), req, &mut out)? {
-                    Row::Feature(f, GeometryLost { part, infinite, curved }) => {
+                    Row::Feature(f, GeometryLost { part, infinite, curved, .. }) => {
                         if out.features.len() == limit {
                             return Err(too_many(limit));
                         }
@@ -1104,8 +1104,8 @@ impl GpkgSource {
         } else {
             (None, false)
         };
-        let curved = keep_geometry && plain.curved;
-        Ok(Row::Feature(Feature::with_shape(id, shape, attrs()?), GeometryLost { part, infinite, curved }))
+        let (curved, curve_type) = (keep_geometry && plain.curved, keep_geometry && plain.curve_type());
+        Ok(Row::Feature(Feature::with_shape(id, shape, attrs()?), GeometryLost { part, infinite, curved, curve_type }))
     }
 }
 
@@ -1251,7 +1251,7 @@ impl FeatureSource for GpkgSource {
                     {
                         crate::progress::check()?;
                         match self.feature(r, &self.info.fields, true, false, native.as_ref(), req, &mut out)? {
-                            Row::Feature(f, GeometryLost { part, infinite, curved }) => {
+                            Row::Feature(f, GeometryLost { part, infinite, curved, .. }) => {
                                 part_kept += usize::from(part);
                                 out.notes.count_infinite_zm(infinite.into());
                                 out.notes.count_curves(curved.into());
@@ -1681,7 +1681,7 @@ impl GpkgSource {
                 0
             };
             match self.feature(r, fields, keep_geometry, false, native.as_ref(), &req, &mut out)? {
-                Row::Feature(f, GeometryLost { part, infinite, curved }) => {
+                Row::Feature(f, GeometryLost { part, infinite, curved, .. }) => {
                     out.matched += 1;
                     out.notes.count_infinite_zm(infinite.into());
                     out.notes.count_curves(curved.into());
