@@ -1,5 +1,5 @@
 //! Which variable, level and time of a GrADS file is read: `"variable"` and `"index"` (#3888).
-use super::credit_fixture::Dir;
+use super::temp_dir::Dir;
 use super::*;
 
 /// Two variables, `t` of three levels and `rr` of one, at two times on a 2 × 2 grid.
