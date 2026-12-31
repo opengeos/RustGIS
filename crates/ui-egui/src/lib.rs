@@ -7368,6 +7368,9 @@ impl RustGisApp {
             // The Georeference section on a raster layer, from its right-click menu; asks before dropping
             // the points of another.
             "ui.georeference" => analysispane::open_georeference(self, p)?,
+            // Undo and Redo of the Georeference points table: its own history, not the project's (#6411).
+            "ui.georeference.undoPoints" => analysispane::step_points(self, false)?,
+            "ui.georeference.redoPoints" => analysispane::step_points(self, true)?,
             // The Labeling pane, on `{"layer": id}` when given (a layer's right-click menu).
             "ui.pane.labeling" => {
                 // The layer given, else the selected one; checked before it is selected, so a
@@ -9246,7 +9249,19 @@ impl RustGisApp {
                     }
                 }
             }
+            "ui.layoutPolygonText" => {
+                let page = self
+                    .session
+                    .active_layout
+                    .and_then(|li| self.session.project.layouts.get(li))
+                    .ok_or_else(|| tl!("Open a layout first.").to_string())?;
+                self.layout.draw_text(page.instance_id());
+                if !layoutview::detached(self) {
+                    self.ui.open_right(RightPane::Format);
+                }
+            }
             "ui.layoutTool" => {
+                self.layout.cancel_tool();
                 self.layout.tool = match p.get("shape").and_then(Value::as_str) {
                     Some("polygon") => Some("polygon"),
                     Some("lasso") => Some("lasso"),
