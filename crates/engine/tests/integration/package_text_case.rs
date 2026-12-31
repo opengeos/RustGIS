@@ -80,7 +80,7 @@ fn a_text_file_in_a_package_is_named_in_any_case() {
 
 /// Of two folders whose names differ by case alone, one put there since it was unpacked, the one
 /// spelled as asked is taken, each is looked in, and a name spelled as neither is refused, saying
-/// both. One file with two such paths is added once.
+/// both. Two hard links of one file are two names, and both are added.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_text_file_spelled_as_asked_is_taken_before_another_case() {
@@ -106,9 +106,8 @@ fn a_text_file_spelled_as_asked_is_taken_before_another_case() {
     let mut s = session(&dir);
     s.run("layer.addData", &json!({"path": path.display().to_string(), "layers": ["p30/a/both.txt", "p30/A/both.txt"]})).unwrap();
     assert_eq!(names(&s).iter().filter(|n| n.starts_with("both")).count(), 2, "{:?}", names(&s));
-    // A hard link stands in for a disk that finds names whatever their case: two paths, one file.
     std::fs::hard_link(dir.0.join("Packages/Stations/p30/A/only.txt"), lower.join("only.txt")).unwrap();
     let mut s = session(&dir);
     s.run("layer.addData", &json!({"path": path.display().to_string(), "layers": ["p30/A/only.txt", "p30/a/only.txt"]})).unwrap();
-    assert_eq!(names(&s), ["only"]);
+    assert_eq!(names(&s).iter().filter(|n| n.starts_with("only")).count(), 2, "{:?}", names(&s));
 }

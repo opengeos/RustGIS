@@ -214,12 +214,13 @@ fn spelled_as_none(want: &str, names: &[String]) -> String {
 
 /// A file or file geodatabase inside the folder `unpacked` named by `want` (a path inside the
 /// package, `/` between its parts, without regard to case, as [`Index`] finds the datasets), when
-/// it is one, by its path as it is spelled there. Of several spelled alike but for their case, the
-/// one spelled as asked, also when a folder on the way to another can't be read; an error that names
-/// them when none is. It is what the package holds that isn't added with the rest (a text file, data
-/// outside the folders looked through), added by itself. Not a link, nor a file reached through one
-/// (a symbolic link or a Windows junction at any part of `want`, which may lead out of the folder),
-/// a hidden file, or a path out of the folder.
+/// it is one, by its path as it is spelled there. Of several spelled alike but for their case (the
+/// unpacker makes no such two, but the folder may have been changed since), the one spelled as asked,
+/// also when a folder on the way to another can't be read; an error that names them when none is. It
+/// is what the package holds that isn't added with the rest (a text file, data outside the folders
+/// looked through), added by itself. Not a link, nor a file reached through one (a symbolic link or a
+/// Windows junction at any part of `want`, which may lead out of the folder), a hidden file, or a
+/// path out of the folder.
 fn file_inside(unpacked: &Path, want: &str, folders: &mut Folders) -> Result<Option<PathBuf>, String> {
     let parts: Vec<&str> = want.split('/').collect();
     let plain = parts.iter().all(|part| !part.is_empty() && !part.starts_with('.') && !part.contains(['\\', ':']));
@@ -298,12 +299,16 @@ fn first_of_each<'a>(items: impl Iterator<Item = &'a Path>, one_file: impl Fn(&P
 
 /// Whether two paths lead to one file or folder, by what the disk knows it by. Asked on Unix alone:
 /// elsewhere only the paths are compared, which Windows gives as the disk spells them
-/// ([`as_spelled`]) unless it can't resolve them.
+/// ([`as_spelled`]) unless it can't resolve them. Not two hard links of a file, which are two names
+/// the disk holds: what is read beside each (a shapefile's `.dbf`) may differ.
 fn is_one_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let known_by = |path: &Path| std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()));
+        let known_by = |path: &Path| {
+            let m = std::fs::symlink_metadata(path).ok().filter(|m| m.is_dir() || m.nlink() == 1)?;
+            Some((m.dev(), m.ino()))
+        };
         known_by(a).is_some_and(|a| known_by(b) == Some(a))
     }
     #[cfg(not(unix))]
@@ -451,7 +456,8 @@ impl Index {
     }
 
     /// The first item (in the package's order) whose name is the start of `parts`: of several that
-    /// differ by case or accents alone, the one spelled so; an error that names them when none is.
+    /// differ by case or accents alone (in a folder changed since the unpack, as [`file_inside`] says),
+    /// the one spelled so; an error that names them when none is.
     fn find(&self, names: &[String], parts: &[&str]) -> Result<Option<usize>, String> {
         let mut first: Option<usize> = None;
         for n in 1..=parts.len().min(self.depth) {
@@ -1333,8 +1339,8 @@ mod tests {
     }
 
     /// Of two datasets whose names differ by case alone, the one spelled as asked is found, whole or
-    /// as the start of a layer's name; a name spelled as neither is refused, naming both. (Two such
-    /// files can't both be unpacked where the system ignores case, so the index is asked itself.)
+    /// as the start of a layer's name; a name spelled as neither is refused, naming both. (No
+    /// package with two such files is unpacked, so the index is asked itself.)
     #[test]
     fn datasets_that_differ_by_case_are_told_apart() {
         let names = ["p30/B.gpkg", "p30/b.gpkg", "p30/one.gpkg"].map(String::from);
@@ -1359,8 +1365,8 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         /// Cancelled from its look number `.1` on.
-        struct From(AtomicUsize, usize);
-        impl rustgis_data::progress::Probe for From {
+        struct CancelFrom(AtomicUsize, usize);
+        impl rustgis_data::progress::Probe for CancelFrom {
             fn cancelled(&self) -> bool {
                 self.0.fetch_add(1, Ordering::Relaxed) >= self.1
             }
@@ -1380,7 +1386,7 @@ mod tests {
         let cancelled = rustgis_data::DataError::Cancelled.to_string();
         let mut stopped = 0;
         for at in 0.. {
-            let probe = Arc::new(From(AtomicUsize::new(0), at));
+            let probe = Arc::new(CancelFrom(AtomicUsize::new(0), at));
             let error = {
                 let _probe = rustgis_data::progress::install(Some(probe.clone()));
                 add(&mut s, &p).unwrap_err()
@@ -2130,6 +2136,25 @@ mod tests {
         // The disk is asked of names alike alone, and not of one given twice.
         let alike = [("p30/a.txt", "P30/A.txt"), ("p30/b.txt", "p30/B.txt")].map(|(a, b)| (PathBuf::from(a), PathBuf::from(b)));
         assert_eq!(*asked.borrow(), alike);
+    }
+
+    /// A file reached by two paths is one file; two hard links of it are two names, and stay two.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_by_two_paths_is_one_and_by_two_hard_links_is_two() {
+        let dir = scratch("package-one-file");
+        std::fs::create_dir_all(dir.join("p30")).unwrap();
+        std::fs::write(dir.join("p30/a.shp"), "x").unwrap();
+        std::fs::write(dir.join("p30/b.shp"), "x").unwrap();
+        let (a, b) = (dir.join("p30/a.shp"), dir.join("p30/b.shp"));
+        assert!(is_one_file(&a, &dir.join("p30/../p30/a.shp")));
+        assert!(is_one_file(&dir.join("p30"), &dir.join("p30/../p30")));
+        assert!(!is_one_file(&a, &b));
+        assert!(!is_one_file(&a, &dir.join("p30/none.shp")));
+        let link = dir.join("p30/link.shp");
+        std::fs::hard_link(&a, &link).unwrap();
+        assert!(!is_one_file(&a, &link));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A folder named alike that can't be listed takes nothing from the file spelled as asked; any
