@@ -82,8 +82,15 @@ pub fn start() {
         {
             create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
         }
-        // The language of what is said should the app not start; the app sets its own once it does.
-        let asked = param(&query(), "lang").and_then(|code| rustgis_ui_egui::i18n::Lang::from_code(&code));
+        // `?lang=de` picks the interface language for this visit, also of what is said should the app
+        // not start.
+        let asked = param(&query(), "lang").and_then(|code| {
+            let known = rustgis_ui_egui::i18n::Lang::from_code(&code);
+            if known.is_none() {
+                log::warn!("?lang={code}: no such interface language; following the browser's");
+            }
+            known
+        });
         rustgis_ui_egui::i18n::set_current(asked.unwrap_or_else(rustgis_ui_egui::i18n::system_lang));
         let allow_links = crate::embed::startup_links_allowed(embedded);
         // `?setup=<url>` is read before the app starts: the map it starts with is the setup's.
@@ -117,14 +124,6 @@ pub fn start() {
                         host_queue.clone(),
                     ));
                     app.embedded = embedded;
-                    // `?lang=de` picks the interface language for this visit.
-                    let asked = param(&q, "lang").and_then(|code| {
-                        let known = rustgis_ui_egui::i18n::Lang::from_code(&code);
-                        if known.is_none() {
-                            log::warn!("?lang={code}: no such interface language; following the browser's");
-                        }
-                        known
-                    });
                     if let Some(l) = asked {
                         app.ui.language = l.code().to_string();
                     }
