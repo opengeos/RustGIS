@@ -518,6 +518,17 @@ pub(crate) fn end(app: &mut RustGisApp) {
     app.autosave.written = None;
 }
 
+/// Whether autosave is on and couldn't write the last copy: it tries again at the next interval.
+pub(crate) fn last_copy_failed(app: &RustGisApp) -> bool {
+    app.autosave.minutes > 0 && app.autosave.failed
+}
+
+/// As if the last copy had failed, for a test of another module.
+#[cfg(test)]
+pub(crate) fn fail_last_copy(app: &mut RustGisApp) {
+    app.autosave.failed = true;
+}
+
 /// `ui.autosave`: sets the interval (`minutes`, 0 to 60; `0` is off) and says what autosave
 /// does: the interval, and the copy waiting to be recovered.
 pub(crate) fn command(app: &mut RustGisApp, p: &Value) -> Result<Value, String> {

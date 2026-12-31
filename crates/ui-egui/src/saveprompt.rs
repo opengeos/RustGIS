@@ -39,8 +39,8 @@ pub(crate) struct SavePromptState {
     pub asking: Option<Discard>,
     /// The user chose to quit: the next close request goes through.
     pub closing: bool,
-    /// Closing went on without the question, as the user chose: what is unsaved is autosave's to
-    /// keep, whatever the preference says by the time the app ends.
+    /// [`ask`] let a Quit go on without the question, as the user chose: what is unsaved is
+    /// autosave's to keep, whatever the preference says by the time the app ends.
     unasked: bool,
     /// The project's state when asked ([`rustgis_engine::Session::state`]): Don't Save discards
     /// the changes the user was asked about, not ones an agent made while the dialog showed.
@@ -253,10 +253,10 @@ fn unsaved_here(app: &RustGisApp) -> bool {
 }
 
 /// Whether closing with unsaved changes asks about them: unless the user turned that off, and
-/// always without a recovery folder (another copy has it, or it can't be locked), where nothing
-/// would keep them.
+/// always where nothing would keep them: without a recovery folder (another copy has it, or it can't
+/// be locked), or when autosave couldn't write its last copy there.
 fn asks_on_exit(app: &RustGisApp) -> bool {
-    app.ui.ask_on_exit || app.services.recovery.is_none()
+    app.ui.ask_on_exit || app.services.recovery.is_none() || crate::autosave::last_copy_failed(app)
 }
 
 /// Shows the dialog for `what`, about the project as it is now. One already showing keeps its
@@ -342,8 +342,8 @@ pub(crate) fn save_as_ended(app: &mut RustGisApp) {
 
 /// Whether the app ends with unsaved changes the user hasn't agreed to lose: the project has
 /// some, this shell asks, and the dialog wasn't answered with Don't Save (or Save, which leaves
-/// none). Only an end that skipped the close request gets here (macOS's Quit), or one the user
-/// chose not to be asked about.
+/// none). That is an end that skipped the close request (macOS's Quit), a close of the window that
+/// the setting let through, which never sets `closing`, or a Quit that [`ask`] let through.
 pub(crate) fn unanswered(app: &RustGisApp) -> bool {
     unsaved_here(app) && (app.save_prompt.unasked || !app.save_prompt.closing)
 }
@@ -737,6 +737,15 @@ mod tests {
         frames(&mut h, 2);
         assert!(asking(&h));
         click(&mut h, "Cancel");
+        // It asks too once autosave couldn't write its copy, unless autosave is off.
+        crate::autosave::fail_last_copy(h.state_mut());
+        close_window(&mut h);
+        assert!(close_cancelled(&h));
+        frames(&mut h, 2);
+        assert!(asking(&h));
+        click(&mut h, "Cancel");
+        h.state_mut().autosave.minutes = 0;
+        crate::autosave::fail_last_copy(h.state_mut());
         close_window(&mut h);
         assert!(!close_cancelled(&h) && !asking(&h));
         assert!(unanswered(h.state()), "what is unsaved is left to autosave");
