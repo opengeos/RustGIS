@@ -29,6 +29,28 @@ impl DrawnText {
     pub(crate) fn words(&self) -> Words<'_> {
         Words { spread: &self.spread, ..Words::of(&self.s, &self.looks, self.size) }
     }
+
+    /// `text`, its line `i`.
+    pub(crate) fn line<'a>(&'a self, i: usize, text: &'a str) -> Line<'a> {
+        Line::new(text, self.looks.get(i), self.size)
+    }
+
+    /// `line`, a part of a line, as a text of its own: as tall as its own largest part.
+    pub(crate) fn of_part(line: Line, spread: bool) -> DrawnText {
+        let mut end = 0;
+        let looks = line.parts().map(|(part, look)| {
+            end += part.len();
+            (end, look)
+        });
+        let looks = if line.looks.is_empty() { Vec::new() } else { vec![looks.collect()] };
+        DrawnText { s: line.text.into(), spread: vec![spread], looks, rest: Vec::new(), size: line.size }
+    }
+
+    /// `s` at `size` points, without marks.
+    #[cfg(test)]
+    pub(crate) fn plain(s: &str, size: f64) -> DrawnText {
+        DrawnText { s: s.into(), spread: Vec::new(), looks: Vec::new(), rest: Vec::new(), size: size as f32 }
+    }
 }
 
 /// [`DrawnText`], lent.

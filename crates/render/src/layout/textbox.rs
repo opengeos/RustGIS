@@ -348,43 +348,59 @@ pub(super) fn text_block<'w>(
     style: TextStyle,
     ppp: f64,
 ) {
+    text_blocks(pm, std::iter::once((r, words)), size, color, look, style, ppp);
+}
+
+/// Place the whole element before painting its single halo, including
+/// fragments on opposite sides of a notch or on overlapping rows.
+pub(super) fn text_blocks<'w>(
+    pm: &mut Canvas,
+    blocks: impl IntoIterator<Item = (Rect, Words<'w>)>,
+    size: f32,
+    color: Rgba,
+    look: TextLook,
+    style: TextStyle,
+    ppp: f64,
+) {
     let px = size.clamp(2.0, 400.0) * 1.33 * ppp as f32;
     // Letter spacing is in points, as the size is.
     let spacing = style.spacing * 1.33 * ppp as f32;
-    let shift = text_shift(style.valign, f64::from(r.height()), f64::from(px), words, f64::from(style.line_spacing)) as f32;
-    // A line's middle is 0.6 of its size under its top, so it moves with the line's own.
-    let (mut y, mut tall) = (r.y() + shift + px * 0.6, px);
     let mut placed = Vec::new();
     let mut place = |line: Line<'w>, left: f32, y: f32| {
         placed.extend(line.pieces(px, style.face, spacing).map(|p| (p.text, left + p.pen, y + p.down, p.px, p.face, p.color)));
     };
-    for (line, spread) in words.lines().take(200) {
-        let own = px * line.scale();
-        y += (own - tall) * 0.6;
-        tall = own;
-        if y > r.y() + r.height() + tall {
-            break;
-        }
-        if spread && let Some(pieces) = spread_line(line, r.width(), px, style.face, spacing) {
-            for (piece, pen) in pieces {
-                place(piece, r.x() + pen, y);
+    for (r, words) in blocks {
+        let shift = text_shift(style.valign, f64::from(r.height()), f64::from(px), words, f64::from(style.line_spacing)) as f32;
+        // A line's middle is 0.6 of its size under its top, so it moves with the line's own.
+        let (mut y, mut tall) = (r.y() + shift + px * 0.6, px);
+        for (line, spread) in words.lines().take(200) {
+            let own = px * line.scale();
+            y += (own - tall) * 0.6;
+            tall = own;
+            if y > r.y() + r.height() + tall {
+                break;
             }
+            if spread && let Some(pieces) = spread_line(line, r.width(), px, style.face, spacing) {
+                for (piece, pen) in pieces {
+                    place(piece, r.x() + pen, y);
+                }
+                y += tall * 1.25 * style.line_spacing;
+                continue;
+            }
+            // Centred and right-aligned lines are placed by the ink they draw (italic overhang and a
+            // negative spacing included), which an advance doesn't measure; left-aligned ones start
+            // at the edge as plain text always has.
+            let left = match style.align {
+                TextAlign::Left => r.x(),
+                aligned => {
+                    let (ink_left, ink_right) = line.extent(px, style.face, spacing);
+                    let free = r.width() - (ink_right - ink_left);
+                    r.x() + if aligned == TextAlign::Center { free / 2.0 } else { free } - ink_left
+                }
+            };
+            place(line, left, y);
             y += tall * 1.25 * style.line_spacing;
-            continue;
         }
-        // Centred and right-aligned lines are placed by the ink they draw (italic overhang and a
-        // negative spacing included), which an advance doesn't measure; left-aligned ones start
-        // at the edge as plain text always has.
-        let left = match style.align {
-            TextAlign::Left => r.x(),
-            aligned => {
-                let (ink_left, ink_right) = line.extent(px, style.face, spacing);
-                let free = r.width() - (ink_right - ink_left);
-                r.x() + if aligned == TextAlign::Center { free / 2.0 } else { free } - ink_left
-            }
-        };
-        place(line, left, y);
-        y += tall * 1.25 * style.line_spacing;
     }
     if let Some(halo) = look.halo.drawn(halo_ink(color, placed.iter().map(|p| p.5))) {
         // One call, so one coat: a see-through halo doesn't double between words or lines (#5972).

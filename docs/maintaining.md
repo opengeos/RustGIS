@@ -141,6 +141,8 @@ given as `mask` by a saved `layer.tone` step),
 `feature-blend` (a layer whose features blend with each other, stored as `feature_blend` or set as
 `features` by a saved `layer.blend` step),
 `layer-credit` (a layer's own credit, stored as `credit` or set by a saved `layer.credit` step),
+`add-data-credit` (a saved `layer.addData` or `layer.addDataBytes` step with `"credit"`, except
+`null`: a reader with `layer-credit` alone would add the data without it),
 `unique-keep-order` (Unique Values classes kept in the order they are listed in, stored as
 `keep_order` on a layer or in a saved style, or brought by a saved `style.add`, `style.import`,
 `layer.addLayerFile`, `map.import` or `project.openText` step whose inline text has it),
@@ -427,6 +429,14 @@ saving it again without it. Saved `layout.addElement` and `layout.update` comman
 `"align": "justify"` require it too, since an older reader refuses the alignment; any other
 alignment needs nothing. A saved `layout.import` whose `text` has a justified text requires it as
 well, and a layout file (`.rgislayout`) with one lists it in its header.
+
+A text with a polygon boundary requires `layout-text-polygon` in a project, a layout file
+or a layout saved as a report template. The optional `flowPolygon` array holds 3 to 128
+corners in fractions of the text box, measured from its top left. The source stays in
+`text`, including words outside the polygon. Saved `layout.addElement` and `layout.update`
+commands giving a boundary require it, as do inline layouts in `layout.import` and
+`report.existingTemplate`, including in scripts. Omission leaves a boundary unchanged on
+update. An explicit `null` removes it. Rectangular text requires no new capability.
 
 Projects with a layout text whose marks are read (`markup` on a text element, #5198) require
 `layout-text-markup`, so an older reader refuses them instead of drawing the marks as typed and
