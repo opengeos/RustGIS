@@ -252,3 +252,18 @@ fn invalid_boundary_edits_drop_the_cached_preview() {
     assert!(!h.state().layout.drawing_text());
     assert!(h.state().layout.key.is_none());
 }
+
+#[test]
+fn inset_edits_refit_only_outside_the_saved_box() {
+    let mut d = Draft::new(1);
+    let ring = FlowPolygon::new(vec![(0.1, 0.), (0.9, 0.), (0.5, 1.)]).unwrap();
+    d.target = Some((1, Boundary { x: 10., y: 10., w: 80., h: 60., ring }));
+    d.points = vec![(20., 10.), (82., 10.), (50., 70.)];
+    let inside = d.boundary().unwrap();
+    assert_eq!((inside.x, inside.y, inside.w, inside.h), (10., 10., 80., 60.));
+    assert_eq!(inside.ring.points()[0], (0.125, 0.));
+    d.points[0].0 = 2.;
+    let outside = d.boundary().unwrap();
+    assert_eq!((outside.x, outside.y, outside.w, outside.h), (2., 10., 80., 60.));
+    assert_eq!(outside.ring.points()[0], (0., 0.));
+}

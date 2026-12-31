@@ -23,6 +23,7 @@ fn copied(e: &Element) -> Option<Vec<Point>> {
     Some(points.points().iter().map(|&(u, v)| (e.x + u * e.w, e.y + v * e.h)).collect())
 }
 
+#[derive(Clone)]
 struct Boundary {
     x: f64,
     y: f64,
@@ -63,11 +64,29 @@ impl Draft {
             right = right.max(u);
             bottom = bottom.max(v);
         }
-        let (w, h) = (right - x, bottom - y);
+        // A command-supplied ring can be inset. Keep the saved box (and
+        // rotation centre) until a vertex actually leaves it.
+        let (w, h) = if let Some((_, old)) = &self.target
+            && x >= old.x
+            && y >= old.y
+            && right <= old.x + old.w
+            && bottom <= old.y + old.h
+        {
+            let original = old.ring.points().iter().map(|&(u, v)| (old.x + u * old.w, old.y + v * old.h));
+            if original.eq(self.points.iter().copied()) {
+                return Some(old.clone());
+            }
+            (x, y) = (old.x, old.y);
+            (old.w, old.h)
+        } else {
+            (right - x, bottom - y)
+        };
         if w < MIN_ELEMENT_MM || h < MIN_ELEMENT_MM {
             return None;
         }
-        let ring = FlowPolygon::new(self.points.iter().map(|&(u, v)| ((u - x) / w, (v - y) / h)).collect()).ok()?;
+        // Subtracting the origin can put an edge a fraction past 1.
+        let ring = FlowPolygon::new(self.points.iter().map(|&(u, v)| (((u - x) / w).clamp(0., 1.), ((v - y) / h).clamp(0., 1.))).collect())
+            .ok()?;
         Some(Boundary { x, y, w, h, ring })
     }
 }
@@ -77,6 +96,12 @@ fn commit(app: &mut RustGisApp, li: usize, id: Option<u32>, b: Boundary) {
     if id.is_some()
         && (app.layout.flow.as_ref().and_then(Draft::target_id) != id
             || !app.session.project.layouts.get(li).is_some_and(|l| active(&app.layout, l)))
+    {
+        app.layout.cancel_tool();
+        return;
+    }
+    if let Some(id) = id
+        && app.session.project.layouts.get(li).and_then(|l| l.element(id)).is_some_and(|e| b.unchanged(e))
     {
         app.layout.cancel_tool();
         return;

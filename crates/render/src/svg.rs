@@ -175,7 +175,7 @@ fn elements(
                 let mut foreground = String::new();
                 let mut coat = None;
                 for (index, piece) in plan.pieces.iter().enumerate() {
-                    let (dx, dy, w, h) = piece.rect;
+                    let (dx, dy, piece_width, piece_height) = piece.rect;
                     let (x, y) = (x + dx, y + dy);
                     let words = piece.drawn.words();
                     // As the page draws it: the size in points, the block at the top, middle or bottom
@@ -184,11 +184,11 @@ fn elements(
                     // past the frame left out.
                     let em = size.clamp(2.0, 400.0) * 1.33 / PT_PER_MM;
                     let ls = f64::from(style.line_spacing);
-                    let top = y + crate::layout::text_shift(style.valign, h, em, words.s, ls);
+                    let top = y + crate::layout::text_shift(style.valign, piece_height, em, words.s, ls);
                     let (anchor, tx) = match style.align {
                         TextAlign::Left => ("start", x),
-                        TextAlign::Center => ("middle", x + w / 2.0),
-                        TextAlign::Right => ("end", x + w),
+                        TextAlign::Center => ("middle", x + piece_width / 2.0),
+                        TextAlign::Right => ("end", x + piece_width),
                     };
                     // A spread line (#5198) a word at a time, each where the page draws it, so it stays
                     // text with its spaces: `None` for a line drawn whole.
@@ -197,9 +197,9 @@ fn elements(
                         .take(200)
                         .enumerate()
                         .map(|(i, l)| (top + em * (0.6 + 1.25 * ls * i as f64), l))
-                        .take_while(|(ly, _)| *ly <= y + h + em)
+                        .take_while(|(ly, _)| *ly <= y + piece_height + em)
                         .map(|(ly, (l, spread))| {
-                            let pieces = spread.then(|| crate::layout::spread_pieces_mm(l, w, *size, style)).flatten();
+                            let pieces = spread.then(|| crate::layout::spread_pieces_mm(l, piece_width, *size, style)).flatten();
                             (ly, l, pieces)
                         })
                         .collect();

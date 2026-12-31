@@ -7140,7 +7140,7 @@ fn editing_polygon_coordinates_keeps_the_boundary_open() {
         .run(
             "layout.addElement",
             json!({"kind":"text","text":"Test","x":10,"y":10,"w":80,"h":60,
-        "flowPolygon":[[0,0],[1,0],[1,1],[0,1]]}),
+        "flowPolygon":[[0.1,0],[0.9,0],[0.5,1]]}),
         )
         .unwrap()["element"]
         .as_u64()
@@ -7162,6 +7162,16 @@ fn editing_polygon_coordinates_keeps_the_boundary_open() {
         app,
     );
     h.run_steps(4);
+    h.get_by_label("Edit vertices").click();
+    h.run_steps(3);
+    // Applying an untouched inset triangle must preserve the box used
+    // for rotation and for restoring rectangular text.
+    let li = h.state().session.active_layout.unwrap();
+    let before = h.state().session.project.layouts[li].clone();
+    h.get_by_label("Apply changes").click();
+    h.run_steps(3);
+    assert!(!h.state().layout.drawing_text());
+    assert_eq!(h.state().session.project.layouts[li], before);
     h.get_by_label("Edit vertices").click();
     h.run_steps(3);
     for key in [egui::Key::Enter, egui::Key::Escape] {
