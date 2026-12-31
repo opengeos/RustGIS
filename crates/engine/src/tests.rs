@@ -4,19 +4,22 @@ use std::borrow::Cow;
 
 use crate::{Project, RunResult, Session, sample};
 
+#[path = "../tests/common/credit_fixture.rs"]
+mod credit_fixture;
+#[path = "../tests/common/layout_notices.rs"]
+mod layout_notices;
+#[path = "../tests/common/picture_fixture.rs"]
+mod picture_fixture;
+#[path = "../tests/common/raster_fixture.rs"]
+mod raster_fixture;
+
+use layout_notices::legend_said;
+use raster_fixture::{dem_b64, utm_tiff_b64};
+
 #[path = "tests/checkpoints.rs"]
 mod checkpoints;
 #[path = "tests/layout_page_noted.rs"]
 mod layout_page_noted;
-
-#[path = "tests/layout_publication_veiled.rs"]
-mod layout_publication_veiled;
-
-/// An extent indicator's fill (#4019).
-#[path = "tests/layout_extent_fill.rs"]
-mod layout_extent_fill;
-#[path = "tests/layout_removed_layer.rs"]
-mod layout_removed_layer;
 
 #[path = "tests/additive_blend.rs"]
 mod additive_blend;
@@ -269,46 +272,21 @@ mod tiled_files;
 #[path = "tests/layout_pictures.rs"]
 mod layout_pictures;
 
-#[path = "tests/layout_picture_clip.rs"]
-mod layout_picture_clip;
-
 #[path = "tests/layout_anchor.rs"]
 mod layout_anchor;
 
-#[path = "tests/layout_title.rs"]
-mod layout_title;
-
-#[path = "tests/layout_empty_series.rs"]
-mod layout_empty_series;
-#[path = "tests/layout_series_margin.rs"]
-mod layout_series_margin;
-
-#[path = "tests/layout_repair_losses.rs"]
-mod layout_repair_losses;
-
-#[path = "tests/layout_removed_map.rs"]
-mod layout_removed_map;
-
-#[path = "tests/layout_edge.rs"]
-mod layout_edge;
-
-#[path = "tests/layout_chart_notices.rs"]
-mod layout_chart_notices;
-
 #[path = "tests/info_chart.rs"]
 mod info_chart;
+#[path = "tests/layout_empty_series.rs"]
+mod layout_empty_series;
 
 #[path = "tests/chlorophyll_and_gemi_indices.rs"]
 mod chlorophyll_and_gemi_indices;
 
 #[path = "tests/layer_credit.rs"]
 mod layer_credit;
-#[path = "tests/layout_credits.rs"]
-mod layout_credits;
 #[path = "tests/layout_page_scale.rs"]
 mod layout_page_scale;
-#[path = "tests/layout_publication_sources.rs"]
-mod layout_publication_sources;
 #[path = "tests/map_credits.rs"]
 mod map_credits;
 #[cfg(not(target_arch = "wasm32"))]
@@ -328,23 +306,13 @@ mod elevation_tiles;
 #[path = "tests/tile_fetch_error.rs"]
 mod tile_fetch_error;
 
-#[path = "tests/layout_legend_class_details.rs"]
-mod layout_legend_class_details;
 #[path = "tests/layout_legend_class_labels.rs"]
 mod layout_legend_class_labels;
 
-#[path = "tests/layout_legend_frame.rs"]
-mod layout_legend_frame;
-
 #[path = "tests/layout_legend_headings.rs"]
 mod layout_legend_headings;
-#[path = "tests/layout_legend_heat.rs"]
-mod layout_legend_heat;
 #[path = "tests/layout_legend_hidden_classes.rs"]
 mod layout_legend_hidden_classes;
-
-#[path = "tests/layout_legend_patches.rs"]
-mod layout_legend_patches;
 
 #[path = "tests/layout_legend_order.rs"]
 mod layout_legend_order;
@@ -358,18 +326,10 @@ mod layout_legend_shared_names;
 #[path = "tests/layout_legend_levels.rs"]
 mod layout_legend_levels;
 
-#[path = "tests/layout_legend_wrap.rs"]
-mod layout_legend_wrap;
-
 #[path = "tests/layout_update_unchanged.rs"]
 mod layout_update_unchanged;
 
-#[path = "tests/layout_frame_scale.rs"]
-mod layout_frame_scale;
 mod layout_frame_shape_layer;
-
-#[path = "tests/layout_publication_moves.rs"]
-mod layout_publication_moves;
 
 #[path = "tests/layer_ids.rs"]
 mod layer_ids;
@@ -388,25 +348,11 @@ mod capabilities_inline_items;
 #[path = "tests/layout_scale_font.rs"]
 mod layout_scale_font;
 
-#[path = "tests/layout_publication_slides.rs"]
-mod layout_publication_slides;
-
-#[path = "tests/layout_publication_sheet_options.rs"]
-mod layout_publication_sheet_options;
-#[path = "tests/layout_scale_division.rs"]
-mod layout_scale_division;
-
 /// A mosaic publication sheet (#3513).
 #[path = "tests/layout_mosaic.rs"]
 mod layout_mosaic;
-
-/// Layout elements past the page's edge (#3389).
-#[path = "tests/layout_off_page.rs"]
-mod layout_off_page;
-
-/// An element's name is its own, and addresses it (#4352).
-#[path = "tests/layout_element_names.rs"]
-mod layout_element_names;
+#[path = "tests/layout_publication_sheet_options.rs"]
+mod layout_publication_sheet_options;
 
 /// The heading over Unique Values' classes (#2549).
 #[path = "tests/unique_heading.rs"]
@@ -3794,22 +3740,6 @@ fn degenerate_geometry_and_deleted_fields() {
     assert_eq!(l.renderer.kind_label(), "Single Symbol");
     s.run("edit.deleteField", &json!({"layer": "Countries", "field": "name"})).unwrap();
     assert!(!s.map().layer_by_name("Countries").unwrap().labels.enabled);
-}
-
-/// A 3-band 8×6 UTM 17N GeoTIFF near 81°W, 42°N, as base64.
-fn utm_tiff_b64() -> String {
-    static ENCODED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ENCODED
-        .get_or_init(|| {
-            use base64::Engine;
-            use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
-            let gt = GeoTransform { origin_x: 497_000.0, origin_y: 4_651_000.0, pixel_width: 500.0, pixel_height: -500.0 };
-            let bands = (0..3).map(|b| (0..48).map(|i| ((i * 5 + b * 40) % 256) as f32).collect()).collect();
-            let r = Raster::new("utm", 8, 6, bands, gt, Crs::from_epsg(32617).unwrap(), None, ColorHint::Rgb { alpha: false }, "UInt8")
-                .unwrap();
-            base64::engine::general_purpose::STANDARD.encode(geotiff::write(&r, 0).unwrap())
-        })
-        .clone()
 }
 
 /// The sample world with a streamed layer active.
@@ -9653,11 +9583,6 @@ fn legend_sizes(s: &mut Session, frame: u32, asked: &crate::render::layout::Lege
     crate::render::layout::legend_sizes_asked_mm(map, at, asked).unwrap()
 }
 
-/// What a legend says about its box since `mark`, its notices only.
-fn legend_said(s: &Session, mark: u64) -> Vec<String> {
-    s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|n| n.starts_with("the legend")).collect()
-}
-
 /// A title that wraps to a legend's box takes the rows' room (#3129): the legend whose box held
 /// its rows under a title of one line says what it loses when its title is made long, as it would
 /// when its rows grew, and says nothing for a title that fits in a line.
@@ -13251,22 +13176,6 @@ fn mobile_package_keeps_hidden_drawing_inputs() {
         hidden,
         ["Rivers", "bedSource", "cutSource", "dem", "guideSource", "maskSource", "topSource", "wallSource", "waterSource", "waterSource"]
     );
-}
-
-/// A 40×40 lon/lat DEM near (10°E, 45°N): a hill in the middle, with a wall to its east.
-fn dem_b64() -> String {
-    use base64::Engine;
-    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
-    let gt = GeoTransform { origin_x: 10.0, origin_y: 45.04, pixel_width: 0.001, pixel_height: -0.001 };
-    let z: Vec<f32> = (0..1600)
-        .map(|i| {
-            let (c, r) = ((i % 40) as f32 - 20.0, (i / 40) as f32 - 20.0);
-            let hill = 100.0 * (-(c * c + r * r) / 60.0).exp();
-            if i % 40 == 30 { 400.0 } else { 200.0 + hill }
-        })
-        .collect();
-    let r = Raster::new("dem", 40, 40, vec![z], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
-    base64::engine::general_purpose::STANDARD.encode(geotiff::write(&r, 0).unwrap())
 }
 
 /// The graticule's type and the measured grid's coordinate system (#1042): a type or system given
@@ -51907,6 +51816,124 @@ fn a_stac_search_read_on_its_thread_opens_a_remembered_login() {
             assert!(asked.lock().unwrap().iter().all(|(_, sent)| !sent) && !asked.lock().unwrap().is_empty(), "{asked:?}");
         }
     }
+}
+
+/// The other commands read on a thread open a remembered login as they are asked too: each asks
+/// its server with it, as it does run directly (#6425).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn service_and_cube_reads_on_their_thread_open_a_remembered_login() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    const KEY: &str = "RGSYNTH_read_ahead_6425";
+    let (base, asked) = serve_stac_items_behind_a_key(&["a"], Some(KEY), "");
+    let store: std::sync::Arc<dyn rustgis_data::secrets::SecretStore> = std::sync::Arc::new(rustgis_data::secrets::MemorySecrets::new());
+    let mut first = Session::new(Project::default());
+    first.database_logins.set_store(Some(store.clone()));
+    let new = json!({"kind": "stac", "name": "Saved", "address": base, "auth": "header", "keyName": "X-Key"});
+    let connection = first.run("connection.new", &new).unwrap()["id"].as_str().unwrap().to_string();
+    first.run("connection.login", &json!({"id": connection, "apiKey": KEY, "remember": true, "allowInsecure": true})).unwrap();
+    let url = format!("{base}/a.json");
+    let cube = json!({"url": url, "collection": "c", "asset": "data", "bbox": [0, 0, 1, 1], "start": "2025-01-01", "end": "2025-01-02"});
+    for (command, mut q) in [
+        ("service.layers", json!({"url": url, "type": "wms"})),
+        ("service.add", json!({"url": url, "type": "wms", "layer": "a"})),
+        ("stac.addCube", cube.clone()),
+        ("cube.trend", cube.clone()),
+        ("cube.reduce", {
+            let mut q = cube;
+            q["stat"] = json!("mean");
+            q
+        }),
+    ] {
+        // cube.trend and cube.reduce declare no `connection`.
+        for named in [false, true] {
+            if named && command.starts_with("cube.") {
+                continue;
+            }
+            if named {
+                q["connection"] = json!(connection);
+            }
+            let mut s = Session::new(Project::default());
+            s.database_logins.set_store(Some(store.clone()));
+            s.connections.connections = first.connections.connections.clone();
+            asked.lock().unwrap().clear();
+            let read = read_ahead(&mut s, command, &q).and_then(|read| read.run(&Control::new()));
+            // The server's answer isn't what these commands expect: only how it was asked counts.
+            if let Err(why) = read.and_then(|read| read_land(&mut s, read)) {
+                // A wrong key would be answered 401: the log records only that one was sent.
+                assert!(!why.contains("account changed") && !why.contains("401") && !why.contains(KEY), "{command}, named {named}: {why}");
+            }
+            let asked = asked.lock().unwrap();
+            assert!(!asked.is_empty() && asked.iter().all(|(_, sent)| *sent), "{command}, named {named}: {asked:?}");
+        }
+    }
+}
+
+/// A trend or summary of the map's own layers opens no web login, whatever `collection` and `url`
+/// come with them: `layers` comes first, as when it is worked out (#6425).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_cube_of_layers_leaves_a_remembered_login_unopened() {
+    let store: std::sync::Arc<dyn rustgis_data::secrets::SecretStore> = std::sync::Arc::new(rustgis_data::secrets::MemorySecrets::new());
+    let mut first = Session::new(Project::default());
+    first.database_logins.set_store(Some(store.clone()));
+    let new = json!({"kind": "stac", "name": "Saved", "address": "http://127.0.0.1:9", "auth": "header", "keyName": "X-Key"});
+    let connection = first.run("connection.new", &new).unwrap()["id"].as_str().unwrap().to_string();
+    let login = json!({"id": connection, "apiKey": "RGSYNTH_layers_6425", "remember": true, "allowInsecure": true});
+    first.run("connection.login", &login).unwrap();
+    for command in ["cube.trend", "cube.reduce"] {
+        let mut s = Session::new(Project::default());
+        s.database_logins.set_store(Some(store.clone()));
+        s.connections.connections = first.connections.connections.clone();
+        let q = json!({"layers": [], "collection": "c", "url": "http://127.0.0.1:9/a.json", "stat": "mean"});
+        assert!(s.run(command, &q).is_err(), "{command}: no layers make no cube");
+        assert!(!crate::service_logins::logged_in(&s, &s.connections.connections[0]), "{command}");
+    }
+}
+
+/// A `service.add` refused for its mask opens no remembered login first (#2530, #6425).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_refused_mask_leaves_a_remembered_login_unopened() {
+    let store: std::sync::Arc<dyn rustgis_data::secrets::SecretStore> = std::sync::Arc::new(rustgis_data::secrets::MemorySecrets::new());
+    let mut first = Session::new(Project::default());
+    first.database_logins.set_store(Some(store.clone()));
+    let new = json!({"kind": "stac", "name": "Saved", "address": "http://127.0.0.1:9", "auth": "header", "keyName": "X-Key"});
+    let connection = first.run("connection.new", &new).unwrap()["id"].as_str().unwrap().to_string();
+    let login = json!({"id": connection, "apiKey": "RGSYNTH_mask_6425", "remember": true, "allowInsecure": true});
+    first.run("connection.login", &login).unwrap();
+    let mut s = world();
+    s.database_logins.set_store(Some(store.clone()));
+    s.connections.connections = first.connections.connections.clone();
+    let q = json!({"url": "http://127.0.0.1:9/wfs", "type": "wfs", "layer": "a", "mask": "Countries"});
+    let why = s.run("service.add", &q).unwrap_err();
+    assert!(why.contains("mask is only supported"), "{why}");
+    assert!(!crate::service_logins::logged_in(&s, &s.connections.connections[0]));
+}
+
+/// `cube.open` of a STAC entry read on a thread opens a remembered login as it is asked too
+/// (#6425). Cancelled before it runs: the entry's API is a public one, which no test asks.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_cube_opened_on_its_thread_opens_a_remembered_login() {
+    use crate::cmd::reads::read_ahead;
+    let store: std::sync::Arc<dyn rustgis_data::secrets::SecretStore> = std::sync::Arc::new(rustgis_data::secrets::MemorySecrets::new());
+    let mut first = Session::new(Project::default());
+    first.database_logins.set_store(Some(store.clone()));
+    let catalog = first.run("cube.catalog", &json!({})).unwrap();
+    let entry = catalog["cubes"].as_array().unwrap().iter().find(|e| e["id"] == "bdc-mod13q1-ndvi").unwrap().clone();
+    let new = json!({"kind": "stac", "name": "Saved", "address": entry["url"], "auth": "header", "keyName": "X-Key"});
+    let connection = first.run("connection.new", &new).unwrap()["id"].as_str().unwrap().to_string();
+    first.run("connection.login", &json!({"id": connection, "apiKey": "RGSYNTH_cube_open_6425", "remember": true})).unwrap();
+    let mut s = Session::new(Project::default());
+    s.database_logins.set_store(Some(store.clone()));
+    s.connections.connections = first.connections.connections.clone();
+    let stop = rustgis_analysis::control::Control::new();
+    stop.cancel();
+    let read = read_ahead(&mut s, "cube.open", &json!({"id": entry["id"], "bbox": [-50, -10, -49, -9]}));
+    let why = read.and_then(|read| read.run(&stop)).err().expect("a cancelled read ran");
+    assert!(!why.contains("account changed") && crate::service_logins::logged_in(&s, &s.connections.connections[0]), "{why}");
 }
 
 /// A STAC search limited to a shape (`intersects`, from GeoJSON or the selected features, widened
