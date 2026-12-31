@@ -1,8 +1,8 @@
 # Contributing to RustGIS
 
-Contributions are welcome. This page covers what to work on and how to propose it. For build,
-test, docs and release mechanics see [docs/contributing.md](docs/contributing.md); for code
-conventions see [AGENTS.md](AGENTS.md).
+Contributions are welcome. This page covers what to work on and how to propose it. For how to
+make and submit a change see [docs/contributing.md](docs/contributing.md); for code conventions see
+[AGENTS.md](AGENTS.md); for releases see [Maintaining RustGIS](docs/maintaining.md#releases).
 
 ## Most roadmap items have no issue
 

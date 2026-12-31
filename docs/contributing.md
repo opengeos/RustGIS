@@ -91,7 +91,7 @@ to English until the catalogs are updated; see [Languages](i18n.md).
 
 ## Ribbon guidelines
 
-They have [a page of their own](ribbon-guidelines.md).
+See [Ribbon guidelines](ribbon-guidelines.md) for where a command goes and how it is drawn.
 
 ## Documentation
 
