@@ -216,9 +216,10 @@ fn spelled_as_none(want: &str, names: &[String]) -> String {
 /// package, `/` between its parts, without regard to case, as [`Index`] finds the datasets), when
 /// it is one, by its path as it is spelled there. Of several spelled alike but for their case, the
 /// one spelled as asked, also when a folder on the way to another can't be read; an error that names
-/// them when none is. It is what the package holds that isn't added with the rest (a text file, data outside the folders looked through), added by itself. Not a link,
-/// nor a file reached through one (a symbolic link or a Windows junction at any part of `want`,
-/// which may lead out of the folder), a hidden file, or a path out of the folder.
+/// them when none is. It is what the package holds that isn't added with the rest (a text file, data
+/// outside the folders looked through), added by itself. Not a link, nor a file reached through one
+/// (a symbolic link or a Windows junction at any part of `want`, which may lead out of the folder),
+/// a hidden file, or a path out of the folder.
 fn file_inside(unpacked: &Path, want: &str, folders: &mut Folders) -> Result<Option<PathBuf>, String> {
     let parts: Vec<&str> = want.split('/').collect();
     let plain = parts.iter().all(|part| !part.is_empty() && !part.starts_with('.') && !part.contains(['\\', ':']));
@@ -261,13 +262,20 @@ fn file_inside(unpacked: &Path, want: &str, folders: &mut Folders) -> Result<Opt
     let asked: PathBuf = parts.iter().collect();
     // With a folder unread, what else has the name isn't known: only the one spelled as asked is sure.
     if let Some(unread) = unread {
-        return if is_inside(unpacked, &parts) { Ok(Some(asked)) } else { Err(unread) };
+        return if is_inside(unpacked, &parts) { Ok(Some(as_spelled(unpacked, &asked).unwrap_or(asked))) } else { Err(unread) };
     }
     if found.len() > 1 && !found.contains(&asked) {
         found.sort();
         return Err(spelled_as_none(want, &found.iter().map(|item| item_name(item)).collect::<Vec<_>>()));
     }
     Ok(if found.contains(&asked) { Some(asked) } else { found.pop() })
+}
+
+/// `asked`, a path in `unpacked`, as the disk spells it: where names are found whatever their case,
+/// two that lead to one file are one. `None` where the system doesn't say.
+fn as_spelled(unpacked: &Path, asked: &Path) -> Option<PathBuf> {
+    let (root, whole) = (unpacked.canonicalize().ok()?, unpacked.join(asked).canonicalize().ok()?);
+    whole.strip_prefix(root).ok().map(Path::to_path_buf)
 }
 
 /// Whether `parts`, spelled as they are, lead to a file or file geodatabase in `unpacked`, through no
@@ -390,8 +398,8 @@ fn resolve(
     }
 }
 
-/// The items of a package by folded name ([`rustgis_data::package::folded_name`]), to find what a path inside it names without looking
-/// at every item for each name asked for.
+/// The items of a package by folded name ([`rustgis_data::package::folded_name`]), to find what a
+/// path inside it names without looking at every item for each name asked for.
 struct Index {
     /// Several of one name when they differ by case or accents alone (in the package's order).
     items: std::collections::HashMap<String, Vec<usize>>,
@@ -2091,6 +2099,10 @@ mod tests {
         let exact = PathBuf::from_iter(["p30", "A", "both.txt"]);
         assert_eq!(file_inside(&dir, "p30/A/both.txt", &mut read()), Ok(Some(exact.clone())));
         assert_eq!(file_inside(&dir, "p30/A/none.txt", &mut read()), Err("p30/a: denied".into()));
+        // Where the disk finds it by another case, it is that one file, spelled as it is there.
+        if dir.join("P30").exists() {
+            assert_eq!(file_inside(&dir, "P30/A/BOTH.txt", &mut read()), Ok(Some(exact.clone())));
+        }
         // Nor does its own folder, when it can't be listed but the file in it can be reached.
         let mut folders = read();
         folders.insert(PathBuf::from("p30/A"), Err("p30/A: denied".into()));
