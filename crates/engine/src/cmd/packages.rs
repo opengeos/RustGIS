@@ -207,7 +207,7 @@ fn spelled_as_none(want: &str, names: &[String]) -> String {
     let spelled = names.iter().take(MAX_NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
     let more = if names.len() > MAX_NAMED { ", …" } else { "" };
     format!(
-        "'{want}' may be any of {} files of the package, whose names differ by case or accents alone: name one as it is spelled there ({spelled}{more})",
+        "'{want}' may be any of {} items of the package, whose names differ by case or accents alone: name one as it is spelled there ({spelled}{more})",
         names.len()
     )
 }
@@ -227,8 +227,8 @@ fn file_inside(unpacked: &Path, want: &str, folders: &mut Folders) -> Result<Opt
     }
     // Each part as it is, not what a link there leads to: folders, then the file.
     let mut found = vec![PathBuf::new()];
-    for (at, part) in parts.iter().enumerate() {
-        let (part, last) = (rustgis_data::package::folded_name(part), at + 1 == parts.len());
+    for (depth, part) in parts.iter().enumerate() {
+        let (part, last) = (rustgis_data::package::folded_name(part), depth + 1 == parts.len());
         let mut inside = Vec::new();
         for folder in found {
             let entries = match folders.entry(folder) {
