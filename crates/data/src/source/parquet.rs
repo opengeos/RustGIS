@@ -4952,10 +4952,12 @@ fn write_unconverted_layer_on<W: std::io::Write + Send>(
     }
     let scratch_budget = crate::memory::thread_scratch();
     // Fall back to `write_groups_on` when there is at most one group or any single group's encoded
-    // columns plus one active column encoder cannot fit in `thread_scratch`: `write_groups_on`
-    // streams columns serially when needed and produces bit-identical output.
-    if ranges.len() <= 1 || ranges.iter().any(|(_, held, each)| held.saturating_add(*each) > scratch_budget) {
-        return write_groups_on(threads, laid, ds.geometry_type, &ds.fields, crs, out, &mut |_, add| {
+    // columns plus one active column encoder cannot fit in `thread_scratch`: when a group exceeds
+    // the scratch budget, run `write_groups_on` on 1 thread so columns stream serially.
+    let exceeds_scratch = ranges.iter().any(|(_, held, each)| held.saturating_add(*each) > scratch_budget);
+    if ranges.len() <= 1 || exceeds_scratch {
+        let fallback_threads = if exceeds_scratch { 1 } else { threads };
+        return write_groups_on(fallback_threads, laid, ds.geometry_type, &ds.fields, crs, out, &mut |_, add| {
             for (range, _, _) in &ranges {
                 add(&DatasetSlice { features: &ds.features, order, range: range.clone() })?;
             }
