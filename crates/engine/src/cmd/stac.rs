@@ -180,7 +180,8 @@ impl Listed {
 /// What `stac.collections` is called while it reads on a thread of its own, and the key it takes the read by.
 const LISTING: &str = "List STAC Collections";
 
-/// The document that lists an API's collections or a static catalog's children, asked for without the session.
+/// The document that lists an API's collections or a static catalog's children, taken from the session before
+/// it is read.
 #[cfg(not(target_arch = "wasm32"))]
 struct ListAsk {
     api: String,
