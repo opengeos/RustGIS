@@ -259,13 +259,19 @@ fn asks_on_exit(app: &RustGisApp) -> bool {
     app.ui.ask_on_exit || app.services.recovery.is_none() || crate::autosave::last_copy_failed(app)
 }
 
+/// Whether the app may close with its unsaved changes without asking: the user turned the question
+/// off, and what autosave keeps of them, if it is on, is written.
+fn closes_unasked(app: &mut RustGisApp) -> bool {
+    !asks_on_exit(app) && crate::autosave::kept_for_exit(app)
+}
+
 /// Shows the dialog for `what`, about the project as it is now. One already showing keeps its
 /// question (the dialog takes the pointer and the keys; a drop that opens a project waits with
 /// the rest of its files). Quitting does replace it, as the user asked for it last.
 ///
 /// Quitting goes on at once when the user chose not to be asked then.
 pub(crate) fn ask(app: &mut RustGisApp, what: Discard) {
-    if what == Discard::Quit && !asks_on_exit(app) {
+    if what == Discard::Quit && closes_unasked(app) {
         app.save_prompt.unasked = true;
         proceed(app, what);
         return;
@@ -362,7 +368,7 @@ pub(crate) fn close_requested(app: &mut RustGisApp, ctx: &egui::Context) {
     let awaiting_prompt_picker = app.save_prompt.after_save_picker && app.save_prompt.after_save.is_some();
     let awaiting_save_as = app.save_prompt.save_as_picker && !app.save_prompt.after_save_picker;
     let writing = saving(app) || awaiting_prompt_picker || awaiting_save_as;
-    if !writing && !(unsaved_here(app) && asks_on_exit(app)) {
+    if !writing && (!unsaved_here(app) || closes_unasked(app)) {
         return;
     }
     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -744,6 +750,26 @@ mod tests {
         frames(&mut h, 2);
         assert!(asking(&h));
         click(&mut h, "Cancel");
+        // And when the copy it makes as it closes can't be written: a folder is in its place.
+        h.state().services.recovery.as_ref().unwrap().clear();
+        h.state().services.recovery.as_ref().unwrap().flush();
+        crate::autosave::forget_last_copy(h.state_mut());
+        let copies = ["autosave.recovery", "autosave.journal-recovery"].map(|name| dir.join(name));
+        for copy in &copies {
+            std::fs::create_dir_all(copy.join("in the way")).unwrap();
+        }
+        close_window(&mut h);
+        assert!(close_cancelled(&h));
+        frames(&mut h, 2);
+        assert!(asking(&h));
+        click(&mut h, "Cancel");
+        for copy in &copies {
+            std::fs::remove_dir_all(copy).unwrap();
+        }
+        crate::autosave::forget_last_copy(h.state_mut());
+        close_window(&mut h);
+        assert!(!close_cancelled(&h) && !asking(&h), "closes once the copy is written");
+        assert!(copies.iter().any(|copy| copy.is_file()));
         h.state_mut().autosave.minutes = 0;
         crate::autosave::fail_last_copy(h.state_mut());
         close_window(&mut h);

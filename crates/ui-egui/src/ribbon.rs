@@ -4651,7 +4651,7 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
             if exit {
                 let mut on = app.ui.ask_on_exit;
                 let tip = tl!(
-                    "Ask whether to save unsaved changes when RustGIS closes. Off, it closes at once: autosave offers the changes back at the next start, but with autosave off they are lost."
+                    "Ask whether to save unsaved changes when RustGIS closes. Off, it asks only when autosave can't keep a copy to offer at the next start. With autosave off too, the changes are lost."
                 );
                 if ui.checkbox(&mut on, tl!("Ask to Save on Exit")).on_hover_text(tip).clicked() {
                     let _ = app.run("ui.askOnExit", json!({"on": on}));
