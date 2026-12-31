@@ -15332,7 +15332,7 @@ fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u
     refuse_incomplete(map, (&r.partial, &r.pending_in_place), "drawing")?;
     let mut pm = match r.recorded {
         Some(c) => c,
-        None => Canvas::recording_of(r.pixmap),
+        None => Canvas::recording_of(r.pixmap).ok_or_else(|| "could not draw the map".to_string())?,
     };
     draw_labels(&mut pm, (&r.unplaced, &r.labels, &r.label_layers), map, view.pixels_per_point as f32);
     text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
@@ -20306,13 +20306,27 @@ mod tests {
         pixmap.pixels_mut()[45] = tiny_skia::ColorU8::from_rgba(200, 100, 50, 128).premultiply();
         let (shown, at) = (pixmap.clone(), pixmap.data().as_ptr());
         crate::canvas::FAIL_SIDE.set(Some((40, 30)));
-        let c = Canvas::recording_of(pixmap);
+        let c = Canvas::recording_of(pixmap).unwrap();
         crate::canvas::FAIL_SIDE.set(None);
         assert_eq!(c.pixmap().data().as_ptr(), at);
         assert!(c.pixmap().pixels().iter().all(|p| p.alpha() == 0));
         let (_, _, items) = c.into_drawing().unwrap().finish();
         let [vector::Item::Image(image)] = &items[..] else { panic!("{} items", items.len()) };
         assert_eq!(image.pixels.pixmap().unwrap().data(), shown.data());
+    }
+
+    /// A picture that can't be compressed is refused, not left out; one with nothing showing is an
+    /// empty drawing.
+    #[test]
+    fn a_vector_map_export_refuses_a_picture_it_cannot_compress() {
+        let mut shown = Pixmap::new(4, 3).unwrap();
+        shown.fill(tiny_skia::Color::BLACK);
+        crate::vector::FAIL_DEFLATE.set(true);
+        let refused = Canvas::recording_of(shown).is_none();
+        let blank = Canvas::recording_of(Pixmap::new(4, 3).unwrap());
+        crate::vector::FAIL_DEFLATE.set(false);
+        assert!(refused);
+        assert!(blank.unwrap().into_drawing().unwrap().finish().2.is_empty());
     }
 
     /// A sprite that failed to allocate keeps its key in the cache, so a layer picture records
