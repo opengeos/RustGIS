@@ -550,3 +550,188 @@ fn a_map_imported_with_an_exaggeration_past_the_limit_is_clamped_and_said() {
     );
     assert_eq!(held(&s, "Gentle"), Some(3.0));
 }
+
+/// The node of `doc` named `name`, and where a node's local axis `v` points once turned by it.
+fn node<'a>(doc: &'a Value, name: &str) -> &'a Value {
+    let scene = doc["scenes"][0]["nodes"].as_array().unwrap();
+    let mut nodes = scene.iter().map(|i| &doc["nodes"][i.as_u64().unwrap() as usize]);
+    nodes.find(|n| n["name"] == name).unwrap_or_else(|| panic!("no node {name} in the scene"))
+}
+
+fn numbers<const N: usize>(v: &Value) -> [f64; N] {
+    std::array::from_fn(|i| v[i].as_f64().unwrap())
+}
+
+fn turned(node: &Value, v: [f64; 3]) -> [f64; 3] {
+    let [x, y, z, w] = numbers(&node["rotation"]);
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let t = cross([x, y, z], v).map(|c| 2.0 * c);
+    let u = cross([x, y, z], t);
+    std::array::from_fn(|i| v[i] + w * t[i] + u[i])
+}
+
+/// The block exported to `name` with `params`, read back.
+fn exported(s: &mut crate::Session, name: &str, mut params: Value) -> (Value, Vec<u8>) {
+    params["path"] = json!(out(name));
+    params["texture"] = json!(256);
+    s.run("map.exportBlock", &params).unwrap();
+    read_glb(&std::fs::read(out(name)).unwrap())
+}
+
+#[test]
+fn the_models_camera_frames_the_ground_as_the_view_does() {
+    let (mut s, _) = blocked();
+    s.view_size = (800.0, 600.0);
+    let [x0, y0, x1, y1] = INSIDE;
+    // Off the block's centre, so a camera aimed at the block instead of the view shows.
+    let centre = rustgis_geom::Coord::new(x0 + 1400.0, y0 + 900.0);
+    s.map_mut().camera = rustgis_map::Camera { center: centre, res: 8.0, bearing: 40.0, pitch: 60.0 };
+    let (doc, bin) = exported(&mut s, "camera.glb", json!({}));
+    let (view, camera) = (node(&doc, "View"), &doc["cameras"][0]);
+    assert_eq!((view["camera"].as_u64(), camera["type"].as_str()), (Some(0), Some("perspective")));
+    let lens = &camera["perspective"];
+    assert!((lens["aspectRatio"].as_f64().unwrap() - 800.0 / 600.0).abs() < 1e-9);
+    let focal = 300.0 / (lens["yfov"].as_f64().unwrap() / 2.0).tan();
+    let eye: [f64; 3] = numbers(&view["translation"]);
+    let (right, up, back) = (turned(view, [1.0, 0.0, 0.0]), turned(view, [0.0, 1.0, 0.0]), turned(view, [0.0, 0.0, 1.0]));
+    // Every point of the ground falls on the same pixel of the view through either camera.
+    let cam = s.map().camera;
+    let ground = rustgis_render::terrain::Ground::of(s.map(), &cam).unwrap();
+    let (pos, _) = mesh(&doc, &bin, 0);
+    let uv = floats(&doc, &bin, doc["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"].as_u64().unwrap());
+    let mut seen = 0;
+    for (p, t) in pos.iter().zip(uv.chunks(2)) {
+        let m = rustgis_geom::Coord::new(x0 + (x1 - x0) * f64::from(t[0]), y1 - (y1 - y0) * f64::from(t[1]));
+        let (u, v) = cam.ground_px(m);
+        let Some(want) = cam.project_raised(u, v, ground.up_px(m, &cam), 800.0, 600.0) else { continue };
+        if !(0.0..800.0).contains(&want.0) || !(0.0..600.0).contains(&want.1) {
+            continue;
+        }
+        let d: [f64; 3] = std::array::from_fn(|i| f64::from(p[i]) - eye[i]);
+        let along = |a: [f64; 3]| a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
+        let depth = -along(back);
+        let got = (400.0 + focal * along(right) / depth, 300.0 - focal * along(up) / depth);
+        assert!(depth > 0.0 && (got.0 - want.0).abs() < 1.0 && (got.1 - want.1).abs() < 1.0, "{m:?}: {got:?} vs {want:?}");
+        seen += 1;
+    }
+    assert!(seen > 1000, "only {seen} points in view");
+}
+
+#[test]
+fn the_models_light_is_the_terrains_or_the_sun_of_the_views_time() {
+    let (mut s, dem) = blocked();
+    // Toward the light: east, up and south, as the model's axes.
+    let toward = |doc: &Value| {
+        assert_eq!(doc["extensionsUsed"], json!(["KHR_lights_punctual"]));
+        let sun = node(doc, "Sun");
+        let light = sun["extensions"]["KHR_lights_punctual"]["light"].as_u64().unwrap() as usize;
+        assert_eq!(doc["extensions"]["KHR_lights_punctual"]["lights"][light]["type"], "directional");
+        turned(sun, [0.0, 0.0, 1.0])
+    };
+    let at = |azimuth: f64, altitude: f64| {
+        let (a, e) = (azimuth.to_radians(), altitude.to_radians());
+        [a.sin() * e.cos(), e.sin(), -a.cos() * e.cos()]
+    };
+    let near = |a: [f64; 3], b: [f64; 3], by: f64| a.iter().zip(b).all(|(a, b)| (a - b).abs() < by);
+    let said = |s: &crate::Session, mark| s.notices_since(mark).iter().filter(|n| n.text.contains("below the horizon")).count();
+    let (doc, _) = exported(&mut s, "light.glb", json!({}));
+    assert!(near(toward(&doc), at(315.0, 45.0), 1e-9), "without a Shaded Relief: {:?}", toward(&doc));
+    // The Shaded Relief's own sun, also when the texture leaves that layer out.
+    s.run("raster.symbology", &json!({"layer": dem, "type": "shadedRelief", "azimuth": 120, "altitude": 30})).unwrap();
+    for params in [json!({}), json!({"layers": []})] {
+        let (doc, _) = exported(&mut s, "light.glb", params);
+        assert!(near(toward(&doc), at(120.0, 30.0), 1e-9), "{:?}", toward(&doc));
+    }
+    // 2024-03-20 11:20 UTC: noon at 10° E, the sun due south, as high as the latitude leaves it.
+    let noon = 1_710_936_000.0 - 2400.0;
+    s.run("map.effects", &json!({"sunTime": noon})).unwrap();
+    let mark = s.notice_mark();
+    let (doc, _) = exported(&mut s, "light.glb", json!({}));
+    assert!(near(toward(&doc), at(180.0, 45.0), 0.02), "{:?}", toward(&doc));
+    assert_eq!(said(&s, mark), 0);
+    // By night the sun would light nothing: the terrain's light, said.
+    s.run("map.effects", &json!({"sunTime": noon + 43_200.0})).unwrap();
+    let mark = s.notice_mark();
+    let (doc, _) = exported(&mut s, "light.glb", json!({}));
+    assert!(near(toward(&doc), at(120.0, 30.0), 1e-9), "{:?}", toward(&doc));
+    assert_eq!(said(&s, mark), 1, "{:?}", s.notices_since(mark));
+}
+
+/// The PNG of the ground's texture.
+fn texture((doc, bin): &(Value, Vec<u8>)) -> Vec<u8> {
+    let v = &doc["bufferViews"][doc["images"][0]["bufferView"].as_u64().unwrap() as usize];
+    let (off, len) = (v["byteOffset"].as_u64().unwrap() as usize, v["byteLength"].as_u64().unwrap() as usize);
+    bin[off..off + len].to_vec()
+}
+
+#[test]
+fn the_texture_draws_the_layers_listed_hidden_or_not_and_no_others() {
+    let mut s = by_units(false);
+    let id_of = |s: &crate::Session, raster: bool| {
+        s.map().layers.iter().find(|l| l.is_raster() == raster && (raster || l.name.starts_with("units"))).unwrap().id
+    };
+    let (dem, units) = (id_of(&s, true), id_of(&s, false));
+    // Only these two: the sample's countries lie under the block too.
+    s.map_mut().layers.iter_mut().for_each(|l| l.visible = [dem, units].contains(&l.id));
+    s.run("raster.symbology", &json!({"layer": dem, "type": "shadedRelief"})).unwrap();
+    s.run("layer.transparency", &json!({"layer": units, "value": 50})).unwrap();
+    let name = s.map().layer(units).unwrap().name.clone();
+    let both = texture(&exported(&mut s, "both.glb", json!({})));
+    let mark = s.notice_mark();
+    let listed = texture(&exported(&mut s, "listed.glb", json!({"layers": [name]})));
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("layers listed")), "{:?}", s.notices_since(mark));
+    // As with the hillshade hidden, which is what the key replaces; the map keeps its layers shown.
+    assert!(s.map().layer(dem).unwrap().visible);
+    s.run("layer.visibility", &json!({"layer": dem, "visible": false})).unwrap();
+    let hidden = texture(&exported(&mut s, "hidden.glb", json!({})));
+    assert!(both != hidden, "the hillshade is in the texture by default");
+    assert!(listed == hidden, "and left out of it when it isn't listed");
+    // A listed layer is drawn though it and its group are hidden, by its id too.
+    s.run("group.add", &json!({"name": "Geology", "layers": [units]})).unwrap();
+    s.map_mut().groups.iter_mut().for_each(|g| g.visible = false);
+    s.run("layer.visibility", &json!({"layer": units, "visible": false})).unwrap();
+    let none = texture(&exported(&mut s, "none-shown.glb", json!({})));
+    assert!(none != hidden);
+    assert!(texture(&exported(&mut s, "by-id.glb", json!({"layers": [units]}))) == hidden);
+    assert!(texture(&exported(&mut s, "no-layers.glb", json!({"layers": []}))) == none);
+    // One that its scale range leaves out is said, with its code.
+    s.map_mut().layer_mut(units).unwrap().max_scale = Some(1e9);
+    let mark = s.notice_mark();
+    // So is a web layer whose coarsest zoom is finer than the texture, or that is off its date.
+    for (name, min_zoom, time_hidden) in [("City", 22, false), ("Dated", 0, true)] {
+        let mut tiles = rustgis_map::TileLayer::new(name, rustgis_map::TileKind::Raster, "https://example.org/{z}/{x}/{y}.png");
+        (tiles.min_zoom, tiles.max_zoom, tiles.time_hidden) = (min_zoom, 22, time_hidden);
+        s.map_mut().tiles.push(tiles);
+    }
+    let off = exported(&mut s, "off-scale.glb", json!({"layers": [units, "City", "Dated"]}));
+    assert!(texture(&off) == none);
+    let notices = s.notices_since(mark);
+    let said: Vec<_> = notices.iter().filter(|n| n.text.contains("3 of the layers listed")).collect();
+    assert_eq!(said.iter().map(|n| n.loss()).collect::<Vec<_>>(), [Some(rustgis_data::loss::LossCode::DroppedLayer)], "{notices:?}");
+    assert!(["units", "City", "Dated"].iter().all(|name| said[0].text.contains(name)), "{}", said[0].text);
+}
+
+#[test]
+fn a_wrong_list_of_layers_is_refused_and_a_listed_web_layer_counts_as_read() {
+    use crate::policy::Effect;
+    let (mut s, _) = blocked();
+    for (bad, said) in
+        [(json!("Cities"), "a list"), (json!([true]), "a list"), (json!(["Nowhere"]), "Nowhere"), (json!([4_000_000]), "4000000")]
+    {
+        let e = s.run("map.exportBlock", &json!({"path": out("bad-layers.glb"), "layers": bad})).unwrap_err();
+        assert!(e.contains(said), "{bad}: {e}");
+    }
+    assert!(!std::path::Path::new(&out("bad-layers.glb")).exists());
+    s.run("map.addTiles", &json!({"url": "https://example.org/{z}/{x}/{y}.png", "name": "Imagery"})).unwrap();
+    let network = |s: &crate::Session, params: Value| {
+        crate::cmd::block_model::inputs(&crate::cmd::InputSource::input_context(s), &params).unwrap().reach.contains(Effect::Network)
+    };
+    // A script may add the layer it lists before its export: the plan waits for it.
+    let inputs = crate::cmd::block_model::inputs(&crate::cmd::InputSource::input_context(&s), &json!({"layers": ["Later"]})).unwrap();
+    assert_eq!(inputs.future_layers, ["Later"]);
+    let (all, web, other) = (json!({}), json!({"layers": ["imagery"]}), json!({"layers": ["Cities"]}));
+    assert!(network(&s, all.clone()) && network(&s, web.clone()) && !network(&s, other.clone()));
+    // Hidden, it is read only when it is listed.
+    s.map_mut().tiles.iter_mut().for_each(|t| t.visible = false);
+    assert!(!network(&s, all) && network(&s, web) && !network(&s, other));
+}
