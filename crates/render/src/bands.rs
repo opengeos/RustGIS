@@ -763,6 +763,9 @@ fn on_threads(count: usize, threads: usize, f: impl Fn(usize) + Sync) {
         work();
         return;
     }
+    // What one of them starts threads for in turn, such as a blend, keeps within the count.
+    let share = rustgis_data::threads::max() / threads.min(count);
+    let work = || rustgis_data::threads::within_share(share, usize::MAX, work);
     std::thread::scope(|scope| {
         for _ in 1..threads.min(count) {
             let _ = std::thread::Builder::new().name("rustgis-bands".into()).spawn_scoped(scope, work);

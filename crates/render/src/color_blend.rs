@@ -100,19 +100,47 @@ fn composite(pm: &mut PixmapMut, at: (i32, i32), over: PixmapRef, opacity: f32, 
     if width == 0 || across == 0 {
         return;
     }
+    let height = pm.height() as usize;
     let row_of = |y: usize| usize::try_from(y as i64 - i64::from(at.1)).ok().filter(|y| *y < over.height() as usize);
     let (left, skipped) = (usize::try_from(at.0).unwrap_or(0), usize::try_from(-i64::from(at.0)).unwrap_or(0));
-    for (y, row) in pm.pixels_mut().chunks_exact_mut(width).enumerate() {
-        let Some(from) = row_of(y).and_then(|y| over.pixels().get(y * across..(y + 1) * across)) else { continue };
-        let shown = mask.and_then(|m| m.data().get(y * width..(y + 1) * width));
-        for (i, (under, over)) in row.iter_mut().skip(left).zip(from.iter().skip(skipped)).enumerate() {
-            let share = shown.and_then(|m| m.get(left + i)).map_or(opacity, |m| opacity * f32::from(*m) / 255.0);
-            if over.alpha() > 0 && share > 0.0 {
-                *under = mixed(*under, *over, share, bright);
+    // The rows from `first` on, each worked out from its own alone, so the threads don't matter.
+    let blend = |first: usize, rows: &mut [PremultipliedColorU8]| {
+        for (y, row) in (first..).zip(rows.chunks_exact_mut(width)) {
+            let Some(from) = row_of(y).and_then(|y| over.pixels().get(y * across..(y + 1) * across)) else { continue };
+            let shown = mask.and_then(|m| m.data().get(y * width..(y + 1) * width));
+            for (i, (under, over)) in row.iter_mut().skip(left).zip(from.iter().skip(skipped)).enumerate() {
+                let share = shown.and_then(|m| m.get(left + i)).map_or(opacity, |m| opacity * f32::from(*m) / 255.0);
+                if over.alpha() > 0 && share > 0.0 {
+                    *under = mixed(*under, *over, share, bright);
+                }
             }
         }
+    };
+    let covered = width.min(across).saturating_mul(height.min(over.height() as usize));
+    let threads = if cfg!(target_arch = "wasm32") { 1 } else { rustgis_data::threads::for_items(covered / PIXELS_A_THREAD).min(height) };
+    if threads <= 1 {
+        return blend(0, pm.pixels_mut());
     }
+    // Each thread takes the next band; the calling one works too, so a thread that can't be made
+    // only slows the frame.
+    let per = height.div_ceil(threads);
+    let bands: Vec<_> = pm.pixels_mut().chunks_mut(per * width).map(std::sync::Mutex::new).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        while let Some((b, band)) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).and_then(|b| Some((b, bands.get(b)?))) {
+            blend(b * per, &mut band.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..bands.len() {
+            let _ = std::thread::Builder::new().name("rustgis-blend".into()).spawn_scoped(scope, work);
+        }
+        work();
+    });
 }
+
+/// The pixels a thread of [`composite`] is worth making for.
+const PIXELS_A_THREAD: usize = 1 << 16;
 
 /// `over`, at `share` of its opacity, blended on `under`.
 fn mixed(under: PremultipliedColorU8, over: PremultipliedColorU8, share: f32, bright: Bright) -> PremultipliedColorU8 {
@@ -201,6 +229,25 @@ mod tests {
             let seen = laid(under, over, mode);
             assert!(near(seen, want), "{over:?} over {under:?}: {seen:?}, not {want:?}");
         }
+    }
+
+    /// A picture large enough for several threads comes out as one row at a time does.
+    #[test]
+    fn threads_change_no_pixel() {
+        let (w, h) = (640, 500);
+        let mut over = Pixmap::new(w - 31, h - 17).unwrap();
+        for (i, p) in over.pixels_mut().iter_mut().enumerate() {
+            let v = |k: usize| (i * k % 251) as u8;
+            *p = tiny_skia::ColorU8::from_rgba(v(3), v(7), v(11), v(13)).premultiply();
+        }
+        let mut whole = filled(w, h, [200, 60, 40, 255]);
+        let mut rows = whole.clone();
+        composite(&mut whole.as_mut(), (9, -5), over.as_ref(), 0.7, None, Bright::Under);
+        for y in 0..h as i32 {
+            let row = rows.data_mut().chunks_exact_mut(w as usize * 4).nth(y as usize).unwrap();
+            composite(&mut PixmapMut::from_bytes(row, w, 1).unwrap(), (9, -5 - y), over.as_ref(), 0.7, None, Bright::Under);
+        }
+        assert!(whole.data() == rows.data());
     }
 
     /// What is see-through takes and gives its share: over nothing it is itself, nothing over a

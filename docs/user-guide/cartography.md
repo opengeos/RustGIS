@@ -1674,10 +1674,11 @@ that isn't extruded yet refuses the whole list and changes none; the message nam
 
 **Layer Blend** sets how a raster or feature layer's colours combine with what is beneath it:
 **Normal**, **Multiply**, **Screen**, **Additive**, **Overlay**, **Soft Light**, **Hard Light**,
-**Color**, **Luminosity**, **Darken**, **Lighten** or **Difference**. For a raster it is in **Style › Raster Effects**, for a feature layer in **Style ›
-Drawing Effects**, and for both on the Layer Properties pane's Display tab (`layer.blend`, with
-`"mode": "add"` for Additive). It is the whole layer that blends, as one picture: how its own
-features combine with each other is its **Feature Blend**.
+**Color**, **Luminosity**, **Darken**, **Lighten** or **Difference**. For a raster it is in **Style ›
+Raster Effects**, for a feature layer in **Style › Drawing Effects**, and for both on the Layer
+Properties pane's Display tab (`layer.blend`, with `"mode": "add"` for Additive). It is the whole
+layer that blends, as one picture: how its own features combine with each other is its **Feature
+Blend**.
 
 **Additive** sums the layer's colours and those beneath, up to white, so bright points or lines light
 up a dark basemap, and light it more where another additive layer crosses them. Other programs call
