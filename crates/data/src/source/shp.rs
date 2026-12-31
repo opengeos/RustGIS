@@ -255,7 +255,9 @@ impl ShpSource {
         let shx_spellings = files.spellings_in_order("shx");
         let stamps = [Stamp::of(path), Stamp::of(&dbf), shx.as_deref().and_then(Stamp::of)];
         let mut notes = crate::loss::Notes::new();
-        let table = read_table(BufReader::new(crate::provenance::open(&dbf)?))?;
+        let file = crate::provenance::open(&dbf)?;
+        let len = file.metadata()?.len();
+        let table = read_table(BufReader::new(file), len)?;
         // An encoding given for the `.dbf` replaces its `.cpg`, which is then not read.
         let cpg = if override_name.is_none() {
             let cpg = crate::dbf::read_cpg_at(files.existing("cpg").or(files.unreadable("cpg")), table.ldid, &mut notes)?;

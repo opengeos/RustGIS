@@ -10162,7 +10162,7 @@ fn read_shapefile_members<R: std::io::Read + std::io::Seek>(
     advise(head.get(29).copied().unwrap_or(0));
 
     let read = (|| {
-        let dbf_read = Attributes::new(&head, &mut *dbf, cpg.as_deref(), name, override_name)?;
+        let dbf_read = Attributes::new(&head, dbf.size(), &mut *dbf, cpg.as_deref(), name, override_name)?;
         // Refuse before inflating rows whose ids and geometry slots alone exceed the budget.
         let slot = (size_of::<u64>() + size_of::<Option<Geometry>>()) as u64;
         if dbf_read.table.rows.saturating_mul(slot) > left as u64 {
@@ -10710,8 +10710,8 @@ struct Attributes<R> {
 }
 
 impl<R> Attributes<R> {
-    fn new(head: &[u8], rows: R, cpg: Option<&[u8]>, name: &str, override_name: Option<&str>) -> Result<Self> {
-        let table = crate::source::shp_decode::read_table(head)?;
+    fn new(head: &[u8], file_len: u64, rows: R, cpg: Option<&[u8]>, name: &str, override_name: Option<&str>) -> Result<Self> {
+        let table = crate::source::shp_decode::read_table(head, file_len)?;
         if table.header_len > head.len() as u64 {
             return Err(DataError::Format(format!("{name}: the .dbf header is cut short")));
         }
@@ -10726,7 +10726,7 @@ impl<'a> Attributes<&'a [u8]> {
     fn from_bytes(bytes: &'a [u8], cpg: Option<&[u8]>, name: &str, override_name: Option<&str>) -> Result<Self> {
         let len = usize::from(u16::from_le_bytes([bytes.get(8).copied().unwrap_or(0), bytes.get(9).copied().unwrap_or(0)]));
         let (head, rows) = bytes.split_at(len.min(bytes.len()));
-        Self::new(head, rows, cpg, name, override_name)
+        Self::new(head, bytes.len() as u64, rows, cpg, name, override_name)
     }
 }
 
@@ -19399,10 +19399,6 @@ mod tests {
         assert!(err.contains("big.mif is damaged (checksum mismatch)"), "{err}");
     }
 
-    /// A zipped Shapefile's rows are held to the whole-read budget at what its layer keeps: a wide
-    /// table that the count of 24 bytes a cell refused is read, and one past the budget is refused as
-    /// a whole read is. The sizes the central directory claims aren't trusted: a `.shp` that inflates
-    /// to another size is refused, and one read out of order is counted at the size it claims.
     #[test]
     fn shapefile_archive_charges_the_record_before_decoding() {
         let mut ds = Dataset::new("p", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
@@ -19455,6 +19451,10 @@ mod tests {
         );
     }
 
+    /// A zipped Shapefile's rows are held to the whole-read budget at what its layer keeps: a wide
+    /// table that the count of 24 bytes a cell refused is read, and one past the budget is refused as
+    /// a whole read is. The sizes the central directory claims aren't trusted: a `.shp` that inflates
+    /// to another size is refused, and one read out of order is counted at the size it claims.
     #[test]
     fn a_zipped_shapefile_is_held_to_the_whole_read_budget() {
         let width = 24;
@@ -20535,25 +20535,36 @@ mod tests {
         let width = u16::from_le_bytes([dbf[10], dbf[11]]);
         let deleted = dbf_record_at(&dbf, 1);
         dbf[deleted] = b'*';
-        for declared in [width - 1, width - 2] {
+        let repaired = |notes: &crate::loss::Notes| notes.iter().any(|note| note.loss == Some(crate::loss::LossCode::ChangedRepaired));
+        for declared in [width, width - 1, width - 2] {
             dbf[10..12].copy_from_slice(&declared.to_le_bytes());
             std::fs::write(path.with_extension("dbf"), &dbf).unwrap();
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let src = crate::source::open_path(&path, None).unwrap();
+                assert_eq!(repaired(&src.info().notes), declared < width);
                 let rows = src.read(&crate::source::Request::all()).unwrap().features;
                 assert_eq!(rows.len(), 2);
                 assert_eq!(rows[1].attrs[1], Value::Int(3));
             }
-            let (ds, _) = read_path(&path).unwrap();
+            let (ds, report) = read_path(&path).unwrap();
             let zip = crate::zip::write(&[("pts.shp".into(), std::fs::read(&path).unwrap()), ("pts.dbf".into(), dbf.clone())]).unwrap();
             let layers = read_zip_layers("pts.zip", &zip, &CsvOptions::default()).unwrap();
+            assert_eq!(repaired(&report.messages), declared < width);
+            assert_eq!(repaired(&layers[0].report.messages), declared < width);
             for read in [&ds, &layers[0].dataset] {
                 assert_eq!(read.features.len(), 2);
                 assert_eq!(read.value(1, 0), &Value::Text("c".into()));
                 assert_eq!(read.value(1, 1), &Value::Int(3));
             }
         }
+        // If a field width is wrong instead, the longer rows do not fit.
+        dbf[10..12].copy_from_slice(&width.to_le_bytes());
+        dbf[32 + 16] += 1;
+        std::fs::write(path.with_extension("dbf"), &dbf).unwrap();
+        assert!(read_path(&path).unwrap_err().to_string().contains("field widths"));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(crate::source::open_path(&path, None).is_err());
     }
 
     #[test]

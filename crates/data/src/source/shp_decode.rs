@@ -29,6 +29,7 @@ impl Column {
 pub(crate) struct Table {
     pub(crate) header_len: u64,
     pub(crate) row_len: usize,
+    declared_len: usize,
     pub(crate) rows: u64,
     columns: Vec<Column>,
     pub(crate) ldid: u8,
@@ -250,7 +251,7 @@ pub(crate) fn parse_shape_checked(
 }
 
 /// Reads a `.dbf` header: its row layout and columns.
-pub(crate) fn read_table(mut f: impl Read) -> Result<Table> {
+pub(crate) fn read_table(mut f: impl Read, file_len: u64) -> Result<Table> {
     let mut head = [0u8; 32];
     f.read_exact(&mut head).map_err(|_| bad("the .dbf header is cut short"))?;
     let rows = u64::from(u32::from_le_bytes(head.get(4..8).and_then(|b| b.try_into().ok()).unwrap_or([0; 4])));
@@ -287,12 +288,23 @@ pub(crate) fn read_table(mut f: impl Read) -> Result<Table> {
     }
     // A stale width can omit the deletion flag or part of a field.
     // The descriptors give the minimum stride. Keep any extra padding.
-    let row_len = row_len.max(offset + 1);
-    Ok(Table { header_len, row_len, rows, columns, ldid: head.get(29).copied().unwrap_or(0) })
+    let declared_len = row_len;
+    let row_len = declared_len.max(offset + 1);
+    if row_len != declared_len && rows.saturating_mul(row_len as u64) > file_len.saturating_sub(header_len) {
+        return Err(bad("the .dbf field widths require more bytes than the file holds"));
+    }
+    Ok(Table { header_len, row_len, declared_len, rows, columns, ldid: head.get(29).copied().unwrap_or(0) })
 }
 
 impl Table {
     pub(crate) fn fields(&self, encoding: &crate::dbf::DbfEncoding, notes: &mut crate::loss::Notes) -> Vec<Field> {
+        if self.row_len != self.declared_len {
+            let text = format!(
+                "the .dbf declares {} bytes per row. Using {} bytes for each of {} rows to fit the fields and deletion flag. Check the values",
+                self.declared_len, self.row_len, self.rows
+            );
+            notes.push(crate::loss::Note::loss(crate::loss::LossCode::ChangedRepaired, text));
+        }
         let decoder = encoding.decoder();
         let mut not_utf8 = Vec::new();
         let mut names = Vec::with_capacity(self.columns.len());
