@@ -88,7 +88,7 @@ fn red_difference(a: &tiny_skia::Pixmap, b: &tiny_skia::Pixmap) -> f64 {
 }
 
 /// Added past the size held whole, the file is read in place: the layer holds the 512 overview,
-/// says so (and that geoprocessing tools, Line Of Sight and the commands that make a raster read the
+/// says so (and that geoprocessing tools, Line Of Sight, Export Raster and the commands that make a raster read the
 /// file), and draws zoomed in as the file held whole
 /// does, its single-pixel checks and all; drawn from the overview it holds, the checks are gone.
 #[test]
@@ -116,7 +116,7 @@ fn a_large_local_tiled_geotiff_draws_its_full_image_zoomed_in() {
     let notes = said(&s, mark);
     assert!(
         notes.iter().any(|n| n.starts_with("checks: read in place: the map draws its 1024 × 1024 pixels")
-            && n.contains("geoprocessing tools, Line Of Sight (except in the app from a script, the Assistant or an attached agent) and the commands that make a raster read the file")
+            && n.contains("geoprocessing tools, Line Of Sight (except in the app from a script, the Assistant or an attached agent), Export Raster and the commands that make a raster read the file")
             && n.contains("the Profile pane")
             && n.contains("Polygons to Raster's template grid")
             && n.contains("read a 512 × 512 overview")),
@@ -3347,4 +3347,73 @@ fn raster_cells_match_held_whole_and_in_blocks() {
             assert_eq!(notes, want_notes, "{command}, {threads} threads");
         }
     }
+}
+
+/// Export Raster of a layer read in place writes its file's full raster, not the overview the
+/// layer holds: read whole where that fits, else a block at a time in the file's pixel type.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_raster_of_a_tiled_file_writes_its_full_raster() {
+    use rustgis_data::loss::LossCode;
+    let d = dir("export");
+    let path = thousandths(&d.0);
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(raster(&s, "checks").tiled);
+    let source = rustgis_data::raster::read_path(std::path::Path::new(&path)).unwrap();
+    assert_eq!((source.width, source.height, source.overview), (1000, 1000, None));
+    let export = |s: &mut Session, name: &str, blocks: bool| {
+        let _blocks = blocks.then(|| BlocksPast::at(100_000));
+        let out = d.0.join(name);
+        let mark = s.notice_mark();
+        s.run("share.exportRaster", &json!({"layer": "checks", "path": out.display().to_string()})).unwrap();
+        let notes = s.notices_since(mark);
+        assert!(notes.iter().all(|n| n.loss().is_none()), "{:?}", said(s, mark));
+        let made = rustgis_data::raster::read_path(&out).unwrap();
+        assert_eq!((made.width, made.height, made.overview), (1000, 1000, None), "{name}");
+        assert_eq!(made.data_type, "UInt8", "{name}");
+        assert_eq!(made.transform, source.transform, "{name}");
+        for (a, b) in made.bands.iter().zip(source.bands.iter()) {
+            assert!(a.data == b.data, "{name}: the file's pixels");
+        }
+        said(s, mark).join("\n")
+    };
+    export(&mut s, "whole.tif", false);
+    let note = export(&mut s, "blocks.tif", true);
+    assert!(note.contains("a block at a time"), "{note}");
+
+    // What can't be written a block at a time is refused with a way out, and nothing is written.
+    let _blocks = BlocksPast::at(100_000);
+    for (extra, what) in [(json!({"cog": true}), "leave out cog"), (json!({"dataType": "Float32"}), "leave out dataType")] {
+        let out = d.0.join("refused.tif");
+        let mut p = extra;
+        p["layer"] = json!("checks");
+        p["path"] = json!(out.display().to_string());
+        let e = s.run("share.exportRaster", &p).unwrap_err();
+        assert!(e.contains(what) && e.contains("clip"), "{e}");
+        assert!(!out.exists());
+    }
+    // A cancelled export leaves no file.
+    let out = d.0.join("cancelled.tif");
+    let p = json!({"layer": "checks", "path": out.display().to_string()});
+    let work = crate::cmd::raster::export_work(&s, &p).unwrap();
+    let control = rustgis_analysis::control::Control::cancelled_at_look(3);
+    assert!(rustgis_analysis::run_under("Export Raster", &control, || work().map(|_| ())).is_err());
+    assert!(!out.exists());
+
+    // On the window's thread it is refused rather than read.
+    s.on_window_thread = true;
+    let e = s.run("share.exportRaster", &p).unwrap_err();
+    s.on_window_thread = false;
+    assert!(e.contains("from the ribbon"), "{e}");
+
+    // An overview that has no file to read again is written, and said as a loss.
+    let mut small = rustgis_data::raster::read_path(std::path::Path::new(&path)).unwrap();
+    small.overview = Some((4000, 4000));
+    s.map_mut().add_raster("held".to_string(), rustgis_map::raster::RasterLayer::from_path(small, "held.png".to_string()));
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "held", "path": d.0.join("held.tif").display().to_string()})).unwrap();
+    let losses: Vec<_> = s.notices_since(mark).iter().filter_map(|n| n.loss()).collect();
+    assert_eq!(losses, vec![LossCode::ApproximatedOverview], "{:?}", said(&s, mark));
 }

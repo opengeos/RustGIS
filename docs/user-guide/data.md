@@ -2081,8 +2081,15 @@ dequantised from them. A raster in a project saved before RustGIS
 applied scales (to a raster read in place, before it applied them to those) opens as it was, with
 its stored values. A Zarr store's CF
 `scale_factor` and `add_offset` are applied as it is read, as before, whatever `"scaled"` says.
-Exporting a raster opened from an overview writes that overview; the results of adding and of
-exporting it (`layer.addData`, `share.exportRaster`) give the full size as `overviewOf`, so scripts
+On the desktop, Export Raster of a GeoTIFF on this computer that holds only an overview reads the
+file again and writes its full raster. One too large to hold at once is read a block at a time into a
+tiled GeoTIFF with overviews, in the file's own pixel type where that is 8- or 16-bit whole numbers
+(else 32-bit floats); `"cog"`, and a `"dataType"` or `"noData"` that would change it, are refused for
+it, as is such an export run on the window's thread (a script step or the phone's Export), and one of
+a file with a world file beside it. Exporting any other raster opened from an overview (a web
+address's, another format's) writes that overview, with an
+[`approximated.overview`](loss-codes.md#approximated.overview) notice. The results of adding and of
+such an export (`layer.addData`, `share.exportRaster`) give the full size as `overviewOf`, so scripts
 and the MCP server see it too. A GeoTIFF read in place that is added before its overview is in
 (the desktop app, the browser) answers `"reading": true`, sized by its header when that is in, and
 with `null` for its size and bands until then.

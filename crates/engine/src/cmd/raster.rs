@@ -20,6 +20,9 @@ use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 use rustgis_data::raster::pam::Scaling;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod export_full;
+
 /// Largest file opened from its contents in the browser, in bytes.
 pub const MAX_BROWSER_UPLOAD_BYTES: usize = 256 << 20;
 
@@ -210,6 +213,21 @@ pub fn commands() -> Vec<C> {
                 && l.raster.as_ref().is_some_and(|r| r.overview_reading() && !r.reads_in_place())
             {
                 return Err(format!("{}: {OVERVIEW_PENDING}", l.name));
+            }
+            // A file read again at full size isn't read on the window's thread.
+            #[cfg(not(target_arch = "wasm32"))]
+            if s.on_window_thread
+                && super::tile_export::target(s, p)?.is_none()
+                && let Ok(id) = s.layer_id(p)
+                && let Some(l) = s.map().layer(id)
+                && let Some(rl) = l.raster.as_ref()
+                && let Some(held) = rl.preview_ok("checking whether its export reads the file")
+                && export_full::of(id, &l.name, rl, held).is_some()
+            {
+                return Err(format!(
+                    "{}: its full raster is read from its file, which would hold the window here: run Export Raster from the ribbon",
+                    l.name
+                ));
             }
             super::exports::write_here(s, p, "share.exportRaster")
         })
@@ -4877,7 +4895,9 @@ pub fn geotiff_bytes(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), St
             s.say(n);
         }
     } else {
-        if !note.is_empty() {
+        if r.overview.is_some() {
+            s.notify_loss(rustgis_data::loss::LossCode::ApproximatedOverview, format!("Exported {file_name}{note}").into());
+        } else if !note.is_empty() {
             s.notify(format!("Exported {file_name}{note}"), false);
         }
         if let Some(note) = (!cog).then(|| color_table_note(&r, bi, every)).flatten() {
@@ -4920,10 +4940,17 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
         let cog = b(p, "cog") == Some(true);
         let params = p.clone();
         let download = s.download_room()?;
+        let id = s.layer_id(p)?;
+        let name = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
         let mut layer = layer.clone();
         return Ok(Box::new(move || {
             let pixels = layer.wait_for_overview()?;
             let raster = pixels.preview_ok("the export reports the reduced resolution of the file it writes");
+            if download.is_none()
+                && let Some(full) = export_full::of(id, &name, &layer, raster)
+            {
+                return full.write(&params, cog, options, &path);
+            }
             let (bi, every) = export_band(&params, raster, cog)?;
             export_pixels(raster, bi, every, cog, options, &path, download)
         }));
@@ -4932,6 +4959,15 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
     let cog = b(p, "cog") == Some(true);
     let (bi, every) = export_band(p, &r, cog)?;
     let download = s.download_room()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if download.is_none()
+        && let Some(l) = s.map().layer(id)
+        && let Some(rl) = l.raster.as_ref()
+        && let Some(full) = export_full::of(id, &l.name, rl, &r)
+    {
+        let params = p.clone();
+        return Ok(Box::new(move || full.write(&params, cog, options, &path)));
+    }
     if let Some(bytes) = written_export(s, id, &r, bi, cog).filter(|_| !every && options.is_none()) {
         return Ok(Box::new(move || {
             // One write of bytes the layer holds, with no look at Cancel inside it: looked at before.
@@ -5224,9 +5260,18 @@ fn export_notes(path: &str, r: &Raster, note: &str, summary: Option<&raster::Exp
         notes.push(loss.prefixed(path));
     }
     let Some(s) = summary else {
-        notes.push(format!("Exported {path}{note}"));
+        notes.push(match r.overview {
+            Some(_) => Note::loss(LossCode::ApproximatedOverview, format!("Exported {path}{note}")),
+            None => Note::plain(format!("Exported {path}{note}")),
+        });
         return notes;
     };
+    if let Some((fw, fh)) = r.overview {
+        notes.push(Note::loss(
+            LossCode::ApproximatedOverview,
+            format!("{path}: it holds the {} × {} overview, not the full {fw} × {fh} raster", r.width, r.height),
+        ));
+    }
     let dt = s.data_type.name();
     let rounding = if s.rounded_cells > 0 {
         Some(format!(

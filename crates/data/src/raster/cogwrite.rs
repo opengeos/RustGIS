@@ -2058,8 +2058,10 @@ pub struct TileStream<'a, W: Write + Seek> {
     /// Whole numbers 1 to 255 written as bytes, 0 for no value ([`Samples::Hillshade`]); floats
     /// otherwise.
     bytes: bool,
-    /// Classes, whose overviews take a pixel ([`Samples::Classes`]).
+    /// Classes, whose overviews take a pixel ([`Samples::Classes`], a colour table's indexes).
     classes: bool,
+    /// A pixel with no value was given that the file's whole numbers can't mark.
+    unheld: bool,
     /// The level kept as it is written ([`TileStream::keeping`]), and its rows so far, a band each.
     kept: Option<(usize, Vec<Vec<f32>>)>,
     /// What the kept level is made into: the template's name, bands' names, place, colour and
@@ -2079,6 +2081,11 @@ pub enum Samples {
     /// A hillshade's whole numbers 1 to 255, as bytes with 0 for no value; averaged, which never
     /// gives 0 (no value) from pixels that have one. One band only.
     Hillshade,
+    /// The template's own pixel type (bytes, 16-bit whole numbers, else 32-bit floats) and, for
+    /// one byte band with a colour table, that table, whose overviews take a pixel; a copy of a
+    /// raster file. A whole-number stream with no no-data value of its type refuses a pixel with
+    /// none ([`TileStream::needs_floats`]).
+    Source,
 }
 
 impl<'a, W: Write + Seek> TileStream<'a, W> {
@@ -2118,15 +2125,34 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
                 Self::most_bands()
             )));
         }
-        let classes = samples == Samples::Classes;
-        let plan = stream_plan(bytes, classes, template.nodata, n, &template.color, template.white_is_zero);
+        let mut classes = samples == Samples::Classes;
+        let mut plan = stream_plan(bytes, classes, template.nodata, n, &template.color, template.white_is_zero);
+        let whole_numbers = match (samples, template.data_type.as_str()) {
+            (Samples::Source, "UInt8") => Some(Sample::UInt8),
+            (Samples::Source, "UInt16") => Some(Sample::UInt16),
+            (Samples::Source, "Int16") => Some(Sample::Int16),
+            _ => None,
+        };
+        if let Some(sample) = whole_numbers {
+            plan.sample = sample;
+            plan.nodata = template.nodata.filter(|d| sample.holds_nodata(*d));
+            if let (ColorHint::Palette(colors), Sample::UInt8, 1) = (&template.color, sample, n) {
+                plan.palette = Some(colors.clone());
+                (plan.categorical, classes) = (true, true);
+            }
+        }
         // With alpha, alpha says which pixels have a value, as [`write_to`] writes it: no no-data
         // value is written, a pixel with none is see-through, its colours what they are (a black
         // one stays black), and an integer template's alpha is held on a float's scale, opaque
         // at 1. Further bands mark a value with none NaN.
         let opaque = super::alpha_max(&template.data_type);
-        let alpha_scale = plan.alpha.filter(|_| !bytes).map(|a| (a, opaque));
-        let file_nodata = if alpha_scale.is_some() { None } else { template.nodata };
+        // A whole-number file keeps its alpha as it is.
+        let alpha_scale = plan.alpha.filter(|_| !bytes).map(|a| (a, if whole_numbers.is_some() { 1.0 } else { opaque }));
+        let file_nodata = match (alpha_scale, whole_numbers) {
+            (Some(_), _) => None,
+            (None, Some(_)) => plan.nodata,
+            (None, None) => template.nodata,
+        };
         let geo = geo_keys(template)?;
         let mut levels = vec![Level::new(width, height, 1)];
         while let Some(last) = levels.last().filter(|l| l.w.max(l.h) > TILE) {
@@ -2137,7 +2163,7 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
             levels.push(Level::new(w, h, f));
         }
         let tiles: usize = levels.iter().map(Level::tiles).sum();
-        let bps = if bytes { 1 } else { 4 };
+        let bps = plan.sample.bytes();
         let layout = super::deflate::Layout { line: TILE as usize * n * bps, predictor: predictor(&plan), sample_bytes: bps };
         // The worst a file can come to, as [`write_to`] reckons it.
         let raw = (tiles as u64).saturating_mul(u64::from(TILE) * u64::from(TILE) * bps as u64).saturating_mul(n as u64);
@@ -2164,7 +2190,7 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
                     // What marks a pixel with none: the template's value, else NaN (its own
                     // pixels, which `entries` looks at, aren't the stream's); with alpha, alpha.
                     e.retain(|e| e.tag != 42113);
-                    if alpha_scale.is_none() {
+                    if alpha_scale.is_none() && (whole_numbers.is_none() || file_nodata.is_some()) {
                         e.push(ascii(42113, &file_nodata.map_or_else(|| "nan".to_string(), |d| d.to_string())));
                     }
                 }
@@ -2196,10 +2222,17 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
             given_nodata,
             alpha_scale,
             bytes,
-            classes: samples == Samples::Classes,
+            classes,
+            unheld: false,
             kept: None,
             template: template.clone(),
         })
+    }
+
+    /// Whether rows were refused because they hold a pixel with no value that the file's whole
+    /// numbers can't mark ([`Samples::Source`]): write them as [`Samples::Floats`] instead.
+    pub fn needs_floats(&self) -> bool {
+        self.unheld
     }
 
     /// How many bands it writes.
@@ -2297,6 +2330,14 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
         if !len.is_multiple_of(w) {
             return Err(err("rows must be whole rows of the image's width"));
         }
+        // Whole numbers with no no-data value (and no alpha) have no way to say a pixel is empty.
+        if !self.plan.sample.is_float() && !self.bytes && self.nodata.is_nan() && self.alpha_scale.is_none() {
+            let empty = rows.iter().any(|r| r.iter().any(|v| v.is_nan() || *v == self.given_nodata));
+            if empty {
+                self.unheld = true;
+                return Err(err("a pixel with no value can't be marked in this pixel type"));
+            }
+        }
         let count = (len / w) as u64;
         let given = self.given.get(i).copied().unwrap_or(0).saturating_add(count);
         if given > u64::from(lv.h) {
@@ -2361,7 +2402,7 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
         // The full image's values, or a classes' overview's, which picks a pixel: a value with
         // none there is one.
         let full = i == 0 || self.classes;
-        let size = if bytes { 1 } else { 4 };
+        let size = self.plan.sample.bytes();
         let line = t * spp * size;
         let (sample, predictor) = (self.plan.sample, predictor(&self.plan));
         let layout = super::deflate::Layout { line, predictor, sample_bytes: size };
@@ -2373,12 +2414,14 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
                     let col = tx * t + x;
                     for (b, band) in rows.iter().enumerate() {
                         let v = if col < w { band.get(y * w + col).copied().unwrap_or(given) } else { given };
-                        let v = holding.of(b, v, full);
-                        if bytes {
-                            raw.push(v.round().clamp(0.0, 255.0) as u8);
-                        } else {
-                            raw.extend_from_slice(&v.to_le_bytes());
+                        let held = holding.of(b, v, full);
+                        let mut out = sample.convert_valid(held);
+                        // An overview's mean that comes to the no-data value of a whole-number
+                        // file moves off it, so it doesn't read as empty.
+                        if !full && !sample.is_float() && !bytes && v != given && holding.nodata == out as f32 {
+                            out += if Some(out + 1.0) <= sample.int_range().map(|r| r.1) { 1.0 } else { -1.0 };
                         }
+                        sample.write_sample(out, raw);
                     }
                 }
             }
@@ -2860,6 +2903,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A [`Samples::Source`] stream writes the template's own type, and refuses a pixel with no
+    /// value that whole numbers without a no-data value can't mark.
+    #[test]
+    fn a_source_stream_keeps_the_templates_pixel_type() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let template =
+            |kind: &str, nodata| Raster::new("t", 3, 2, vec![vec![1.0; 6]], gt, Crs::LonLat, nodata, ColorHint::Gray, kind).unwrap();
+        for (kind, nodata, values) in
+            [("UInt16", Some(65535.0), vec![0.0, 1.0, 40000.0, 65535.0, 2.0, 3.0]), ("Int16", None, vec![-5.0, 1.0, 2.0, 3.0, 4.0, 5.0])]
+        {
+            let mut out = Cursor::new(Vec::new());
+            let mut stream = TileStream::new(&template(kind, nodata), 3, 2, Samples::Source, &mut out).unwrap();
+            stream.put(&values).unwrap();
+            stream.finish().unwrap();
+            let read = geotiff::read(Cursor::new(out.into_inner()), "t").unwrap();
+            assert_eq!((read.data_type.as_str(), read.nodata), (kind, nodata));
+            assert_eq!(*read.bands[0].data, values);
+        }
+        let mut out = Cursor::new(Vec::new());
+        let mut stream = TileStream::new(&template("Int16", None), 3, 2, Samples::Source, &mut out).unwrap();
+        assert!(stream.put(&[1.0, f32::NAN, 2.0, 3.0, 4.0, 5.0]).is_err());
+        assert!(stream.needs_floats());
     }
 
     /// An overview's pixel is the mean of the pixels with a value it covers: none, NaN or infinite
