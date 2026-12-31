@@ -107,7 +107,7 @@ fn work_unsaved_at_a_close_that_did_not_ask_is_offered_back() {
     let dir = TempDir::new("close_not_asked");
     let prefs = Prefs::default();
     let mut h = launch(&dir.0, &prefs);
-    h.state_mut().run("ui.askOnExit", json!({"on": false})).unwrap();
+    h.state_mut().ui.ask_on_exit = false;
     edit(&mut h, "Inspections");
     h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
     frames(&mut h, 3);
@@ -121,7 +121,7 @@ fn work_unsaved_at_a_close_that_did_not_ask_is_offered_back() {
     h.get_by_role_and_label(Role::Button, "Restore").click();
     settle(&mut h);
     assert!(h.state().session.map().layer_by_name("Inspections").is_some());
-    h.state_mut().run("ui.askOnExit", json!({"on": true})).unwrap();
+    h.state_mut().ui.ask_on_exit = true;
     quit_without_saving(&mut h);
     drop(h);
     assert!(!file(&dir.0, LIVE).exists());

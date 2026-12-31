@@ -5447,6 +5447,14 @@ impl RustGisApp {
         }
     }
 
+    /// Changed only by the Settings checkbox, never by a command from a script or an agent.
+    pub(crate) fn set_ask_on_exit(&mut self, on: bool) {
+        self.ui.ask_on_exit = on;
+        if let Some(save) = &self.services.save_pref {
+            save(saveprompt::EXIT_PREF, if on { "on" } else { "off" });
+        }
+    }
+
     /// Runs a command the user asked for in the interface (a button, a menu, a shortcut, Command
     /// Search, a file dropped on the window): one that would replace a project with unsaved
     /// changes asks to save them first, and runs once answered; a plugin command with a dialog,
@@ -7586,18 +7594,6 @@ impl RustGisApp {
                     save("ask_packages_folder", if self.ui.ask_packages_folder { "on" } else { "off" });
                 }
                 return Ok(json!({"on": self.ui.ask_packages_folder}));
-            }
-            // Whether closing with unsaved changes asks about them (#6280).
-            "ui.askOnExit" => {
-                // Without `on` it toggles; a value that isn't true or false is refused.
-                self.ui.ask_on_exit = match p.get("on") {
-                    None | Some(Value::Null) => !self.ui.ask_on_exit,
-                    Some(v) => v.as_bool().ok_or("on must be true or false")?,
-                };
-                if let Some(save) = &self.services.save_pref {
-                    save(saveprompt::EXIT_PREF, if self.ui.ask_on_exit { "on" } else { "off" });
-                }
-                return Ok(json!({"on": self.ui.ask_on_exit}));
             }
             // Whether datum grids are downloaded from PROJ's grid server (#2032 A4).
             "ui.datumGrids" => {

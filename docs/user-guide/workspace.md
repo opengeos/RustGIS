@@ -69,8 +69,8 @@ World Atlas sample, a template or a project dropped on the window would replace 
 - **Don't Save** goes on without saving.
 - **Cancel** (or Escape) goes back to the project.
 
-To close without being asked, turn off **Settings › Autosave › Ask to Save on Exit**
-(`ui.askOnExit={"on": false}`). RustGIS then keeps your changes as a
+To close without being asked, turn off **Settings › Autosave › Ask to Save on Exit**.
+Only the Settings checkbox changes this preference in the app. RustGIS then keeps your changes as a
 [recovery copy](#autosave-and-recovery) and offers them back the next time it starts; with autosave
 off, they are lost. Replacing the project still asks, and so does closing when RustGIS can't keep a
 recovery copy: while another copy of it uses the recovery folder, or when the last one couldn't be

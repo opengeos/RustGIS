@@ -731,8 +731,9 @@ mod tests {
         let log = saved.clone();
         h.state_mut().services.save_pref = Some(Box::new(move |k, v| log.lock().unwrap().push((k.to_string(), v.to_string()))));
         assert!(h.state().ui.ask_on_exit, "asks unless turned off");
-        assert!(h.state_mut().run("ui.askOnExit", json!({"on": "off"})).is_err());
-        assert_eq!(h.state_mut().run("ui.askOnExit", json!({"on": false})).unwrap(), json!({"on": false}));
+        assert!(h.state_mut().run("ui.askOnExit", json!({"on": false})).is_err());
+        assert!(h.state().ui.ask_on_exit);
+        h.state_mut().set_ask_on_exit(false);
         assert_eq!(saved.lock().unwrap().last().cloned(), Some((EXIT_PREF.to_string(), "off".to_string())));
         edit(&mut h, "Changed");
         // With no recovery folder nothing would keep the changes: it still asks.
