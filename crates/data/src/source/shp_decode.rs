@@ -355,6 +355,7 @@ impl Table {
         null_text: &mut Vec<usize>,
         not_utf8: &mut Vec<usize>,
         nonfinite: &mut Vec<usize>,
+        rounded: &mut Vec<usize>,
     ) -> Vec<Value> {
         let width = self.values_width(fields);
         let mut out = Vec::with_capacity(width);
@@ -397,6 +398,15 @@ impl Table {
                 _ => {
                     let (mut was_nonfinite, mut unread) = (false, false);
                     let v = value(c, b, decoder, &mut was_nonfinite, &mut unread);
+                    // Beyond 2^53, even adjacent IDs can decode to the same Double.
+                    // Compare its actual integer digits, not the shortest round-trip spelling.
+                    if matches!(c.ty, b'N' | b'F')
+                        && let Value::Float(number) = v
+                        && number.abs() >= 9_007_199_254_740_992.0
+                        && crate::dbf::decimal(trimmed(b)) != crate::dbf::decimal(format!("{number:.0}").as_bytes())
+                    {
+                        super::unread_date(rounded, k);
+                    }
                     if matches!(v, Value::Text(_)) && declared.malformed(padded(b)) {
                         super::not_utf8_at(not_utf8, k);
                     }

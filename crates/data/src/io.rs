@@ -10878,6 +10878,7 @@ where
     // The datum grids the read began with, for the layer's box in longitude/latitude.
     let generation = crate::raster::crs::grid_generation();
     let mut counts = DbfCounts::new(ds.fields.len(), Vec::new(), encoding.name());
+    let mut rounded = Vec::new();
     let mut builder = ReadBuilder::new(&ds.fields);
     let mut source_kind = GeometryType::None;
     let mut row = vec![0; table.row_len];
@@ -10979,6 +10980,7 @@ where
             &mut counts.null_text,
             &mut counts.not_utf8,
             &mut counts.nonfinite,
+            &mut rounded,
         );
         // A zero-decimal declaration can still contain a fraction. Keep
         // exact integer cells, but never round a fraction on the next save.
@@ -11036,6 +11038,8 @@ where
         report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text));
     }
     dbf_notices(&ds, &mut report, &counts);
+    report.rounded_dates = crate::source::rounded_dates_note(&ds.fields, &rounded);
+    report.messages.extend(report.rounded_dates.iter().map(|n| n.clone().prefixed(name)));
     ds.geometry_type = dominant_type(&ds);
     // Shapes whose coordinates aren't numbers, or a Shapefile whose `.shp` header declares a
     // geometry type (even when no shapes could be read), must not silently turn a spatial layer
@@ -20589,8 +20593,9 @@ mod tests {
             let id = header + width + 2 - 20;
             wide[id..id + 20].copy_from_slice(b"    9007199254740993");
             wide.push(0x1a);
-            std::fs::write(&dbf_path, wide).unwrap();
-            let (ds, _) = read_path(&path).unwrap();
+            std::fs::write(&dbf_path, &wide).unwrap();
+            let (ds, report) = read_path(&path).unwrap();
+            assert!(report.rounded_dates.is_none());
             let exact = Value::Int(9_007_199_254_740_993);
             assert_eq!(ds.value(0, 1), &exact);
             #[cfg(not(target_arch = "wasm32"))]
@@ -20601,6 +20606,21 @@ mod tests {
             }
             assert_eq!(ds.fields[1].ty, FieldType::Integer);
             assert_eq!(ds.value(2, 1), &Value::Int(3));
+            // Both exceed signed 64-bit storage, but only the second loses digits.
+            wide[id..id + 20].copy_from_slice(b" 9223372036854775808");
+            let next = id + width + 2;
+            wide[next..next + 20].copy_from_slice(b" 9223372036854775809");
+            std::fs::write(&dbf_path, &wide).unwrap();
+            let (_, report) = read_path(&path).unwrap();
+            let note = report.rounded_dates.unwrap();
+            assert_eq!(note.loss, Some(crate::loss::LossCode::ChangedRounded));
+            assert!(note.text.contains("1 number was rounded") && note.text.contains("'n'"), "{note:?}");
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let src = crate::source::open_path(&path, None).unwrap();
+                let batch = src.read(&crate::source::Request::all()).unwrap();
+                assert_eq!(batch.rounded_dates, [0, 1]);
+            }
         }
     }
 

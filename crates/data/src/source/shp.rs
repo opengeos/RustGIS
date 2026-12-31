@@ -539,6 +539,7 @@ impl ShpSource {
         let (mut skipped, mut unread_dates, mut null_text, mut boxed_off, mut not_utf8) = (0, Vec::new(), Vec::new(), 0u64, Vec::new());
         let mut infinite_zm = 0u64;
         let mut nonfinite = Vec::new();
+        let mut rounded_dates = Vec::new();
         let mut deleted = 0usize;
         // Shapes whose coordinates aren't numbers given without geometry, and of them those under
         // a box the index takes.
@@ -560,7 +561,8 @@ impl ShpSource {
             if let Some(check) = check_workspace
                 && len > buf.capacity()
             {
-                let counters = [unread_dates.capacity(), null_text.capacity(), not_utf8.capacity(), nonfinite.capacity()];
+                let counters =
+                    [unread_dates.capacity(), null_text.capacity(), not_utf8.capacity(), nonfinite.capacity(), rounded_dates.capacity()];
                 let before =
                     counters.iter().fold(buffered.saturating_add(block(buf.capacity())), |n, &cap| n.saturating_add(counter_bytes(cap)));
                 check(before.saturating_add(block(len)))?;
@@ -574,7 +576,13 @@ impl ShpSource {
             }
             let shape = |bytes: usize| {
                 if let Some(check) = check_workspace {
-                    let counters = [unread_dates.capacity(), null_text.capacity(), not_utf8.capacity(), nonfinite.capacity()];
+                    let counters = [
+                        unread_dates.capacity(),
+                        null_text.capacity(),
+                        not_utf8.capacity(),
+                        nonfinite.capacity(),
+                        rounded_dates.capacity(),
+                    ];
                     let held = counters
                         .iter()
                         .fold(buffered.saturating_add(block(buf.capacity())), |n, &cap| n.saturating_add(counter_bytes(cap)));
@@ -657,7 +665,17 @@ impl ShpSource {
                     deleted += 1;
                     return Ok(());
                 }
-                self.table.values(&row, fields, &encoding, &self.encoding, &mut unread_dates, &mut null_text, &mut not_utf8, &mut nonfinite)
+                self.table.values(
+                    &row,
+                    fields,
+                    &encoding,
+                    &self.encoding,
+                    &mut unread_dates,
+                    &mut null_text,
+                    &mut not_utf8,
+                    &mut nonfinite,
+                    &mut rounded_dates,
+                )
             } else {
                 vec![Value::Null; self.table.values_width(fields)]
             };
@@ -672,6 +690,7 @@ impl ShpSource {
                     .saturating_add(counter_bytes(null_text.capacity()))
                     .saturating_add(counter_bytes(not_utf8.capacity()))
                     .saturating_add(counter_bytes(nonfinite.capacity()))
+                    .saturating_add(counter_bytes(rounded_dates.capacity()))
             } else {
                 0
             };
@@ -690,7 +709,7 @@ impl ShpSource {
                 complete,
                 skipped,
                 unread_dates,
-                rounded_dates: Vec::new(),
+                rounded_dates,
                 null_text,
                 notes: infinite_zm_note(infinite_zm)
                     .into_iter()
@@ -860,6 +879,7 @@ impl FeatureSource for ShpSource {
                     &mut own.null_text,
                     &mut own.not_utf8,
                     &mut own.nonfinite,
+                    &mut own.rounded_dates,
                 )
             } else {
                 if late && !sample.wants() {

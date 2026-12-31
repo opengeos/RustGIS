@@ -25,7 +25,7 @@
 //! ([`crate::io::place_shapefile`]). The file keeps its code page, column widths, decimals,
 //! `.prj` and `.cpg` where the edits allow; sidecars RustGIS doesn't write (`.shp.xml`) are left.
 
-use crate::dbf::{Column, RawTable};
+use crate::dbf::{Column, Decimal, RawTable, decimal};
 use crate::io::DbfStyle;
 use crate::raster::Crs;
 use crate::sidecar::Sidecars;
@@ -1264,78 +1264,6 @@ enum Cell<'a> {
     Bytes(&'a [u8]),
     Number(Decimal<'a>),
     Empty,
-}
-
-/// A number as the decimal its text says ([`decimal`]): its sign, its significant digits (`head`
-/// then `tail`, from the first that isn't 0 to the last that isn't) and how many digits come
-/// before the point, counted from the first of them (negative when zeros come first).
-#[derive(Clone, Copy)]
-struct Decimal<'a> {
-    negative: bool,
-    head: &'a [u8],
-    tail: &'a [u8],
-    point: i64,
-}
-
-impl PartialEq for Decimal<'_> {
-    /// The same number however its text puts it: `1500`, `1.5E+03` and `0001500.000`.
-    fn eq(&self, other: &Self) -> bool {
-        self.negative == other.negative
-            && self.point == other.point
-            && self.head.iter().chain(self.tail).eq(other.head.iter().chain(other.tail))
-    }
-}
-
-/// A text's sign and the rest: `-` is negative, `+` or none isn't.
-fn signed(text: &[u8]) -> (bool, &[u8]) {
-    match text.split_first() {
-        Some((b'-', rest)) => (true, rest),
-        Some((b'+', rest)) => (false, rest),
-        _ => (false, text),
-    }
-}
-
-/// A number's text as the decimal it says ([`Decimal`]): `-003.50` is `-`, `35`, 1, and so is
-/// `-3.5E+00`; `1.00000000000e+06`, as ArcGIS writes a float column, is `1`, 7, as `1000000` is;
-/// `-0` is zero, not negative. `None` when it isn't decimal digits with at most one point and
-/// an exponent of up to four digits (more than any finite `f64` takes).
-fn decimal(text: &[u8]) -> Option<Decimal<'_>> {
-    let (negative, digits) = signed(text);
-    let (digits, exponent) = match digits.iter().position(|b| b.eq_ignore_ascii_case(&b'e')) {
-        Some(at) => {
-            let (minus, exponent) = signed(digits.get(at + 1..)?);
-            if exponent.is_empty() || exponent.len() > 4 || !exponent.iter().all(u8::is_ascii_digit) {
-                return None;
-            }
-            let exponent: i64 = std::str::from_utf8(exponent).ok()?.parse().ok()?;
-            (digits.get(..at)?, if minus { -exponent } else { exponent })
-        }
-        None => (digits, 0),
-    };
-    let (whole, decimals) = match digits.iter().position(|b| *b == b'.') {
-        Some(at) => (digits.get(..at)?, digits.get(at + 1..)?),
-        None => (digits, &b""[..]),
-    };
-    if whole.is_empty() && decimals.is_empty() || !whole.iter().chain(decimals).all(u8::is_ascii_digit) {
-        return None;
-    }
-    let whole = whole.get(whole.iter().position(|b| *b != b'0').unwrap_or(whole.len())..)?;
-    let decimals = decimals.get(..decimals.iter().rposition(|b| *b != b'0').map_or(0, |i| i + 1))?;
-    let point = i64::try_from(whole.len()).ok()?.checked_add(exponent)?;
-    let (head, tail, point) = if whole.is_empty() {
-        // `0.0035`: the zeros after the point come before the first digit that counts.
-        let zeros = decimals.iter().position(|b| *b != b'0').unwrap_or(decimals.len());
-        (&b""[..], decimals.get(zeros..)?, point.checked_sub(i64::try_from(zeros).ok()?)?)
-    } else if decimals.is_empty() {
-        // `1500`: its trailing zeros are said by where the point is.
-        (whole.get(..whole.iter().rposition(|b| *b != b'0').map_or(0, |i| i + 1))?, &b""[..], point)
-    } else {
-        (whole, decimals, point)
-    };
-    if head.is_empty() && tail.is_empty() {
-        return Some(Decimal { negative: false, head, tail, point: 0 });
-    }
-    Some(Decimal { negative, head, tail, point })
 }
 
 /// What value `bytes` of a column of type `ty` holds ([`Cell`]).
