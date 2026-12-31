@@ -556,34 +556,29 @@ fn fits_pixels(view: &View, turned: bool) -> Result<(), String> {
 /// Refuses an export of `view` that takes more memory to draw than there is, before any of it is
 /// drawn. In the browser that is [`super::exports::MAX_DOWNLOAD_BYTES`], less the files waiting for
 /// download; elsewhere what a job can plan for now ([`rustgis_data::memory::planned`]), and never
-/// less than the browser has. `each` is the bytes a pixel takes until the file is made: 4 of the
-/// picture, and for a GeoTIFF 12 more of its bands.
-fn fits_memory(path: &str, view: &View, each: u64, room: Option<super::exports::Room>) -> Result<(), String> {
+/// less than the browser has, however little is free: what fits there is not refused here. `each` is
+/// the bytes a pixel takes until the file is made: 4 of the picture, and for a GeoTIFF 12 more of its
+/// bands. `beside` is what drawing it holds besides ([`rustgis_render::beside_picture`]).
+fn fits_memory(path: &str, view: &View, each: u64, beside: u64, room: Option<super::exports::Room>) -> Result<(), String> {
     use super::exports::{MAX_DOWNLOAD_BYTES, NO_DOWNLOAD_LIMIT};
     match room.filter(|room| room.bytes != NO_DOWNLOAD_LIMIT) {
         Some(room) => {
             let most = MAX_DOWNLOAD_BYTES.saturating_sub(room.waiting);
-            fits_bytes(path, view, each, most, "the web app has for a download", ", or use the desktop app")
+            fits_bytes(path, view, (each, beside), most, "the web app has for a download", ", or use the desktop app")
         }
         None => {
             let most = rustgis_data::memory::planned(MAX_DOWNLOAD_BYTES, usize::MAX, 1);
-            fits_bytes(path, view, each, most, "RustGIS can plan for on this device now", "")
+            fits_bytes(path, view, (each, beside), most, "RustGIS can plan for on this device now", "")
         }
     }
 }
 
 /// [`fits_memory`] with `most` bytes: `whose` they are, and what else than a smaller export helps.
-fn fits_bytes(path: &str, view: &View, each: u64, most: usize, whose: &str, instead: &str) -> Result<(), String> {
+fn fits_bytes(path: &str, view: &View, (each, beside): (u64, u64), most: usize, whose: &str, instead: &str) -> Result<(), String> {
     let pixels = |points: f64| (points * view.pixels_per_point).round();
     let (w, h) = (pixels(view.width), pixels(view.height));
-    let mut drawn = (w as u64).saturating_mul(h as u64);
-    if is_turned(view.camera.bearing) {
-        // The picture is turned from a north-up one of the box around the view, held beside it.
-        let (bw, bh) = view.camera.rotated_size(view.width, view.height);
-        let side = |points: f64| pixels(points).min(f64::from(rustgis_render::MAX_SIDE)) as u64;
-        drawn = drawn.saturating_add(side(bw).saturating_mul(side(bh)));
-    }
-    let (takes, most) = (drawn.saturating_mul(each), most as u64);
+    let takes = (w as u64).saturating_mul(h as u64).saturating_mul(each).saturating_add(beside);
+    let most = most as u64;
     if takes <= most {
         return Ok(());
     }
@@ -937,7 +932,7 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
     if !pdf {
         fits_pixels(&export, false)?;
     }
-    fits_memory(&path, &export, 4, download)?;
+    fits_memory(&path, &export, 4, rustgis_render::beside_picture(&map, &export), download)?;
     Ok(Box::new(move || {
         let mut shadows = Vec::new();
         let mut held = None;
@@ -1011,7 +1006,7 @@ fn geotiff_work(
     let mut map = m.detached();
     let first_lock = first_export_lock(s);
     let download = s.download_room()?;
-    fits_memory(&path, &view, 16, download)?;
+    fits_memory(&path, &view, 16, 0, download)?;
     Ok(Box::new(move || {
         let mut notices = notices;
         let mut gaps = Vec::new();
@@ -1660,7 +1655,7 @@ mod tests {
     fn a_map_past_the_memory_there_is_is_refused() {
         let camera = crate::Session::new(crate::Project::default()).map().camera;
         let view = super::export_view(camera, (800.0, 600.0), Some(2000.0), Some(1000.0), Some(192.0));
-        let fits = |each, most| super::fits_bytes("map.png", &view, each, most, "RustGIS can plan for on this device now", "");
+        let fits = |each, most| super::fits_bytes("map.png", &view, (each, 0), most, "RustGIS can plan for on this device now", "");
         fits(4, 32_000_000).unwrap();
         let e = fits(4, 31_999_999).unwrap_err();
         assert!(e.contains("drawing 4000 × 2000 pixels takes about 31 MiB, more than the 30 MiB RustGIS can plan for"), "{e}");

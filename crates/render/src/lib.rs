@@ -5761,6 +5761,33 @@ fn band_view(view: &View, b: &rustgis_map::camera::Band) -> View {
     View { width: b.width, height: b.height, camera: b.camera, pixels_per_point: ppp, ..*view }
 }
 
+/// The bytes that drawing `view` of the map on the CPU holds beside its picture: a turned view's
+/// north-up picture of the box around it, or a tilted view's bands, one at a time (all of them on
+/// terrain), and its mask of the pixels they gave a colour. None for the globe, which turns and
+/// tilts as it draws. The layers' own needs aren't in it.
+pub fn beside_picture(map: &Map, view: &View) -> u64 {
+    let pixels = |view: &View| {
+        let (w, h) = view.pixel_size();
+        u64::from(w).saturating_mul(u64::from(h))
+    };
+    let mut view = *view;
+    view.camera.bearing = rustgis_map::camera::normalize_bearing(view.camera.bearing);
+    view.camera.pitch = rustgis_map::camera::normalize_pitch(view.camera.pitch);
+    if map.projection.is_globe() {
+        0
+    } else if view.camera.pitch != 0.0 {
+        let bands = view.camera.tilt_bands(view.width, view.height);
+        let bands = bands.iter().map(|b| pixels(&band_view(&view, b)).saturating_mul(4));
+        let terrain = map.view.terrain.is_some() && map.projection == rustgis_map::Projection::WebMercator;
+        let held = if terrain { bands.sum() } else { bands.max().unwrap_or(0) };
+        pixels(&view).saturating_add(held)
+    } else if view.camera.bearing != 0.0 {
+        pixels(&turned_north(&view)).saturating_mul(4)
+    } else {
+        0
+    }
+}
+
 /// Reads what a tilted view shows of the map's streamed layers, without waiting, as drawing it
 /// does: a copy of the map drawn off the UI thread then finds the data already in place, and the
 /// map itself holds what the view shows. True while reads are still on their way.

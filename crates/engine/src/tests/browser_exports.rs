@@ -1280,11 +1280,34 @@ fn a_browsers_map_too_large_to_draw_is_refused() {
     let e = map(&s, 6000, "map.png").unwrap_err();
     assert!(e.contains("takes about 394 MiB, more than the 256 MiB the web app has"), "{e}");
     map(&s, 4000, "map.png").unwrap();
+    // A tilted one, turned or not, isn't: it holds a band of its ground and a mask instead, on
+    // terrain all the bands.
+    s.run("map.setPitch", &json!({"pitch": 45})).unwrap();
+    map(&s, 6000, "map.png").unwrap();
+    let e = map(&s, 8000, "map.png").unwrap_err();
+    assert!(e.contains("more than the 256 MiB the web app has"), "{e}");
+    // Near the horizon there are several bands.
+    s.run("map.setPitch", &json!({"pitch": 75})).unwrap();
+    let largest = |s: &Session| (6000..8000).step_by(100).take_while(|&side| map(s, side, "map.png").is_ok()).last();
+    let flat = largest(&s);
+    s.run("map.terrain", &json!({"tiles": "https://example.com/{z}/{x}/{y}.png"})).unwrap();
+    assert!(largest(&s) < flat, "{:?} on terrain, {flat:?} without", largest(&s));
+    s.run("map.terrain", &json!({"off": true})).unwrap();
+    s.run("map.setPitch", &json!({"pitch": 0})).unwrap();
+    // The globe turns as it draws.
+    s.run("map.projection", &json!({"type": "globe"})).unwrap();
+    map(&s, 8000, "map.png").unwrap();
+    s.run("map.projection", &json!({"type": "mercator"})).unwrap();
     s.run("map.setBearing", &json!({"bearing": 0})).unwrap();
-    // Written, or with no limit to the download (a phone), the browser's limit doesn't hold.
+    // Written, or with no limit to the download (a phone), the browser's limit doesn't hold: how
+    // much more there is depends on the computer, so this only looks at whose limit it is.
     s.offer_files(Some(crate::cmd::exports::NO_DOWNLOAD_LIMIT));
-    map(&s, 4200, "map.tif").unwrap();
-    map(&session(&files, false), 4200, "map.tif").unwrap();
+    for s in [&s, &session(&files, false)] {
+        map(s, 4096, "map.tif").unwrap();
+        if let Err(e) = map(s, 8000, "map.tif") {
+            assert!(e.contains("RustGIS can plan for on this device now"), "{e}");
+        }
+    }
 }
 
 /// An STL's room is for the triangles it keeps: zero-area ones, which it leaves out, take none of
