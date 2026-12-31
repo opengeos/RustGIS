@@ -176,8 +176,8 @@ fn listing_params(dataset: &Path, p: &Value) -> Value {
 }
 
 /// The entries of folders of an unpacked package ([`entries_of`]), by the folder's path in it: each
-/// folder is listed once, however many of its files are named.
-type Folders = std::collections::HashMap<PathBuf, Entries>;
+/// folder is listed once, however many of its files are named. The error of one that can't be read.
+type Folders = std::collections::HashMap<PathBuf, Result<Entries, String>>;
 
 /// A folder's entries by folded name. No more than the unpacker lets a package hold.
 type Entries = std::collections::HashMap<String, Vec<(PathBuf, std::fs::FileType)>>;
@@ -215,8 +215,8 @@ fn spelled_as_none(want: &str, names: &[String]) -> String {
 /// A file or file geodatabase inside the folder `unpacked` named by `want` (a path inside the
 /// package, `/` between its parts, without regard to case, as [`Index`] finds the datasets), when
 /// it is one, by its path as it is spelled there. Of several spelled alike but for their case, the
-/// one spelled as asked; an error that names them when none is. It is what the package holds that isn't added with
-/// the rest (a text file, data outside the folders looked through), added by itself. Not a link,
+/// one spelled as asked, also when a folder on the way to another can't be read; an error that names
+/// them when none is. It is what the package holds that isn't added with the rest (a text file, data outside the folders looked through), added by itself. Not a link,
 /// nor a file reached through one (a symbolic link or a Windows junction at any part of `want`,
 /// which may lead out of the folder), a hidden file, or a path out of the folder.
 fn file_inside(unpacked: &Path, want: &str, folders: &mut Folders) -> Result<Option<PathBuf>, String> {
@@ -227,6 +227,7 @@ fn file_inside(unpacked: &Path, want: &str, folders: &mut Folders) -> Result<Opt
     }
     // Each part as it is, not what a link there leads to: folders, then the file.
     let mut found = vec![PathBuf::new()];
+    let mut unread = None;
     for (depth, part) in parts.iter().enumerate() {
         let (part, last) = (rustgis_data::package::folded_name(part), depth + 1 == parts.len());
         let mut inside = Vec::new();
@@ -234,8 +235,17 @@ fn file_inside(unpacked: &Path, want: &str, folders: &mut Folders) -> Result<Opt
             let entries = match folders.entry(folder) {
                 std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
                 std::collections::hash_map::Entry::Vacant(new) => {
-                    let entries = entries_of(unpacked, new.key())?;
+                    let entries = entries_of(unpacked, new.key());
+                    // On Cancel the lookup ends, whatever else could be found.
+                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
                     new.insert(entries)
+                }
+            };
+            let entries = match entries {
+                Ok(entries) => entries,
+                Err(e) => {
+                    unread.get_or_insert_with(|| e.clone());
+                    continue;
                 }
             };
             for (entry, kind) in entries.get(&part).into_iter().flatten() {
@@ -249,11 +259,30 @@ fn file_inside(unpacked: &Path, want: &str, folders: &mut Folders) -> Result<Opt
         found = inside;
     }
     let asked: PathBuf = parts.iter().collect();
+    // With a folder unread, what else has the name isn't known: only the one spelled as asked is sure.
+    if let Some(unread) = unread {
+        return if is_inside(unpacked, &parts) { Ok(Some(asked)) } else { Err(unread) };
+    }
     if found.len() > 1 && !found.contains(&asked) {
         found.sort();
         return Err(spelled_as_none(want, &found.iter().map(|item| item_name(item)).collect::<Vec<_>>()));
     }
     Ok(if found.contains(&asked) { Some(asked) } else { found.pop() })
+}
+
+/// Whether `parts`, spelled as they are, lead to a file or file geodatabase in `unpacked`, through no
+/// link. No folder is listed.
+fn is_inside(unpacked: &Path, parts: &[&str]) -> bool {
+    let Some((name, folders)) = parts.split_last() else { return false };
+    let mut at = unpacked.to_path_buf();
+    for folder in folders {
+        at.push(folder);
+        if !std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+    }
+    at.push(name);
+    std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_file() || (m.is_dir() && rustgis_data::filegdb::is_geodatabase(&at)))
 }
 
 /// What a request asks of a package by name.
@@ -2040,5 +2069,32 @@ mod tests {
             "{:?}",
             s.notices_since(mark)
         );
+    }
+
+    /// A folder named alike that can't be listed takes nothing from the file spelled as asked; any
+    /// other name is refused with why, since what else has it isn't known.
+    #[test]
+    fn an_exact_file_is_found_beside_a_folder_that_cannot_be_read() {
+        let dir = scratch("package-unread-folder");
+        std::fs::create_dir_all(dir.join("p30/A")).unwrap();
+        std::fs::write(dir.join("p30/A/both.txt"), "x").unwrap();
+        // As a listing of `p30` gives them where names differ by case.
+        let read = || {
+            let mut folders = Folders::new();
+            let mut p30 = entries_of(&dir, Path::new("p30")).unwrap();
+            let kind = p30["a"][0].1;
+            p30.get_mut("a").unwrap().insert(0, (PathBuf::from("p30/a"), kind));
+            folders.insert(PathBuf::from("p30"), Ok(p30));
+            folders.insert(PathBuf::from("p30/a"), Err("p30/a: denied".into()));
+            folders
+        };
+        let exact = PathBuf::from_iter(["p30", "A", "both.txt"]);
+        assert_eq!(file_inside(&dir, "p30/A/both.txt", &mut read()), Ok(Some(exact.clone())));
+        assert_eq!(file_inside(&dir, "p30/A/none.txt", &mut read()), Err("p30/a: denied".into()));
+        // Nor does its own folder, when it can't be listed but the file in it can be reached.
+        let mut folders = read();
+        folders.insert(PathBuf::from("p30/A"), Err("p30/A: denied".into()));
+        assert_eq!(file_inside(&dir, "p30/A/both.txt", &mut folders), Ok(Some(exact)));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
