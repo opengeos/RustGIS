@@ -780,17 +780,18 @@ fn count_unkept(
             .then_with(|| a.axis.cmp(&b.axis))
             .then_with(|| if a.value == b.value { Ordering::Equal } else { a.value.total_cmp(&b.value) })
     };
-    // Of a row's vertices with the same value, the first says the place, whichever output this is.
-    // Two rows with the same value each keep theirs: the other outputs of each are others.
-    let row = |offer: &Offer| row_of(offer).map(|(row, _)| row);
-    offers.sort_unstable_by(|a, b| order(a, b).then_with(|| a.vertex.cmp(&b.vertex)));
-    offers.dedup_by(|a, b| {
-        let same = order(a, b).is_eq() && row(a) == row(b);
-        if same {
-            b.kept |= a.kept;
-        }
-        same
-    });
+    // Adding zero makes -0.0 the 0.0 it equals, so both have the same bits.
+    let bits = |v: f64| (v + 0.0).to_bits();
+    let place_of = |offer: &Offer| row_of(offer).map(|(row, place)| (row, [bits(place.x), bits(place.y)]));
+    // A row's vertices with the same value at the same place are one offer. Those at another place
+    // stay, though they gave this same point: another output can match only one of them. Two rows
+    // with the same value each keep theirs: the other outputs of each are others.
+    offers.sort_unstable_by(|a, b| order(a, b).then_with(|| place_of(a).cmp(&place_of(b))));
+    for same in offers.chunk_by_mut(|a, b| order(a, b).is_eq() && row_of(a).map(|(row, _)| row) == row_of(b).map(|(row, _)| row)) {
+        let kept = same.iter().any(|offer| offer.kept);
+        same.iter_mut().for_each(|offer| offer.kept = kept);
+    }
+    offers.dedup_by(|a, b| order(a, b).is_eq() && place_of(a) == place_of(b));
     let mut ordinal = 0;
     parts(made, |part, _| {
         for (i, &c) in part.iter().enumerate() {
@@ -813,11 +814,8 @@ fn count_unkept(
     })?;
     let mut previous = None;
     let mut count = 0;
-    // Adding zero makes -0.0 the 0.0 it equals, so both have the same bits.
-    let bits = |v: f64| (v + 0.0).to_bits();
     for offer in offers {
-        let shares = row_of(&offer)
-            .is_some_and(|(row, place)| shared.add((row, [bits(place.x), bits(place.y)], offer.axis, bits(offer.value)), offer.kept));
+        let shares = place_of(&offer).is_some_and(|(row, place)| shared.add((row, place, offer.axis, bits(offer.value)), offer.kept));
         if shares || offer.kept {
             continue;
         }
@@ -2277,6 +2275,27 @@ mod tests {
         assert_eq!(sum.placed_counts().2, 0);
         // The other output of row 2 leaves the value out.
         sum.add(output(6.0, &[(2, 5.0), (2, 6.0)]));
+        assert_eq!(sum.placed_counts().2, 0);
+    }
+
+    /// Two vertices of a row that gave the same point with the same value each keep it at their own
+    /// place, so another output that matches only the second has it kept too.
+    #[test]
+    fn a_value_two_vertices_of_a_row_gave_is_kept_at_both_places() {
+        let at = Coord::new(1.0, 1.0);
+        let output = |value: f64, offered: &[(usize, f64)]| {
+            let offer = |&(vertex, value)| Offer { at, value, vertex, axis: 0, between: false, kept: false };
+            let mut shared = Shared::default();
+            let values = Zm::new(Some(vec![value]), None).unwrap();
+            // One row, whose vertex 1 is a hair away from vertices 2 and 3.
+            let row_of = |offer: &Offer| Some(((1, 0), Coord::new(if offer.vertex == 1 { 1.0 - 1e-12 } else { 1.0 }, 1.0)));
+            let offers = offered.iter().map(offer).collect();
+            assert_eq!(count_unkept(&Geometry::Point(at), &values, offers, &|c| c, None, row_of, &mut shared).unwrap(), 0);
+            Notices { shared, ..Notices::default() }
+        };
+        let mut sum = output(5.0, &[(1, 5.0), (2, 5.0)]);
+        assert_eq!(sum.placed_counts().2, 0);
+        sum.add(output(6.0, &[(2, 5.0), (3, 6.0)]));
         assert_eq!(sum.placed_counts().2, 0);
     }
 
