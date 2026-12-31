@@ -115,7 +115,7 @@ When changing a large-data path, add a work budget to an ordinary test. Count wh
 does, such as bytes fetched, tiles requested, features decoded or passes over a raster. Use a
 small fixture, check the result as well as the count, and explain the budget beside the assertion.
 Count at the read or processing boundary so repeated work counts too. For example, the
-[GeoTIFF window test](../crates/tiles/src/cog/raster.rs) counts response bytes for a view that
+[GeoTIFF window test](https://github.com/opengeos/RustGIS/blob/main/crates/tiles/src/cog/raster.rs) counts response bytes for a view that
 crosses one source tile boundary. Use timed benchmarks to measure processing speed.
 
 ### Property tests
@@ -129,7 +129,7 @@ them all the same way:
   unset) and runs `PROPERTY_CASES` cases, with a default that takes a few seconds, and no
   failure file. A value set that isn't a whole number fails rather than running the defaults.
   A failure panics with `PROPERTY_SEED=<seed>` and the smallest input found.
-- Pull requests run the fixed seed with `cargo test`. The nightly runs each property test on a
+- Pull requests run the fixed seed. The nightly runs each property test on a
   new seed with more cases; add a new one to its step in `nightly.yml`.
 - What the rule allows (a format's limits, a tolerance) is a list in the test, each entry with
   its reason. A rule about notices is tested both ways: lossy input gives the notice of that
@@ -140,10 +140,12 @@ To run a failing seed again, or deeper:
 
 ## How CI works
 
-The nightly workflow tests and release-builds every platform when there are new commits, and opens an
-issue on failure. Pushes to `main` test every platform too. `ci:windows` tests Windows x64 and ARM64,
-and `ci:full` also builds the release apps. The merge queue runs the Linux jobs; the Python package,
-Docker images and phone apps are tested by the push to `main` after the merge.
+Pull requests, the merge queue and pushes to `main` test on Linux. The nightly workflow tests and
+release-builds every platform, the Python package and the phone apps included, when there are new
+commits, and opens an issue on failure. To test another platform before merging, a maintainer adds
+a label: `ci:macos` (the iOS app too), `ci:windows` (x64 and ARM64) or `ci:full` (both, the Android
+app and the release builds). The Python package, the phone apps and the Docker images are also tested
+on a pull request that changes their own files.
 
 CI separately builds `rustgis-web` for `wasm32-unknown-unknown` and runs
 `cargo deny --locked check licenses sources` against `deny.toml`, including development
@@ -157,8 +159,8 @@ Config `include` directives are also rejected so those checks cannot be bypassed
 another file; put intentional dependency patches in `Cargo.toml` for review.
 User-level Cargo mirrors are outside this repository check.
 
-CI runs the workspace's tests with [cargo-nextest](https://nexte.st), and `cargo test --doc` for the
-doctests it doesn't run (`.config/nextest.toml`, profile `ci`). Nextest runs a test that fails
+CI runs the tests with [cargo-nextest](https://nexte.st), and, where it tests the whole workspace,
+`cargo test --doc` for the doctests nextest doesn't run (`.config/nextest.toml`, profile `ci`). Nextest runs a test that fails
 again, up to twice, and a test that passes on a retry is flaky: it is listed in the job summary,
 and on a push to `main` it gets an issue titled `Flaky test: <binary> <test>`. A flaky test is a
 bug to fix, not a retry to rely on; the retries are a stopgap for tests that wait on timers
@@ -168,9 +170,9 @@ bug to fix, not a retry to rely on; the retries are a stopgap for tests that wai
 A pull request's CI runs the tests of the packages it changes and those that depend on them, as
 `cargo xtask changed --list` finds them. The whole workspace is tested for a push to `main`, a
 `ci:` label, a manual run on every platform, a change to `Cargo.lock`, `rust-toolchain*`, `.github/`
-or `.config/`, and a file outside every package that nothing includes. Lint and the wasm build
-always run whole; the licence and schema checks run on pull requests and merge groups only when
-their watched files change. The `Tests pass` job fails when any other job
+or `.config/`, and a file outside every package that nothing includes. Clippy checks those same packages, and the wasm build runs when `rustgis-web` is one of them. On a pull
+request or in the merge queue, the licence and schema checks run only when the files they watch
+change, or with `ci:full`. The `Tests pass` job fails when any other job
 does; it is the check to require before merging.
 
 Workflow actions are pinned to full commit SHAs with the previous version or branch in a comment.

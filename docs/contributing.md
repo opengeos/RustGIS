@@ -10,7 +10,8 @@ has the conventions.
 3. See each new or changed test fail. For a fix, run the test without the fix and quote the failure
    in the pull request's Testing section. For a new check, name a change that breaks what it checks
    and say the test then fails.
-4. Run `cargo xtask ci` and `pre-commit run --all-files`.
+4. Run `cargo xtask ci` and `pre-commit run --all-files`. [Building and testing](building-and-testing.md)
+   has faster builds, the ways to run tests, and how RustGIS's tests are written.
 5. Open a pull request.
 
 ## After you open a pull request
@@ -24,14 +25,16 @@ has the conventions.
 - **Review comments** about bugs, crashes, silent data loss and the rules in AGENTS.md are fixed in
   the pull request, even when the problem predates it, the input that triggers it is rare, the fix
   needs a wider change or earlier code does the same. A defect too large for the pull request gets
-  an issue, linked from the reply.
+  an issue, linked from the reply and without the marker below.
+  [Review outcomes](maintaining.md#review-outcomes) says how to record what happened to a finding.
 - **A quality point** (style, naming, wording, a refactor, an extra test for code that works) can
   wait for the **release quality pass**, when maintainers fix them together before a release. Say so
   in a reply to the comment; agents end that reply with `<!-- quality-sweep -->`.
 - **Limits** in `xtask/row-uses.txt` and `xtask/memory-limits.txt` only go down. Raising one needs
   [a maintainer's approval](maintaining.md#labels-and-approvals).
 - **Merging** goes through a queue, which tests each pull request with `main` and those ahead of it,
-  then squash-merges it. Pushing again takes a queued pull request's `automerge` label off.
+  and squash-merges it if those checks pass. A maintainer
+  [puts it there](maintaining.md#labels-and-approvals), and again after a new push.
 
 ## I want to add
 

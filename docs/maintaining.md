@@ -111,9 +111,7 @@ same files. New and changed code follows these rules; not every existing reader 
 RustGIS writes, separate from the application release version; `READ_FORMAT` is the newest it
 reads. Project, map, layer and style imports check a top-level `format`, and a top-level
 `requires` (the capabilities a document needs, `CAPABILITIES` listing those this RustGIS knows),
-before interpreting their payloads. Missing metadata remains supported legacy content. A style
-file is the bare array of styles unless a style uses a capability; then it is an object holding
-`format`, `requires` and the array as `styles`. Current companion writers keep their existing output.
+before interpreting their payloads. Missing metadata remains supported legacy content. Current companion writers keep their existing output.
 Every project serialization, including templates and packages, writes the current `FORMAT`,
 even when the project was loaded from an older supported file.
 These reader checks prepare for future writers; they do not protect already released readers
@@ -125,7 +123,7 @@ where it is read; a format beyond `READ_FORMAT` is for a change a capability can
 includes additive fields that parse successfully but disappear when an older writer saves. Task,
 presentation and notebook (`.rgisnb`) documents follow the same rule; a notebook saved as `.ipynb` has no
 `requires`, and none is checked when it is read. A style file needing
-metadata is written as that object, never as the legacy array, which can't hold it.
+metadata is written as an object, never as the legacy array, which can't hold it.
 A payload or wrapper for such a new format belongs in that future change. Keep existing legacy
 readers and test that unsupported versions fail before typed deserialization, normalization or
 source reopening, including alternate import and package paths.
@@ -141,9 +139,9 @@ destroy user data.
 ### Release fixtures
 
 Keep historical projects and preferences in the
-[release fixtures](../crates/engine/testdata/releases/README.md). These are the original bytes
+[release fixtures](https://github.com/opengeos/RustGIS/blob/main/crates/engine/testdata/releases/README.md). These are the original bytes
 written by the release named in each filename: never regenerate, reformat or resave them.
-The [Release fixtures workflow](../.github/workflows/release-fixtures.yml) captures a small project
+The [Release fixtures workflow](https://github.com/opengeos/RustGIS/blob/main/.github/workflows/release-fixtures.yml) captures a small project
 and preferences file from each published release once its Linux archive is available, then opens
 a pull request. Actions must be allowed to create pull requests in the repository settings. If
 that setting is disabled, open a pull request from the `release-fixtures/<tag>` branch or use the
@@ -1225,9 +1223,9 @@ packaging/package.sh <version>  # writes dist/ for the host platform
 
 ## Labels and approvals
 
-The `automerge` label approves a pull request and adds it to the merge queue after its required
-checks pass. Pushing again removes the label and disables auto-merge; removing the label also
-disables it.
+A maintainer's `automerge` label approves a pull request and adds it to the merge queue once its
+required checks pass. The labeller needs write access, and can't use it on their own pull request
+(unless the workflow runs as them). Pushing again or removing the label turns auto-merge off and dismisses the approval the label gave.
 
 A maintainer's `claude-autofix` label has Claude bring a pull request up to date: it merges the base
 branch and resolves any conflicts, then fixes the open review comments it agrees with, replies to
@@ -1236,9 +1234,9 @@ fork's too, when edits by maintainers are allowed). The label comes off when it'
 for another round.
 
 The Claude review ends each inline comment with its category (`Category: bug`, security,
-performance, quality or agents-md). CI's **Preflight** job (`No defect left for the release quality pass`), which runs on each push and again in the
+performance, quality or agents-md). CI's **Preflight** job (`No defect left for the release quality pass`), which runs on pull requests and again in the
 merge queue, fails when a reply leaves a bug, security or AGENTS.md finding for the release quality
-pass. A maintainer can override it for one finding by ending a reply in its thread with
+pass, or any finding that someone else has edited. A maintainer can override it for one finding by ending a reply in its thread with
 `<!-- deferral-approved -->` and running the check again. The override isn't a reason: it records
 that a maintainer accepts the finding for the release quality pass, or judges it misclassified. A maintainer here is the repository's owner, a member of its organization or a
 collaborator, and the pull request's author may be that maintainer. Comments from
@@ -1246,7 +1244,7 @@ other reviewers carry no category, so the check lets them through: those reviewe
 reply themselves.
 
 The limits in `xtask/row-uses.txt` and `xtask/memory-limits.txt` only go down. CI's **Preflight**
-job (`No limit raised`), which runs on each push and again in the merge queue, fails when a pull request raises
+job (`No limit raised`), which runs on pull requests and again in the merge queue, fails when a pull request raises
 or removes one against the base commit; a new memory scenario is fine. A maintainer
 approves a deliberate raise (or a removed scenario) by commenting on the pull request, or reviewing
 it, with the line the failure prints for it on a line of its own, such as
