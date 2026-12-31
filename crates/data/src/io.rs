@@ -10731,7 +10731,7 @@ impl<'a> Attributes<&'a [u8]> {
 }
 
 /// An index gives each record an independent starting point. Without one
-/// we stop at the first damaged record, even if its declared size fits.
+/// we stop if the record boundary or XY geometry cannot be trusted.
 struct ShapeRecords<'a, R> {
     source: R,
     index: Option<&'a [[u8; 8]]>,
@@ -10741,6 +10741,7 @@ struct ShapeRecords<'a, R> {
 
 enum DecodedShape {
     Unsupported,
+    MissingOrdinates,
     Malformed,
     Read(Option<(crate::Shape, bool)>),
 }
@@ -10811,7 +10812,9 @@ impl<R: std::io::Read + std::io::Seek> ShapeRecords<'_, R> {
         check(crate::columns::CellBytes::heap_bytes(&g, &allocation_block).saturating_add(values_workspace(body)))?;
         Ok(match with_values(g, body).map_err(|_| too_large())? {
             Ok(pair) => Read(Some(pair)),
-            Err(()) => Malformed,
+            // The complete record and its XY geometry were read. Missing
+            // ordinates invalidate this shape without losing the next offset.
+            Err(()) => DecodedShape::MissingOrdinates,
         })
     }
 }
@@ -10906,9 +10909,9 @@ where
             loop {
                 crate::progress::check()?;
                 extra_shapes += 1;
-                if matches!(shape, DecodedShape::Malformed) {
+                if matches!(shape, DecodedShape::Malformed | DecodedShape::MissingOrdinates) {
                     extra_unreadable += 1;
-                    if !indexed {
+                    if !indexed && matches!(shape, DecodedShape::Malformed) {
                         lost_extra = true;
                         break;
                     }
@@ -10940,7 +10943,7 @@ where
         }
         let shape = match shape {
             DecodedShape::Read(g) => Some(g),
-            DecodedShape::Unsupported | DecodedShape::Malformed => None,
+            DecodedShape::Unsupported | DecodedShape::MissingOrdinates | DecodedShape::Malformed => None,
         };
         if shape.is_none() && record.is_ok() {
             table.count_invalid_text(&row, &encoding, &mut counts.not_utf8);
@@ -20717,7 +20720,23 @@ mod tests {
         );
     }
 
-    /// Without a `.shx`, a shape that can't be read ends the pairing: the shapes after it can't be
+    #[test]
+    fn shapefile_missing_height_does_not_lose_the_next_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = three_named_points(dir.path());
+        std::fs::remove_file(path.with_extension("shx")).unwrap();
+        let mut shp = std::fs::read(&path).unwrap();
+        // The middle record says PointZ but contains only XY.
+        shp[136..140].copy_from_slice(&11i32.to_le_bytes());
+        std::fs::write(&path, shp).unwrap();
+        let (ds, report) = read_shapefile_in(&path, "pts", None).unwrap();
+        assert_eq!(report.skipped, 1);
+        assert_eq!(ds.features.len(), 2);
+        assert_eq!(ds.value(1, 0), &Value::Text("c".into()));
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(2., 2.))));
+    }
+
+    /// Without a `.shx`, an unknown shape type ends the pairing: the shapes after it can't be
     /// found, so the records after it are left out and said rather than paired with what is read
     /// from inside the broken shape.
     #[test]
