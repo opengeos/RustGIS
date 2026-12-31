@@ -2955,20 +2955,23 @@ fn command_marks_text(id: &str, params: &Value) -> bool {
     }
 }
 
-/// Whether a layout element is a text with a part in a size of its own (#5198): a reader of its other
-/// marks alone would draw `{size=…}` as typed, the part in the text's size.
+/// Whether a layout element is a text with a size mark that is read (#5198): a reader of its other
+/// marks alone would draw `{size=…}` as typed.
 fn sizes_parts(e: &rustgis_map::layout::Element) -> bool {
     e.kind.text_sizes_parts()
 }
 
-/// A layout command that gives a text a part in a size of its own (#5198), as [`command_marks_text`]
-/// is for `markup`. An update that gives such a text without `markup` counts too: the element may
-/// have its marks read already.
+/// A layout command that may leave a text with a size mark that is read (#5198), as
+/// [`command_marks_text`] is for `markup`. An update gives only a half of it at times: a text with
+/// the mark, whose element may have its marks read already, or `markup`, whose element may hold the
+/// mark already. Which element it is can be known only when it runs, so either counts.
 fn command_sizes_text_parts(id: &str, params: &Value) -> bool {
-    let sized = || params.get("text").and_then(Value::as_str).is_some_and(rustgis_map::layout::marks_size);
+    let text = || params.get("text").and_then(Value::as_str);
+    let sized = || text().is_some_and(rustgis_map::layout::marks_size);
     let markup = || params.get("markup").and_then(crate::cmd::bool_value);
     match id {
         "layout.addElement" => markup() == Some(true) && sized(),
+        "layout.update" if text().is_none() => markup() == Some(true),
         "layout.update" => markup() != Some(false) && sized(),
         "layout.import" | "report.existingTemplate" => {
             imported_layout_if(id, params, |text| text.contains("\"markup\"") || may_hold_listed_text(text))
@@ -7098,7 +7101,8 @@ mod tests {
             (&["layout-element-wrap"], "layout.addElement", json!({"kind": "text", "wrap": true})),
             (&["layout-text-block"], "layout.update", json!({"element": 1, "lineSpacing": 1.5})),
             (&["layout-text-justify"], "layout.update", json!({"element": 1, "align": "justify"})),
-            (&["layout-text-markup"], "layout.update", json!({"element": 1, "markup": true})),
+            (&["layout-text-markup"], "layout.update", json!({"element": 1, "markup": true, "text": "**a**"})),
+            (&["layout-text-markup", "layout-text-markup-size"], "layout.update", json!({"element": 1, "markup": true})),
             (&["layout-text-markup-size"], "layout.update", json!({"element": 1, "text": "{size=8}a{/size}"})),
             (&["layout-text-literal"], "layout.update", json!({"element": 1, "literal": true})),
             (&["layout-curved-lines"], "layout.update", json!({"element": 1, "points": [[10, 10], [30, 20]]})),
@@ -9156,7 +9160,8 @@ mod tests {
 
     /// A part in a size of its own is required where it is saved (#5198), so a reader of the other
     /// marks refuses the project instead of drawing `{size=…}` as typed; so is a saved command that
-    /// gives a text one. A size that isn't read, or isn't for marks, needs nothing.
+    /// gives a text one, or turns on the marks of a text it doesn't hold. A size that isn't read, or
+    /// isn't for marks, needs nothing.
     #[test]
     fn a_sized_part_capability_follows_saved_layouts_and_commands() {
         const SIZE: &str = "layout-text-markup-size";
@@ -9173,6 +9178,14 @@ mod tests {
             ("layout.addElement", json!({"kind": "text", "text": "**a**", "markup": true}), false),
             ("layout.update", json!({"element": 2, "text": sized}), true),
             ("layout.update", json!({"element": 2, "text": sized, "markup": false}), false),
+            ("layout.update", json!({"element": 2, "text": "a{size=8}{/size}b"}), true),
+            ("layout.addElement", json!({"kind": "text", "text": "a{size=8}{/size}b", "markup": true}), true),
+            // The text it turns the marks of on may hold one, whichever it is when it runs.
+            ("layout.update", json!({"element": 2, "markup": true}), true),
+            ("layout.update", json!({"markup": "true", "text": null}), true),
+            ("layout.update", json!({"markup": true, "text": "**a**"}), false),
+            ("layout.update", json!({"markup": false}), false),
+            ("script.run", json!({"script": "layout.update= {\"markup\": true}"}), true),
             ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
             ("report.existingTemplate", json!({"text": saved["layouts"][0].to_string()}), true),
             ("layout.import", json!({"text": marks}), false),

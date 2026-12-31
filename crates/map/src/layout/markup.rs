@@ -162,9 +162,15 @@ pub fn read_markup(text: &str) -> Marked {
     parts_of(&out)
 }
 
-/// Whether a part of `text` is in a size of its own when its marks are read.
+/// Whether `text` has a size mark that is read when its marks are, even with nothing in it: a
+/// reader without the mark draws it as typed.
 pub fn marks_size(text: &str) -> bool {
-    text.contains('{') && read_markup(text).parts.iter().any(|p| p.look.size.is_some())
+    if !text.contains('{') {
+        return false;
+    }
+    let mut items = items_of(text);
+    pair_braces(&mut items);
+    items.iter().any(|item| matches!(item, Item::Braced { brace: Brace::Size(_), read: true, .. }))
 }
 
 /// The text and the marks of `text`, in order.
@@ -356,7 +362,14 @@ mod tests {
         is("{size=8}*a{color=#000000}b{/size}c*{/color}", &[("*a", "8"), ("b", "#0000008"), ("c*", "#000000")]);
         is("{color=#000000}*a{size=8}b{/color}c*{/size}", &[("*a", "#000000"), ("b", "#0000008"), ("c*", "8")]);
         is("*a{size=8}b{color=#000000}c{/size}d{/color}e*", &[("a", "i"), ("b", "i8"), ("c", "i#0000008"), ("d", "i#000000"), ("e", "i")]);
-        for (text, sized) in [("{size=2}a{/size}", true), ("{size=400}a{/size}", true), ("{size=8}a", false), ("a", false)] {
+        for (text, sized) in [
+            ("{size=2}a{/size}", true),
+            ("{size=400}a{/size}", true),
+            ("a{size=8}{/size}b", true),
+            ("{size=8}a", false),
+            ("{size=1}a{/size}", false),
+            ("a", false),
+        ] {
             assert_eq!(marks_size(text), sized, "{text}");
         }
         let nested = format!("{}x{}", "{size=8}".repeat(MAX_OPEN_MARKS + 1), "{/size}".repeat(MAX_OPEN_MARKS + 1));

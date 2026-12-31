@@ -435,9 +435,10 @@ saving it again without it. Saved `layout.addElement` and `layout.update` comman
 nothing. A saved `layout.import` whose `text` has such a text requires it as well, and a layout
 file (`.rgislayout`) with one lists it in its header. A part in a size of its own
 (`{size=8}…{/size}`) requires `layout-text-markup-size` besides, since a reader of the other marks
-draws that one as typed: in a layout, a layout file or a saved `layout.import`, and in a saved
-`layout.addElement` with `"markup": true` or `layout.update` without `"markup": false` whose `text`
-has one.
+draws that one as typed, also with nothing in it: in a layout, a layout file or a saved
+`layout.import`, and in a saved `layout.addElement` with `"markup": true` or `layout.update` without
+`"markup": false` whose `text` has one. A saved `layout.update` with `"markup": true` and no `text`
+requires it too, since the element it changes, known only when it runs, may hold one.
 
 Projects with a layout text drawn as typed (`literal` on a text element, #5303) require
 `layout-text-literal`, so an older reader refuses them instead of filling in its dynamic text and
