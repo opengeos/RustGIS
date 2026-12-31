@@ -1277,7 +1277,7 @@ fn combine_predecessors(a: SweepCell, b: SweepCell, t: f64, near_a: bool) -> Pla
     }
     if a_nd != b_nd {
         let chosen = if near_a { a } else { b };
-        return PlaneInput { slope: chosen.slope, gap_in: (chosen.flags & SWEEP_HAS_GAP) != 0, rn_in: true };
+        return PlaneInput { slope: chosen.slope, gap_in: ((a.flags | b.flags) & SWEEP_HAS_GAP) != 0, rn_in: true };
     }
     let slope = match (a.slope.is_finite(), b.slope.is_finite()) {
         (true, true) => a.slope + t * (b.slope - a.slope),
