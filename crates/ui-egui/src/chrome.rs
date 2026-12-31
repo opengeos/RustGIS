@@ -3993,15 +3993,44 @@ mod tests {
             app.ws.task_run_pending = true;
             app.ws.message = Some(("Running…".into(), false));
         }
-        app.run_by_user("task.new", json!({"name": "Second", "steps": []})).unwrap();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::workspacepanes::show_task(&mut app.ws, "First");
+            assert!(app.ws.task_run_pending);
+        }
+        let steps = json!([{"title": "Title", "command": "map.zoomFull", "params": {}}]);
+        app.run_by_user("task.new", json!({"name": "Second", "steps": steps})).unwrap();
         assert_eq!((app.ws.task.as_str(), &app.ws.message), ("Second", &None));
         #[cfg(not(target_arch = "wasm32"))]
         assert!(!app.ws.task_run_pending);
-        let typed = Some((0, "Title".to_string(), "Typed".to_string()));
-        app.ws.task_edit.clone_from(&typed);
-        app.ui.right = None;
-        app.run_by_user("task.new", json!({"name": "Third", "steps": []})).unwrap();
-        assert_eq!((app.ws.task.as_str(), &app.ws.task_edit), ("Second", &typed));
+
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        app.ui.keymap.assign(crate::keymap::Chord::parse("Ctrl+Shift+K").unwrap(), "task.new", json!({"name": "Third", "steps": []}));
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run();
+        let ribbon_edit = h.get_by_role_and_label(Role::Button, "Edit").accesskit_node().id();
+        h.get_by_role_and_label(Role::CheckBox, "Edit Steps").click();
+        h.run();
+        h.query_all_by_role_and_label(Role::Button, "Edit").find(|n| n.accesskit_node().id() != ribbon_edit).unwrap().click();
+        h.run();
+        h.get_by_role(Role::MultilineTextInput).click();
+        h.run();
+        h.get_by_role(Role::MultilineTextInput).type_text("Typed");
+        h.run();
+        assert_eq!(h.get_by_role(Role::MultilineTextInput).value().as_deref(), Some("Typed"));
+        h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::K);
+        h.run();
+        h.step();
+        assert_eq!(h.get_by_role(Role::MultilineTextInput).value().as_deref(), Some("Typed"));
+        let app = h.state();
+        assert_eq!(app.ws.task, "Second");
         assert!(app.session.notices.last().unwrap().text.contains("Created Third"));
         assert_eq!(app.ui.right, Some(crate::RightPane::Tasks));
     }

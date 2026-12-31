@@ -5526,8 +5526,13 @@ impl RustGisApp {
             && let Some(task) = made.get("task").and_then(Value::as_str)
         {
             if self.ws.task_edit.is_some() {
-                self.session
-                    .notify(format!("Created {task}. The step you are editing stays open. Choose the new task in the list."), false);
+                self.session.notify(
+                    crate::i18n::fmt(
+                        "Created {task}. The step you are editing stays open. Choose the new task in the list.",
+                        &[("task", task)],
+                    ),
+                    false,
+                );
             } else {
                 workspacepanes::show_task(&mut self.ws, task);
             }

@@ -178,9 +178,12 @@ fn bump_task_run(ws: &mut WorkspaceState) -> u64 {
     ws.task_run_gen
 }
 
-/// Shows the task `name` in the Tasks pane from its first step. A step being edited is closed, and
+/// Switching tasks shows `name` in the Tasks pane from its first step. A step being edited is closed, and
 /// one still running no longer writes to the pane.
 pub(crate) fn show_task(ws: &mut WorkspaceState, name: &str) {
+    if ws.task == name {
+        return;
+    }
     ws.task = name.to_string();
     ws.task_step = 0;
     ws.task_edit = None;
