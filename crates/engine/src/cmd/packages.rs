@@ -201,6 +201,17 @@ fn entries_of(unpacked: &Path, folder: &Path) -> Result<Entries, String> {
     Ok(entries)
 }
 
+/// The error of `want` when it is spelled as none of `names`, which are its name but for case or
+/// accents.
+fn spelled_as_none(want: &str, names: &[String]) -> String {
+    let spelled = names.iter().take(MAX_NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
+    let more = if names.len() > MAX_NAMED { ", …" } else { "" };
+    format!(
+        "'{want}' may be any of {} files of the package, whose names differ by case or accents alone: name one as it is spelled there ({spelled}{more})",
+        names.len()
+    )
+}
+
 /// A file or file geodatabase inside the folder `unpacked` named by `want` (a path inside the
 /// package, `/` between its parts, without regard to case, as [`Index`] finds the datasets), when
 /// it is one, by its path as it is spelled there. Of several spelled alike but for their case, the
@@ -240,12 +251,7 @@ fn file_inside(unpacked: &Path, want: &str, folders: &mut Folders) -> Result<Opt
     let asked: PathBuf = parts.iter().collect();
     if found.len() > 1 && !found.contains(&asked) {
         found.sort();
-        let spelled = found.iter().take(MAX_NAMED).map(|item| item_name(item)).collect::<Vec<_>>().join(", ");
-        let more = if found.len() > MAX_NAMED { ", …" } else { "" };
-        return Err(format!(
-            "'{want}' may be any of {} files of the package, whose names differ by case or accents alone: name one as it is spelled there ({spelled}{more})",
-            found.len()
-        ));
+        return Err(spelled_as_none(want, &found.iter().map(|item| item_name(item)).collect::<Vec<_>>()));
     }
     Ok(if found.contains(&asked) { Some(asked) } else { found.pop() })
 }
@@ -322,7 +328,8 @@ fn resolve(
     looked: &mut Looked,
 ) -> Result<(PathBuf, String, Option<String>), Miss> {
     let parts: Vec<&str> = want.split('/').collect();
-    let found = index.find(&parts).and_then(|at| contents.items.get(at).zip(names.get(at))).map(|(item, name)| {
+    let at = index.find(names, &parts).map_err(Miss::Failed)?;
+    let found = at.and_then(|at| contents.items.get(at).zip(names.get(at))).map(|(item, name)| {
         let own = name.split('/').count();
         (item.clone(), name.clone(), parts.get(own..).map(|rest| rest.join("/")).filter(|rest| !rest.is_empty()))
     });
@@ -357,26 +364,38 @@ fn resolve(
 /// The items of a package by folded name ([`rustgis_data::package::folded_name`]), to find what a path inside it names without looking
 /// at every item for each name asked for.
 struct Index {
-    first: std::collections::HashMap<String, usize>,
+    /// Several of one name when they differ by case or accents alone (in the package's order).
+    items: std::collections::HashMap<String, Vec<usize>>,
     /// The most parts an item's name has: a name asked for is looked up by no more of its parts.
     depth: usize,
 }
 
 impl Index {
     fn new(names: &[String]) -> Self {
-        let mut first = std::collections::HashMap::new();
+        let mut items = std::collections::HashMap::<_, Vec<usize>>::new();
         for (at, name) in names.iter().enumerate() {
-            first.entry(rustgis_data::package::folded_name(name)).or_insert(at);
+            items.entry(rustgis_data::package::folded_name(name)).or_default().push(at);
         }
-        Self { first, depth: names.iter().map(|n| n.split('/').count()).max().unwrap_or(0) }
+        Self { items, depth: names.iter().map(|n| n.split('/').count()).max().unwrap_or(0) }
     }
 
-    /// The first item (in the package's order) whose name is the start of `parts`.
-    fn find(&self, parts: &[&str]) -> Option<usize> {
-        (1..=parts.len().min(self.depth))
-            .filter_map(|n| parts.get(..n).and_then(|head| self.first.get(&rustgis_data::package::folded_name(&head.join("/")))))
-            .min()
-            .copied()
+    /// The first item (in the package's order) whose name is the start of `parts`: of several that
+    /// differ by case or accents alone, the one spelled so; an error that names them when none is.
+    fn find(&self, names: &[String], parts: &[&str]) -> Result<Option<usize>, String> {
+        let mut first: Option<usize> = None;
+        for n in 1..=parts.len().min(self.depth) {
+            let head = parts.get(..n).unwrap_or_default().join("/");
+            let Some(items) = self.items.get(&rustgis_data::package::folded_name(&head)) else { continue };
+            let at =
+                match items.as_slice() {
+                    [one] => *one,
+                    several => several.iter().copied().find(|at| names.get(*at) == Some(&head)).ok_or_else(|| {
+                        spelled_as_none(&head, &several.iter().filter_map(|at| names.get(*at).cloned()).collect::<Vec<_>>())
+                    })?,
+                };
+            first = Some(first.map_or(at, |first| first.min(at)));
+        }
+        Ok(first)
     }
 }
 
@@ -444,6 +463,8 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
                 }
                 // Said with what else fails, the first with its reason; the others by name.
                 Err(miss) => {
+                    // Not a name that fails when it is Cancel that stopped its look.
+                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
                     let why = unresolved.is_empty().then(|| match miss {
                         Miss::Absent => format!("no layer of that name in the package (it holds: {})", holds()),
                         Miss::Nested(inside) => format!(
@@ -1234,6 +1255,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Of two datasets whose names differ by case alone, the one spelled as asked is found, whole or
+    /// as the start of a layer's name; a name spelled as neither is refused, naming both. (Two such
+    /// files can't both be unpacked where the system ignores case, so the index is asked itself.)
+    #[test]
+    fn datasets_that_differ_by_case_are_told_apart() {
+        let names = ["p30/B.gpkg", "p30/b.gpkg", "p30/one.gpkg"].map(String::from);
+        let index = Index::new(&names);
+        let find = |want: &str| index.find(&names, &want.split('/').collect::<Vec<_>>());
+        assert_eq!(find("p30/B.gpkg"), Ok(Some(0)));
+        assert_eq!(find("p30/b.gpkg"), Ok(Some(1)));
+        assert_eq!(find("p30/b.gpkg/roads"), Ok(Some(1)));
+        assert_eq!(find("P30/ONE.gpkg"), Ok(Some(2)), "one alone is found in any case");
+        assert_eq!(find("p30/none.gpkg"), Ok(None));
+        for want in ["P30/b.gpkg", "P30/b.gpkg/roads"] {
+            let error = find(want).unwrap_err();
+            assert!(error.contains("'P30/b.gpkg' may be any of 2") && error.contains("(p30/B.gpkg, p30/b.gpkg)"), "{error}");
+        }
+    }
+
+    /// Cancel while the last of `"layers"` is looked for stops the request, whichever look it lands
+    /// on: it isn't said as a name that failed.
+    #[test]
+    fn cancel_at_the_last_name_stops_the_request() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Cancelled from its look number `.1` on.
+        struct From(AtomicUsize, usize);
+        impl rustgis_data::progress::Probe for From {
+            fn cancelled(&self) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed) >= self.1
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+
+        let dir = scratch("package-cancel-last");
+        let path =
+            package_of(&dir, &[("esriinfo/item.pkinfo", INFO), ("p30/a.txt", b"x"), ("p30/b.txt", b"x"), ("p30/m.city.json", MODEL)]);
+        let p = json!({"path": path.display().to_string(), "layers": ["p30/missing.txt"]});
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(dir.join("Packages")));
+        // Unpacked once, so that what follows looks only at its folders.
+        let missing = add(&mut s, &p).unwrap_err();
+        assert!(missing.contains("missing.txt"), "{missing}");
+        let cancelled = rustgis_data::DataError::Cancelled.to_string();
+        let mut stopped = 0;
+        for at in 0.. {
+            let probe = Arc::new(From(AtomicUsize::new(0), at));
+            let error = {
+                let _probe = rustgis_data::progress::install(Some(probe.clone()));
+                add(&mut s, &p).unwrap_err()
+            };
+            if probe.0.load(Ordering::Relaxed) <= at {
+                assert_eq!(error, missing, "never cancelled");
+                break;
+            }
+            assert_eq!(error, cancelled, "cancelled at look {at}");
+            stopped += 1;
+        }
+        assert!(stopped > 1, "it looks at Cancel as it goes");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A reused package's listing counts datasets, without an inner format resetting that count.
