@@ -2082,8 +2082,8 @@ pub enum Samples {
     /// gives 0 (no value) from pixels that have one. One band only.
     Hillshade,
     /// The template's own pixel type (bytes, 16-bit whole numbers, else 32-bit floats) and, for
-    /// one byte band with a colour table, that table, whose overviews take a pixel; a copy of a
-    /// raster file. A whole-number stream with no no-data value of its type refuses a pixel with
+    /// one byte band with a colour table, that table; a copy of a raster file. As for
+    /// [`Samples::Floats`], overviews of a colour table's indexes or named classes take a pixel. A whole-number stream with no no-data value of its type refuses a pixel with
     /// none ([`TileStream::needs_floats`]).
     Source,
 }
@@ -2138,8 +2138,17 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
             plan.nodata = template.nodata.filter(|d| sample.holds_nodata(*d));
             if let (ColorHint::Palette(colors), Sample::UInt8, 1) = (&template.color, sample, n) {
                 plan.palette = Some(colors.clone());
-                (plan.categorical, classes) = (true, true);
             }
+        }
+        // A copied or float raster's named classes and colour indexes are codes too, as
+        // [`write_to`] takes them: their overviews pick one, never an average between two. Not
+        // beside alpha or colours, which a pick band by band could mismatch.
+        if matches!(samples, Samples::Source | Samples::Floats)
+            && plan.alpha.is_none()
+            && !plan.rgb
+            && (matches!(template.color, ColorHint::Palette(_)) || template.bands.iter().any(|b| !b.classes.is_empty()))
+        {
+            (plan.categorical, classes) = (true, true);
         }
         // With alpha, alpha says which pixels have a value, as [`write_to`] writes it: no no-data
         // value is written, a pixel with none is see-through, its colours what they are (a black
@@ -2997,6 +3006,29 @@ mod tests {
         assert_eq!(average_rows(&[nd, f32::NAN, 3.0, 8.0, nd, nd], 3, nd), [8.0, 3.0]);
         assert_eq!(average_rows(&[nd, nd, 1.0, 3.0], 2, nd), [2.0]);
         assert_eq!(average_rows(&[nd, f32::NEG_INFINITY], 2, nd), [nd]);
+    }
+
+    /// A copy's or a float stream's named classes and colour indexes take a pixel in overviews,
+    /// as [`write_to`] takes them, and keep the stream's pixel type.
+    #[test]
+    fn a_stream_of_class_codes_picks_one_in_its_overviews() {
+        let (w, h) = (1100u32, 2u32);
+        let data: Vec<f32> = (0..w * h).map(|i| if (i % w).is_multiple_of(2) { 1.0 } else { 3.0 }).collect();
+        let mut named = utm(1, 1, vec![vec![1.0]], ColorHint::Gray, "UInt8", None);
+        named.bands[0].classes = vec![String::new(), "Water".into(), String::new(), "Land".into()];
+        let table = utm(1, 1, vec![vec![1.0]], ColorHint::Palette(vec![[0, 0, 0, 255]; 256]), "UInt8", None);
+        for (template, samples, kind) in
+            [(&named, Samples::Source, "UInt8"), (&named, Samples::Floats, "Float32"), (&table, Samples::Floats, "Float32")]
+        {
+            let mut out = Cursor::new(Vec::new());
+            let mut stream = TileStream::new(template, w, h, samples, &mut out).unwrap();
+            stream.put(&data).unwrap();
+            stream.finish().unwrap();
+            let bytes = out.into_inner();
+            let level = geotiff::read_limited(geotiff::reader(Cursor::new(&bytes)).unwrap(), "o", 550, None).unwrap();
+            assert_eq!((level.width, level.height, level.data_type.as_str()), (550, 1, kind));
+            assert!(level.bands[0].data.iter().all(|v| *v == 1.0), "{kind}: a code of the four, not their mean");
+        }
     }
 
     /// A classes' overview pixel is a class one of its four pixels is, the first with a value,

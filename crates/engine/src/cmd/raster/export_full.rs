@@ -130,9 +130,21 @@ impl Full {
                 said.push_str(&format!("; {} written as Float32, to mark the pixels with no value", held.data_type));
             }
             let mut wrote = wrote_with_note(&first, out, None, &said, None);
-            let keeps_table = samples == cogwrite::Samples::Source && wanted == [0] && held.data_type == "UInt8";
-            if matches!(held.color, ColorHint::Palette(_)) && !keeps_table {
-                wrote.notes.push(Note::loss(LossCode::DroppedColorTable, format!("{name}: the file has no colour table")));
+            let why = if wanted.len() > 1 {
+                Some("it holds several bands")
+            } else if wanted != [0] {
+                Some("the table is kept only for band 1")
+            } else if held.data_type != "UInt8" {
+                Some("RustGIS writes one only for 8-bit rasters")
+            } else if samples == cogwrite::Samples::Floats {
+                Some("it is written as Float32")
+            } else {
+                None
+            };
+            if let Some(why) = why
+                && matches!(held.color, ColorHint::Palette(_))
+            {
+                wrote.notes.push(Note::loss(LossCode::DroppedColorTable, format!("{name}: the file has no colour table, as {why}")));
             }
             if rounded > 0 {
                 wrote.notes.push(Note::loss(
@@ -147,8 +159,9 @@ impl Full {
         }
     }
 
-    /// The file written beside `out`, to be committed: the staged file, the first block read (all
-    /// its bands, placed on the full grid) and how many values were rounded as they were read.
+    /// The file written beside `out`, to be committed: the staged file, what the first block says
+    /// of the raster (all its bands, placed on the full grid, without their pixels) and how many
+    /// values were rounded as they were read.
     fn stage(
         &self,
         wanted: &[usize],
@@ -169,7 +182,10 @@ impl Full {
                 .each_block::<BlockError>((0, fw), (0, fh), size, |(c0, c1), (r0, r1), read| {
                     let r = &read.raster;
                     if stream.is_none() {
+                        // Kept until the export ends, so without the block's pixels: only what
+                        // they are is used from here on.
                         let mut t = r.clone();
+                        t.bands.iter_mut().for_each(|b| b.data = Vec::new());
                         t.name.clone_from(&self.layer);
                         t.transform = read.grid.0;
                         t.overview = None;

@@ -866,7 +866,10 @@ pub(crate) fn noting_reads<T>(work: impl FnOnce() -> T) -> (T, Vec<rustgis_data:
     let mut run = RunReads::start();
     let done = work();
     let read: Vec<super::gp::ReadNote> = run.end().into_iter().map(|r| r.note).collect();
-    (done, super::gp::tiled_read_notes(&read, "its"))
+    let (plain, losses) = super::gp::tiled_read_said(&read, "its");
+    let plain = plain.into_iter().map(rustgis_data::loss::Note::plain);
+    let losses = losses.into_iter().map(|lost| rustgis_data::loss::Note::loss(lost.code, lost.text));
+    (done, plain.chain(losses).collect())
 }
 
 /// Runs `work` (command `name`'s) so the raster layers read in place it reads are read from their

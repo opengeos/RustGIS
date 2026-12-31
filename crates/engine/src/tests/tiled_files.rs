@@ -3419,6 +3419,38 @@ fn export_raster_of_a_tiled_file_writes_its_full_raster() {
     assert_eq!(losses, vec![LossCode::ApproximatedOverview], "{:?}", said(&s, mark));
 }
 
+/// Export Raster says what scaling a tiled file's values as it read them took away, read whole
+/// or a block at a time, and says nothing of a file that lost none.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_raster_of_a_tiled_file_says_its_scaling_losses() {
+    use rustgis_data::loss::LossCode;
+    const N: u32 = 1100;
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.001, pixel_height: -0.001 };
+    let pam = r#"<PAMDataset><PAMRasterBand band="1"><Scale>2</Scale></PAMRasterBand></PAMDataset>"#;
+    for (label, first, lost) in [("clean", 100.0_f32, false), ("landed", -4999.5_f32, true)] {
+        let d = dir(&format!("export-scale-{label}"));
+        let mut z = vec![50.0_f32; (N * N) as usize];
+        z[0] = first;
+        let r = Raster::new("scaled", N, N, vec![z], gt, Crs::LonLat, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+        let path = d.0.join("scaled.tif");
+        rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+        std::fs::write(path.with_extension("tif.aux.xml"), pam).unwrap();
+        let _held = HeldWhole::at(500_000);
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        assert!(raster(&s, "scaled").preview_ok("test fixture").is_some_and(|r| r.overview.is_some()));
+        for blocks in [false, true] {
+            let _blocks = blocks.then(|| BlocksPast::at(100_000));
+            let out = d.0.join(format!("{blocks}.tif"));
+            let mark = s.notice_mark();
+            s.run("share.exportRaster", &json!({"layer": "scaled", "path": out.display().to_string()})).unwrap();
+            let dropped = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedValue)).count();
+            assert_eq!(dropped, usize::from(lost), "{label}, blocks {blocks}: {:?}", said(&s, mark));
+        }
+    }
+}
+
 /// A block at a time writes the file's own type, or Float32: a `dataType` it wouldn't write is
 /// refused, never silently replaced, both for a type it never writes and for one that can't mark
 /// the file's empty pixels.
