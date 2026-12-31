@@ -14492,7 +14492,7 @@ fn cog_name(url: &str) -> String {
 
 /// Keys declared on `layer.addDownload` only so the app can forward GrADS `"ctl"` options
 /// without raising an unknown-key warning. Without `"ctl"`, nothing on `add_download` applies them.
-/// `"layers"` is an ArcGIS package's, which doesn't come here.
+/// `"layers"` is an ArcGIS package's, added before this; for any other file it is said here too.
 const DOWNLOAD_CTL_ONLY: &[&str] = &["cellSize", "start", "end", "unit", "interval", "format", "layers"];
 
 /// Says, once, any [`DOWNLOAD_CTL_ONLY`] keys given on a non-`"ctl"` `layer.addDownload` call.
