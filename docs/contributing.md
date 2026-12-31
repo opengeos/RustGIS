@@ -1,73 +1,37 @@
 # Contributing
 
-Contributions are welcome. See [AGENTS.md](https://github.com/opengeos/RustGIS/blob/main/AGENTS.md)
-for the conventions.
+Contributions are welcome.
+[CONTRIBUTING.md](https://github.com/opengeos/RustGIS/blob/main/CONTRIBUTING.md) covers what to work
+on and what to propose first; [AGENTS.md](https://github.com/opengeos/RustGIS/blob/main/AGENTS.md)
+has the conventions.
 
 1. Fork the repository and create a branch.
-2. Make your change with tests. [I want to add](#i-want-to-add) says where new code goes. See each
-   new or changed test fail: for a fix, run it without the fix and quote the failure in the pull
-   request's Testing section;
-   for a new check, name a change that breaks what it checks and say the test then fails.
-3. Run `cargo xtask ci` and `pre-commit run --all-files`.
-4. Open a pull request. Rust CI runs on Linux by default. A maintainer can label it `ci:windows`,
-   `ci:macos` or `ci:full` to test those platforms before merging (`ci:windows` tests Windows x64
-   and ARM64); pushes to `main` test them all. `ci:full` also builds the release apps. The nightly
-   workflow tests and release-builds them all when there are new commits, and opens an issue on
-   failure.
-5. The docs workflow builds a site preview when a pull request changes the docs, and the web app
-   in it too when a maintainer adds the `preview` label. A fork's preview needs a maintainer to
-   add `preview` or re-run the workflow, for each new commit. Previews share one origin, so the
-   preview app keeps its settings, including AI provider keys, only until the page closes.
+2. Make your change with tests. [I want to add](#i-want-to-add) says where new code goes.
+3. See each new or changed test fail. For a fix, run the test without the fix and quote the failure
+   in the pull request's Testing section. For a new check, name a change that breaks what it checks
+   and say the test then fails.
+4. Run `cargo xtask ci` and `pre-commit run --all-files`.
+5. Open a pull request.
 
-Pull requests merge through a merge queue: the queue tests each one merged with `main` and the
-pull requests ahead of it, and squash-merges it only if that passes, so two changes that pass apart
-but break together never reach `main`. The queue runs CI's Linux jobs; the Python package, Docker
-images and the phone apps are tested by the push to `main` after the merge. A maintainer's `automerge` label approves a pull request and
-adds it to the queue after its required checks pass. Pushing again removes the label and disables auto-merge; removing the label also
-disables it.
+## After you open a pull request
 
-A maintainer's `claude-autofix` label has Claude bring a pull request up to date: it merges the base
-branch and resolves any conflicts, then fixes the open review comments it agrees with, replies to
-each and resolves the ones it fixed or found already fixed, and pushes the commits to the branch (a
-fork's too, when edits by maintainers are allowed). The label comes off when it's done; add it again
-for another round.
-
-Not every review comment has to be settled before a pull request merges. A quality point (style,
-naming, wording, a refactor, an extra test for code that works) can be left for the **release
-quality pass**: before each release, maintainers gather these from the merged pull requests and fix
-them together. Reply on the comment that it's left for the release quality pass (agents end the
-reply with `<!-- quality-sweep -->`), so it can be found. Bugs, crashes, silent data loss and
-breaks of the rules in AGENTS.md are fixed in the pull request, even when the problem predates it,
-the input that triggers it is rare, the fix needs a wider change or earlier code does the same. A
-defect too large for the pull request gets an issue, filed and linked from the reply, instead of
-the marker.
-
-The Claude review ends each inline comment with its category (`Category: bug`, security,
-performance, quality or agents-md). CI's **Preflight** job (`No defect left for the release quality pass`), which runs on each push and again in the
-merge queue, fails when a reply leaves a bug, security or AGENTS.md finding for the release quality
-pass. A maintainer can override it for one finding by ending a reply in its thread with
-`<!-- deferral-approved -->` and running the check again. The override isn't a reason: it records
-that a maintainer accepts the finding for the release quality pass, or judges it misclassified. A maintainer here is the repository's owner, a member of its organization or a
-collaborator, and the pull request's author may be that maintainer. Comments from
-other reviewers carry no category, so the check lets them through: those reviewers answer the
-reply themselves.
-
-The limits in `xtask/row-uses.txt` and `xtask/memory-limits.txt` only go down. CI's **Preflight**
-job (`No limit raised`), which runs on each push and again in the merge queue, fails when a pull request raises
-or removes one against the base commit; a new memory scenario is fine. A maintainer
-approves a deliberate raise (or a removed scenario) by commenting on the pull request, or reviewing
-it, with the line the failure prints for it on a line of its own, such as
-`<!-- ratchet-raise-approved: xtask/row-uses.txt count=790 -->` (a maintainer as for the deferral
-override above), and the check is run again. The line names the limit and its value, so a later
-push that raises it further needs a new approval.
-
-Changes to saved or generated output must classify each new owning field: address, executable
-parameters, generated text or user data. Use the shared durable-output transaction and keep
-credential removal separate from execution and approval identity. Review every writer that
-consumes the owner, including packages and peer exchange. Reuse a focused regression that checks
-the written output, restoration of live fields on failure, counted notices and clean-input
-silence. Opaque data needs an explicit preservation policy; recursive removal by key name can
-destroy user data.
+- **CI** runs on Linux. A maintainer can add `ci:windows`, `ci:macos` or `ci:full` to test other
+  platforms before merging. [How CI works](building-and-testing.md#how-ci-works) has the details.
+- **A docs change** gets a site preview, and the `preview` label adds the web app to it. A fork's
+  preview needs a maintainer to add `preview` or re-run the workflow, for each new commit. Previews
+  share one origin, so the preview app keeps its settings, including AI provider keys, only until
+  the page closes.
+- **Review comments** about bugs, crashes, silent data loss and the rules in AGENTS.md are fixed in
+  the pull request, even when the problem predates it, the input that triggers it is rare, the fix
+  needs a wider change or earlier code does the same. A defect too large for the pull request gets
+  an issue, linked from the reply.
+- **A quality point** (style, naming, wording, a refactor, an extra test for code that works) can
+  wait for the **release quality pass**, when maintainers fix them together before a release. Say so
+  in a reply to the comment; agents end that reply with `<!-- quality-sweep -->`.
+- **Limits** in `xtask/row-uses.txt` and `xtask/memory-limits.txt` only go down. Raising one needs
+  [a maintainer's approval](maintaining.md#labels-and-approvals).
+- **Merging** goes through a queue, which tests each pull request with `main` and those ahead of it,
+  then squash-merges it. Pushing again takes a queued pull request's `automerge` label off.
 
 ## I want to add
 
@@ -99,37 +63,8 @@ in the crate you are changing. Some additions need
 `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -q`,
 `cargo xtask layers`, `cargo xtask test-hygiene`, `cargo xtask attribution`, `cargo xtask rows`
 and `cargo xtask schema --check`. The pre-commit hooks also check TOML, YAML, JSON, whitespace and large files.
-CI separately builds `rustgis-web` for `wasm32-unknown-unknown` and runs
-`cargo deny --locked check licenses sources` against `deny.toml`, including development
-dependencies. The fuzz workflow applies the same source policy using `fuzz/deny.toml`, which
-also permits NCSA for libFuzzer. Sources are limited to crates.io; an intentional git source needs an explicit
-allowlist entry and a pinned revision. CI also runs `python3 .github/scripts/check-cargo-sources.py`
-to reject repository Cargo configuration with `source`, `paths` or `patch` overrides, including
-case variants of `.cargo/config` and `.cargo/config.toml` used on case-insensitive filesystems.
-Tracked `.cargo` directories must be real directories.
-Config `include` directives are also rejected so those checks cannot be bypassed by loading
-another file; put intentional dependency patches in `Cargo.toml` for review.
-User-level Cargo mirrors are outside this repository check.
-
-CI runs the workspace's tests with [cargo-nextest](https://nexte.st), and `cargo test --doc` for the
-doctests it doesn't run (`.config/nextest.toml`, profile `ci`). Nextest runs a test that fails
-again, up to twice, and a test that passes on a retry is flaky: it is listed in the job summary,
-and on a push to `main` it gets an issue titled `Flaky test: <binary> <test>`. A flaky test is a
-bug to fix, not a retry to rely on; the retries are a stopgap for tests that wait on timers
-(`cargo xtask test-hygiene`) and go back to zero once those are gone. `cargo xtask ci` still runs
-`cargo test` locally.
-
-A pull request's CI runs the tests of the packages it changes and those that depend on them, as
-`cargo xtask changed --list` finds them. The whole workspace is tested for a push to `main`, a
-`ci:` label, a manual run on every platform, a change to `Cargo.lock`, `rust-toolchain*`, `.github/`
-or `.config/`, and a file outside every package that nothing includes. Lint and the wasm build
-always run whole; the licence and schema checks run on pull requests and merge groups only when
-their watched files change. The `Tests pass` job fails when any other job
-does; it is the check to require before merging.
-
-Workflow actions are pinned to full commit SHAs with the previous version or branch in a comment.
-Dependabot's existing GitHub Actions updates keep these pins current. When changing an action,
-resolve the commit in that action's own repository and keep the version comment in step.
+CI adds the web build and the licence checks: see
+[How CI works](building-and-testing.md#how-ci-works).
 
 Other workspace tasks:
 
@@ -153,7 +88,7 @@ to English until the catalogs are updated; see [Languages](i18n.md).
 
 ## Ribbon guidelines
 
-See [Ribbon guidelines](ribbon-guidelines.md).
+They have [a page of their own](ribbon-guidelines.md).
 
 ## Documentation
 

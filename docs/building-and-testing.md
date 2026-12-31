@@ -1,6 +1,6 @@
 # Building and testing
 
-How to build and test faster, and how RustGIS's tests are written. For the checks a pull request
+How to build and test faster, how RustGIS's tests are written, and what CI runs. For the checks a pull request
 needs, see [Developer checks](contributing.md#developer-checks).
 
 ## Faster local builds and test runs
@@ -137,3 +137,42 @@ them all the same way:
 
 To run a failing seed again, or deeper:
 `PROPERTY_SEED=7 PROPERTY_CASES=2000 cargo test -p rustgis-engine --test integration never_silent_roundtrip::`.
+
+## How CI works
+
+The nightly workflow tests and release-builds every platform when there are new commits, and opens an
+issue on failure. Pushes to `main` test every platform too. `ci:windows` tests Windows x64 and ARM64,
+and `ci:full` also builds the release apps. The merge queue runs the Linux jobs; the Python package,
+Docker images and phone apps are tested by the push to `main` after the merge.
+
+CI separately builds `rustgis-web` for `wasm32-unknown-unknown` and runs
+`cargo deny --locked check licenses sources` against `deny.toml`, including development
+dependencies. The fuzz workflow applies the same source policy using `fuzz/deny.toml`, which
+also permits NCSA for libFuzzer. Sources are limited to crates.io; an intentional git source needs an explicit
+allowlist entry and a pinned revision. CI also runs `python3 .github/scripts/check-cargo-sources.py`
+to reject repository Cargo configuration with `source`, `paths` or `patch` overrides, including
+case variants of `.cargo/config` and `.cargo/config.toml` used on case-insensitive filesystems.
+Tracked `.cargo` directories must be real directories.
+Config `include` directives are also rejected so those checks cannot be bypassed by loading
+another file; put intentional dependency patches in `Cargo.toml` for review.
+User-level Cargo mirrors are outside this repository check.
+
+CI runs the workspace's tests with [cargo-nextest](https://nexte.st), and `cargo test --doc` for the
+doctests it doesn't run (`.config/nextest.toml`, profile `ci`). Nextest runs a test that fails
+again, up to twice, and a test that passes on a retry is flaky: it is listed in the job summary,
+and on a push to `main` it gets an issue titled `Flaky test: <binary> <test>`. A flaky test is a
+bug to fix, not a retry to rely on; the retries are a stopgap for tests that wait on timers
+(`cargo xtask test-hygiene`) and go back to zero once those are gone. `cargo xtask ci` still runs
+`cargo test` locally.
+
+A pull request's CI runs the tests of the packages it changes and those that depend on them, as
+`cargo xtask changed --list` finds them. The whole workspace is tested for a push to `main`, a
+`ci:` label, a manual run on every platform, a change to `Cargo.lock`, `rust-toolchain*`, `.github/`
+or `.config/`, and a file outside every package that nothing includes. Lint and the wasm build
+always run whole; the licence and schema checks run on pull requests and merge groups only when
+their watched files change. The `Tests pass` job fails when any other job
+does; it is the check to require before merging.
+
+Workflow actions are pinned to full commit SHAs with the previous version or branch in a comment.
+Dependabot's existing GitHub Actions updates keep these pins current. When changing an action,
+resolve the commit in that action's own repository and keep the version comment in step.

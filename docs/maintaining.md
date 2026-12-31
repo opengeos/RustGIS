@@ -105,6 +105,41 @@ same files. New and changed code follows these rules; not every existing reader 
 - A program RustGIS installs from elsewhere, such as the native GeoLibre runner, is pinned to a
   known release and moved forward by a pull request.
 
+### Saved-file compatibility
+
+`crates/engine/src/project.rs::FORMAT` is the saved-document compatibility version that
+RustGIS writes, separate from the application release version; `READ_FORMAT` is the newest it
+reads. Project, map, layer and style imports check a top-level `format`, and a top-level
+`requires` (the capabilities a document needs, `CAPABILITIES` listing those this RustGIS knows),
+before interpreting their payloads. Missing metadata remains supported legacy content. A style
+file is the bare array of styles unless a style uses a capability; then it is an object holding
+`format`, `requires` and the array as `styles`. Current companion writers keep their existing output.
+Every project serialization, including templates and packages, writes the current `FORMAT`,
+even when the project was loaded from an older supported file.
+These reader checks prepare for future writers; they do not protect already released readers
+or detect new information in files that omit the required version.
+
+When a future change would cause an older reader to misinterpret or lose meaningful saved
+information on resaving, name it in the document's `requires` and add the name to `CAPABILITIES`
+where it is read; a format beyond `READ_FORMAT` is for a change a capability can't describe. This
+includes additive fields that parse successfully but disappear when an older writer saves. Task,
+presentation and notebook (`.rgisnb`) documents follow the same rule; a notebook saved as `.ipynb` has no
+`requires`, and none is checked when it is read. A style file needing
+metadata is written as that object, never as the legacy array, which can't hold it.
+A payload or wrapper for such a new format belongs in that future change. Keep existing legacy
+readers and test that unsupported versions fail before typed deserialization, normalization or
+source reopening, including alternate import and package paths.
+
+Changes to saved or generated output must classify each new owning field: address, executable
+parameters, generated text or user data. Use the shared durable-output transaction and keep
+credential removal separate from execution and approval identity. Review every writer that
+consumes the owner, including packages and peer exchange. Reuse a focused regression that checks
+the written output, restoration of live fields on failure, counted notices and clean-input
+silence. Opaque data needs an explicit preservation policy; recursive removal by key name can
+destroy user data.
+
+### Release fixtures
+
 Keep historical projects and preferences in the
 [release fixtures](../crates/engine/testdata/releases/README.md). These are the original bytes
 written by the release named in each filename: never regenerate, reformat or resave them.
@@ -116,6 +151,8 @@ workflow's artifact to submit the fixtures. Approve the CI runs on the generated
 The `released_projects_and_preferences_still_open` test discovers
 the files by version and checks that the current reader still opens them correctly. Record a skip
 in the fixtures' README and in the test's `SKIPS` when a release has no such file format.
+
+### Capabilities
 
 New project saves, map/layer exports and layout files write format 2. Their `requires` header names only
 features present in the saved payload: `terrain-block`, `terrain-block-shape` (a block
@@ -1142,31 +1179,6 @@ it instead of drawing the active map in the inset. One written in a `language` o
 (#3740) requires `layout-publication-language`, so an older reader refuses it instead of writing
 the sheet's words in English. `null` needs none of them.
 
-### Saved-file compatibility
-
-`crates/engine/src/project.rs::FORMAT` is the saved-document compatibility version that
-RustGIS writes, separate from the application release version; `READ_FORMAT` is the newest it
-reads. Project, map, layer and style imports check a top-level `format`, and a top-level
-`requires` (the capabilities a document needs, `CAPABILITIES` listing those this RustGIS knows),
-before interpreting their payloads. Missing metadata remains supported legacy content. A style
-file is the bare array of styles unless a style uses a capability; then it is an object holding
-`format`, `requires` and the array as `styles`. Current companion writers keep their existing output.
-Every project serialization, including templates and packages, writes the current `FORMAT`,
-even when the project was loaded from an older supported file.
-These reader checks prepare for future writers; they do not protect already released readers
-or detect new information in files that omit the required version.
-
-When a future change would cause an older reader to misinterpret or lose meaningful saved
-information on resaving, name it in the document's `requires` and add the name to `CAPABILITIES`
-where it is read; a format beyond `READ_FORMAT` is for a change a capability can't describe. This
-includes additive fields that parse successfully but disappear when an older writer saves. Task,
-presentation and notebook (`.rgisnb`) documents follow the same rule; a notebook saved as `.ipynb` has no
-`requires`, and none is checked when it is read. A style file needing
-metadata is written as that object, never as the legacy array, which can't hold it.
-A payload or wrapper for such a new format belongs in that future change. Keep existing legacy
-readers and test that unsupported versions fail before typed deserialization, normalization or
-source reopening, including alternate import and package paths.
-
 ## New dependencies
 
 A proposal for a dependency answers:
@@ -1210,6 +1222,37 @@ a new release instead. To try the packaging locally:
 cargo build --release --locked -p rustgis -p rustgis-cli
 packaging/package.sh <version>  # writes dist/ for the host platform
 ```
+
+## Labels and approvals
+
+The `automerge` label approves a pull request and adds it to the merge queue after its required
+checks pass. Pushing again removes the label and disables auto-merge; removing the label also
+disables it.
+
+A maintainer's `claude-autofix` label has Claude bring a pull request up to date: it merges the base
+branch and resolves any conflicts, then fixes the open review comments it agrees with, replies to
+each and resolves the ones it fixed or found already fixed, and pushes the commits to the branch (a
+fork's too, when edits by maintainers are allowed). The label comes off when it's done; add it again
+for another round.
+
+The Claude review ends each inline comment with its category (`Category: bug`, security,
+performance, quality or agents-md). CI's **Preflight** job (`No defect left for the release quality pass`), which runs on each push and again in the
+merge queue, fails when a reply leaves a bug, security or AGENTS.md finding for the release quality
+pass. A maintainer can override it for one finding by ending a reply in its thread with
+`<!-- deferral-approved -->` and running the check again. The override isn't a reason: it records
+that a maintainer accepts the finding for the release quality pass, or judges it misclassified. A maintainer here is the repository's owner, a member of its organization or a
+collaborator, and the pull request's author may be that maintainer. Comments from
+other reviewers carry no category, so the check lets them through: those reviewers answer the
+reply themselves.
+
+The limits in `xtask/row-uses.txt` and `xtask/memory-limits.txt` only go down. CI's **Preflight**
+job (`No limit raised`), which runs on each push and again in the merge queue, fails when a pull request raises
+or removes one against the base commit; a new memory scenario is fine. A maintainer
+approves a deliberate raise (or a removed scenario) by commenting on the pull request, or reviewing
+it, with the line the failure prints for it on a line of its own, such as
+`<!-- ratchet-raise-approved: xtask/row-uses.txt count=790 -->` (a maintainer as for the deferral
+override above), and the check is run again. The line names the limit and its value, so a later
+push that raises it further needs a new approval.
 
 ## Review outcomes
 
