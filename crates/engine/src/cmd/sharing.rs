@@ -2858,7 +2858,7 @@ pub(super) fn viewpoint(at: &rustgis_map::Camera, view: (f64, f64), ground: f64,
     let size = |v: f64| if v.is_finite() { v.clamp(1.0, 1e6) } else { 1.0 };
     let (w, h) = (size(view.0), size(view.1));
     let distance = h / 2.0 / rustgis_map::camera::TAN_HALF_FOV * ground;
-    let distance = if distance.is_finite() { distance.clamp(1.0, 1e9) } else { 1e6 };
+    let distance = if distance.is_finite() { distance.clamp(1e-6, 1e9) } else { 1e6 };
     let (bearing, pitch) = (at.bearing.to_radians(), at.pitch.to_radians());
     // Backed off from the centre against the heading, and raised.
     let (heading_x, heading_z) = (bearing.sin(), -bearing.cos());
@@ -2870,7 +2870,8 @@ pub(super) fn viewpoint(at: &rustgis_map::Camera, view: (f64, f64), ground: f64,
     let camera = json!({"name": "View", "type": "perspective", "perspective": {
         "yfov": 2.0 * rustgis_map::camera::TAN_HALF_FOV.atan(),
         "aspectRatio": w / h,
-        "znear": (distance / 1000.0).max(0.01),
+        // Well before what it looks at, closer than a metre too.
+        "znear": (distance / 1000.0).max(0.01).min(distance / 10.0),
     }});
     let node = json!({"name": "View", "camera": 0, "translation": position, "rotation": looking(bearing, pitch)});
     (camera, node)

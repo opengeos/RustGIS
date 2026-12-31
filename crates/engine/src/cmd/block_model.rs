@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::{f, ps};
 use crate::Session;
+use crate::notice_text::NoticeText;
 
 /// The texture's pixels on the block's longer side when none is given, and the range allowed.
 const TEXTURE: f64 = 4096.0;
@@ -117,22 +118,28 @@ impl Listed {
         }
     }
 
-    /// The names of these layers that `map`, showing them, doesn't draw in a view of `camera`:
-    /// outside their scale or zoom range, or a tile layer off its date or that failed.
+    /// The names of these layers that `map`, showing them, didn't draw in a view of `camera` just
+    /// rendered: outside their scale or zoom range, or a tile layer off its date or none of whose
+    /// tiles could be read. What was drawn only in part is the render's to say.
     fn undrawn(&self, map: &rustgis_map::Map, camera: &rustgis_map::Camera) -> Vec<String> {
         use rustgis_render::rustgis_tiles::template::{style_zoom, zoom_for};
         let scale = map.ground_res_at(camera) / rustgis_geom::PIXEL_M;
-        // As the tile layers choose their zoom: from their coarsest on (a style and an archive have
-        // their own, unknown here).
+        // As the tile layers choose their zoom: from their coarsest on, the layer's own or its
+        // source's as the render read it (a style's layers each have theirs, not judged here).
         let too_far = |t: &rustgis_map::TileLayer| {
-            let z = match t.kind {
-                rustgis_map::TileKind::Vector => style_zoom(camera.res).floor() as u8,
-                _ => zoom_for(camera.res, t.tile_size, t.max_zoom),
+            let range = if super::tiles::takes_zoom_range(t) {
+                Some((t.min_zoom, t.max_zoom, (t.kind != rustgis_map::TileKind::Vector).then_some(t.tile_size)))
+            } else {
+                rustgis_render::rustgis_tiles::source::cached_range(&rustgis_render::tile_spec(t))
             };
-            super::tiles::takes_zoom_range(t) && (z < t.min_zoom || style_zoom(camera.res) + 0.5 < f32::from(t.min_zoom))
+            range.is_some_and(|(min, max, size)| {
+                let z = size.map_or(style_zoom(camera.res).floor() as u8, |size| zoom_for(camera.res, size, max));
+                z < min || style_zoom(camera.res) + 0.5 < f32::from(min)
+            })
         };
+        let left_out = |t: &rustgis_map::TileLayer| !t.draws() || too_far(t) || rustgis_render::tile_fetch_error(t).is_some();
         let layers = map.layers.iter().filter(|l| self.layers.contains(&l.id) && !map.draws_at(l, scale)).map(|l| l.name.clone());
-        let tiles = map.tiles.iter().enumerate().filter(|(i, t)| self.tiles.contains(i) && (!t.draws() || too_far(t)));
+        let tiles = map.tiles.iter().enumerate().filter(|(i, t)| self.tiles.contains(i) && left_out(t));
         layers.chain(tiles.map(|(_, t)| t.name.clone())).collect()
     }
 }
@@ -210,6 +217,9 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
     Ok(Box::new(move || {
         let mut notes = Vec::new();
         let mut draw_notes = Vec::new();
+        // What is said once the file is written, each with its loss code, as text a translated
+        // interface can show in its language.
+        let mut said: Vec<(Option<rustgis_data::loss::LossCode>, NoticeText)> = Vec::new();
         let written = (|| {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             if round {
@@ -264,20 +274,25 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
             let above = rustgis_map::Camera::new(centre, res);
             if let Some(listed) = &listed {
                 listed.show(&mut map);
+            }
+            let view = rustgis_render::View { width: tw, height: th, pixels_per_point: 1.0, camera: above, sky: false };
+            let placed = rustgis_render::render_placed(&mut map, &view)?;
+            if let Some(listed) = &listed {
                 let undrawn = listed.undrawn(&map, &above);
                 if !undrawn.is_empty() {
-                    draw_notes.push(rustgis_data::loss::Note::loss(
-                        rustgis_data::loss::LossCode::DroppedLayer,
-                        format!(
-                            "{path}: {} of the layers listed aren't in the texture (outside their scale or zoom range at its size, off their date, or their tiles can't be read): {}",
-                            undrawn.len(),
-                            crate::names_said(&undrawn)
+                    said.push((
+                        Some(rustgis_data::loss::LossCode::DroppedLayer),
+                        NoticeText::format(
+                            "{path}: {count} of the layers listed aren't in the texture (outside their scale or zoom range at its size, off their date, or their tiles can't be read): {layers}",
+                            [
+                                ("path", path.clone().into()),
+                                ("count", undrawn.len().to_string().into()),
+                                ("layers", crate::names_said(&undrawn).into()),
+                            ],
                         ),
                     ));
                 }
             }
-            let view = rustgis_render::View { width: tw, height: th, pixels_per_point: 1.0, camera: above, sky: false };
-            let placed = rustgis_render::render_placed(&mut map, &view)?;
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let png = rustgis_render::png::within(&placed.pixmap, &no_limit)?;
             let sw = rustgis_geom::merc_to_lonlat(Coord::new(x0, y0));
@@ -327,11 +342,17 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
             if pending {
                 notes.push((warn, format!("{path}: elevation tiles were still on their way, so part of the ground is coarser or at 0: export again once the map has drawn them")));
             }
-            let info = rustgis_data::diagnostics::Severity::Info;
             if night {
-                notes.push((
-                    info,
-                    format!("{path}: the sun is below the horizon at the view's time, so the model has the terrain's light instead (azimuth {azimuth:.0}°, altitude {altitude:.0}°)"),
+                said.push((
+                    None,
+                    NoticeText::format(
+                        "{path}: the sun is below the horizon at the view's time, so the model has the terrain's light instead (azimuth {azimuth}°, altitude {altitude}°)",
+                        [
+                            ("path", path.clone().into()),
+                            ("azimuth", format!("{azimuth:.0}").into()),
+                            ("altitude", format!("{altitude:.0}").into()),
+                        ],
+                    ),
                 ));
             }
             if round {
@@ -340,14 +361,39 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
                     format!("{path}: the block is {cut} on the map but the box round it in the model, based below all its ground: {kind} aren't in the model yet"),
                 ));
             }
-            notes.push((info, format!("{path}: the ground with the map as its texture, the walls and the base, with the view's camera and light; its sky, fog and shadows are left to the 3D viewer")));
+            said.push((
+                None,
+                NoticeText::format(
+                    "{path}: the ground with the map as its texture, the walls and the base, with the view's camera and light; its sky, fog and shadows are left to the 3D viewer",
+                    [("path", path.clone().into())],
+                ),
+            ));
             let triangles: usize = [&ground_mesh, &base].into_iter().chain(&walls).map(|m| m.tris.len() / 3).sum();
             Ok(json!({"path": path, "bytes": bytes.len(), "texture": [tw as u32, th as u32], "grid": [nx, ny], "triangles": triangles}))
         })();
         if written.is_err() {
             notes.clear();
+            said.clear();
         }
-        super::exports::drawn_with_notes(std::slice::from_ref(&map), notes, draw_notes, written, path)
+        let mut wrote = super::exports::drawn_with_notes(std::slice::from_ref(&map), notes, draw_notes, written, path)?;
+        wrote.refused_notes.extend(said.iter().map(|(loss, text)| rustgis_data::loss::Note {
+            loss: *loss,
+            text: text.english(),
+            tally: None,
+        }));
+        let exported = wrote.then.take();
+        wrote.then = Some(Box::new(move |s: &mut Session, answer: &mut Value| {
+            let mark = s.notice_mark();
+            for (loss, text) in said {
+                match loss {
+                    Some(code) => s.notify_loss(code, text),
+                    None => s.notify_text(text, false),
+                }
+            }
+            s.retain_written_notices(mark);
+            exported.map_or(Ok(()), |exported| exported(s, answer))
+        }));
+        Ok(wrote)
     }))
 }
 

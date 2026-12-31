@@ -333,8 +333,8 @@ model has three meshes: **Ground**, the ground inside the block's box on the gri
 lays it on, with the map drawn top down over the box as its texture (its layers, symbology and
 labels, without the scale bar or the credits, at `"texture"` pixels on the box's longer side,
 default 4096, 256 to 8192; `"layers"`, as `["Soils", "Roads"]`, names the layers it draws in place
-of the visible ones, over the map's own basemap: a web basemap or another tile layer too is drawn
-only when listed, by its name); **Walls**, the box's four sides from the ground's edge down to the
+of the visible ones, over the built-in basemap (Paper, Ocean and so on): a basemap from the web is
+a tile layer, drawn only when listed, by its name); **Walls**, the box's four sides from the ground's edge down to the
 base, in the walls' colour, or, when a polygon layer colours them (`"walls": {"layer": …}`), each
 side with a picture of the classes, hatches and contacts the map shows on it, unlit and at the
 ground texture's pixel size; and **Base**, flat at the block's base. The texture holds no light:

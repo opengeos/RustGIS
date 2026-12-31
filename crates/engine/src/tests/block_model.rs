@@ -615,6 +615,16 @@ fn the_models_camera_frames_the_ground_as_the_view_does() {
         seen += 1;
     }
     assert!(seen > 1000, "only {seen} points in view");
+    // At the closest scale, where the eye is centimetres from the ground: as far as shows it.
+    let res = rustgis_map::camera::MIN_RES;
+    s.map_mut().camera = rustgis_map::Camera { center: centre, res, bearing: 0.0, pitch: 0.0 };
+    let (doc, _) = exported(&mut s, "camera-near.glb", json!({}));
+    let [_, height, _] = numbers(&node(&doc, "View")["translation"]);
+    let shown = height / focal;
+    let want = s.map().ground_res_at(&s.map().camera);
+    assert!((shown / want - 1.0).abs() < 1e-3, "{shown} m a pixel, not {want}");
+    let near = doc["cameras"][0]["perspective"]["znear"].as_f64().unwrap();
+    assert!(near > 0.0 && near < height, "{near} of {height}");
 }
 
 #[test]
@@ -655,6 +665,10 @@ fn the_models_light_is_the_terrains_or_the_sun_of_the_views_time() {
     let (doc, _) = exported(&mut s, "light.glb", json!({}));
     assert!(near(toward(&doc), at(120.0, 30.0), 1e-9), "{:?}", toward(&doc));
     assert_eq!(said(&s, mark), 1, "{:?}", s.notices_since(mark));
+    // As text to translate, its numbers apart from its words.
+    let templates: Vec<_> = s.notices_since(mark).iter().filter_map(|n| n.translated(|key, _| key.to_string())).collect();
+    assert!(templates.iter().any(|t| t.contains("(azimuth {azimuth}°, altitude {altitude}°)")), "{templates:?}");
+    assert!(templates.iter().any(|t| t.contains("with the view's camera and light")), "{templates:?}");
 }
 
 /// The PNG of the ground's texture.
@@ -709,6 +723,8 @@ fn the_texture_draws_the_layers_listed_hidden_or_not_and_no_others() {
     let said: Vec<_> = notices.iter().filter(|n| n.text.contains("3 of the layers listed")).collect();
     assert_eq!(said.iter().map(|n| n.loss()).collect::<Vec<_>>(), [Some(rustgis_data::loss::LossCode::DroppedLayer)], "{notices:?}");
     assert!(["units", "City", "Dated"].iter().all(|name| said[0].text.contains(name)), "{}", said[0].text);
+    let template = said[0].translated(|key, _| key.to_string()).unwrap();
+    assert!(template.starts_with("{path}: {count} of the layers listed") && template.ends_with(": {layers}"), "{template}");
 }
 
 #[test]

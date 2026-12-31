@@ -213,6 +213,22 @@ pub fn cached_zoom_error(spec: &Spec) -> Option<String> {
     cached_notices(spec, Source::zoom_error)
 }
 
+/// The coarsest and finest zoom, and the tile size of picture tiles, of the one source a layer's
+/// address was resolved to (a TileJSON, an archive or a GeoTIFF has its own range), from the
+/// resolution already used for drawing. `None` for a style, which may have several, and before a
+/// draw has read it.
+pub fn cached_range(spec: &Spec) -> Option<(u8, u8, Option<u32>)> {
+    if spec.kind == Kind::Style {
+        return None;
+    }
+    let r = resolved().lock().unwrap_or_else(|e| e.into_inner()).get(&spec.key()).cloned()?;
+    r.style.sources.iter().find_map(|(_, src)| match src {
+        Source::Raster { min_zoom, max_zoom, tile_size, .. } => Some((*min_zoom, *max_zoom, Some(*tile_size))),
+        Source::Vector { min_zoom, max_zoom, .. } => Some((*min_zoom, *max_zoom, None)),
+        _ => None,
+    })
+}
+
 /// What is known of a tile source's attribution without starting network fetches or waiting on I/O.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KnownAttribution {
