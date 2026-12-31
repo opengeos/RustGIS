@@ -5972,7 +5972,30 @@ mod tests {
         assert_eq!(chunked_rows, expected);
 
         // 3) Callback `decoder` byte count includes undelivered decoded shapes in the 4096-row
-        //    parallel chunk, so the first row reports more pending bytes than the 4096th row.
+        //    parallel chunk: compare row 0's count directly against serial decoding (which holds
+        //    only the single delivered row, so any excess on row 0 is pending decoded shapes).
+        let serial_probe = std::sync::Arc::new(crate::progress::tests::Counted::default());
+        let mut serial_counts = Vec::new();
+        let mut checks_before_row0 = 0u64;
+        {
+            let probe: std::sync::Arc<dyn crate::progress::Probe> = serial_probe.clone();
+            let _guard = crate::progress::install(Some(probe));
+            let check = |_: usize| Ok(());
+            let mut visit = |_: Feature, decoder_bytes: usize| {
+                if serial_counts.is_empty() {
+                    checks_before_row0 = serial_probe.checks.load(std::sync::atomic::Ordering::Relaxed);
+                }
+                serial_counts.push(decoder_bytes);
+                Ok(())
+            };
+            let sink = crate::source::chunk_memory::ReadRows::Whole {
+                check_workspace: &check,
+                workspace_left: None,
+                visit: &mut visit,
+                split: None,
+            };
+            src.visit_rows_on(1, None, sink, None).unwrap();
+        }
         let mut decoder_counts = Vec::new();
         {
             let check = |_: usize| Ok(());
@@ -5989,21 +6012,30 @@ mod tests {
             src.visit_rows_on(4, None, sink, None).unwrap();
         }
         assert_eq!(decoder_counts.len(), n);
+        assert_eq!(serial_counts.len(), n);
         assert!(
-            decoder_counts[0] > decoder_counts[4095],
-            "first delivered row ({}) should count more pending decoded shapes than row 4095 ({})",
+            decoder_counts[0] > serial_counts[0],
+            "parallel row 0 ({}) should exceed serial row 0 ({}) by the undelivered chunk shapes",
             decoder_counts[0],
-            decoder_counts[4095],
+            serial_counts[0],
         );
 
-        // 4) Cancelling inside parallel WKB decode stops with `DataError::Cancelled`.
-        let cancelled_probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(1), ..Default::default() });
+        // 4) Cancelling inside parallel WKB decode workers stops before row 0 is delivered.
+        //    `checks_before_row0 + 5` passes all row-group/column-read checks and triggers inside
+        //    the chunk's worker decode loop (which checks every 64 rows, 64 times per 4096-row chunk).
+        let cancelled_probe =
+            std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(checks_before_row0 + 5), ..Default::default() });
         let _guard = crate::progress::install(Some(cancelled_probe));
         let check = |_: usize| Ok(());
-        let mut visit = |_: Feature, _: usize| Ok(());
+        let mut delivered = 0usize;
+        let mut visit = |_: Feature, _: usize| {
+            delivered += 1;
+            Ok(())
+        };
         let sink =
             crate::source::chunk_memory::ReadRows::Whole { check_workspace: &check, workspace_left: None, visit: &mut visit, split: None };
         assert!(matches!(src.visit_rows_on(4, None, sink, None), Err(DataError::Cancelled)));
+        assert_eq!(delivered, 0, "worker-thread cancellation must stop before delivering row 0");
     }
 
     /// A row group ends at [`WRITE_GROUP_ROWS`] rows or before the row that would take it past

@@ -4902,7 +4902,10 @@ fn materialize_copy(
                 }
                 let mut buf = Vec::new();
                 buf.try_reserve_exact(usize::try_from(meta.len()).ok()?).ok()?;
-                std::io::Read::read_to_end(&mut file, &mut buf).ok()?;
+                std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, overlap_limit.saturating_add(1)), &mut buf).ok()?;
+                if buf.len() as u64 > overlap_limit {
+                    return None;
+                }
                 Some((std::sync::Arc::new(buf), Some(meta)))
             })
             .flatten();
