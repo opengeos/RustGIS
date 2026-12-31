@@ -366,8 +366,8 @@ impl<'a> RowValues<'a> {
         let mut at = [ends; 2];
         for (run, end) in ends.map(|vertex| self.run(vertex)).into_iter().zip(0..) {
             let Some(run) = run else { continue };
-            for ((list, at), read) in [self.lists.0, self.lists.1].into_iter().zip(&mut at).zip(&mut self.read) {
-                let (Some(list), Some(vertex)) = (list, at.get_mut(end)) else { continue };
+            for ((list, pair), read) in [self.lists.0, self.lists.1].into_iter().zip(&mut at).zip(&mut self.read) {
+                let (Some(list), Some(vertex)) = (list, pair.get_mut(end)) else { continue };
                 let real = |v: &usize| list.get(*v).is_some_and(|v| v.is_finite());
                 if !real(vertex) {
                     *vertex = run.clone().filter(real).min_by_key(|v| v.abs_diff(*vertex)).unwrap_or(*vertex);

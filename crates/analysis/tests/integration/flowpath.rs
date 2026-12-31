@@ -166,8 +166,11 @@ fn a_height_lost_at_a_repeated_end_is_counted() {
             let said: Vec<_> = r.losses.iter().filter(|l| l.code == LossCode::DroppedZm).map(|l| l.text.as_str()).collect();
             if other != 7.0 {
                 let Output::Layer(out) = &r.output else { panic!("a layer") };
-                assert!(out.features.rows().all(|row| row.zm().is_none_or(|zm| zm.z().unwrap().iter().all(|z| *z == 3.0))), "{at} {other}");
-                assert!(out.features.rows().any(|row| row.has_zm()), "{at} {other}");
+                assert!(
+                    out.features.rows().all(|row| row.zm().is_some_and(|zm| zm.z().unwrap().iter().all(|z| *z == 3.0))),
+                    "{at} {other}"
+                );
+                assert_eq!(out.features.len(), 3, "{at} {other}");
             }
             if lost > 0 {
                 assert!(matches!(&said[..], [t] if t.contains("1 point(s) lost a height or measure")), "{at} {other}: {said:?}");
