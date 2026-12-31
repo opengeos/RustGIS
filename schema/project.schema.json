@@ -1619,7 +1619,8 @@
           "blend-add",
           "feature-blend",
           "blend-tones",
-          "select-table"
+          "select-table",
+          "delete-table-rows"
         ],
         "type": "string"
       },
@@ -1909,7 +1910,8 @@
     "blend-add",
     "feature-blend",
     "blend-tones",
-    "select-table"
+    "select-table",
+    "delete-table-rows"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2
