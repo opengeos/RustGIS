@@ -140,7 +140,11 @@ given as `mask` by a saved `layer.tone` step),
 `layer.blend`, `map.addTiles` or `map.setTiles` step),
 `feature-blend` (a layer whose features blend with each other, stored as `feature_blend` or set as
 `features` by a saved `layer.blend` step),
+`blend-tones` (a layer or tile layer blended with Soft Light, Hard Light, Color or Luminosity, or a
+layer's features so, stored or set by the same steps),
 `layer-credit` (a layer's own credit, stored as `credit` or set by a saved `layer.credit` step),
+`layer-credit-sources` (the credits a layer made from others joins, stored as `credit_sources`: an
+older reader shows the same text and would save it without the list, which can't be had back),
 `add-data-credit` (a saved `layer.addData` or `layer.addDataBytes` step with `"credit"`, except
 `null`: a reader with `layer-credit` alone would add the data without it),
 `unique-keep-order` (Unique Values classes kept in the order they are listed in, stored as
@@ -310,6 +314,10 @@ without them.
 Projects, map files and layer files with a GrADS descriptor added by path with `"undef": false`
 (#3888) require `grads-undef-kept`: the layer keeps the descriptor's `UNDEF` cells as values, and an
 older reader refuses it instead of reading them as no data and saving it again without the choice.
+The same files with a GrADS descriptor added by path with `"variable"` or `"index"` require
+`grads-grid`, as does a saved `layer.addData`, `layer.addUrl` or `layer.addDownload` command that
+gives either, and a saved `layer.repairSource` whose `"table"` names a grid of a descriptor: an older
+reader would read the first variable, level and time instead.
 By address the grid is kept as a GeoTIFF with no no-data value, which needs nothing. A saved
 `layer.addData`, `layer.addUrl` or `layer.addDownload` command with `"undef"` needs nothing either:
 an older RustGIS says it ignores the key when it runs.
@@ -430,12 +438,25 @@ saving it again without it. Saved `layout.addElement` and `layout.update` comman
 alignment needs nothing. A saved `layout.import` whose `text` has a justified text requires it as
 well, and a layout file (`.rgislayout`) with one lists it in its header.
 
+A text with a polygon boundary requires `layout-text-polygon` in a project, a layout file
+or a layout saved as a report template. The optional `flowPolygon` array holds 3 to 128
+corners in fractions of the text box, measured from its top left. The source stays in
+`text`, including words outside the polygon. Saved `layout.addElement` and `layout.update`
+commands giving a boundary require it, as do inline layouts in `layout.import` and
+`report.existingTemplate`, including in scripts. Omission leaves a boundary unchanged on
+update. An explicit `null` removes it. Rectangular text requires no new capability.
+
 Projects with a layout text whose marks are read (`markup` on a text element, #5198) require
 `layout-text-markup`, so an older reader refuses them instead of drawing the marks as typed and
 saving it again without it. Saved `layout.addElement` and `layout.update` commands with
 `"markup": true` require it too, since an older reader ignores the key; `false` and `null` need
 nothing. A saved `layout.import` whose `text` has such a text requires it as well, and a layout
-file (`.rgislayout`) with one lists it in its header.
+file (`.rgislayout`) with one lists it in its header. A part in a size of its own
+(`{size=8}…{/size}`) requires `layout-text-markup-size` besides, since a reader of the other marks
+draws that one as typed, also with nothing in it: in a layout, a layout file or a saved
+`layout.import`, and in a saved `layout.addElement` with `"markup": true` or `layout.update` without
+`"markup": false` whose `text` has one. A saved `layout.update` with `"markup": true` and no `text`
+requires it too, since the element it changes, known only when it runs, may hold one.
 
 Projects with a layout text drawn as typed (`literal` on a text element, #5303) require
 `layout-text-literal`, so an older reader refuses them instead of filling in its dynamic text and
@@ -557,6 +578,15 @@ commands with a non-null `"table"` (including inside tasks, notebooks, models an
 require it too, so an older reader refuses them instead of ignoring `"table"` and querying the
 active layer. A project whose tables and saved commands use neither omits the field and requires
 nothing for it.
+
+A saved `select.byAttributes` with a non-null `"table"` (#4254, #4602) requires `select-table`, so
+an older reader refuses the project instead of ignoring `"table"` and selecting in a layer. A
+`"layer"` that names a standalone table requires nothing: the saved command doesn't say which it is.
+
+The cell that a saved `notebook.addCell` or `notebook.editCell` writes requires what its command
+lines would where they are saved themselves (#4602). A cell added as text requires nothing. A cell
+whose lines write command lines in another cell isn't followed: it requires every capability, as
+created task steps that create steps again do.
 
 Projects with a layout table whose columns are chosen (`fields` on a table element), whose text
 isn't 8 points (`text_size`) or whose header is off (`header`) require `layout-table-look`, so an
@@ -1040,9 +1070,8 @@ saved presentation with one in a map page's title requires it too, and so does a
 `presentation.mapPage` or `presentation.updatePage` whose `title` holds one, or a saved
 `presentation.import` whose `text` has such a map page (a blank page's text is drawn with no map
 frame, so no figure fills in there). Other braces (`{scale}`, `{foo}`, `{count:}`) need nothing.
-Files read by `path` are not looked into, as for every other layout capability, and a
-presentation file (`.rgispres`) has no header to list a capability in, so an older reader opens one
-with the token printed as written.
+Files read by `path` are not looked into, as for every other layout capability. A presentation file
+(`.rgispres`) with one in a map page's title lists it in its header.
 
 Projects, map files and layer files with a layer or table held in a coordinate system of its own
 (`Dataset::held_in`: a file's system, kept since #2580) save its features in that system, exactly,

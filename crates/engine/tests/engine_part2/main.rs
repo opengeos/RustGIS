@@ -9,9 +9,13 @@ use serde_json::{Value, json};
 
 mod arc_grid;
 mod city_model_group;
+mod elevation_tiles;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_own_source;
+#[cfg(not(target_arch = "wasm32"))]
+mod export_selected;
 mod formats_out;
+mod frame_export_limits;
 mod grads;
 mod graphics_delete;
 #[cfg(not(target_arch = "wasm32"))]
@@ -19,14 +23,44 @@ mod hdf4;
 #[cfg(not(target_arch = "wasm32"))]
 mod held_databases;
 mod label_keys;
+mod mercator_terrain;
 mod mosaic_operator;
+#[path = "../../../../tests/support/ogc_server.rs"]
+mod ogc_server;
 mod own_grid_edits;
 mod own_segments;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../common/process_fixture.rs"]
+mod process_fixture;
 mod qgis_atlas;
+mod qgis_services;
+#[path = "../common/range_server_fixture.rs"]
+mod range_server_fixture;
+mod raster_mask;
 #[cfg(not(target_arch = "wasm32"))]
 mod remembered_database_packets;
+mod reverse_geocode;
+mod scaled_tiles;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../common/scene_export_fixture.rs"]
+mod scene_export_fixture;
+#[cfg(not(target_arch = "wasm32"))]
+mod scene_losses;
+mod service_discovery;
+mod service_feature_reads;
 #[cfg(not(target_arch = "wasm32"))]
 mod sources_own;
+#[path = "../common/symbology_dem.rs"]
+mod symbology_dem;
+mod terrain_edges;
+mod tile_fetch_error;
+mod tile_json_zoom;
+mod transparent_export;
+mod unplaced_read_coded;
+#[cfg(not(target_arch = "wasm32"))]
+mod wfs_cut_answers;
+mod zip_geotiff;
+mod zm_exports;
 
 #[test]
 fn area_rules_refuse_ambiguous_geometry_during_edits() {
@@ -2691,6 +2725,8 @@ fn expression_keys_are_marked_by_their_type() {
         "layer.definitionQuery where",
         "layer.symbolBy angle",
         "layer.symbolBy fill",
+        "layer.symbolBy gradientFrom",
+        "layer.symbolBy gradientTo",
         "layer.symbolBy size",
         "layer.symbolBy stroke",
         "layer.symbolBy strokeWidth",
@@ -2931,7 +2967,7 @@ fn geojson_collection_import_reports_loss_even_without_surviving_geometry() {
     let mut s = new_session(Project::default());
     s.run("layer.addDataText", &json!({"fileName":"collection.geojson", "text":collection.to_string()})).unwrap();
     let dropped = rustgis_data::loss::LossCode::DroppedFeature;
-    assert_eq!(s.notices.iter().filter(|n| n.loss() == Some(dropped) && n.text.contains("1 features had unreadable geometry")).count(), 1);
+    assert_eq!(s.notices.iter().filter(|n| n.loss() == Some(dropped) && n.text.contains("1 feature had unreadable geometry")).count(), 1);
     assert!(s.map().layers.is_empty(), "a partial geometry must never become a layer");
 
     let mut clean = new_session(Project::default());
@@ -9371,7 +9407,7 @@ fn a_pdf_is_added_back_as_a_raster() {
             place,
             layers,
             None,
-            true,
+            &Default::default(),
         )
         .unwrap();
         let id = s.download_started();
@@ -9481,7 +9517,7 @@ fn an_uploaded_or_downloaded_pdf_with_layers_is_added_as_a_group_of_them() {
         place,
         layers_wanted,
         None,
-        true,
+        &Default::default(),
     )
     .unwrap();
     let mut d = new_session(Project::default());

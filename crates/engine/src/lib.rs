@@ -678,7 +678,7 @@ pub(crate) fn in_place_overview(d: &rustgis_data::raster::Raster, tools_read_fil
     let (w, h) = (d.width, d.height);
     Some(if tools_read_file {
         format!(
-            "read in place: the map draws its {fw} × {fh} pixels as it needs them, and geoprocessing tools, Line Of Sight (except in the app from a script, the Assistant or an attached agent) and the commands that make a raster read the file (at the finest level they can hold, GeoLibre tools whole), while statistics, histograms, the Profile pane, plugin tools, Build Mosaic, Train Deep Learning Model, Polygons to Raster's template grid and other raster commands read a {w} × {h} overview"
+            "read in place: the map draws its {fw} × {fh} pixels as it needs them, and geoprocessing tools, Line Of Sight (except in the app from a script, the Assistant or an attached agent), Export Raster and the commands that make a raster read the file (at the finest level they can hold, GeoLibre tools whole), while statistics, histograms, the Profile pane, plugin tools, Build Mosaic, Train Deep Learning Model, Polygons to Raster's template grid and other raster commands read a {w} × {h} overview"
         )
     } else {
         format!(
@@ -1309,6 +1309,9 @@ pub struct Session {
     pub new_map_basemap: Option<rustgis_map::Basemap>,
     /// The paper colour new maps get when `new_map_basemap` is the blank one; none is the theme's.
     pub new_map_paper: Option<rustgis_map::Rgba>,
+    /// The projection and longitude/latitude extent New Map and New Project give a map, when a setup
+    /// file names them; a project's coordinate system comes before both.
+    pub new_map_view: (Option<rustgis_map::Projection>, Option<rustgis_geom::Extent>),
     pub path: Option<PathBuf>,
     /// What was run in this session (#797), whatever project was open: kept in memory only, so
     /// a saved or shared project carries none of it.
@@ -1896,6 +1899,9 @@ pub struct Session {
     /// Original grids read by a script worker and consumed at landing without file I/O.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) grids_ahead: Option<image_grid::Ahead>,
+    /// Geocoder answers a script worker fetched, taken as the live script reaches their lines.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) geocodes_ahead: Option<cmd::geocode::Ahead>,
     /// The zones' spectral means a script read on that copy, which its run here takes
     /// ([`cmd::imagery::ZonesAhead`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -2454,6 +2460,7 @@ impl Session {
             project,
             new_map_basemap: None,
             new_map_paper: None,
+            new_map_view: (None, None),
             basemap_choices: 0,
             path: None,
             log: project_log::SessionLog::default(),
@@ -2699,6 +2706,8 @@ impl Session {
             files_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             grids_ahead: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            geocodes_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             zones_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -6970,6 +6979,12 @@ impl Session {
                     .map(|r| rustgis_map::Ramp::Custom(Box::new(r.clone())))
             })
             .ok_or_else(|| format!("unknown colour scheme '{name}'"))
+    }
+
+    /// Puts `state` in place of which extensions are on, giving what was: for the front end to read
+    /// something as if they were others, then put it back.
+    pub fn replace_extensions(&mut self, state: extensions::State) -> extensions::State {
+        std::mem::replace(&mut self.extensions, state)
     }
 
     /// Which extensions are on (#1752).

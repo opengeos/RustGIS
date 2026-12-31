@@ -515,6 +515,22 @@ fn eval_command_step(
         }
         return;
     }
+    if let Some(cell) = written_cell(id, params) {
+        // Each line parsed once here, not once for each check. A line that writes a cell again is
+        // left to `collect_opened_project` below.
+        for line in cell.lines().take(crate::cmd::workflows::MAX_SCRIPT_LINES) {
+            if let Some(Ok((line_id, line_params))) = crate::script_line(line)
+                && written_cell(&line_id, &line_params).is_none()
+            {
+                eval_command_step(found, export_order, opened, reads, inline, depth, script_depth, &line_id, &line_params);
+            }
+        }
+        for (hit, &(_, uses)) in found.iter_mut().zip(COMMAND_CAPABILITIES) {
+            *hit = *hit || uses(id, params);
+        }
+        collect_opened_project(opened, reads, depth, id, params);
+        return;
+    }
     for (hit, &(_, uses)) in found.iter_mut().zip(COMMAND_CAPABILITIES) {
         if !*hit && command_uses(&uses, id, params) {
             *hit = true;
@@ -791,7 +807,8 @@ fn walk_inline_text(params: &Value) -> Option<(Option<String>, InlineText<'_>)> 
 /// requires.
 ///
 /// It also adds every capability for a `task.new` or `task.addStep` that creates task steps two
-/// levels down ([`creates_steps_two_levels_down`]), which no walk reads.
+/// levels down ([`creates_steps_two_levels_down`]), and for a notebook cell whose lines write
+/// another ([`writes_cells_two_levels_down`]), which no walk reads.
 ///
 /// Returns nothing: it is called from a walk over saved commands ([`command_uses`], a script's
 /// lines, a model's graph) as `|id, params| { collect_opened_project(..); false }`, so that the
@@ -818,8 +835,8 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedRead
         "style.import" => (Opened::StyleSource, data_else_text()),
         "layer.addLayerFile" => (Opened::LayerFile, data_else_text()),
         "map.import" => (Opened::MapFile, data_else_text()),
-        "task.new" | "task.addStep" => {
-            if creates_steps_two_levels_down(id, params) {
+        "task.new" | "task.addStep" | "notebook.addCell" | "notebook.editCell" => {
+            if creates_steps_two_levels_down(id, params) || writes_cells_two_levels_down(id, params) {
                 let mut found = found.borrow_mut();
                 for &name in super::CAPABILITIES {
                     if !found.contains(&name) {
@@ -904,6 +921,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("terrain-method", command_uses_terrain_method),
     ("terrain-edges", command_uses_terrain_edges),
     ("layer-credit", command_sets_layer_credit),
+    ("grads-grid", command_picks_grads_grid),
     ("add-data-credit", command_adds_with_credit),
     (super::ATTENTION_EXCLUSIONS, command_uses_attention_exclusions),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
@@ -919,7 +937,9 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-element-wrap", command_uses_element_wrap),
     ("layout-text-block", command_uses_text_block),
     ("layout-text-justify", command_justifies_text),
+    ("layout-text-polygon", command_flows_text),
     ("layout-text-markup", command_marks_text),
+    ("layout-text-markup-size", command_sizes_text_parts),
     ("layout-text-literal", command_keeps_text_literal),
     ("layout-curved-lines", command_curves_line),
     ("layout-chart-data", command_uses_chart_data),
@@ -1025,6 +1045,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::FILL_LEVELS, command_sets_fill_levels),
     (super::LINE_ARROWS, command_draws_arrows),
     (super::LINE_GRADIENTS, command_fades_lines),
+    (super::LINE_GRADIENT_EXPRESSIONS, command_fades_by_expression),
     ("layer-glow", command_casts_glow),
     ("layer-joins", command_joins),
     (super::MAP_THEMES, command_uses_themes),
@@ -1073,7 +1094,20 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-picture-clip", command_clips_picture),
     (super::BLEND_ADD, command_blends_additively),
     (super::FEATURE_BLEND, command_blends_features),
+    (super::BLEND_TONES, command_blends_tones),
+    (super::SELECT_TABLE, command_selects_in_a_table),
 ];
+
+/// A saved `select.byAttributes` given a standalone table via `"table"` (#4254): an older reader
+/// ignores `"table"` and selects in a layer instead (#4602). A `"layer"` that names a table isn't
+/// counted: a saved command can't tell the two apart, and an older reader refuses that name.
+fn command_selects_in_a_table(id: &str, params: &Value) -> bool {
+    match id {
+        "select.byAttributes" => params.get("table").is_some_and(|t| !t.is_null()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_selects_in_a_table)),
+        _ => false,
+    }
+}
 
 /// A saved `layer.definitionQuery` targeting a standalone table via `"table"` (#4075): an older
 /// reader ignores `"table"` and applies the query to the active layer instead.
@@ -1508,6 +1542,18 @@ fn command_fades_lines(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A saved `layer.symbolBy` step giving a gradient's end an expression: an older reader would leave
+/// it out.
+fn command_fades_by_expression(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.symbolBy" => ["gradientFrom", "gradientTo"]
+            .iter()
+            .any(|key| params.get(*key).is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()))),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_fades_by_expression)),
+        _ => false,
+    }
+}
+
 /// A saved `layer.shadow` step, whatever it sets (a shadow or none): an older reader has no such
 /// command, so the step would fail where it runs (#3734).
 fn command_casts_shadow(id: &str, params: &Value) -> bool {
@@ -1569,15 +1615,32 @@ fn command_uses_themes(id: &str, params: &Value) -> bool {
     }
 }
 
-/// A saved `layer.blend`, `map.addTiles` or `map.setTiles` asking for the additive blend (#2521), read
-/// as the commands read it: an older reader refuses the mode, so the step would fail where it runs.
-fn command_blends_additively(id: &str, params: &Value) -> bool {
-    let adds = |key: &str| crate::cmd::ps(params, key).and_then(Blend::from_code) == Some(Blend::Add);
+/// Whether a saved `layer.blend`, `map.addTiles` or `map.setTiles` asks for a blend `wanted` takes,
+/// read as the commands read it.
+fn blend_asked(id: &str, params: &Value, wanted: fn(Blend) -> bool) -> bool {
+    let asks = |key: &str| crate::cmd::ps(params, key).and_then(Blend::from_code).is_some_and(wanted);
     match id {
-        "layer.blend" => adds("mode") || adds("features"),
-        "map.addTiles" | "map.setTiles" => adds("blend"),
-        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_blends_additively)),
+        "layer.blend" => asks("mode") || asks("features"),
+        "map.addTiles" | "map.setTiles" => asks("blend"),
         _ => false,
+    }
+}
+
+/// A saved step asking for Soft Light, Hard Light, Color or Luminosity (#3998): an older reader
+/// refuses the mode, so the step would fail where it runs.
+fn command_blends_tones(id: &str, params: &Value) -> bool {
+    match id {
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_blends_tones)),
+        _ => blend_asked(id, params, Blend::is_tones),
+    }
+}
+
+/// A saved step asking for the additive blend (#2521): an older reader refuses the mode, so the step
+/// would fail where it runs.
+fn command_blends_additively(id: &str, params: &Value) -> bool {
+    match id {
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_blends_additively)),
+        _ => blend_asked(id, params, |b| b == Blend::Add),
     }
 }
 
@@ -2885,6 +2948,19 @@ fn command_uses_text_block(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A future reader must understand the boundary. Null clears it, leaving a rectangle.
+fn command_flows_text(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("flowPolygon").is_some_and(|v| !v.is_null()),
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_if(id, params, |s| s.contains("flowPolygon") || may_hold_listed_text(s))
+                .is_some_and(|l| l.elements.iter().any(|e| e.kind.flow_polygon().is_some()))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_flows_text)),
+        _ => false,
+    }
+}
+
 /// Whether a layout element is a justified text (#5198): an older reader would ignore `justify`
 /// and draw its lines at the left, unspread, and save it again without it.
 fn justifies(e: &rustgis_map::layout::Element) -> bool {
@@ -2961,6 +3037,33 @@ fn command_marks_text(id: &str, params: &Value) -> bool {
                 .is_some_and(|l| l.elements.iter().any(marks))
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_marks_text)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a text with a size mark that is read (#5198): a reader of its other
+/// marks alone would draw `{size=…}` as typed.
+fn sizes_parts(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.text_sizes_parts()
+}
+
+/// A layout command that may leave a text with a size mark that is read (#5198), as
+/// [`command_marks_text`] is for `markup`. An update gives only a half of it at times: a text with
+/// the mark, whose element may have its marks read already, or `markup`, whose element may hold the
+/// mark already. Which element it is can be known only when it runs, so either counts.
+fn command_sizes_text_parts(id: &str, params: &Value) -> bool {
+    let text = || params.get("text").and_then(Value::as_str);
+    let sized = || text().is_some_and(rustgis_map::layout::marks_size);
+    let markup = || params.get("markup").and_then(crate::cmd::bool_value);
+    match id {
+        "layout.addElement" => markup() == Some(true) && sized(),
+        "layout.update" if text().is_none() => markup() == Some(true),
+        "layout.update" => markup() != Some(false) && sized(),
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_if(id, params, |text| text.contains("\"markup\"") || may_hold_listed_text(text))
+                .is_some_and(|l| l.elements.iter().any(sizes_parts))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sizes_text_parts)),
         _ => false,
     }
 }
@@ -4131,7 +4234,8 @@ fn svg_picture(p: rustgis_map::Picture) -> bool {
 
 /// Use the executor's line grammar; comments/invalid lines are not executable commands, and
 /// script_line refuses nested scripts, so this check cannot recurse through script.run. The one
-/// level it reads further is the steps a line creates ([`created_task_steps_use`]).
+/// level it reads further is the steps a line creates ([`created_task_steps_use`]) and the cell it
+/// writes ([`written_cell`]).
 fn script_uses(script: &str, uses: impl Fn(&str, &Value) -> bool) -> bool {
     script_lines_use(script, |id, params| command_uses(&uses, id, params))
 }
@@ -4149,16 +4253,56 @@ fn script_lines_use(script: &str, check: impl Fn(&str, &Value) -> bool) -> bool 
 /// (#2758), and for `model.new` given its `steps` inline, on each step: that graph or those steps
 /// are in no saved model, so nothing else reads them, and an older reader would replay them with
 /// the option dropped. For the same reason, on the steps that `task.new` and `task.addStep` create
-/// ([`created_task_steps_use`], #3657).
+/// ([`created_task_steps_use`], #3657), and on the lines of the notebook cell that
+/// `notebook.addCell` and `notebook.editCell` write ([`written_cell`], #4602).
 fn command_uses(uses: &impl Fn(&str, &Value) -> bool, id: &str, params: &Value) -> bool {
-    own_command_uses(uses, id, params) || created_task_steps_use(id, params, uses)
+    inline_command_uses(uses, id, params)
+        || created_task_steps_use(id, params, uses)
+        || written_cell(id, params).is_some_and(|cell| {
+            script_lines_use(cell, |id, params| inline_command_uses(uses, id, params) || created_task_steps_use(id, params, uses))
+        })
 }
 
-/// [`command_uses`] without the task steps the command creates.
+/// [`command_uses`] without the task steps that the command, or a cell it writes, creates.
 fn own_command_uses(uses: &impl Fn(&str, &Value) -> bool, id: &str, params: &Value) -> bool {
+    inline_command_uses(uses, id, params)
+        || written_cell(id, params).is_some_and(|cell| script_lines_use(cell, |id, params| inline_command_uses(uses, id, params)))
+}
+
+/// `uses` on a command and on the graph or steps it is given inline, without the lines of a cell it
+/// writes: a cell's own lines are read this way, so a cell written from a cell isn't followed
+/// ([`writes_cells_two_levels_down`]).
+fn inline_command_uses(uses: &impl Fn(&str, &Value) -> bool, id: &str, params: &Value) -> bool {
     uses(id, params)
         || (matches!(id, "model.run" | "model.new" | "model.save") && inline_graph_uses(params, uses))
         || (id == "model.new" && inline_steps_uses(params, uses))
+}
+
+/// The source of the notebook cell command `id` writes, if its lines may run as commands:
+/// `notebook.addCell`'s unless its `kind` is another than code, and `notebook.editCell`'s, which
+/// doesn't say the kind of the cell it changes. In a notebook in another language the lines aren't
+/// commands; the step doesn't say that either, so one that reads as a command is counted.
+fn written_cell<'a>(id: &str, params: &'a Value) -> Option<&'a str> {
+    match id {
+        "notebook.addCell" if crate::cmd::ps(params, "kind").unwrap_or("code") == "code" => crate::cmd::ps(params, "source"),
+        "notebook.editCell" => crate::cmd::ps(params, "source"),
+        _ => None,
+    }
+}
+
+/// Whether command `id` writes a cell that holds a command line, whatever the line needs. The line
+/// grammar takes any single word as a command, so a cell of text or of another language would
+/// count: only words joined by dots, as commands are named (`map.theme.add`), do.
+fn writes_a_command_line(id: &str, params: &Value) -> bool {
+    let word = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    written_cell(id, params).is_some_and(|cell| script_lines_use(cell, |id, _| id.contains('.') && id.split('.').all(word)))
+}
+
+/// Whether the cell that command `id` writes has a line that writes command lines in a cell again.
+/// No walk reads those ([`inline_command_uses`]): they can be nested as deep as a file cares to
+/// write, as with created steps ([`creates_steps_two_levels_down`]).
+fn writes_cells_two_levels_down(id: &str, params: &Value) -> bool {
+    written_cell(id, params).is_some_and(|cell| script_lines_use(cell, writes_a_command_line))
 }
 
 /// Whether a saved task's step is read for what it requires. A task refuses every `task.` step when
@@ -4215,20 +4359,29 @@ fn created_task_steps_use(id: &str, params: &Value, uses: &impl Fn(&str, &Value)
     })
 }
 
-/// Whether a script that a created step runs creates task steps again: a line whose steps name a
-/// command a task runs, as a created step is read ([`created_task_steps_use`]). Any such step
-/// counts, even one that needs nothing, such as `map.zoomIn`: telling them apart would mean reading
-/// the nest this avoids. One that can't be taken as a step, such as a bare `task.addStep`, creates
-/// nothing.
+/// Whether a step that command `id` creates holds lines that no walk reads: those of a script or a
+/// cell that create task steps again, or that write command lines in a cell from a cell. A line
+/// creates steps when one of them names a command a task runs, as a created step is read
+/// ([`created_task_steps_use`]). Any such step counts, even one that needs nothing, such as
+/// `map.zoomIn`: telling them apart would mean reading the nest this avoids. One that can't be
+/// taken as a step, such as a bare `task.addStep`, creates nothing.
 fn creates_steps_two_levels_down(id: &str, params: &Value) -> bool {
-    let takes_a_step = |step: &Value| {
-        let (command, _) = created_step(step);
-        !command.is_empty() && read_as_task_step(command)
+    let creates_steps = |id: &str, params: &Value| {
+        created_steps(id, params).iter().any(|step| {
+            let (command, _) = created_step(step);
+            !command.is_empty() && read_as_task_step(command)
+        })
     };
-    created_steps(id, params)
-        .iter()
-        .filter_map(created_script)
-        .any(|script| script_lines_use(script, |id, params| created_steps(id, params).iter().any(takes_a_step)))
+    let unread_in_cell = |cell: &str| script_lines_use(cell, |id, params| creates_steps(id, params) || writes_a_command_line(id, params));
+    created_steps(id, params).iter().any(|step| {
+        let (command, params) = created_step(step);
+        match created_script(step) {
+            Some(script) => {
+                script_lines_use(script, |id, params| creates_steps(id, params) || written_cell(id, params).is_some_and(unread_in_cell))
+            }
+            None => written_cell(command, params).is_some_and(unread_in_cell),
+        }
+    })
 }
 
 /// A `model.new`'s inline `steps` read as it reads them: an array of `{tool, params}`, at most
@@ -4642,6 +4795,36 @@ fn grads_undef_kept(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| r.undef_kept)
 }
 
+/// A GrADS descriptor's layer read at a variable, level or time chosen (#3888): an older reader
+/// would read the first and save the layer again without the choice.
+fn grads_grid_picked(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| r.embedded.is_none() && r.is_grads_pick())
+}
+
+/// A saved step that adds a GrADS grid of a variable, level or time chosen, or repairs a layer to one:
+/// an older reader reads the first.
+fn command_picks_grads_grid(id: &str, params: &Value) -> bool {
+    let text = |k: &str| params.get(k).and_then(Value::as_str).map(str::trim);
+    // Another file's are ignored by any reader, and blank ones choose nothing.
+    let grads = || {
+        params.get("ctl").is_some_and(|v| !v.is_null())
+            || text("path").is_some_and(rustgis_data::raster::grads::is_descriptor_name)
+            || text("url").is_some_and(crate::cmd::layer::is_grads_address)
+    };
+    match id {
+        "layer.addData" | "layer.addUrl" | "layer.addDownload" => {
+            grads() && crate::cmd::raster::grads_read(params).is_ok_and(|read| read.pick.text().is_some())
+        }
+        // Its "table" names the grid (`RasterLayer::relinked`); left out, the layer keeps its own.
+        "layer.repairSource" => {
+            use rustgis_data::raster::grads::Pick;
+            grads() && text("table").is_some_and(|t| Pick::of_text(t).is_ok_and(|pick| pick.text().is_some()))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_picks_grads_grid)),
+        _ => false,
+    }
+}
+
 /// A GeoTIFF layer given its system (#4500), which an older reader would ignore.
 fn geotiff_crs(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| {
@@ -4750,8 +4933,12 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.blend == Blend::Add || layer.feature_blend == Blend::Add, super::BLEND_ADD),
         // Its features blended with each other: an older reader would draw and save it without.
         (layer.feature_blend != Blend::Normal, super::FEATURE_BLEND),
+        // Blended with one of the modes added after it (#3998): an older reader doesn't know them.
+        (layer.blend.is_tones() || layer.feature_blend.is_tones(), super::BLEND_TONES),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
         (layer.credit.is_some(), "layer-credit"),
+        // Which credits it joins (#5081): an older reader would save it without, for good.
+        (!layer.credit_sources.is_empty(), "layer-credit-sources"),
         // Exclusions from Needs attention: an older reader would drop them on saving.
         (!layer.exclusions.is_empty(), super::ATTENTION_EXCLUSIONS),
         (raster_scaled(layer), "raster-scaled"),
@@ -4768,6 +4955,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.draws_arrows(), super::LINE_ARROWS),
         // A gradient along a line (#2524): an older reader would draw one colour.
         (layer.has_stroke_gradients(), super::LINE_GRADIENTS),
+        // A gradient's colours by expression (#2524): an older reader would draw the stroke's own.
+        (layer.symbol_by.sets_gradient(), super::LINE_GRADIENT_EXPRESSIONS),
         (label_guide(layer), "label-guide"),
         (label_weight(layer), "label-weight"),
         (label_obstacle(layer), "label-obstacles"),
@@ -4794,6 +4983,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (ascii_grid_crs(layer), "ascii-grid-crs"),
         (geotiff_crs(layer), "geotiff-crs"),
         (grads_undef_kept(layer), "grads-undef-kept"),
+        (grads_grid_picked(layer), "grads-grid"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -4820,6 +5010,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         mut grid_color,
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
+    let mut credit_sources = false;
     let mut scaled = false;
     let mut public_dates = false;
     let mut oriented = false;
@@ -4831,7 +5022,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut classes_off = false;
     let mut fill_levels = false;
     let mut arrows = false;
-    let mut gradients = false;
+    let (mut gradients, mut gradient_expressions) = (false, false);
     let mut centre_outline = false;
     let (mut shadow, mut glow, mut tone, mut tone_mask) = (false, false, false, false);
     let mut joins = false;
@@ -4857,7 +5048,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
     let mut tile_mask = false;
-    let (mut additive, mut feature_blend) = (false, false);
+    let (mut additive, mut feature_blend, mut blend_tones) = (false, false, false);
     let mut earth_engine = false;
     let mut ascii_crs = false;
     let mut tiff_crs = false;
@@ -4877,6 +5068,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut raster_class_style = false;
     let mut keyframe_turn = false;
     let mut undef_kept = false;
+    let mut grid_picked = false;
     let mut empty_group_order = false;
     let mut themes = false;
     for map in maps {
@@ -4915,7 +5107,10 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         // A tile layer masked by a polygon layer (#2530), which an older reader would draw whole.
         tile_mask |= map.tiles.iter().any(|t| t.mask.is_some());
         let blends = map.layers.iter().flat_map(|l| [l.blend, l.feature_blend]);
-        additive |= blends.chain(map.tiles.iter().map(|t| t.blend)).any(|b| b == Blend::Add);
+        for blend in blends.chain(map.tiles.iter().map(|t| t.blend)) {
+            additive |= blend == Blend::Add;
+            blend_tones |= blend.is_tones();
+        }
         feature_blend |= map.layers.iter().any(|l| !l.feature_blend.is_normal());
         // What an Earth Engine layer shows (#5550), which an older reader would save it without:
         // once its map expired nothing could make it again, nor say where a raster's cells came from.
@@ -4923,6 +5118,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         ascii_crs |= map.layers.iter().any(ascii_grid_crs);
         tiff_crs |= map.layers.iter().any(geotiff_crs);
         undef_kept |= map.layers.iter().any(grads_undef_kept);
+        grid_picked |= map.layers.iter().any(grads_grid_picked);
         // An older reader doesn't know the MGRS graticule (#1042 piece 8): it refuses the
         // project by name rather than failing to read the type.
         mgrs |= map.graticule_type == rustgis_map::graticule::GraticuleType::Mgrs;
@@ -4987,6 +5183,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         tone |= map.layers.iter().any(|layer| layer.tone.is_some()) || map.tiles.iter().any(|t| t.tone.is_some());
         tone_mask |= map.layers.iter().map(|l| &l.tone).chain(map.tiles.iter().map(|t| &t.tone)).flatten().any(|t| t.mask.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
+        credit_sources |= map.layers.iter().any(|layer| !layer.credit_sources.is_empty());
         exclusions |= map.layers.iter().any(|layer| !layer.exclusions.is_empty());
         scaled |= map.layers.iter().any(raster_scaled) || map.tiles.iter().any(tile_scaled);
         public_dates |= map.tiles.iter().any(tile_public_dates);
@@ -4999,6 +5196,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         fill_levels |= map.layers.iter().any(Layer::keeps_fill_levels);
         arrows |= map.layers.iter().any(Layer::draws_arrows);
         gradients |= map.layers.iter().any(Layer::has_stroke_gradients);
+        gradient_expressions |= map.layers.iter().any(|layer| layer.symbol_by.sets_gradient());
         shared |= shares_embedded_files(map);
         legends |= map.tiles.iter().any(|tile| {
             tile.legends.iter().any(|legend| rustgis_data::login_address::inner(&legend.url).len() > rustgis_map::tiles::MAX_LEGEND_URL)
@@ -5049,6 +5247,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (tone, "layer-tone"),
         (tone_mask, "layer-tone-mask"),
         (credit, "layer-credit"),
+        (credit_sources, "layer-credit-sources"),
         (exclusions, super::ATTENTION_EXCLUSIONS),
         (scaled, "raster-scaled"),
         (public_dates, "tile-public-dates"),
@@ -5061,6 +5260,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (fill_levels, super::FILL_LEVELS),
         (arrows, super::LINE_ARROWS),
         (gradients, super::LINE_GRADIENTS),
+        (gradient_expressions, super::LINE_GRADIENT_EXPRESSIONS),
         (guided, "label-guide"),
         (weighed, "label-weight"),
         (obstructing, "label-obstacles"),
@@ -5078,6 +5278,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (tile_mask, "tile-mask"),
         (additive, super::BLEND_ADD),
         (feature_blend, super::FEATURE_BLEND),
+        (blend_tones, super::BLEND_TONES),
         (earth_engine, "earth-engine-source"),
         (style_file, "tile-style-file"),
         (offline_area_id, "offline-map-area-id"),
@@ -5100,6 +5301,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (ascii_crs, "ascii-grid-crs"),
         (tiff_crs, "geotiff-crs"),
         (undef_kept, "grads-undef-kept"),
+        (grid_picked, "grads-grid"),
         (keyframe_turn, super::KEYFRAME_TURN),
         (empty_group_order, super::EMPTY_GROUP_ORDER),
         (themes, super::MAP_THEMES),
@@ -5289,7 +5491,9 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(wraps), "layout-element-wrap"),
         (elements().any(text_blocks), "layout-text-block"),
         (elements().any(justifies), "layout-text-justify"),
+        (elements().any(|e| e.kind.flow_polygon().is_some()), "layout-text-polygon"),
         (elements().any(marks), "layout-text-markup"),
+        (elements().any(sizes_parts), "layout-text-markup-size"),
         (elements().any(literal), "layout-text-literal"),
         (elements().any(curves), "layout-curved-lines"),
         (elements().any(charts_data), "layout-chart-data"),
@@ -6896,6 +7100,131 @@ mod tests {
         saved_requires_of_inline("model.run", run)
     }
 
+    /// The cell that a saved `notebook.addCell` or `notebook.editCell` writes requires what its
+    /// command lines do, wherever the command is saved (#4602): an older reader would write the
+    /// cell, and its lines would run there without what they need.
+    #[test]
+    fn a_cell_a_saved_command_writes_requires_what_its_lines_do() {
+        let weigh = |weight: u64| format!("labels.placement {}", json!({"weight": weight}));
+        let plain = u64::from(rustgis_map::symbology::DEFAULT_LABEL_WEIGHT);
+        let task = |step: Value| format!("task.new {}", json!({"steps": [step]}));
+        let fixture =
+            Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap().saved_text(None).unwrap().0;
+        for (command, params, expected) in [
+            ("notebook.addCell", json!({"source": weigh(9)}), Some("label-weight")),
+            ("notebook.addCell", json!({"kind": "code", "source": format!("# Labels\n\n{}", weigh(9))}), Some("label-weight")),
+            ("notebook.addCell", json!({"kind": null, "source": weigh(9)}), Some("label-weight")),
+            ("notebook.editCell", json!({"cell": 0, "source": weigh(9)}), Some("label-weight")),
+            // What a line opens, exports or creates, as where the line is saved itself.
+            (
+                "notebook.addCell",
+                json!({"source": format!("project.openText {}", json!({"text": fixture}))}),
+                Some("layout-extent-indicators"),
+            ),
+            ("notebook.addCell", json!({"source": r#"share.exportTable {"path":"a.csv","sort":"name"}"#}), Some("table-export-order")),
+            (
+                "notebook.addCell",
+                json!({"source": task(json!({"title": "W", "command": "labels.placement", "params": {"weight": 9}}))}),
+                Some("label-weight"),
+            ),
+            // Lines that need nothing, text, a kind the command refuses, and what isn't a source.
+            ("notebook.addCell", json!({"source": weigh(plain)}), None),
+            ("notebook.addCell", json!({"kind": "markdown", "source": weigh(9)}), None),
+            ("notebook.addCell", json!({"kind": "text", "source": weigh(9)}), None),
+            ("notebook.addCell", json!({"kind": "sql", "source": weigh(9)}), None),
+            ("notebook.addCell", json!({"source": 7}), None),
+            ("notebook.addCell", json!({}), None),
+            ("notebook.editCell", json!({"cell": 0, "source": "What the map shows"}), None),
+            ("notebook.removeCell", json!({"cell": 0, "source": weigh(9)}), None),
+        ] {
+            let expected = expected.map(|name| json!([name]));
+            for saved in saved_requires_of_inline(command, &params) {
+                assert_eq!(saved, expected, "{command} {params}");
+            }
+            // The walk over a file of its own, such as a task's, finds the same.
+            let own = serde_json::to_value(commands_capabilities([(command, &params)])).unwrap();
+            assert_eq!(own, expected.unwrap_or_else(|| json!([])), "{command} {params}");
+        }
+        // Written by a step that a saved command creates.
+        let step = json!({"title": "C", "command": "notebook.addCell", "params": {"source": weigh(9)}});
+        for saved in &saved_requires_of_inline("task.new", &json!({"steps": [step]}))[1..] {
+            assert_eq!(*saved, Some(json!(["label-weight"])));
+        }
+    }
+
+    /// A cell whose lines write command lines in a cell again, or create steps that do, isn't
+    /// followed: it requires every capability a release knows, so an older one refuses it.
+    #[test]
+    fn a_cell_that_writes_a_cell_requires_everything() {
+        let escaped = |s: &str| format!("\"{}\"", s.replace('\\', "\\u005c").replace('"', "\\u0022"));
+        let nest = |levels: usize| {
+            (1..levels).fold("map.zoomIn".to_string(), |line, _| format!(r#"notebook.addCell {{"source":{}}}"#, escaped(&line)))
+        };
+        let everything = |command: &str, params: &Value| {
+            let own = commands_capabilities([(command, params)]);
+            assert!(crate::project::CAPABILITIES.iter().all(|name| own.contains(name)), "{command} {params:.80}");
+            for saved in saved_requires_of_inline(command, params) {
+                let saved: Vec<String> = serde_json::from_value(saved.unwrap_or_default()).unwrap_or_default();
+                assert!(crate::project::CAPABILITIES.iter().all(|name| saved.iter().any(|s| s == name)), "{command} {params:.80}");
+            }
+        };
+        assert_eq!(commands_capabilities([("notebook.addCell", &json!({"source": nest(1)}))]), Vec::<&str>::new());
+        // 100 levels still fit in a cell, which holds 200,000 characters.
+        for levels in [2, 3, 100] {
+            everything("notebook.addCell", &json!({"source": nest(levels)}));
+        }
+        let script =
+            |line: &str| format!("task.new {}", json!({"steps": [{"title": "S", "command": "script.run", "params": {"script": line}}]}));
+        everything("notebook.addCell", &json!({"source": script(&nest(3))}));
+        everything("notebook.addCell", &json!({"source": r#"notebook.addCell {"source":"map.theme.add {\"name\":\"Day\"}"}"#}));
+        everything("notebook.addCell", &json!({"source": script(&script("map.zoomIn"))}));
+        // A cell that a created script writes is read, so it requires no more than its lines do.
+        let weigh = r#"labels.placement {"weight":9}"#;
+        let cell = |line: &str| format!("notebook.addCell {}", json!({"source": line}));
+        for (line, expected) in [(weigh, vec!["label-weight"]), ("map.zoomIn", vec![])] {
+            for command in ["script.run", "notebook.addCell"] {
+                let key = if command == "script.run" { "script" } else { "source" };
+                assert_eq!(commands_capabilities([(command, &json!({key: script(&cell(line))}))]), expected, "{command} {line}");
+            }
+        }
+        // Text written by the inner command is no command line.
+        for note in [
+            r#"notebook.addCell {"kind":"markdown","source":"map.zoomIn"}"#,
+            r#"notebook.editCell {"cell":0,"source":"Overview"}"#,
+            r#"notebook.editCell {"cell":0,"source":"The end."}"#,
+            r#"notebook.addCell {"source":"x=1"}"#,
+        ] {
+            assert_eq!(commands_capabilities([("notebook.addCell", &json!({"source": note}))]), Vec::<&str>::new(), "{note}");
+        }
+    }
+
+    /// A saved `select.byAttributes` given a standalone table (#4254) requires `select-table`
+    /// wherever it is saved (#4602): an older reader ignores `"table"` and selects in a layer.
+    #[test]
+    fn selecting_in_a_standalone_table_is_required_wherever_it_is_saved() {
+        for (params, expected) in [
+            (json!({"table": "stats", "where": "1=1"}), Some(json!(["select-table"]))),
+            (json!({"table": 1, "where": "1=1"}), Some(json!(["select-table"]))),
+            (json!({"table": null, "where": "1=1"}), None),
+            (json!({"layer": "stats", "where": "1=1"}), None),
+            (json!({"where": "1=1"}), None),
+        ] {
+            for saved in saved_requires_of_inline("select.byAttributes", &params) {
+                assert_eq!(saved, expected, "{params}");
+            }
+            let cell = json!({"source": format!("select.byAttributes {params}")});
+            for saved in saved_requires_of_inline("notebook.addCell", &cell) {
+                assert_eq!(saved, expected, "{cell}");
+            }
+            let script = json!({"script": format!("select.byAttributes {params}")});
+            assert_eq!(requires("select-table", "script.run", script), expected.is_some(), "a model's script: {params}");
+        }
+        // The fixture opens and is saved with the same requirement.
+        let project = Project::from_json(include_str!("../../../schema/fixtures/select_table.rgis")).unwrap();
+        assert_eq!(project.tasks[0].steps[0].command, "select.byAttributes");
+        assert_eq!(serde_json::to_value(&project).unwrap()["requires"], json!(["select-table"]));
+    }
+
     /// `command` with `run` as its parameters, saved as [`saved_requires_of_inline_graph`] saves it.
     fn saved_requires_of_inline(command: &str, run: &Value) -> Vec<Option<Value>> {
         let script = format!("# Run\n{command} {run}");
@@ -7082,8 +7411,11 @@ mod tests {
             (&["layout-element-ink"], "layout.import", json!({"text": ink_layout})),
             (&["layout-element-wrap"], "layout.addElement", json!({"kind": "text", "wrap": true})),
             (&["layout-text-block"], "layout.update", json!({"element": 1, "lineSpacing": 1.5})),
+            (&["layout-text-polygon"], "layout.update", json!({"element":1,"flowPolygon":[[0,0],[1,0],[0,1]]})),
             (&["layout-text-justify"], "layout.update", json!({"element": 1, "align": "justify"})),
-            (&["layout-text-markup"], "layout.update", json!({"element": 1, "markup": true})),
+            (&["layout-text-markup"], "layout.update", json!({"element": 1, "markup": true, "text": "**a**"})),
+            (&["layout-text-markup", "layout-text-markup-size"], "layout.update", json!({"element": 1, "markup": true})),
+            (&["layout-text-markup-size"], "layout.update", json!({"element": 1, "text": "{size=8}a{/size}"})),
             (&["layout-text-literal"], "layout.update", json!({"element": 1, "literal": true})),
             (&["layout-curved-lines"], "layout.update", json!({"element": 1, "points": [[10, 10], [30, 20]]})),
             (&["layout-chart-data"], "layout.addElement", json!({"kind": "chart", "group": "Region"})),
@@ -7245,6 +7577,10 @@ mod tests {
             (&["blend-add", "feature-blend"], "layer.blend", json!({"features": "add"})),
             (&[], "layer.blend", json!({"mode": "screen", "features": null})),
             (&["blend-add"], "map.addTiles", json!({"blend": "add"})),
+            (&["blend-tones"], "layer.blend", json!({"layer": "Relief", "mode": "softlight"})),
+            (&["feature-blend", "blend-tones"], "layer.blend", json!({"features": "hardLight"})),
+            (&["blend-tones"], "map.addTiles", json!({"blend": "color"})),
+            (&["blend-tones"], "map.setTiles", json!({"index": 0, "blend": "luminosity"})),
             (&["blend-add"], "map.setTiles", json!({"index": 0, "blend": "add"})),
             (&[], "layer.blend", json!({"mode": "screen"})),
             (&[], "layer.blend", json!({"mode": null})),
@@ -7401,6 +7737,17 @@ mod tests {
             (&["layer-credit"], "layer.credit", json!({"credit": "Example Agency"})),
             (&["layer-credit"], "layer.credit", json!({"credit": ""})),
             (&["layer-credit"], "layer.credit", json!({"credit": null})),
+            (&["grads-grid"], "layer.addData", json!({"path": "W.ctl", "variable": "rr"})),
+            (&["grads-grid"], "layer.addUrl", json!({"url": "https://example.com/W.ctl", "index": {"time": 1}})),
+            (&["grads-grid"], "layer.addData", json!({"path": "W.bin", "ctl": "DSET ^W.bin", "variable": "rr"})),
+            (&["grads-grid"], "layer.repairSource", json!({"path": "W.ctl", "table": "rr[time=1]"})),
+            (&["grads-grid"], "layer.repairSource", json!({"path": "W.ctl", "table": "grads:[level=2]"})),
+            (&[], "layer.repairSource", json!({"path": "W.ctl"})),
+            (&[], "layer.repairSource", json!({"path": "W.ctl", "table": " "})),
+            (&[], "layer.repairSource", json!({"path": "W.gpkg", "table": "rr"})),
+            (&[], "layer.addData", json!({"path": "W.ctl", "variable": null})),
+            (&[], "layer.addData", json!({"path": "W.ctl", "variable": " ", "index": {"level": null}})),
+            (&[], "layer.addData", json!({"path": "grid.asc", "variable": "rr"})),
             (&["add-data-credit"], "layer.addData", json!({"path": "sites.geojson", "credit": "Example Agency"})),
             (&["add-data-credit"], "layer.addData", json!({"path": "sites.geojson", "credit": ""})),
             (&[], "layer.addData", json!({"path": "sites.geojson", "credit": null})),
@@ -7482,6 +7829,9 @@ mod tests {
             // A gradient along a line stroke (#2524); a null one draws the line in one colour.
             (&["line-gradients"], "layer.lineStrokes", json!({"strokes": [{"gradient": {"from": "#FF0000", "to": "#0000FF"}}]})),
             (&[], "layer.lineStrokes", json!({"strokes": [{"gradient": null}]})),
+            // And its colours by expression; one removed asks for nothing.
+            (&["line-gradient-expressions"], "layer.symbolBy", json!({"gradientTo": "'red'"})),
+            (&[], "layer.symbolBy", json!({"stroke": "'red'", "gradientFrom": null, "gradientTo": " "})),
             // A Z factor adjusted to the scale (#4000): only "adjusted", on a Shaded Relief, in a
             // step or a recorded preset; none, null and another renderer are what an older reader runs.
             (&["shaded-relief-z-scaling"], "raster.symbology", json!({"type": "shadedRelief", "zScaling": "adjusted"})),
@@ -7519,6 +7869,9 @@ mod tests {
             (&["table-definition-query"], "layer.definitionQuery", json!({"table": "Stats", "where": ""})),
             (&[], "layer.definitionQuery", json!({"layer": "Cities", "where": "pop > 1"})),
             (&[], "layer.definitionQuery", json!({"table": null, "where": "pop > 1"})),
+            // A selection in a standalone table (#4602), as a definition query on one.
+            (&["select-table"], "select.byAttributes", json!({"table": 1, "where": "v > 5"})),
+            (&[], "select.byAttributes", json!({"layer": "Cities", "where": "pop > 1"})),
             // Needs attention exclusions: commands and `"excluded": true` on `attention.features`.
             (
                 &["attention-exclusions"],
@@ -9056,6 +9409,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn text_polygon_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::ElementKind;
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_text_polygon.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-text-polygon"]));
+        let reread = Project::from_json(&saved.to_string()).unwrap();
+        assert!(reread.layouts[0].elements[1].kind.flow_polygon().is_some());
+        assert!(reread.layouts[0].elements[2].kind.flow_polygon().is_none());
+        let mut clean = fixture;
+        for e in &mut clean.layouts[0].elements {
+            if let ElementKind::Text { text, size, color, bold, .. } = &e.kind {
+                e.kind = ElementKind::text(text.clone(), *size, *color, *bold);
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none() && !base["layouts"].to_string().contains("flowPolygon"), "a plain text needs nothing");
+        for (id, params, required) in [
+            ("layout.import", json!({"text":saved["layouts"][0].to_string()}), true),
+            ("report.existingTemplate", json!({"text":saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text":base["layouts"][0].to_string()}), false),
+            ("layout.addElement", json!({"kind":"text","flowPolygon":[[0,0],[1,0],[0,1]]}), true),
+            ("layout.update", json!({"element":2,"flowPolygon":[[0,0],[1,0],[0,1]]}), true),
+            ("layout.update", json!({"element":2,"flowPolygon":null}), false),
+        ] {
+            let script = format!("{id}= {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Text", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Text", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
+                assert_eq!(requires.contains(&json!("layout-text-polygon")), required, "{id} {params}");
+            }
+        }
+    }
+
     /// A line curved through points is required where it is saved (#5199), so an older reader refuses
     /// the project instead of drawing it straight and saving it again without them; so is a saved
     /// command that gives a line points. A map frame's points and a straight line need nothing.
@@ -9141,6 +9533,57 @@ mod tests {
                 let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
                 assert_eq!(requires.contains(&json!("layout-text-markup")), required, "{id} {params}");
             }
+        }
+    }
+
+    /// A part in a size of its own is required where it is saved (#5198), so a reader of the other
+    /// marks refuses the project instead of drawing `{size=…}` as typed; so is a saved command that
+    /// gives a text one, or turns on the marks of a text it doesn't hold. A size that isn't read, or
+    /// isn't for marks, needs nothing.
+    #[test]
+    fn a_sized_part_capability_follows_saved_layouts_and_commands() {
+        const SIZE: &str = "layout-text-markup-size";
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_text_markup_size.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-text-markup", SIZE]));
+        // In a polygon too, which has a capability of its own.
+        let mut flowing = fixture;
+        let sizes = flowing.layouts[0].elements.iter_mut().find(|e| e.kind.text_sizes_parts()).unwrap();
+        if let rustgis_map::layout::ElementKind::Text { flow_polygon, .. } = &mut sizes.kind {
+            *flow_polygon = rustgis_map::layout::FlowPolygon::new(vec![(0., 0.), (1., 0.), (0., 1.)]).ok();
+        }
+        let requires = serde_json::to_value(&flowing).unwrap()["requires"].clone();
+        for needed in ["layout-text-markup", SIZE, "layout-text-polygon"] {
+            assert!(requires.as_array().unwrap().contains(&json!(needed)), "{requires}");
+        }
+        let sized = "{size=8}a{/size}";
+        let marks = include_str!("../../../schema/fixtures/layout_text_markup.rgis");
+        let marks = serde_json::to_value(Project::from_json(marks).unwrap()).unwrap()["layouts"][0].to_string();
+        for (id, params, required) in [
+            ("layout.addElement", json!({"kind": "text", "text": sized, "markup": true}), true),
+            ("layout.addElement", json!({"kind": "text", "text": sized}), false),
+            ("layout.addElement", json!({"kind": "text", "text": "{size=8}a", "markup": true}), false),
+            ("layout.addElement", json!({"kind": "text", "text": "**a**", "markup": true}), false),
+            ("layout.update", json!({"element": 2, "text": sized}), true),
+            ("layout.update", json!({"element": 2, "text": sized, "markup": false}), false),
+            ("layout.update", json!({"element": 2, "text": "a{size=8}{/size}b"}), true),
+            ("layout.addElement", json!({"kind": "text", "text": "a{size=8}{/size}b", "markup": true}), true),
+            // The text it turns the marks of on may hold one, whichever it is when it runs.
+            ("layout.update", json!({"element": 2, "markup": true}), true),
+            ("layout.update", json!({"markup": "true", "text": null}), true),
+            ("layout.update", json!({"markup": true, "text": "**a**"}), false),
+            ("layout.update", json!({"markup": false}), false),
+            ("script.run", json!({"script": "layout.update= {\"markup\": true}"}), true),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("report.existingTemplate", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": marks}), false),
+            ("script.run", json!({"script": format!("layout.update= {}", json!({"element": 2, "text": sized}))}), true),
+        ] {
+            let mut document = serde_json::to_value(Project::default()).unwrap();
+            document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Text", "command": id, "params": params}]}]);
+            let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+            let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
+            assert_eq!(requires.contains(&json!(SIZE)), required, "{id} {params}");
         }
     }
 
