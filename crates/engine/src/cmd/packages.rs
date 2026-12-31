@@ -271,11 +271,45 @@ fn file_inside(unpacked: &Path, want: &str, folders: &mut Folders) -> Result<Opt
     Ok(if found.contains(&asked) { Some(asked) } else { found.pop() })
 }
 
-/// `asked`, a path in `unpacked`, as the disk spells it: where names are found whatever their case,
-/// two that lead to one file are one. `None` where the system doesn't say.
+/// `asked`, a path in `unpacked`, as the system resolves it: on Windows and macOS, spelled as the disk
+/// has it, whatever the case asked. Linux may keep the one asked ([`is_one_file`]). `None` where the
+/// system doesn't say.
 fn as_spelled(unpacked: &Path, asked: &Path) -> Option<PathBuf> {
     let (root, whole) = (unpacked.canonicalize().ok()?, unpacked.join(asked).canonicalize().ok()?);
     whole.strip_prefix(root).ok().map(Path::to_path_buf)
+}
+
+/// The first of `items` (paths in a package) that is the same file as each, or the path itself when
+/// none before it is. Only paths alike but for case and accents are asked of `one_file`: a disk
+/// that finds a name whatever its case may keep the one asked, so that one file has several paths.
+fn first_of_each<'a>(items: impl Iterator<Item = &'a Path>, one_file: impl Fn(&Path, &Path) -> bool) -> Vec<&'a Path> {
+    let mut alike: std::collections::HashMap<String, Vec<&Path>> = std::collections::HashMap::new();
+    items
+        .map(|item| {
+            let firsts = alike.entry(rustgis_data::package::folded_name(&item.to_string_lossy())).or_default();
+            if let Some(first) = firsts.iter().copied().find(|first| *first == item || one_file(first, item)) {
+                return first;
+            }
+            firsts.push(item);
+            item
+        })
+        .collect()
+}
+
+/// Whether two paths lead to one file or folder, by what the disk knows it by. Asked on Unix alone:
+/// elsewhere only the paths are compared, which Windows gives as the disk spells them
+/// ([`as_spelled`]) unless it can't resolve them.
+fn is_one_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let known_by = |path: &Path| std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()));
+        known_by(a).is_some_and(|a| known_by(b) == Some(a))
+    }
+    #[cfg(not(unix))]
+    {
+        a == b
+    }
 }
 
 /// Whether `parts`, spelled as they are, lead to a file or file geodatabase in `unpacked`, through no
@@ -520,22 +554,26 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
         // Any other, whose whole add may bring fewer layers than it lists (a spreadsheet's first
         // sheet, a GDAL file's layers with features) or more than it can (a cap), has its layer
         // added as named: a layer named twice is added twice, never left out. One named twice is
-        // added once.
-        let whole: std::collections::HashSet<&PathBuf> =
-            picks.iter().filter(|(_, _, layer)| layer.is_none()).map(|(item, ..)| item).collect();
+        // added once, also by two spellings the disk finds one file by.
+        let same = first_of_each(picks.iter().map(|(item, ..)| item.as_path()), |a, b| {
+            is_one_file(&unpacked.folder.join(a), &unpacked.folder.join(b))
+        });
+        let whole: std::collections::HashSet<&Path> =
+            picks.iter().zip(&same).filter(|((_, _, layer), _)| layer.is_none()).map(|(_, same)| *same).collect();
         let mut seen = std::collections::HashSet::new();
         let kept: Vec<bool> = picks
             .iter()
-            .map(|(item, _, layer)| {
+            .zip(&same)
+            .map(|((item, _, layer), same)| {
                 let covered = layer.as_deref().is_some_and(|l| {
-                    whole.contains(item)
+                    whole.contains(same)
                         && looked
                             .datasets
                             .get(&unpacked.folder.join(item))
                             .and_then(|res| res.as_ref().ok())
                             .is_some_and(|info| info.whole.contains(&l.to_ascii_lowercase()))
                 });
-                !covered && seen.insert((item.clone(), layer.as_ref().map(|l| l.to_lowercase())))
+                !covered && seen.insert((*same, layer.as_ref().map(|l| l.to_lowercase())))
             })
             .collect();
         let mut kept = kept.into_iter();
@@ -2079,6 +2117,21 @@ mod tests {
         );
     }
 
+    /// Of names alike but for case, those of one file are that file, and those of two are two.
+    #[test]
+    fn spellings_of_one_file_are_one_and_files_alike_but_for_case_are_not() {
+        let paths = ["p30/a.txt", "p30/b.txt", "P30/A.txt", "p30/a.txt", "p30/B.txt"].map(Path::new);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let firsts = first_of_each(paths.into_iter(), |first, item| {
+            asked.borrow_mut().push((first.to_path_buf(), item.to_path_buf()));
+            item == Path::new("P30/A.txt")
+        });
+        assert_eq!(firsts, ["p30/a.txt", "p30/b.txt", "p30/a.txt", "p30/a.txt", "p30/B.txt"].map(Path::new));
+        // The disk is asked of names alike alone, and not of one given twice.
+        let alike = [("p30/a.txt", "P30/A.txt"), ("p30/b.txt", "p30/B.txt")].map(|(a, b)| (PathBuf::from(a), PathBuf::from(b)));
+        assert_eq!(*asked.borrow(), alike);
+    }
+
     /// A folder named alike that can't be listed takes nothing from the file spelled as asked; any
     /// other name is refused with why, since what else has it isn't known.
     #[test]
@@ -2099,8 +2152,9 @@ mod tests {
         let exact = PathBuf::from_iter(["p30", "A", "both.txt"]);
         assert_eq!(file_inside(&dir, "p30/A/both.txt", &mut read()), Ok(Some(exact.clone())));
         assert_eq!(file_inside(&dir, "p30/A/none.txt", &mut read()), Err("p30/a: denied".into()));
-        // Where the disk finds it by another case, it is that one file, spelled as it is there.
-        if dir.join("P30").exists() {
+        // Where the disk finds it by another case, it is that one file, spelled as it is there (Linux
+        // may keep the spelling asked).
+        if !cfg!(target_os = "linux") && dir.join("P30").exists() {
             assert_eq!(file_inside(&dir, "P30/A/BOTH.txt", &mut read()), Ok(Some(exact.clone())));
         }
         // Nor does its own folder, when it can't be listed but the file in it can be reached.
