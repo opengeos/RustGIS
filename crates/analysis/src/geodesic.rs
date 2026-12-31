@@ -272,7 +272,7 @@ fn buffers_on<T: Sync>(
     use std::sync::atomic::{AtomicUsize, Ordering};
     let (remaining, coarse) = (AtomicUsize::new(limit), AtomicUsize::new(0));
     crate::control::begin(items.len());
-    let buffers = crate::parallel::try_map_on(
+    let buffers = crate::parallel::try_map_shared_on(
         items,
         threads,
         || (),

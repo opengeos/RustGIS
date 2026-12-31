@@ -2578,7 +2578,7 @@ fn buffer_rows(
     let coarse = std::sync::atomic::AtomicUsize::new(0);
     crate::control::begin(geoms.len());
     for batch in geoms.chunks(BUFFER_BATCH) {
-        let made = crate::parallel::try_map_on(
+        let made = crate::parallel::try_map_shared_on(
             batch,
             crate::geodesic::buffer_threads(batch),
             || (),
@@ -3788,7 +3788,7 @@ fn batch_limit(valued: bool, threads: usize) -> BatchLimit {
 const BATCH_BYTES: usize = 32 << 20;
 
 /// The items a batch holds for each of its threads before [`BATCH_BYTES`] closes it. Its threads
-/// share a short batch an item at a time ([`crate::parallel::try_map_on`]), so a few each
+/// share a short batch an item at a time ([`crate::parallel::try_map_shared_on`]), so a few each
 /// keep them busy.
 const BATCH_ITEMS_PER_THREAD: usize = 4;
 
@@ -4129,7 +4129,7 @@ fn clip_on_with_budget(
     // Each mask is checked, and unioned unless it is valid: Cancel is looked at, and progress counted,
     // before each. A thread holds a mask's polygons and their union, or what checking one takes.
     crate::control::begin(mask_rows.len());
-    let made = crate::parallel::try_map_on(
+    let made = crate::parallel::try_map_shared_on(
         &mask_rows,
         threads.unwrap_or_else(|| {
             let scratch = largest_mask.saturating_mul(2).saturating_add(edges_check_bytes(largest_mask));
@@ -4271,7 +4271,7 @@ fn clip_on_with_budget(
         let coordinates = |&r: &usize| row_coord_bytes(ds, r);
         let limit = batch_limit(compatible || crate::source_values::has_values(ds), most_threads);
         for batch in batches(input_rows, most_threads.saturating_mul(CLIP_BATCH), limit, coordinates) {
-            let unions = crate::parallel::try_map_on(
+            let unions = crate::parallel::try_map_shared_on(
                 batch,
                 most_threads,
                 || (),
@@ -4441,7 +4441,7 @@ fn clip_on_with_budget(
             };
             let restorer = crate::source_values::Restorer::new(clip_threads, &height_sources);
             observe_batch(clip_threads);
-            let clipped = crate::parallel::try_map_on(
+            let clipped = crate::parallel::try_map_shared_on(
                 batch,
                 clip_threads,
                 || MaskCache::new(cache_cap),
@@ -4752,7 +4752,7 @@ fn overlay_zones_on<'a>(
             Ok(largest.saturating_mul(2).saturating_add(edges_check_bytes(largest)))
         },
     )?;
-    let made = crate::parallel::try_map_on(
+    let made = crate::parallel::try_map_shared_on(
         &zone_rows,
         threads,
         || (),
@@ -5840,7 +5840,7 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     crate::control::begin(needed.len().saturating_add(areas.len()).saturating_add(pairs));
     // Each input feature as the overlay takes it, made once where that changes it (its polygons
     // unioned, [`dissolved`]); any other is read from its row where it is used.
-    let made = crate::parallel::try_map_on(
+    let made = crate::parallel::try_map_shared_on(
         &needed,
         threads_for(needed.len(), needed_vertices, largest_feature),
         || (),
@@ -5963,7 +5963,7 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
                 let others = relevant_masks.iter().filter_map(|&i| zones.get(i)).filter_map(|z| sp.features.row(z.row));
                 said.restore_near(&height_sources, c, std::iter::once(f).chain(others), domain, scope, "Split")
             };
-            let parts = crate::parallel::try_map_on(work, part_threads, Vec::new, |relevant_masks, _, &(ai, li)| {
+            let parts = crate::parallel::try_map_shared_on(work, part_threads, Vec::new, |relevant_masks, _, &(ai, li)| {
                 let Some((c, overlaid)) = part_of(ai, li)? else { return Ok::<_, String>(None) };
                 let mut zm = None;
                 if let Some(f) = located.get(li).and_then(|(r, _)| ds.features.row(*r))
@@ -8397,7 +8397,7 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
         },
     )?;
     let preserve = p.get("preserveTopology").and_then(Json::as_bool).unwrap_or(false);
-    let mut simplified = crate::parallel::try_map_on(
+    let mut simplified = crate::parallel::try_map_shared_on(
         &input_rows,
         threads,
         || (),
@@ -8814,7 +8814,7 @@ fn select_rows_on(
 
 /// Injects the large-selector candidate allowance for deterministic work-exhaustion regressions.
 fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, bytes: usize, checks: usize) -> Result<ToolResult, String> {
-    select_by_location_on(inp, p, limit, bytes, checks, None)
+    select_by_location_on(inp, p, limit, bytes, checks, None, |_| {})
 }
 
 /// [`select_by_location_with_work_limit`] on `threads` threads (by the number of features when
@@ -8826,6 +8826,7 @@ fn select_by_location_on(
     bytes: usize,
     checks: usize,
     threads: Option<usize>,
+    observe_buffer_batch: impl Fn(usize),
 ) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
     let sel_ds = input(inp, p, "select")?;
@@ -8889,10 +8890,11 @@ fn select_by_location_on(
         let mut selectors: Vec<Selector> = Vec::new();
         crate::control::begin(picked.len());
         for batch in picked.chunks(BUFFER_BATCH) {
-            let made = crate::parallel::try_map_features(
+            let workers = crate::geodesic::buffer_threads(batch);
+            observe_buffer_batch(workers);
+            let made = crate::parallel::try_map_shared_on(
                 batch,
-                PARALLEL_FEATURES,
-                |f| f.coord_count(),
+                workers,
                 || (),
                 |_, _, f| {
                     let Some(own) = f.geometry() else { return Ok(None) };
@@ -12958,7 +12960,7 @@ fn tabulate_intersection_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, 
     let budget_batch = (crate::parallel::scratch_budget() / 4 / per_feat.max(1)).max(1);
     let batch_len = threads.max(1).saturating_mul(TABULATE_BATCH).min(budget_batch).max(1);
     for batch in items.chunks(batch_len) {
-        let worked = crate::parallel::try_map_on(
+        let worked = crate::parallel::try_map_shared_on(
             batch,
             threads,
             || MaskCache::new(cache_cap),
@@ -13974,7 +13976,7 @@ fn near_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRes
                 .saturating_add(nearby.scratch_bytes()))
         },
     )?;
-    let hits = crate::parallel::try_map_on(
+    let hits = crate::parallel::try_map_shared_on(
         &targets,
         threads,
         || (),
@@ -14178,7 +14180,7 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         };
         let join_threads = geometry_threads(from_rows.len(), || rows_vertices(from, from_rows), threads, &mut join_scratch)?;
         // The join features converted: Cancel looked at, and progress counted, feature by feature.
-        let join_geoms: Vec<Located<'_>> = crate::parallel::try_map_on(
+        let join_geoms: Vec<Located<'_>> = crate::parallel::try_map_shared_on(
             from_rows,
             join_threads,
             || (),
@@ -25252,6 +25254,24 @@ mod tests {
         assert_eq!(out.features.iter().map(|f| f.geometry.clone()).collect::<Vec<_>>(), [near]);
     }
 
+    #[test]
+    fn distance_selection_keeps_a_few_multipoint_buffers_on_one_worker() {
+        let mut selectors = Dataset::new("selectors", GeometryType::Point, vec![]);
+        for _ in 0..8 {
+            selectors.push(Some(Geometry::MultiPoint(vec![Coord::new(0.0, 0.0); 12_501])), vec![]);
+        }
+        let features = Dataset::new("features", GeometryType::Point, vec![]);
+        let m = Map(HashMap::from([("selectors".into(), selectors), ("features".into(), features)]));
+        let p = serde_json::json!({"input":"features", "select":"selectors", "distance":1});
+        let requested = std::cell::Cell::new(0);
+        // Cross the two-worker threshold, then stop at the first disc instead of building all the unions.
+        let error = rustgis_data::threads::within_share(2, 25 << 20, || {
+            select_by_location_on(&m, &p, 0, MAX_BUFFER_BYTES, MAX_SELECTOR_CHECKS, None, |n| requested.set(n)).unwrap_err()
+        });
+        assert!(error.contains("vertex budget"), "{error}");
+        assert_eq!(requested.get(), 1);
+    }
+
     /// Distance selection bounds each selector, including its overlapping multipoint discs,
     /// independently of other selectors. Exhaustion is an error, including when inverted.
     #[test]
@@ -29131,14 +29151,16 @@ mod tests {
                 p.as_object_mut().unwrap().insert("invert".into(), serde_json::json!(invert));
 
                 let loaded_res =
-                    select_by_location_on(&loaded, &p, MAX_BUFFER_VERTICES, max_buffer_bytes(), MAX_SELECTOR_CHECKS, Some(1)).unwrap();
+                    select_by_location_on(&loaded, &p, MAX_BUFFER_VERTICES, max_buffer_bytes(), MAX_SELECTOR_CHECKS, Some(1), |_| {})
+                        .unwrap();
                 let Output::Selection { rows: loaded_rows, .. } = loaded_res.output else {
                     panic!("loaded run must return Output::Selection");
                 };
 
                 for threads in [Some(1), Some(4)] {
                     let pieced_res =
-                        select_by_location_on(&pieced, &p, MAX_BUFFER_VERTICES, max_buffer_bytes(), MAX_SELECTOR_CHECKS, threads).unwrap();
+                        select_by_location_on(&pieced, &p, MAX_BUFFER_VERTICES, max_buffer_bytes(), MAX_SELECTOR_CHECKS, threads, |_| {})
+                            .unwrap();
                     let Output::SelectionBitmap { rows: bitmap, .. } = pieced_res.output else {
                         panic!("pieced run must return Output::SelectionBitmap");
                     };
