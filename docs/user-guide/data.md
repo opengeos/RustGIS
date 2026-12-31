@@ -2288,7 +2288,7 @@ under the stops without colouring anything, and `"stops": null` goes back to the
 layer's stops are kept, also from a Stretch to a Shaded Relief of the same band. A `"ramp"` given
 without `"stops"`, `layer.ramp`, another band, tones, a grey relief and any other Symbology type
 take them off, and that is said (`dropped.color-stops`). The Layers pane lists the stops' values,
-and a layout's colorbar labels them. The Symbology pane keeps a layer's stops and says it has them;
+and a layout's colorbar draws their colours over the stretch's range, with its regular ticks. The Symbology pane keeps a layer's stops and says it has them;
 they are set by the command only. A project with stops needs `raster-color-stops`: an older
 RustGIS refuses it rather than draw the ramp.
 

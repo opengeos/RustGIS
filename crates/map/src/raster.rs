@@ -4012,6 +4012,7 @@ impl Resampling {
 /// What a raster layer draws.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
+#[expect(clippy::large_enum_variant, reason = "A layer holds one renderer, so the relief's many settings stay inline.")]
 pub enum RasterRenderer {
     /// One band through a colour ramp.
     Stretch {

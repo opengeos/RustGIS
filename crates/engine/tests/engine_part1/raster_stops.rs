@@ -5,7 +5,10 @@ use rustgis_data::loss::LossCode;
 use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
 use rustgis_engine::Session;
 use rustgis_engine::map::raster::{RasterLayer, RasterRenderer, RasterStyle};
-use rustgis_engine::map::{Ramp, layout::color_scale};
+use rustgis_engine::map::{
+    Ramp,
+    layout::{ColorScale, color_scale},
+};
 use serde_json::{Value, json};
 
 fn style(s: &Session, id: u32) -> &RasterStyle {
@@ -78,6 +81,30 @@ fn another_colouring_takes_the_stops_off_and_says_so() {
         p["layer"] = json!(id);
         s.run(command, &p).unwrap();
         assert_eq!((stops(&s, id), said(&mut s)), (None, 1), "{p}");
+    }
+}
+
+/// A layout's colorbar draws each value along it in the colour the map gives it, on a grey relief
+/// as on a Stretch.
+#[test]
+fn a_colorbar_draws_the_stops_colours_at_its_values() {
+    for (kind, stepped) in [("stretch", false), ("stretch", true), ("shadedRelief", false)] {
+        let (mut s, id) = with_dem();
+        if kind == "shadedRelief" {
+            s.run("raster.symbology", &json!({"layer": id, "type": kind, "grey": true})).unwrap();
+        }
+        let own = json!([[250, "#4E7A52"], [333.5, "#C9C7A0"]]);
+        s.run("raster.symbology", &json!({"layer": id, "type": kind, "stops": own, "stepped": stepped})).unwrap();
+        s.run("raster.stretch", &json!({"layer": id, "type": "minMax"})).unwrap();
+        let Some(ColorScale::Ramp { lo, hi, colors }) = color_scale(s.map().layer(id).unwrap().raster.as_ref().unwrap()) else {
+            panic!("no scale for {kind}")
+        };
+        assert!((lo - 200.0).abs() < 0.01 && (hi - 400.0).abs() < 0.01, "{lo} to {hi}");
+        let own = style(&s, id).renderer.stops().unwrap();
+        for (i, c) in colors.iter().enumerate() {
+            let v = lo + (hi - lo) * i as f64 / (colors.len() - 1) as f64;
+            assert_eq!(*c, own.color(v as f32), "{v} on a {kind}, stepped {stepped}");
+        }
     }
 }
 
@@ -203,5 +230,4 @@ fn a_project_with_stops_says_what_it_requires_and_opens_alike() {
     let opened = Session::new(rustgis_engine::Project::from_json(fixture).unwrap());
     let layer = opened.map().layers.iter().find(|l| l.raster.is_some()).unwrap();
     assert_eq!(stops(&opened, layer.id), Some((vec![200.0, 1000.0, 2700.0], true)));
-    assert!(color_scale(s.map().layer(id).unwrap().raster.as_ref().unwrap()).is_some());
 }

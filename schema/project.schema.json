@@ -1617,7 +1617,8 @@
           "layout-picture-clip",
           "blend-add",
           "feature-blend",
-          "blend-tones"
+          "blend-tones",
+          "raster-color-stops"
         ],
         "type": "string"
       },
@@ -1905,7 +1906,8 @@
     "layout-picture-clip",
     "blend-add",
     "feature-blend",
-    "blend-tones"
+    "blend-tones",
+    "raster-color-stops"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2
