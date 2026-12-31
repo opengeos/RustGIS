@@ -18,6 +18,7 @@ fn the_credits_changed_are_said_when_a_later_output_fails() {
     assert_eq!(s.map().layer_by_name("mean").and_then(|l| l.credit_shown()), Some("Fundação"));
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.to_string()).collect();
     assert!(said.iter().any(|t| t.starts_with("mean: ") && t.contains("2 characters as ?")), "{said:?}");
+    assert_eq!(s.losses_given(), &[(rustgis_data::loss::LossCode::ChangedEncoding, 1)]);
 }
 
 /// A Zarr layer's credit goes to what is made of its store's dates.

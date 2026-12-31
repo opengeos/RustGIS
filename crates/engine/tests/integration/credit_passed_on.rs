@@ -1,6 +1,7 @@
 //! Layers made from others keep their credits (#5081): a vector tool's outputs, and those of
 //! `cube.reduce`. Each credit is kept as it was given, whatever its text.
 
+use rustgis_data::loss::LossCode;
 use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
 use rustgis_engine::{Project, Session};
 use serde_json::{Value, json};
@@ -243,6 +244,7 @@ fn a_cubes_outputs_keep_the_credits_of_the_layers_read() {
         notices
     };
     let [notice] = &said(&s, mark)[..] else { panic!("{:?}", said(&s, mark)) };
+    assert_eq!(s.losses_given(), &[(LossCode::ChangedEncoding, 1)]);
     assert!(notice.contains("1 © or ® as (c) or (R), 2 characters as ?"), "{notice}");
     let mark = s.notice_mark();
     credit(&mut s, &names[0], "Fundação");
@@ -253,6 +255,8 @@ fn a_cubes_outputs_keep_the_credits_of_the_layers_read() {
     let mark = s.notice_mark();
     s.run("cube.reduce", &json!({"layers": names, "stat": "mean"})).unwrap();
     assert_eq!(said(&s, mark), [""; 0]);
+    // One for each of the two runs said, and none for this one.
+    assert_eq!(s.losses_given(), &[(LossCode::ChangedEncoding, 2)]);
     let id = out["layers"][0].as_u64().unwrap() as u32;
     let saved = serde_json::to_string(&s.project).unwrap();
     let mut again = new_session(Project::default());
