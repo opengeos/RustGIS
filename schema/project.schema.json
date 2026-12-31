@@ -1550,6 +1550,7 @@
           "layer-tone-mask",
           "layer-joins",
           "layer-credit",
+          "layer-credit-sources",
           "add-data-credit",
           "attention-exclusions",
           "unique-keep-order",
@@ -1616,6 +1617,7 @@
           "layout-picture-clip",
           "blend-add",
           "feature-blend",
+          "blend-tones",
           "select-table"
         ],
         "type": "string"
@@ -1837,6 +1839,7 @@
     "layer-tone-mask",
     "layer-joins",
     "layer-credit",
+    "layer-credit-sources",
     "add-data-credit",
     "attention-exclusions",
     "unique-keep-order",
@@ -1903,6 +1906,7 @@
     "layout-picture-clip",
     "blend-add",
     "feature-blend",
+    "blend-tones",
     "select-table"
   ],
   "x-rustgis-reads-format": 2,
