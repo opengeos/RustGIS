@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use rustgis_engine::data::error::ErrorCode;
 use rustgis_engine::map::Basemap;
 use serde_json::{Value, json};
 
@@ -40,6 +41,8 @@ fn a_setup_from_a_web_address_is_what_the_app_starts_with() {
     let huge = vec![b' '; crate::SETUP_MAX_BYTES + 1];
     for (fetched, why) in [
         (Err("HTTP 404".to_string()), "HTTP 404"),
+        (Err(format!("{url}: no answer from {url}")), "no answer from"),
+        (Err(ErrorCode::NetworkUnreachable.message("no route")), "no route"),
         (Ok(b"<html>".to_vec()), "can't be opened"),
         (Ok(vec![0xff]), "can't be opened"),
         (Ok(huge), "too large"),
@@ -51,6 +54,8 @@ fn a_setup_from_a_web_address_is_what_the_app_starts_with() {
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains(why) && said[0].contains("lesson1.rgissetup"), "{said:?}");
         assert!(!said[0].contains("s3cret"), "{said:?}");
+        assert!(!said[0].contains("opened, so nothing changed: https"), "the address is said once: {said:?}");
+        assert!(said[0].find("[error.").is_none_or(|at| at == 0), "a code leads the notice: {said:?}");
         assert_eq!((set_now(&app), app.setup.name()), (before, None));
     }
 }

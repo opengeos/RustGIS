@@ -326,7 +326,9 @@ async fn fetch_setup(url: &str) -> Result<Vec<u8>, String> {
         }
         delay(SETUP_LOOK_MS).await?;
     }
-    Err(rustgis_ui_egui::tl!("it took too long to arrive").into())
+    // Once more: it may have arrived during the last wait.
+    let last = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    last.unwrap_or_else(|| Err(rustgis_ui_egui::tl!("it took too long to arrive").into()))
 }
 
 /// Up to `max` values of a query parameter that may repeat (`?data=a&data=b`), percent-decoded.

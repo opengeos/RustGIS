@@ -211,7 +211,14 @@ pub const MAX_BYTES: usize = theme::MAX_THEME_BYTES as usize;
 pub(crate) fn open_link(app: &mut RustGisApp, url: &str, fetched: Result<Vec<u8>, String>) -> Result<(), String> {
     // Without the query: a signed address holds its key there.
     let shown = rustgis_engine::sources::address_in_message(url);
-    let bytes = fetched.map_err(|e| cant_open(&shown, &e))?;
+    let bytes = fetched.map_err(|e| {
+        // The reason can hold the address, key and all. Its code, if any, stays first.
+        let said = rustgis_engine::sources::message_with_address(url, &e);
+        let said = rustgis_engine::data::error::Fail::from_legacy(said);
+        let reason = said.body().strip_prefix(&shown).and_then(|r| r.strip_prefix(": ")).unwrap_or(said.body());
+        let text = cant_open(&shown, reason);
+        said.code().map_or(text.clone(), |code| code.message(&text))
+    })?;
     if bytes.len() > MAX_BYTES {
         return Err(cant_open(&shown, tl!("it is too large to be a setup")));
     }
