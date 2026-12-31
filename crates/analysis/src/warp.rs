@@ -16,6 +16,7 @@
 //! lies more than [`TOLERANCE`] off its exact position.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustgis_data::loss::{LossCode, Note};
 use rustgis_data::memory::Holding;
@@ -1457,12 +1458,14 @@ fn aggregated(
         let cell = mode_max_covered_pixels(r.width, r.height, r.transform, r.crs, g).unwrap_or(w.saturating_mul(h));
         threads.min(mode_threads(cell, canvas.nb, ow))
     });
+    let missing = AtomicBool::new(false);
     crate::control::begin(oh);
     crate::parallel::for_each_row(
         Rows::of(&mut bands, ow),
         threads,
         || Corners {
             last: None,
+            missing: false,
             top: vec![None; ow + 1],
             bottom: vec![None; ow + 1],
             values: vec![Vec::new(); canvas.nb],
@@ -1472,6 +1475,9 @@ fn aggregated(
             pace: crate::control::Pace::default(),
         },
         |s, oy, mut line| {
+            if missing.load(Ordering::Relaxed) {
+                return;
+            }
             let Corners { last, top, bottom, .. } = &mut *s;
             // The row's top edge is the bottom of the one before, when this thread made it.
             if last.is_some_and(|l| l + 1 == oy) {
@@ -1482,8 +1488,14 @@ fn aggregated(
             row_positions_in(&x_at, g.max_y - (area.y + oy + 1) as f64 * g.cell_y, source, area.x, g.width + 1, bottom);
             *last = Some(oy);
             each.row(s, &mut line);
+            if s.missing {
+                missing.store(true, Ordering::Relaxed);
+            }
         },
     )?;
+    if missing.into_inner() {
+        return Err("the source window does not cover all pixels needed for the aggregate".into());
+    }
     Ok(bands)
 }
 
@@ -1603,6 +1615,7 @@ impl<'a> BlockProjection<'a> {
 struct Corners {
     /// The row it made last, whose bottom edge `bottom` holds.
     last: Option<usize>,
+    missing: bool,
     /// A row's cell corners: its top edge, then its bottom edge (the next row's top).
     top: Vec<Option<(f64, f64)>>,
     bottom: Vec<Option<(f64, f64)>>,
@@ -1708,12 +1721,14 @@ impl Aggregate<'_> {
                             continue;
                         }
                         inside = true;
-                        let idx = match nearest.window {
-                            Some(_) => {
-                                let Some(idx) = nearest.index(i, j) else { continue };
-                                idx
-                            }
-                            None => j * w + i,
+                        let idx = if nearest.window.is_some() {
+                            let Some(idx) = nearest.index(i, j) else {
+                                s.missing = true;
+                                return;
+                            };
+                            idx
+                        } else {
+                            j * w + i
                         };
                         // An alpha with no value (the raster's no-data) or below 0 weighs nothing.
                         let opacity = alpha
@@ -2982,6 +2997,18 @@ mod tests {
         assert_eq!(output_band_count(&rgba), 4);
         assert_eq!(output_band_count(&gray), 2);
         assert_eq!(output_band_count(&flt), 1);
+    }
+
+    #[test]
+    fn block_aggregates_refuse_a_source_window_missing_a_pixel() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let part = Raster::new("part", 1, 1, vec![vec![20.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let grid = Grid::snapped(Crs::LonLat, [0.0, -1.0, 2.0, 1.0], (2.0, 2.0), (0.0, 1.0)).unwrap();
+        for method in [Method::Average, Method::Mode] {
+            let job = BlockProjection::new(&part, gt, (2, 1), &grid, method).unwrap();
+            let err = job.tile([0, 0, 1, 1], Some((&part, (0, 0))), 2).unwrap_err();
+            assert!(err.contains("source window"), "{err}");
+        }
     }
 
     #[test]

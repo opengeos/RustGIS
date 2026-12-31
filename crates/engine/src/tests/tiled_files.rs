@@ -3585,6 +3585,56 @@ fn project_raster_blocks_cancel_and_reopen() {
 }
 
 #[test]
+fn project_raster_blocks_preserve_out_of_range_integer_nodata() {
+    let d = dir("project-blocks-nodata");
+    let w = 2048;
+    let cell = 1.0 / f64::from(w);
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: cell, pixel_height: -cell };
+    let path = d.join("input.tif");
+    let input =
+        Raster::new("input", w, w, vec![vec![40000.0; (w * w) as usize]], gt, Crs::LonLat, Some(65535.0), ColorHint::Gray, "UInt16")
+            .unwrap();
+    rustgis_data::raster::cogwrite::write_file(&input, 0, &path).unwrap();
+    // Use a TIFF with a numeric NoData tag outside UInt16's range, which our writer won't create.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let tags: Vec<_> = bytes.windows(6).enumerate().filter_map(|(i, b)| (b == b"65535\0").then_some(i)).collect();
+    assert!(!tags.is_empty());
+    for i in tags {
+        bytes[i..i + 6].copy_from_slice(b"-9999\0");
+    }
+    std::fs::write(&path, bytes).unwrap();
+
+    let mut s = Session::new(Project::default());
+    {
+        let _held = HeldWhole::at(300_000);
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+    }
+    let source = raster(&s, "input");
+    assert!(source.tiled);
+    let preview = source.preview_ok("checking the input NoData tag").unwrap();
+    assert_eq!(preview.overview, Some((w, w)));
+    assert_eq!((preview.data_type.as_str(), preview.nodata), ("UInt16", Some(-9999.0)));
+    let out = d.join("projected.tif");
+    let mark = s.notice_mark();
+    let result = s
+        .run(
+            "raster.project",
+            &json!({
+                "layer": "input", "name": "input", "path": out, "resampling": "nearest", "origin": [10, 46], "cellSize": cell,
+                "extent": [10.0 - cell, 45.0, 11.0, 46.0],
+            }),
+        )
+        .unwrap();
+    assert_eq!(result["name"], "input (2)");
+    assert!(said(&s, mark).iter().any(|note| note.contains("projected in blocks at full resolution")));
+    let written = rustgis_data::raster::read_path(&out).unwrap();
+    assert_eq!((written.width, written.height), (w + 1, w));
+    assert_eq!((written.data_type.as_str(), written.nodata), ("Float32", Some(-9999.0)));
+    assert_eq!(written.value(0, 0, 0), None);
+    assert_eq!(written.value(0, 1, 0), Some(40000.0));
+}
+
+#[test]
 fn project_raster_blocks_keep_palette_nodata_and_classes() {
     use rustgis_data::loss::LossCode;
     const SIDE: u32 = 1300;

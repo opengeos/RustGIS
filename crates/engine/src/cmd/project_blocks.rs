@@ -61,22 +61,37 @@ pub(super) fn run(
         let _held = memory::Holding::of(base);
         let palette_nodata = blocks.palette_nodata(w, h)?;
         let old_nodata = blocks.template.nodata;
-        if matches!(blocks.template.color, ColorHint::Palette(_)) {
+        let palette = matches!(blocks.template.color, ColorHint::Palette(_));
+        if palette {
             blocks.template.data_type = "UInt8".into();
             blocks.template.nodata = palette_nodata;
         }
-        let mut write =
-            |sink: &mut std::io::BufWriter<std::fs::File>| blocks.write(w, h, ranges.as_deref(), old_nodata, &mut read_note, sink);
-        let (dest, staged, (cog, overview)) = match path {
-            Some(path) => {
-                let (staged, written) =
-                    rustgis_data::io::stage_streamed(Path::new(&path), write).map_err(|e: DataError| in_blocks::write_error(&e, &path))?;
-                (PathBuf::from(path), staged, written)
+        let requires_nan = blocks.template.nodata.is_none()
+            && (matches!(blocks.template.color, ColorHint::Rgb { alpha: false }) && bands > 3
+                || blocks.template.bands.iter().any(|b| !b.classes.is_empty()));
+        let mut samples = if !palette && requires_nan { cogwrite::Samples::Floats } else { cogwrite::Samples::Source };
+        let (dest, staged, (cog, overview)) = loop {
+            let before = read_note.clone();
+            let mut needs_floats = false;
+            let write = |sink: &mut std::io::BufWriter<std::fs::File>| {
+                blocks.write(w, h, ranges.as_deref(), old_nodata, samples, &mut read_note, &mut needs_floats, sink)
+            };
+            let staged = match &path {
+                Some(path) => rustgis_data::io::stage_streamed(Path::new(path), write)
+                    .map(|(staged, written)| (PathBuf::from(path), staged, written))
+                    .map_err(|e| in_blocks::write_error(&e, path)),
+                None => {
+                    let folder = folder.as_deref().ok_or("a results folder is required")?;
+                    in_blocks::write_new(folder, &name, write)
+                }
+            };
+            // The refused stage is discarded before retrying, including any partial tile rows.
+            if needs_floats && !palette && samples == cogwrite::Samples::Source {
+                samples = cogwrite::Samples::Floats;
+                read_note = before;
+                continue;
             }
-            None => {
-                let folder = folder.ok_or("a results folder is required")?;
-                in_blocks::write_new(&folder, &name, &mut write)?
-            }
+            break staged?;
         };
         let output = overview.as_ref().ok_or("the result's overview wasn't kept")?;
         let e = output.extent();
@@ -105,7 +120,22 @@ pub(super) fn run(
         }
         let mut said = std::mem::take(&mut notes);
         said.extend(written.into_iter().map(|n| (n, false)));
-        in_blocks::file_layer_with_info(name, &dest, staged, overview, "projected in blocks at full resolution", said, Some(info))
+        let then: super::super::workflows::Then = Box::new(|s, v| {
+            let id = v.get("layer").and_then(serde_json::Value::as_u64).and_then(|id| u32::try_from(id).ok());
+            if let Some(layer) = id.and_then(|id| s.map().layer(id)) {
+                v["name"] = json!(layer.name);
+            }
+        });
+        in_blocks::file_layer_with_info(
+            name,
+            &dest,
+            staged,
+            overview,
+            "projected in blocks at full resolution",
+            said,
+            Some(info),
+            Some(then),
+        )
     };
     let made = make();
     made.map_err(|e| {
@@ -139,7 +169,7 @@ impl Blocks<'_, '_> {
     fn read_room(&self, window: [u32; 4], mode_cell: usize, width: u32) -> Option<usize> {
         let [x0, y0, x1, y1] = window;
         let bands = self.reading.held().band_count();
-        let (cw, ch) = (self.chunk.0.max(1), self.chunk.1.max(1));
+        let (cw, ch) = self.chunk;
         let covered = |start: u32, end: u32, chunk: u32| u64::from(end.div_ceil(chunk) - start / chunk) * u64::from(chunk);
         let tiles = covered(x0, x1, cw).saturating_mul(covered(y0, y1, ch)).saturating_mul(bands as u64);
         // Decoded samples, their float representation and codec scratch.
@@ -156,12 +186,12 @@ impl Blocks<'_, '_> {
     fn ranges(&self, note: &mut gp::ReadNote) -> Result<Vec<(f64, f64)>, String> {
         let (w, h) = self.reading.full();
         let mut ranges = vec![(f64::INFINITY, f64::NEG_INFINITY); self.reading.held().band_count()];
-        let tile = cogwrite::TILE;
-        progress::begin((w.div_ceil(tile) as usize).saturating_mul(h.div_ceil(tile) as usize));
-        for y in (0..h).step_by(tile as usize) {
-            for x in (0..w).step_by(tile as usize) {
+        let (cw, ch) = self.chunk;
+        progress::begin((w.div_ceil(cw) as usize).saturating_mul(h.div_ceil(ch) as usize));
+        for y in (0..h).step_by(ch as usize) {
+            for x in (0..w).step_by(cw as usize) {
                 progress::check().map_err(|e| e.to_string())?;
-                let window = [x, y, x.saturating_add(tile).min(w), y.saturating_add(tile).min(h)];
+                let window = [x, y, x.saturating_add(cw).min(w), y.saturating_add(ch).min(h)];
                 self.read_room(window, 0, 0).ok_or_else(window_budget)?;
                 let (part, _held, losses) = control::uncounted(|| self.reading.window(window))?;
                 note.add_part(&part.raster, losses, true);
@@ -228,18 +258,11 @@ impl Blocks<'_, '_> {
         h: u32,
         ranges: Option<&[(f64, f64)]>,
         old_nodata: Option<f64>,
+        samples: cogwrite::Samples,
         note: &mut gp::ReadNote,
+        needs_floats: &mut bool,
         sink: &mut std::io::BufWriter<std::fs::File>,
     ) -> Result<(cogwrite::CogInfo, Option<Raster>), DataError> {
-        let samples = if self.template.nodata.is_none()
-            && (matches!(self.template.color, ColorHint::Rgb { alpha: false }) && self.template.band_count() > 3
-                || self.template.bands.iter().any(|b| !b.classes.is_empty()))
-            && !matches!(self.template.color, ColorHint::Palette(_))
-        {
-            cogwrite::Samples::Floats
-        } else {
-            cogwrite::Samples::Source
-        };
         let mut writer = in_blocks::stream(&self.template, w, h, samples, sink)?;
         self.each_strip(w, h, ranges, note, |mut strip| {
             if let Some(old) = old_nodata.filter(|old| Some(*old) != self.template.nodata) {
@@ -253,7 +276,9 @@ impl Blocks<'_, '_> {
                 }
             }
             let bands: Vec<_> = strip.iter().map(Vec::as_slice).collect();
-            control::uncounted(|| writer.put_bands(&bands))
+            let result = control::uncounted(|| writer.put_bands(&bands));
+            *needs_floats = writer.needs_floats();
+            result
         })?;
         writer.finish()
     }

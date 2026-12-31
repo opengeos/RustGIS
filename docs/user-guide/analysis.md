@@ -3426,10 +3426,11 @@ commands described here aren't on the tab or part of the extension, and run whet
     Accuracy](coordinates.md#transformations-between-systems)).
   - A local tiled GeoTIFF read in place is projected from its full-resolution pixels in blocks.
     The result is a tiled GeoTIFF with overviews, at `path` if supplied or in the project's results
-    folder. Run it on its own when using the desktop app, where it can show progress and Cancel.
-    If a source window or the output's tile rows exceed the memory budget, choose a coarser cell
-    size or a smaller extent. Other inputs still require the result to fit in memory. If one is
-    projected from an overview, the result says which resolution it used.
+    folder. In the desktop app, run Project Raster as a standalone command outside a script or
+    model so you can see its progress and cancel it. If the output's tile rows exceed the memory
+    budget, choose a coarser cell size or a smaller extent. If a source window exceeds the budget,
+    choose a finer cell size or clip the source first. Other inputs still require the result to
+    fit in memory. If one is projected from an overview, the result says which resolution it used.
 - **Polygons to Raster** (`raster.rasterize`) burns a polygon layer onto a grid, so soil,
   geology or land-use units line up cell for cell with rasters put on that grid by Project Raster:
   `{"layer": "Soils", "field": "unit", "grid": "ndvi_100m", "path": "soils_100m.tif"}`. It has no

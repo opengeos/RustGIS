@@ -750,7 +750,7 @@ pub(crate) fn file_layer(
     made: &str,
     notes: Vec<rustgis_data::loss::Note>,
 ) -> Result<Made, String> {
-    file_layer_with_info(out, dest, staged, overview, made, notes.into_iter().map(|n| (n, false)).collect(), None)
+    file_layer_with_info(out, dest, staged, overview, made, notes.into_iter().map(|n| (n, false)).collect(), None, None)
 }
 
 pub(crate) fn file_layer_with_info(
@@ -761,6 +761,7 @@ pub(crate) fn file_layer_with_info(
     made: &str,
     notes: Vec<(rustgis_data::loss::Note, bool)>,
     info: Option<Value>,
+    after: Option<super::workflows::Then>,
 ) -> Result<Made, String> {
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
     // The layer holds an overview of the file, as one added from it would.
@@ -780,13 +781,10 @@ pub(crate) fn file_layer_with_info(
             }
         }
         if let Some(o) = v.as_object_mut() {
-            if o.contains_key("name")
-                && let Some(layer) =
-                    o.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).and_then(|id| s.map().layer(id))
-            {
-                o.insert("name".into(), Value::String(layer.name.clone()));
-            }
             o.insert("path".into(), Value::String(file));
+        }
+        if let Some(after) = after {
+            after(s, v);
         }
     });
     Ok(super::workflows::made_layer(out, rl, info, Some(then)).committing(staged, said_on_error))
