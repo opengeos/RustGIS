@@ -301,7 +301,7 @@ fn install_fetcher() {
 
 /// How long the app waits for the setup its address names before it starts without it, and how
 /// often it looks whether the setup has come.
-const SETUP_WAIT_MS: i32 = 15_000;
+const SETUP_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 const SETUP_LOOK_MS: i32 = 50;
 
 /// The setup at `url`, downloaded as any file is, or why it isn't here.
@@ -317,7 +317,8 @@ async fn fetch_setup(url: &str) -> Result<Vec<u8>, String> {
         }),
     );
     let take = || slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let landed = crate::request::landed_within(take, SETUP_WAIT_MS / SETUP_LOOK_MS, || delay(SETUP_LOOK_MS)).await?;
+    let began = web_time::Instant::now();
+    let landed = crate::request::landed_within(take, || began.elapsed() < SETUP_WAIT, || delay(SETUP_LOOK_MS)).await?;
     // Given up on, the download still ends by itself, and nothing reads it.
     landed.unwrap_or_else(|| Err(rustgis_ui_egui::tl!("it took too long to arrive").into()))
 }

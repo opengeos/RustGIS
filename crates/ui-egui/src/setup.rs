@@ -269,8 +269,8 @@ fn link_stem(url: &str) -> String {
     if is_setup(path) { rustgis_engine::data::address::percent_decode(&stem(path)) } else { String::new() }
 }
 
-/// Applies the setup in `text` until the app closes, in place of one already in use. It is called
-/// `stem` when it has no name of its own.
+/// Applies the setup in `text` until the app closes, in place of one already in use. `stem` names
+/// it when the setup has no name of its own.
 fn open_text(app: &mut RustGisApp, file: &str, stem: &str, text: &str) -> Result<(), String> {
     if app.embedded {
         return Err(tl!("An embedded RustGIS takes no setups").into());

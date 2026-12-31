@@ -852,7 +852,7 @@ fn setups_apart(files: Vec<&String>) -> (Vec<&String>, Vec<&String>) {
 fn open_setups(app: &mut RustGisApp, setups: &[&String]) -> Vec<String> {
     // What is said of them is shown as written, before the first frame sets the language.
     rustgis_ui_egui::i18n::set_current(app.chosen_lang());
-    let from_here = |f: &&String| rustgis_engine::cmd::given_paths::from_working_folder(f);
+    let from_here = |f: &&String| rustgis_engine::cmd::given_paths::in_shell(f);
     setups.iter().filter_map(|f| app.run("ui.setup", json!({"open": from_here(f)})).err()).collect()
 }
 
@@ -1565,6 +1565,10 @@ mod tests {
         assert_eq!(app.setup.name(), None);
         assert!(!app.session.map().layers.is_empty(), "the sample, as without a setup");
         assert_eq!(app.session.notices.iter().filter(|n| n.error).count(), 1);
+
+        // Not every shell reads `~` itself (cmd.exe, a quoted path): it is the home folder, as for a project.
+        let (_, errors) = start(&"~/no-such-lesson.rgissetup".to_string());
+        assert!(errors.len() == 1 && errors[0].contains("no-such-lesson.rgissetup") && !errors[0].contains('~'), "{errors:?}");
     }
 
     /// Data named before a project on the command line goes into the project, as data named after it does.

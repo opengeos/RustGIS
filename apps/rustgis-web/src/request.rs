@@ -35,14 +35,15 @@ pub(crate) async fn prepare_and_send<T, R, F: Future<Output = Result<T, String>>
     Ok(send(prepared))
 }
 
-/// What `take` finds, looking up to `waits` times with a `wait` after each, and once more after the
-/// last: it may have landed during it. `None` when it never does.
+/// What `take` finds, looking again after each `wait` while there is `time_left`, and once more after
+/// the last: it may have landed during it. `None` when it never does. The time is asked for, not
+/// counted in waits: a browser makes the timers of a hidden tab wait far longer than asked.
 pub(crate) async fn landed_within<T, F: Future<Output = Result<(), String>>>(
     take: impl Fn() -> Option<T>,
-    waits: i32,
+    time_left: impl Fn() -> bool,
     wait: impl Fn() -> F,
 ) -> Result<Option<T>, String> {
-    for _ in 0..waits {
+    while time_left() {
         if let Some(landed) = take() {
             return Ok(Some(landed));
         }
@@ -392,21 +393,24 @@ mod tests {
     /// lands during the last wait; what never does is given up on after them all.
     #[test]
     fn what_lands_during_the_last_wait_is_still_taken() {
-        let run = |lands_at: i32| {
+        let run = |lands_at: i32, each: i32| {
             let clock = Cell::new(0);
             let take = || (clock.get() >= lands_at).then_some("setup");
             let wait = || {
-                clock.set(clock.get() + 1);
+                clock.set(clock.get() + each);
                 std::future::ready(Ok(()))
             };
-            let Poll::Ready(landed) = poll(std::pin::pin!(landed_within(take, 3, wait))) else { panic!("it never waits here") };
+            let Poll::Ready(landed) = poll(std::pin::pin!(landed_within(take, || clock.get() < 3, wait))) else {
+                panic!("it never waits here")
+            };
             (landed.unwrap(), clock.get())
         };
-        assert_eq!(run(0), (Some("setup"), 0), "here already: no wait");
-        assert_eq!(run(2), (Some("setup"), 2));
-        assert_eq!(run(3), (Some("setup"), 3), "during the last wait");
-        assert_eq!(run(4), (None, 3), "too late");
-        let failed = poll(std::pin::pin!(landed_within(|| None::<()>, 3, || std::future::ready(Err("no window".to_string())))));
+        assert_eq!(run(0, 1), (Some("setup"), 0), "here already: no wait");
+        assert_eq!(run(2, 1), (Some("setup"), 2));
+        assert_eq!(run(3, 1), (Some("setup"), 3), "during the last wait");
+        assert_eq!(run(4, 1), (None, 3), "too late");
+        assert_eq!(run(90, 60), (None, 60), "a hidden tab's timer: one long wait, not three");
+        let failed = poll(std::pin::pin!(landed_within(|| None::<()>, || true, || std::future::ready(Err("no window".to_string())))));
         assert_eq!(failed, Poll::Ready(Err("no window".into())));
     }
 

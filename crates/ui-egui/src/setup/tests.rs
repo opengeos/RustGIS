@@ -60,6 +60,32 @@ fn a_setup_from_a_web_address_is_what_the_app_starts_with() {
     }
 }
 
+/// The map a setup asks for is the first one, whatever Settings › Start-up holds: its basemap, view
+/// and project are the setup's until it is left. What the setup leaves out stays the user's own.
+#[test]
+fn the_first_map_is_the_setups_over_the_users_own_start_up() {
+    let own = [
+        ("start_basemap", "midnight"),
+        ("start_projection", "EPSG:3857"),
+        ("start_extent", "100,0,120,20"),
+        ("start_project", "file:/no/such/own.rgis"),
+    ];
+    let mut app = started(&prefs(&own));
+    assert_eq!(app.ui.start_basemap.map(|(b, _)| b), Some(Basemap::Midnight), "the user's own is read");
+    assert!(app.ui.start_with.opens_a_file());
+    open(&mut app, lesson()).unwrap();
+    app.start(&crate::Start::default()).unwrap();
+    let map = app.session.map();
+    assert_eq!((map.basemap, map.projection.code().as_str(), map.layers.len()), (Basemap::Blank, "EPSG:3035", 0));
+    assert!(!app.session.notices.iter().any(|n| n.error), "the user's own project isn't asked for");
+
+    let mut app = started(&prefs(&own[..1]));
+    open(&mut app, setup(json!({"map": {"projection": "EPSG:3035"}}))).unwrap();
+    app.start(&crate::Start::default()).unwrap();
+    let map = app.session.map();
+    assert_eq!((map.basemap, map.projection.code().as_str()), (Basemap::Midnight, "EPSG:3035"));
+}
+
 /// The language a link asks for itself is the visit's, whatever the setup says, and still is
 /// once the setup is left. A name taken from the address has its escapes read.
 #[test]
