@@ -274,6 +274,8 @@ fn keeps_to_close_unasked(app: &mut RustGisApp) -> bool {
 pub(crate) fn ask(app: &mut RustGisApp, what: Discard) {
     if what == Discard::Quit && keeps_to_close_unasked(app) {
         app.save_prompt.unasked = true;
+        // A question still showing is no longer the user's to answer.
+        app.save_prompt.asking = None;
         proceed(app, what);
         return;
     }
@@ -370,6 +372,8 @@ pub(crate) fn close_requested(app: &mut RustGisApp, ctx: &egui::Context) {
     let awaiting_save_as = app.save_prompt.save_as_picker && !app.save_prompt.after_save_picker;
     let writing = saving(app) || awaiting_prompt_picker || awaiting_save_as;
     if !writing && (!unsaved_here(app) || keeps_to_close_unasked(app)) {
+        // Closing replaces a question still showing, as in [`ask`].
+        app.save_prompt.asking = None;
         return;
     }
     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -768,6 +772,10 @@ mod tests {
             std::fs::remove_dir_all(copy).unwrap();
         }
         crate::autosave::forget_last_copy(h.state_mut());
+        // A question showing about something else goes away with the window.
+        h.state_mut().run_by_user("project.new", Value::Null).unwrap();
+        frames(&mut h, 2);
+        assert!(asking(&h));
         close_window(&mut h);
         assert!(!close_cancelled(&h) && !asking(&h), "closes once the copy is written");
         assert!(copies.iter().any(|copy| copy.is_file()));
@@ -777,7 +785,10 @@ mod tests {
         assert!(!close_cancelled(&h) && !asking(&h));
         assert!(unanswered(h.state()), "what is unsaved is left to autosave");
         // A close that waited for Save As, then cancelled, doesn't ask either, and what is unsaved
-        // is still left to autosave.
+        // is still left to autosave. A question showing goes away here too.
+        h.state_mut().run_by_user("project.new", Value::Null).unwrap();
+        frames(&mut h, 2);
+        assert!(asking(&h));
         h.state_mut().save_prompt.close_after_save_as = true;
         save_as_ended(h.state_mut());
         frames(&mut h, 1);
