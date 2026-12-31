@@ -429,6 +429,8 @@ impl GpkgMemSource {
                 ControlFlow::Continue(())
             })
             .map_err(err)?;
+        // A curve whose measuring Cancel stopped isn't in it.
+        crate::progress::check()?;
         Ok(e)
     }
 }
@@ -487,12 +489,12 @@ impl FeatureSource for GpkgMemSource {
     }
 
     fn read(&self, req: &Request) -> Result<Batch> {
-        self.read_within(req, usize::MAX)
+        self.read_to_fit(req, usize::MAX)
     }
 
     /// Keeps rows without geometry in whole reads; they have no location to match an extent.
     /// Counts scanned records and checks Cancel between them.
-    fn read_within(&self, req: &Request, bytes: usize) -> Result<Batch> {
+    fn read_to_fit(&self, req: &Request, bytes: usize) -> Result<Batch> {
         let limit = clamp_limit(req.limit);
         let native = self.reproject.request_box(req);
         // Preserve ordinary candidate counts; a refused view needs a geometry scan to count.
@@ -586,7 +588,7 @@ impl FeatureSource for GpkgMemSource {
                     }
                 };
                 let mut lost = Lost::default();
-                lost.geometry(GeometryLost { part, infinite, curved: plain.curved, curve_type: plain.curve_type() });
+                lost.geometry(GeometryLost { part, infinite, curved: plain.curved, curve_type: plain.curve_type });
                 // Integer keys, negative ones too, map to distinct ids.
                 let id = match self.row_id(row_key, r) {
                     Ok(Some(id)) => id,

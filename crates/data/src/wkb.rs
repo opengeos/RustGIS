@@ -34,6 +34,12 @@ pub(crate) fn decode_with_empty(bytes: &[u8]) -> Option<Option<Geometry>> {
     }
 }
 
+/// Whether a geometry is well formed and has no coordinates, a curve type included.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_empty(bytes: &[u8]) -> bool {
+    Reader::new(bytes).empty(0) == Some(true)
+}
+
 /// A stored geometry with its heights and measures, its curves as straight segments, and what it
 /// lost. `None` when it can't be read, and an error when there is no memory for it or the run is
 /// cancelled.
@@ -41,7 +47,7 @@ pub(crate) fn read(bytes: &[u8]) -> crate::Result<Option<(Shape, GeometryLost)>>
     let Some(plain) = straight(bytes)? else { return Ok(None) };
     let Some((geometry, part)) = decode_parts(&plain.bytes) else { return Ok(None) };
     let (shape, infinite) = shape(geometry, &plain.bytes)?;
-    Ok(Some((shape, GeometryLost { part, infinite, curved: plain.curved, curve_type: plain.curve_type() })))
+    Ok(Some((shape, GeometryLost { part, infinite, curved: plain.curved, curve_type: plain.curve_type })))
 }
 
 /// `geometry`, which [`decode`] read from `bytes`, with the heights and measures `bytes` gives its
@@ -735,7 +741,7 @@ impl<'a> Reader<'a> {
                 let c = self.coord(h)?;
                 Some(c.x.is_nan() && c.y.is_nan())
             }
-            2 => Some(self.skip_coords(h)? == 0),
+            2 | 8 => Some(self.skip_coords(h)? == 0),
             3 => {
                 let rings = self.count(h, 4)?;
                 let mut points = 0usize;
@@ -744,7 +750,7 @@ impl<'a> Reader<'a> {
                 }
                 Some(points == 0)
             }
-            4..=7 => {
+            4..=7 | 9..=12 => {
                 let n = self.count(h, 5)?;
                 let mut all = true;
                 // Every member is read, so a malformed one later still makes it malformed.

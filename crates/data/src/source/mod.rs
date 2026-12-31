@@ -1128,7 +1128,7 @@ pub trait FeatureSource: Send + Sync {
     /// [`FeatureSource::read`] for a view, with its features kept within `bytes` as each is decoded,
     /// thinned evenly where they don't fit. A source that can't bound itself reads as `read` does,
     /// so the caller still measures what it gets.
-    fn read_within(&self, req: &Request, _bytes: usize) -> Result<Batch> {
+    fn read_to_fit(&self, req: &Request, _bytes: usize) -> Result<Batch> {
         self.read(req)
     }
     /// A disposable view window bounded by allocated row/geometry/attribute bytes. Providers
@@ -1138,7 +1138,7 @@ pub trait FeatureSource: Send + Sync {
         let mut request = *req;
         request.limit = clamp_limit(req.limit).min(128);
         // A count keeps no feature, so none is too large for it.
-        let mut batch = self.read_within(&request, if req.limit == 0 { usize::MAX } else { bytes })?;
+        let mut batch = self.read_to_fit(&request, if req.limit == 0 { usize::MAX } else { bytes })?;
         if req.limit == 0 {
             batch.features.clear();
             batch.features.shrink_to_fit();
@@ -1158,7 +1158,7 @@ pub trait FeatureSource: Send + Sync {
             if next > request.limit {
                 request.limit = next;
                 drop(batch);
-                batch = self.read_within(&request, bytes)?;
+                batch = self.read_to_fit(&request, bytes)?;
             }
         }
         batch.features.shrink_to_fit();

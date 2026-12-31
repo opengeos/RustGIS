@@ -59,7 +59,7 @@ pub(crate) fn assert_curves_kept_within_budget(source: &std::sync::Arc<dyn super
     let all = super::read_blocking(source, &request).unwrap();
     let (total, held) = (all.features.len(), features_bytes(&all.features));
     assert!(all.complete && all.skipped == 1 && held.is_multiple_of(total));
-    let read = |bytes| source.read_within(&request, bytes);
+    let read = |bytes| source.read_to_fit(&request, bytes);
     let thinned = read(held / 4).unwrap();
     let kept = thinned.features.len();
     assert!(features_bytes(&thinned.features) <= held / 4 && (2..total).contains(&kept), "{kept} of {total}");

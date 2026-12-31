@@ -457,7 +457,7 @@ impl ArcgisSource {
         Ok(())
     }
 
-    /// One [`FeatureSource::read_within`] at the page length of the moment.
+    /// One [`FeatureSource::read_to_fit`] at the page length of the moment.
     fn read_pass(&self, req: &Request, bytes: usize) -> Result<Batch> {
         let page_len = self.page();
         let view = match req.extent {
@@ -711,11 +711,11 @@ impl FeatureSource for ArcgisSource {
     /// order (as [`FeatureSource::visit_chunks`] visits them) when they fit the limit, otherwise a
     /// sample as above. What the features read lost is said in [`Batch::notes`].
     fn read(&self, req: &Request) -> Result<Batch> {
-        self.read_within(req, usize::MAX)
+        self.read_to_fit(req, usize::MAX)
     }
 
     /// A read whose page answers are too large is read again in shorter pages.
-    fn read_within(&self, req: &Request, bytes: usize) -> Result<Batch> {
+    fn read_to_fit(&self, req: &Request, bytes: usize) -> Result<Batch> {
         loop {
             match self.read_pass(req, bytes) {
                 Err(e) if remote::is_too_large(&e) => self.shorten()?,
@@ -727,7 +727,7 @@ impl FeatureSource for ArcgisSource {
     /// A read, kept within `bytes` as it is read: a sample is asked for once, at the size the view
     /// takes, not probed first, as each size asks the service for other pages.
     fn read_budgeted(&self, req: &Request, bytes: usize) -> Result<Batch> {
-        let mut batch = self.read_within(req, bytes)?;
+        let mut batch = self.read_to_fit(req, bytes)?;
         batch.features.shrink_to_fit();
         Ok(batch)
     }

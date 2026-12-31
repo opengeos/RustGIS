@@ -391,7 +391,7 @@ fn read_with_fields(
     let count_for = |cost| count_for(req.limit, bytes, cost);
     let mut request = Request { limit: if estimate == 0 { req.limit.min(64) } else { count_for(estimate) }, ..*req };
     let mut batch =
-        if estimate == 0 || req.limit == 0 { source.read_budgeted(&request, bytes)? } else { source.read_within(&request, bytes)? };
+        if estimate == 0 || req.limit == 0 { source.read_budgeted(&request, bytes)? } else { source.read_to_fit(&request, bytes)? };
     // Trusted row sizes avoid a second probe, but never exempt a newly oversized row.
     refuse_oversized(&batch, bytes)?;
     pad(&mut batch, bytes, fields)?;
@@ -1113,10 +1113,10 @@ mod tests {
             fn read(&self, _: &Request) -> Result<Batch> {
                 panic!("read without a budget")
             }
-            fn read_within(&self, req: &Request, bytes: usize) -> Result<Batch> {
+            fn read_to_fit(&self, req: &Request, bytes: usize) -> Result<Batch> {
                 assert_eq!(bytes, 64 * 1024);
                 self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                self.0.read_within(req, bytes)
+                self.0.read_to_fit(req, bytes)
             }
             fn read_budgeted(&self, req: &Request, bytes: usize) -> Result<Batch> {
                 self.0.read_budgeted(req, bytes)
@@ -1252,11 +1252,11 @@ mod tests {
             fn read(&self, _: &Request) -> Result<Batch> {
                 panic!("read without a budget")
             }
-            fn read_within(&self, req: &Request, bytes: usize) -> Result<Batch> {
+            fn read_to_fit(&self, req: &Request, bytes: usize) -> Result<Batch> {
                 if req.limit <= 128 {
                     return Ok(Batch { features: Vec::with_capacity(128), matched: 600, complete: false, ..Batch::default() });
                 }
-                self.0.read_within(req, bytes)
+                self.0.read_to_fit(req, bytes)
             }
         }
         let source = Sparse(source());

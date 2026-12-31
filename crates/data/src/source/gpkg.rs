@@ -1104,7 +1104,7 @@ impl GpkgSource {
         } else {
             (None, false)
         };
-        let (curved, curve_type) = (keep_geometry && plain.curved, keep_geometry && plain.curve_type());
+        let (curved, curve_type) = (keep_geometry && plain.curved, keep_geometry && plain.curve_type);
         Ok(Row::Feature(Feature::with_shape(id, shape, attrs()?), GeometryLost { part, infinite, curved, curve_type }))
     }
 }
@@ -1200,12 +1200,12 @@ impl FeatureSource for GpkgSource {
     }
 
     fn read(&self, req: &Request) -> Result<Batch> {
-        self.read_within(req, usize::MAX)
+        self.read_to_fit(req, usize::MAX)
     }
 
     /// Samples native-envelope matches, or decoded view matches when the native box is refused.
     /// Scans count records and check Cancel between them.
-    fn read_within(&self, req: &Request, bytes: usize) -> Result<Batch> {
+    fn read_to_fit(&self, req: &Request, bytes: usize) -> Result<Batch> {
         if self.temp.is_none()
             && let Some((path, id)) = &self.file
             && file_identity(path) == *id

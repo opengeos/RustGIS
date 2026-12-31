@@ -849,7 +849,7 @@ used to guess whether a new row was saved before.
 
 Spatial indexes use the final stored geometry after table triggers run. Bounds are refreshed
 from the whole table's readable native extents after inserts, geometry edits or deletes; they
-can shrink, and become NULL when no readable nonempty geometry remains. While a row's geometry
+can shrink, and become NULL when no readable nonempty geometry remains. While a row's extent
 can't be read, they only grow, unknown ones stay NULL, and a notice says so. Attribute-only saves
 keep known bounds unless a trigger writes feature rows. Such trigger writes require a whole-table
 spatial rebuild in the transaction; unreadable nonempty geometry, including a body hidden behind

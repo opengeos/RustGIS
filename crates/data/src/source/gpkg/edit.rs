@@ -729,6 +729,8 @@ impl EditTable {
         )
         .map_err(err)?;
         let revision = self.revision(&tx)?;
+        // Cancel can have stopped the measuring of a curve, also within a trigger, which leaves it out.
+        crate::progress::check()?;
         tx.commit().map_err(err)?;
         let rows_added = feature_writes.added.load(Ordering::Relaxed);
         // A conflict-REPLACE delete fires no delete trigger: those are the evicted.
@@ -1207,6 +1209,7 @@ fn stored_extent(value: ValueRef<'_>, key: i64, strict: bool) -> Result<Extent> 
             } else {
                 native_extent(value)
             };
+            crate::progress::check()?;
             extent.ok_or_else(|| DataError::Format(format!("row {key}: its stored geometry can't be read, so nothing was saved")))
         }
     }
@@ -1218,12 +1221,14 @@ fn readable_bounds(conn: &Connection, table: &str, geometry: &str) -> Result<(Ex
     let mut rows = statement.query([]).map_err(err)?;
     let (mut bounds, mut all) = (Extent::EMPTY, true);
     while let Some(row) = rows.next().map_err(err)? {
+        crate::progress::check()?;
         match row.get_ref(0).map_err(err)? {
             ValueRef::Null => {}
             ValueRef::Blob(b) if is_empty_blob(b) => {}
             value => match native_extent(value) {
                 Some(extent) => bounds = bounds.union(&extent),
-                None => all = false,
+                // An empty shape has no place, also where its header doesn't say it is empty.
+                None => all &= matches!(value, ValueRef::Blob(b) if split_blob(b).is_some_and(|(_, body)| wkb::is_empty(body))),
             },
         }
     }
@@ -1795,7 +1800,7 @@ mod tests {
     }
 
     /// Beside a row that can't be read, the bounds only grow, since it lies somewhere in them, and
-    /// unknown ones stay unknown.
+    /// unknown ones stay unknown. An empty row has no place, so they are exact.
     #[test]
     fn gpkg_bounds_keep_the_place_of_an_unreadable_row() {
         let (_dir, path) = fixture();
@@ -1807,16 +1812,23 @@ mod tests {
             let edits = update(&table, Some(line(x)));
             let revision = table.read_editable(1).unwrap().revision;
             let saved = table.save(&edits, &table.info().fields, [1].into_iter(), &revision, table.coord_crs()).unwrap().unwrap();
-            assert!(!saved.bounds_exact);
+            saved.bounds_exact
         };
         for (x, max_x) in [(-10.0, 100.0), (200.0, 201.0)] {
-            move_to(x);
+            assert!(!move_to(x));
             assert_eq!(contents_bounds(&conn), Extent::new(-100.0, -100.0, max_x, 100.0));
         }
         conn.execute("UPDATE gpkg_contents SET min_x=NULL, min_y=NULL, max_x=NULL, max_y=NULL", []).unwrap();
-        move_to(-10.0);
+        assert!(!move_to(-10.0));
         let known = "SELECT count(coalesce(min_x, min_y, max_x, max_y)) FROM gpkg_contents";
         assert_eq!(conn.query_row(known, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        // An empty polygon and an empty curve polygon, neither flagged as empty.
+        for (ty, x) in [(3, 5.0), (10, 7.0)] {
+            let empty = [&b"GP\0\x01"[..], &4326i32.to_le_bytes(), &[1, ty, 0, 0, 0, 0, 0, 0, 0]].concat();
+            conn.execute("UPDATE roads SET geom = ?1 WHERE fid = 2", [empty]).unwrap();
+            assert!(move_to(x));
+            assert_eq!(contents_bounds(&conn), line(x).extent());
+        }
     }
 
     #[test]
@@ -2509,6 +2521,55 @@ mod tests {
         let points = [[&start[..], &opposite].concat().repeat(n), start].concat();
         let body = [&[1, 8, 0, 0, 0][..], &(2 * n as u32 + 1).to_le_bytes(), &points].concat();
         header_blob(&body, &Extent::new(x, -0.5, x + 1.0, 0.5), 4326)
+    }
+
+    /// Cancel stops the measuring of a curve without an envelope, also within it: a save beside one then
+    /// saves nothing, and the browser's reader doesn't open the table with a smaller extent.
+    #[test]
+    fn cancel_stops_the_measuring_of_a_curve() {
+        use crate::progress::{install, tests::Counted};
+        let stopping = |stop| install(Some(Arc::new(Counted { after_checks: Some(stop), ..Default::default() })));
+        // How often a save beside `n` circles, and an opening, look at Cancel. A trigger that writes
+        // rows makes the save measure every one again.
+        let looks = |n: usize, trigger: &str| {
+            let (_dir, path) = fixture();
+            let conn = Connection::open(&path).unwrap();
+            let blob = [&b"GP\0\x01"[..], &4326i32.to_le_bytes(), &circles(0.0, n)[40..]].concat();
+            conn.execute("INSERT INTO roads (fid, geom) VALUES (2, ?1)", [blob]).unwrap();
+            conn.execute_batch(trigger).unwrap();
+            let table = EditTable::open(&path, "roads").unwrap();
+            let (edits, before) = (update(&table, Some(line(5.0))), table.read_editable(MAX_EDITABLE).unwrap());
+            let mut saving = 0;
+            loop {
+                let run = stopping(saving);
+                let saved = table.save(&edits, &table.info().fields, [1, 2].into_iter(), &before.revision, table.coord_crs());
+                drop(run);
+                let Err(e) = saved else { break };
+                assert!(matches!(e, DataError::Cancelled), "look {saving}: {e}");
+                assert_eq!(table.read_editable(MAX_EDITABLE).unwrap().features, before.features);
+                saving += 1;
+            }
+            let whole = contents_bounds(&conn);
+            assert!(whole.min_y < -0.49, "{whole:?}");
+            conn.execute("UPDATE gpkg_contents SET min_x = NULL", []).unwrap();
+            let bytes = Arc::new(std::fs::read(&path).unwrap());
+            let mut opening = 0;
+            loop {
+                let _run = stopping(opening);
+                match crate::source::gpkg_mem::GpkgMemSource::open_shared(crate::source::Shared(bytes.clone()), None) {
+                    Ok(source) => break assert_eq!(crate::source::FeatureSource::info(&source).extent, whole),
+                    Err(e) => assert!(matches!(e, DataError::Cancelled), "look {opening}: {e}"),
+                }
+                opening += 1;
+            }
+            (saving, opening)
+        };
+        for trigger in ["", "CREATE TRIGGER t AFTER UPDATE ON roads WHEN NEW.fid = 1 BEGIN UPDATE roads SET lanes = 7 WHERE fid = 2; END"] {
+            let (long, short) = (looks(3_000, trigger), looks(1, trigger));
+            assert!(long.0 > short.0 && long.1 > short.1, "{long:?} {short:?}");
+            // Each of the two rows, and before the save commits.
+            assert!(short.0 >= 3, "{short:?}");
+        }
     }
 
     /// The bounds the file gives the table.

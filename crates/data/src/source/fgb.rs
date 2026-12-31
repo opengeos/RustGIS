@@ -1071,10 +1071,10 @@ impl FeatureSource for FgbSource {
     }
 
     fn read(&self, req: &Request) -> Result<Batch> {
-        self.read_within(req, usize::MAX)
+        self.read_to_fit(req, usize::MAX)
     }
 
-    fn read_within(&self, req: &Request, bytes: usize) -> Result<Batch> {
+    fn read_to_fit(&self, req: &Request, bytes: usize) -> Result<Batch> {
         match &self.input {
             Input::Path(p, original) => self.read_with(
                 &|| {
@@ -1314,7 +1314,7 @@ fn area_geometry(feature: &flatgeobuf::FgbFeature, kind: GeometryKind, dims: Dim
         let Some(geometry) = decoded else { return Ok(Some(None)) };
         let part = wkb::drops_members(&plain.bytes, &geometry);
         let (shape, infinite) = wkb::shape(geometry, &plain.bytes)?;
-        let lost = GeometryLost { part, infinite, curved: plain.curved, curve_type: plain.curve_type() };
+        let lost = GeometryLost { part, infinite, curved: plain.curved, curve_type: plain.curve_type };
         return Ok(Some(Some((shape, lost))));
     }
     // The geometry converter requires coordinate or part vectors even for these empty shapes.

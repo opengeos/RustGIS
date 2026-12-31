@@ -26,14 +26,11 @@ pub(crate) struct Straight<'a> {
     pub(crate) bytes: Cow<'a, [u8]>,
     /// Whether an arc became segments. One whose points are in a line keeps its shape.
     pub(crate) curved: bool,
+    /// Whether the geometry is a curve type or holds one, with an arc or without.
+    pub(crate) curve_type: bool,
 }
 
 impl Straight<'_> {
-    /// Whether the geometry is a curve type or holds one, with an arc or without.
-    pub(crate) fn curve_type(&self) -> bool {
-        matches!(self.bytes, Cow::Owned(_))
-    }
-
     /// The memory it holds beside the bytes it was read from.
     pub(crate) fn held(&self) -> usize {
         match &self.bytes {
@@ -48,14 +45,14 @@ impl Straight<'_> {
 /// malformed, and an error when its segments take too much memory or the run is cancelled.
 pub(crate) fn straight(bytes: &[u8]) -> crate::Result<Option<Straight<'_>>> {
     if !has_curve(bytes) {
-        return Ok(Some(Straight { bytes: Cow::Borrowed(bytes), curved: false }));
+        return Ok(Some(Straight { bytes: Cow::Borrowed(bytes), curved: false, curve_type: false }));
     }
     let mut writer = Writer { from: Reader::new(bytes), to: Vec::new(), curved: false, parts: 0, stopped: None, limit: None };
     let read = writer.geometry(0);
     if let Some(why) = writer.stopped {
         return Err(why);
     }
-    Ok(read.map(|()| Straight { bytes: Cow::Owned(writer.to), curved: writer.curved }))
+    Ok(read.map(|()| Straight { bytes: Cow::Owned(writer.to), curved: writer.curved, curve_type: true }))
 }
 
 /// Whether a WKB geometry is a curve type or a collection holding one.
@@ -254,10 +251,13 @@ impl Reader<'_> {
     }
 
     /// Calls `each` with every vertex that the line or curve whose head `h` was read has as segments.
+    /// Stops at Cancel, which the caller tells from a malformed curve by looking at it again.
     pub(super) fn each_vertex(&mut self, h: Head, each: &mut impl FnMut(Coord)) -> Option<()> {
+        let mut parts = 0usize;
         self.each_part(h, &mut None, &mut |part| {
             part.vertices().for_each(|v| each(v.at));
-            Some(())
+            parts += 1;
+            (!parts.is_multiple_of(4096) || crate::progress::check().is_ok()).then_some(())
         })
     }
 
@@ -434,7 +434,7 @@ mod tests {
     }
 
     fn read(bytes: &[u8]) -> (Shape, bool) {
-        let Straight { bytes, curved } = straight(bytes).unwrap().unwrap();
+        let Straight { bytes, curved, .. } = straight(bytes).unwrap().unwrap();
         (shape(decode(&bytes).unwrap(), &bytes).unwrap().0, curved)
     }
 
