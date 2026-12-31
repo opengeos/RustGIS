@@ -4331,7 +4331,8 @@ impl Tiles {
         let Gaps { nodata, lost, added_alpha, widened } = fill_gaps(&mut bands, first, size, self.max)?;
         if lost > 0 {
             let fill = nodata.unwrap_or_default() as f32;
-            let text = format!("{name}: {lost} value(s) equal {fill}, the mosaic's no-data value ({}'s), and read as no-data", first.name);
+            let whose = if first.nodata.is_some() { format!(" ({}'s)", first.name) } else { String::new() };
+            let text = format!("{name}: {lost} value(s) equal {fill}, the mosaic's no-data value{whose}, and read as no-data");
             losses.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, text));
         }
         if widened {
@@ -4537,8 +4538,8 @@ fn fill_gaps(bands: &mut Vec<Vec<f32>>, first: &Raster, (w, h): (usize, usize), 
     }
     let free = if bytes { (0..=255u8).rev().find(|v| used.get(usize::from(*v)) == Some(&false)) } else { None };
     let nodata = free.map_or(NODATA, f32::from);
-    fill(bands, nodata)?;
-    Ok(Gaps { widened: bytes && free.is_none(), ..marked(Some(f64::from(nodata))) })
+    let lost = fill(bands, nodata)?;
+    Ok(Gaps { lost, widened: bytes && free.is_none(), ..marked(Some(f64::from(nodata))) })
 }
 
 /// How a mosaic of `rs` is coloured: as its first input, whose colour table also takes the colours

@@ -228,7 +228,10 @@ fn see_through_cells_never_count() {
 
 /// The mosaic of `inputs` as its GeoTIFF gives it back, and its layer's raster.
 fn written(s: &mut Session, inputs: &[&str], operator: &str) -> (Raster, Raster) {
-    let path = std::env::temp_dir().join(format!("rustgis-mosaic-bytes-{}-{operator}-{}.tif", inputs.concat(), std::process::id()));
+    // A file of its own: tests run at the same time name their tiles alike.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("rustgis-mosaic-bytes-{}-{n}.tif", std::process::id()));
     let v = s.run("raster.mosaic", &json!({"inputs": inputs, "operator": operator, "path": path.display().to_string()})).unwrap();
     let file = rustgis_data::raster::read_path(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
@@ -370,6 +373,32 @@ fn first_says_a_value_that_comes_out_as_no_data_and_keeps_its_cell() {
         assert_eq!(values(&mosaic(s, &["a", "b"], "first"), 0), [Some(4.0), Some(5.0), Some(6.0)]);
     });
     assert!(said.is_empty(), "{said:?}");
+}
+
+/// So is one equal to the no-data value a mosaic with a gap takes when the first input has none; without
+/// a gap it takes none, and the value stays.
+#[test]
+fn a_value_equal_to_the_no_data_a_gap_brings_is_said() {
+    let least = -3.4e38_f32;
+    let mut s = session([
+        tile("least", 0, 2, &[&[least, 0.5]], None, "Float32"),
+        tile("plain", 0, 2, &[&[1.5, 0.5]], None, "Float32"),
+        tile("beside", 2, 1, &[&[2.5]], None, "Float32"),
+        tile("apart", 3, 1, &[&[2.5]], None, "Float32"),
+    ]);
+    for operator in OPERATORS {
+        for (inputs, want, lost) in [
+            (["least", "apart"], vec![None, Some(0.5), None, Some(2.5)], 1),
+            (["plain", "apart"], vec![Some(1.5), Some(0.5), None, Some(2.5)], 0),
+            (["least", "beside"], vec![Some(least), Some(0.5), Some(2.5)], 0),
+        ] {
+            let said = losses(&mut s, LossCode::DroppedValue, |s| {
+                assert_eq!(values(&mosaic(s, &inputs, operator), 0), want, "{operator} {inputs:?}");
+            });
+            let text = format!("{operator}: 1 value(s) equal {least}, the mosaic's no-data value, and read as no-data");
+            assert_eq!(said, if lost > 0 { vec![text] } else { vec![] }, "{operator} {inputs:?}");
+        }
+    }
 }
 
 /// An operator that isn't one is refused before any input is read, and none lifts the grid's rules.
