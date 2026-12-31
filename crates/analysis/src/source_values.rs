@@ -686,42 +686,51 @@ struct Offer {
 }
 
 // An offer's size decides how large a piece keeps its values ([`Notices::restore_paths`]).
-const _: () = assert!(size_of::<Offer>() == 40);
+const _: () = assert!(size_of::<Offer>() <= 40);
 
 /// A value that a row offers at a place where it has several: the row ([`RowRef::place`]), the
 /// place, the dimension and the value.
 type Offered = ((usize, usize), [u64; 2], u8, u64);
 
-/// About what an entry of [`Shared`] takes, with the room a tree's nodes leave free.
-const SHARED_BYTES: u64 = 96;
-/// The entries of [`Shared`] kept without asking for the memory there is, about 25 MB of them.
-const SHARED_FLOOR: usize = 1 << 18;
+/// The most entries of [`Shared`], at about 96 bytes each with the room a tree's nodes leave free:
+/// 25 MB for a whole run. The same whatever memory is free, so a run always gives the same notice.
+const SHARED_MOST: usize = 1 << 18;
 
 /// The values offered by rows cut into several outputs, and whether one of the outputs has each.
 /// A value that one piece leaves out isn't lost while another piece of the row has it. There is one
 /// entry for each value at a place where its row has several, however many outputs the row has.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Shared {
     offered: BTreeMap<Offered, bool>,
-    /// The most entries, asked once [`SHARED_FLOOR`] is full.
-    most: Option<usize>,
+    /// The most entries: [`SHARED_MOST`], and fewer in a test.
+    most: usize,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self { offered: BTreeMap::new(), most: SHARED_MOST }
+    }
 }
 
 impl Shared {
-    /// Whether the value is taken: past the memory planned for them, new ones aren't, and count in
-    /// each output that leaves them out. What is here already goes on being compared.
+    /// Whether the value is taken: past [`SHARED_MOST`], new ones aren't, and count in each output
+    /// that leaves them out. What is here already goes on being compared.
     fn add(&mut self, offered: Offered, kept: bool) -> bool {
-        if !self.offered.contains_key(&offered) && !self.has_room() {
+        if self.offered.len() >= self.most && !self.offered.contains_key(&offered) {
             return false;
         }
         *self.offered.entry(offered).or_default() |= kept;
         true
     }
 
-    fn has_room(&mut self) -> bool {
-        let len = self.offered.len();
-        len < self.most.unwrap_or(SHARED_FLOOR)
-            || self.most.is_none() && len < *self.most.insert(rustgis_data::memory::planned(SHARED_FLOOR, usize::MAX, SHARED_BYTES))
+    /// Forgets the values of a row, and says at how many places it lost one.
+    fn forget(&mut self, row: (usize, usize)) -> usize {
+        let of_row = (row, [0; 2], 0, 0)..=(row, [u64::MAX; 2], u8::MAX, u64::MAX);
+        let all: Vec<(Offered, bool)> = self.offered.range(of_row).map(|(&offered, &kept)| (offered, kept)).collect();
+        for (offered, _) in &all {
+            self.offered.remove(offered);
+        }
+        lost_places(all.iter().filter(|&&(_, kept)| !kept).map(|(offered, _)| offered))
     }
 
     /// The places where a row lost a value.
@@ -759,10 +768,12 @@ fn count_unkept(
             .then_with(|| a.axis.cmp(&b.axis))
             .then_with(|| if a.value == b.value { Ordering::Equal } else { a.value.total_cmp(&b.value) })
     };
-    // Of vertices with the same value, the row's first says the place, whichever output this is.
+    // Of a row's vertices with the same value, the first says the place, whichever output this is.
+    // Two rows with the same value each keep theirs: the other outputs of each are others.
+    let row = |offer: &Offer| row_of(offer).map(|(row, _)| row);
     offers.sort_unstable_by(|a, b| order(a, b).then_with(|| a.vertex.cmp(&b.vertex)));
     offers.dedup_by(|a, b| {
-        let same = order(a, b).is_eq();
+        let same = order(a, b).is_eq() && row(a) == row(b);
         if same {
             b.kept |= a.kept;
         }
@@ -778,9 +789,8 @@ fn count_unkept(
             for (axis, list) in [(0, values.z()), (1, values.m())] {
                 if let Some(&value) = list.and_then(|list| list.get(ordinal)).filter(|v| v.is_finite()) {
                     let key = Offer { at, value, vertex: 0, axis, between: false, kept: false };
-                    if let Ok(i) = offers.binary_search_by(|offer| order(offer, &key))
-                        && let Some(offer) = offers.get_mut(i)
-                    {
+                    let first = offers.partition_point(|offer| order(offer, &key).is_lt());
+                    for offer in offers.iter_mut().skip(first).take_while(|offer| order(offer, &key).is_eq()) {
                         offer.kept = true;
                     }
                 }
@@ -1067,10 +1077,13 @@ impl Notices {
         (self.interpolated, self.missing, self.coincident + self.shared.lost())
     }
 
-    /// Counts what the outputs so far lost, for a tool about to let go of its input rows: another
-    /// row can then be kept where one was, and isn't the same row.
-    pub(crate) fn settle(&mut self) {
-        self.coincident += std::mem::take(&mut self.shared).lost();
+    /// Counts what these rows lost, for a tool about to let go of them: another row can then be
+    /// kept where one was, and isn't the same row. Rows that stay, such as a mask's, go on being
+    /// compared.
+    pub(crate) fn settle<'r>(&mut self, rows: impl Iterator<Item = RowRef<'r>>) {
+        if !self.shared.offered.is_empty() {
+            self.coincident += rows.map(|row| self.shared.forget(row.place())).sum::<usize>();
+        }
     }
 
     pub(crate) fn coincident_values_lost(&mut self, n: usize) {
@@ -1701,8 +1714,9 @@ impl Notices {
             Ok::<_, RestoreError>(())
         })?;
         let values = taken.zm(tool)?;
-        // The row's own vertex, or the place along an edge: the same in every output of the row, whose
-        // own vertices are each rounded for their piece.
+        // The row's own vertex, the same in every output of the row, whose own vertices are each
+        // rounded for their piece. Along an edge there is only the output's vertex: outputs that
+        // round it differently each count what they leave out there.
         let row_of = |offer: &Offer| {
             let vertex = source.as_ref()?.vertices.get(offer.vertex)?;
             // The last of those starting here: a row without vertices near the piece starts where the
@@ -2193,9 +2207,31 @@ mod tests {
         assert_eq!(lost(&[(1, 0.0, 5.0, false), (1, 0.0, 6.0, false), (1, 1.0, 5.0, false)]), 2);
         // A row let go of isn't the one kept there next.
         let mut sum = said(1, 0.0, 5.0, false);
-        sum.settle();
+        sum.coincident += sum.shared.forget((1, 0));
         sum.add(said(1, 0.0, 5.0, true));
         assert_eq!(sum.placed_counts().2, 1);
+    }
+
+    /// Two rows that offer one output the same value each have it there.
+    #[test]
+    fn a_value_two_rows_offer_is_kept_for_both() {
+        let at = Coord::new(1.0, 1.0);
+        let made = Geometry::Point(at);
+        let output = |value: f64, offered: &[(usize, f64)]| {
+            let offer = |&(vertex, value)| Offer { at, value, vertex, axis: 0, between: false, kept: false };
+            let mut shared = Shared::default();
+            let values = Zm::new(Some(vec![value]), None).unwrap();
+            // Each vertex is of a row of its own.
+            let row_of = |offer: &Offer| Some(((offer.vertex, 0), at));
+            let offers = offered.iter().map(offer).collect();
+            assert_eq!(count_unkept(&made, &values, offers, &|c| c, None, row_of, &mut shared).unwrap(), 0);
+            Notices { shared, ..Notices::default() }
+        };
+        let mut sum = output(5.0, &[(1, 5.0), (2, 5.0)]);
+        assert_eq!(sum.placed_counts().2, 0);
+        // The other output of row 2 leaves the value out.
+        sum.add(output(6.0, &[(2, 5.0), (2, 6.0)]));
+        assert_eq!(sum.placed_counts().2, 0);
     }
 
     /// Without room, what is there goes on being compared, and other values count in each output
@@ -2209,7 +2245,7 @@ mod tests {
             }
             said
         };
-        let mut sum = Notices { shared: Shared { most: Some(2), ..Shared::default() }, ..Notices::default() };
+        let mut sum = Notices { shared: Shared { most: 2, ..Shared::default() }, ..Notices::default() };
         // The first two are taken: the one kept, and the one kept only by the last output.
         sum.add(said(&[(0.0, 5.0, true), (1.0, 5.0, false)]));
         assert_eq!(sum.placed_counts().2, 1);

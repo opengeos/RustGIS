@@ -4443,8 +4443,8 @@ fn clip_on_with_budget(
                 out.push_next_shape(crate::heights::shape(c, zm, "Clip")?, attrs);
             }
         }
-        // The rows of an input read a piece at a time go with the piece.
-        heights.settle();
+        // The rows of an input read a piece at a time go with the piece, the masks' stay.
+        heights.settle(input_rows.iter().filter_map(|&r| ds.features.row(r)));
         Ok(())
     };
     // An input read a piece at a time is clipped a piece at a time: what is held at once is a
@@ -15680,6 +15680,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A mask stays while the input is read a piece at a time: a height of its that one piece leaves
+    /// out and the next one keeps isn't lost, as when the input is read whole.
+    #[test]
+    fn a_mask_height_kept_in_another_piece_is_not_lost() {
+        use rustgis_data::loss::LossCode;
+        struct Pieced(Dataset, Vec<Dataset>, Dataset);
+        impl Inputs for Pieced {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                Some(if layer == "mask" { &self.2 } else { &self.0 })
+            }
+            fn selection(&self, _: &str) -> &[usize] {
+                &[]
+            }
+            fn pieces(&self, layer: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+                (layer != "mask" && !self.1.is_empty()).then(|| self.1.iter().try_for_each(visit))
+            }
+        }
+        let c = Coord::new;
+        let square = |x: f64| vec![c(x, 0.0), c(x + 1.0, 0.0), c(x + 1.0, 1.0), c(x, 1.0), c(x, 0.0)];
+        let vertical = rustgis_data::crs_block::CrsBlock::of_epsg(5703);
+        let layer = |xs: &[f64]| {
+            let mut ds = Dataset::new("input", GeometryType::Polygon, vec![]);
+            ds.record_vertical(vertical.clone());
+            for &x in xs {
+                ds.push_next(Some(Geometry::Polygon(vec![vec![square(x)]])), vec![]);
+            }
+            ds
+        };
+        // One mask of two squares, which disagree about the height of the corners they share.
+        let mut mask = layer(&[]);
+        let zm = Zm::new(Some([[1.0; 5], [50.0; 5]].concat()), None).unwrap();
+        mask.push_next_shape(Some(Shape::with_zm(Geometry::Polygon(vec![vec![square(0.0)], vec![square(1.0)]]), zm).unwrap()), vec![]);
+        let lost = |input: &[f64], pieces: &[&[f64]]| {
+            let map = Pieced(layer(input), pieces.iter().map(|xs| layer(xs)).collect(), mask.clone());
+            let result = crate::run("clip", &map, &serde_json::json!({"input": "input", "clip": "mask"})).unwrap();
+            let Output::Layer(out) = &result.output else { panic!("a layer") };
+            let heights: Vec<_> = out.features.rows().map(|row| row.zm().unwrap().z().unwrap().to_vec()).collect();
+            (heights, result.losses.into_iter().filter(|l| l.code == LossCode::DroppedZm).map(|l| l.text).collect::<Vec<_>>())
+        };
+        let whole = lost(&[0.0, 1.0], &[]);
+        assert_eq!(whole, (vec![vec![1.0; 5], vec![50.0; 5]], vec![]));
+        assert_eq!(lost(&[0.0, 1.0], &[&[0.0], &[1.0]]), whole);
+        // With one of the squares alone, the other's height at the two corners is lost.
+        let one = lost(&[0.0], &[&[0.0]]);
+        assert!(matches!(&one.1[..], [text] if text.contains("2 point(s) lost a height")), "{one:?}");
     }
 
     #[test]
