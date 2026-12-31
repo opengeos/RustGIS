@@ -3783,8 +3783,8 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     // A GrADS data file with its descriptor given as text (#3888), read with it.
     let given = super::raster::grads_ctl(p, path)?;
     // A GrADS descriptor's `UNDEF` cells kept as values, and its grid read (#3888); said ignored for any other file,
-    // an ArcGIS package or a grid folder named `.ctl` too (a package's datasets are added without it).
-    let descriptor = !grid && rustgis_data::raster::grads::is_descriptor_name(path);
+    // an ArcGIS package or a folder named `.ctl` too, a grid's or a Zarr store's (a package's datasets are added without it).
+    let descriptor = rustgis_data::raster::grads::is_descriptor_name(path) && !Path::new(path).is_dir();
     let grads = super::raster::grads_read_for(s, p, given.is_some() || descriptor)?;
     if let Some(ctl) = given {
         add_data_checks(s, p, path)?;
@@ -3873,7 +3873,9 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(PHOTOS).to_string();
         return add_photos(s, &json!({"paths": [path], "name": name}));
     }
-    if is_raster_path(path) {
+    // (A Zarr store's folder can be named `.ctl`: it is added below, as any store.)
+    let store_named_ctl = zarr && rustgis_data::raster::grads::is_descriptor_name(path);
+    if is_raster_path(path) && !store_named_ctl {
         let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty());
         let page = if descriptor {
             grads.pick.kept()
@@ -5465,6 +5467,10 @@ fn file_ahead(p: &Value, preview: bool) -> Option<super::reads::ReadWork> {
     }
     let scan = !grid_before && (super::raster::wants_scan(p, &path).ok()? || jpeg_without_position(&path));
     if !grid_before && !scan && rustgis_data::photo::is_photo_name(&path) && !rustgis_data::raster::world::places(Path::new(&path)) {
+        return None;
+    }
+    // A Zarr store's folder named `.ctl` is added as any store, read as it is.
+    if zarr && rustgis_data::raster::grads::is_descriptor_name(&path) {
         return None;
     }
     if is_raster_path(&path) {

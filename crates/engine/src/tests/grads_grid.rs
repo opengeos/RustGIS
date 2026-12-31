@@ -295,6 +295,46 @@ fn a_zarr_slice_from_a_folder_named_ctl_stays_a_zarr_slice() {
     again.run("project.openText", &json!({"text": saved})).unwrap();
     let id = again.map().layers[0].id;
     check(&mut again, id);
+    // Add Data takes it for the store it is too, on the read thread and in the command: the variable
+    // is `"layer"`'s, and what chooses a GrADS grid is said ignored.
+    let p = json!({"path": stores[1], "layer": "t", "variable": "rr", "index": {"time": 1}, "undef": false});
+    assert!(crate::cmd::layer::add_data_ahead(&p, false).is_none());
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    let r = s.run("layer.addData", &p).unwrap();
+    let rl = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap();
+    // The variable whole, whose first month's cells are 0 to 11.
+    assert_eq!(rl.subdataset.as_deref(), Some("t"));
+    assert!(rl.preview_ok("test fixture").unwrap().value(0, 0, 0).is_some_and(|v| (0.0..12.0).contains(&v)));
+    assert!(!requires(&s));
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    for ignored in [crate::cmd::raster::GRADS_PICK_IGNORED, crate::cmd::raster::GRADS_UNDEF_IGNORED] {
+        assert_eq!(said.iter().filter(|n| *n == ignored).count(), 1, "{said:?}");
+    }
+}
+
+/// A GeoPackage's raster table can be named as a GrADS choice is kept (`grads:rain`): it stays that
+/// table when the project is saved and when the file is repaired by its path alone, and asks for
+/// nothing of a version that doesn't know `grads-grid`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_geopackage_table_named_as_a_grads_choice_stays_a_table() {
+    let dir = Dir::new("grads-grid-gpkg");
+    let paths = ["rain.gpkg", "moved.gpkg"].map(|name| dir.0.join(name));
+    let conn = rusqlite::Connection::open(&paths[0]).unwrap();
+    for (table, value) in [("dem", 1.0f32), ("grads:rain", 7.0)] {
+        add_gpkg_raster_table(&conn, table, Some(("float", 1.0, 0.0, None)), &minimal_f32_tiff(4, 4, &[value; 16]));
+    }
+    drop(conn);
+    let mut s = Session::new(Project::default());
+    let r = s.run("layer.addData", &json!({"path": paths[0], "layer": "grads:rain"})).unwrap();
+    assert_eq!(held(&s, &r), 7.0);
+    assert!(!requires(&s));
+    std::fs::rename(&paths[0], &paths[1]).unwrap();
+    let repaired = s.run("layer.repairSource", &json!({"layer": r["layer"], "path": paths[1]})).unwrap();
+    assert_eq!(repaired["table"], "grads:rain");
+    assert_eq!(held(&s, &r), 7.0);
+    assert!(!requires(&s));
 }
 
 /// The saved project of `schema/fixtures/grads_grid.rgis` reads the grid its layer keeps.

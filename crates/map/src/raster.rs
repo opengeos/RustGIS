@@ -491,9 +491,11 @@ impl std::fmt::Debug for RasterLayer {
 
 impl RasterLayer {
     /// Whether its `subdataset` is the variable, level and time chosen of a GrADS file. Read from
-    /// what the layer keeps, not its path: a Zarr store's folder can be named `.ctl` too.
+    /// what the layer keeps and its path's text, both of them: a Zarr store's folder can be named
+    /// `.ctl` too, and a GeoPackage's table as a choice is kept.
     pub fn is_grads_pick(&self) -> bool {
-        self.subdataset.as_deref().is_some_and(rustgis_data::raster::grads::is_kept_pick)
+        use rustgis_data::raster::grads;
+        self.subdataset.as_deref().is_some_and(grads::is_kept_pick) && self.path.as_deref().is_some_and(grads::is_descriptor_name)
     }
 
     /// Whether it is a Zarr variable: one that follows the time slider, or a slice (`t2m[time=3]`).
