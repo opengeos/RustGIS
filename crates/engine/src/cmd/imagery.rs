@@ -1483,6 +1483,10 @@ fn project_raster(s: &mut Session, p: &Value) -> CmdResult {
     super::workflows::made_or_ran(s, p, "raster.project")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "project_blocks.rs"]
+mod project_blocks;
+
 /// What `raster.project` reads of the session (the raster, shared, and the grid as its parameters
 /// give it), and the work that sizes the grid, projects the raster, writes the GeoTIFF to `path`
 /// when given and makes the layer; its notices are said once the layer is added.
@@ -1499,6 +1503,13 @@ pub(crate) fn project_work(s: &Session, p: &Value) -> Result<super::workflows::W
     super::exports::not_own_source(s, path.as_deref())?;
     let out_name = name(p, format!("{} projected", r.name))?;
     let (spec, notes) = grid_spec(s, p, r.crs)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(reading) = super::in_blocks::project_read(&input(s, p)?) {
+        reading.refused_in_script(s)?;
+        let folder = if path.is_none() { Some(super::in_blocks::results_folder(s)?) } else { None };
+        return Ok(Box::new(move || project_blocks::run(&reading, spec, notes, method, out_name, path, folder)));
+    }
+
     Ok(Box::new(move || {
         let mut notes = notes;
         // Kept apart from the other notes: their texts are translated where they are shown.
@@ -2208,6 +2219,15 @@ impl GridSpec {
     /// size taken without a cellSize (`None`: a cellSize is required); it is asked only when one of
     /// them is missing.
     fn finish(self, notes: &mut Notes, natural: impl FnOnce(Crs) -> Result<([f64; 4], Option<f64>), String>) -> Result<warp::Grid, String> {
+        self.finish_on(notes, natural, warp::Grid::snapped)
+    }
+
+    fn finish_on(
+        self,
+        notes: &mut Notes,
+        natural: impl FnOnce(Crs) -> Result<([f64; 4], Option<f64>), String>,
+        snap: impl FnOnce(Crs, [f64; 4], (f64, f64), (f64, f64)) -> Result<warp::Grid, String>,
+    ) -> Result<warp::Grid, String> {
         match self {
             GridSpec::Fixed(g) => Ok(g),
             GridSpec::Build { crs, cell, origin, bounds } => {
@@ -2222,7 +2242,7 @@ impl GridSpec {
                         (b.unwrap_or(footprint), cell)
                     }
                 };
-                warp::Grid::snapped(crs, bounds, cell, origin)
+                snap(crs, bounds, cell, origin)
             }
         }
     }

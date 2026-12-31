@@ -2531,25 +2531,27 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
             let band_classes = self.classes.get(b).copied().unwrap_or(false);
             band.iter_mut().for_each(|v| *v = holding.of(b, *v, level == 0 || band_classes));
         }
-        let (data, kind): (Vec<Vec<f32>>, _) = match self.bytes {
-            true => (data.into_iter().map(|b| b.into_iter().map(|v| v.round().clamp(0.0, 255.0)).collect()).collect(), "UInt8"),
-            false => (data, "Float32"),
-        };
+        if let Some((lo, hi)) = self.plan.sample.int_range() {
+            data.iter_mut().flatten().for_each(|v| *v = v.round().clamp(lo as f32, hi as f32));
+        }
+        let kind = self.plan.sample.name();
         let nodata = (self.alpha_scale.is_none() && !self.nodata.is_nan()).then_some(f64::from(self.nodata)).and(t.nodata);
-        // Its colour as the file says it: red, green and blue, grey and alpha, else grey.
-        let color = match (&t.color, self.plan.rgb) {
-            (ColorHint::Rgb { .. }, true) => ColorHint::Rgb { alpha: self.plan.alpha.is_some() },
-            (ColorHint::GrayAlpha, false) if self.plan.alpha.is_some() => ColorHint::GrayAlpha,
+        let color = match (&t.color, self.plan.rgb, &self.plan.palette) {
+            (_, _, Some(colors)) => ColorHint::Palette(colors.clone()),
+            (ColorHint::Rgb { .. }, true, _) => ColorHint::Rgb { alpha: self.plan.alpha.is_some() },
+            (ColorHint::GrayAlpha, false, _) if self.plan.alpha.is_some() => ColorHint::GrayAlpha,
             _ => ColorHint::Gray,
         };
         let mut r = Raster::new(t.name.clone(), lv.w, lv.h, data, gt, t.crs, nodata, color, kind)?;
         if level > 0 {
             r.overview = Some((full.w, full.h));
         }
+        r.copyright.clone_from(&t.copyright);
         r.white_is_zero = self.plan.white_is_zero;
         r.sample_bits = t.sample_bits;
         for (b, tb) in r.bands.iter_mut().zip(&t.bands) {
             b.copy_identity_from(tb);
+            b.classes.clone_from(&tb.classes);
         }
         Ok((info, Some(r)))
     }

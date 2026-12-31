@@ -155,6 +155,7 @@ impl Placement {
 /// Reads pixels at fractional image positions.
 struct Sampler<'a> {
     grid: SampleGrid,
+    window: Option<Window>,
     r: &'a Raster,
     method: Resampling,
     /// The band whose value weighs the others (alpha), if the image has one.
@@ -163,7 +164,27 @@ struct Sampler<'a> {
     round: bool,
 }
 
+/// Placement of a source part in the full image's pixel coordinates.
+#[derive(Clone, Copy)]
+struct Window {
+    size: (u32, u32),
+    at: (u32, u32),
+    transform: GeoTransform,
+}
+
 impl Sampler<'_> {
+    fn size(&self) -> (u32, u32) {
+        self.window.map_or_else(|| self.grid.size(), |w| w.size)
+    }
+
+    fn index(&self, col: usize, row: usize) -> Option<usize> {
+        let (col, row) = match self.window {
+            Some(w) => (col.checked_sub(w.at.0 as usize)?, row.checked_sub(w.at.1 as usize)?),
+            None => (col, row),
+        };
+        self.grid.index(col, row)
+    }
+
     /// The value of band `b` at index `idx`, if it is a real measurement.
     fn at(&self, b: usize, idx: Option<usize>) -> Option<f32> {
         let v = *self.r.bands.get(b)?.data.get(idx?)?;
@@ -173,8 +194,8 @@ impl Sampler<'_> {
     /// Every band at image position (`c`, `row`), in pixels from the top left corner; NaN where
     /// there's no value. The position must be inside the image.
     fn sample(&self, c: f64, row: f64, out: &mut [f32]) {
-        let (w, h) = self.grid.size();
-        let index = |i: i64, j: i64| self.grid.index(i.clamp(0, i64::from(w) - 1) as usize, j.clamp(0, i64::from(h) - 1) as usize);
+        let (w, h) = self.size();
+        let index = |i: i64, j: i64| self.index(i.clamp(0, i64::from(w) - 1) as usize, j.clamp(0, i64::from(h) - 1) as usize);
         // The pixel under the position. The 1e-10 (as in GDAL) keeps a position a rounding error
         // below a pixel's edge in the pixel after it.
         let centre = index((c + 1e-10).floor() as i64, (row + 1e-10).floor() as i64);
@@ -214,7 +235,8 @@ impl Sampler<'_> {
         let [band] = self.r.bands.as_slice() else { return None };
         let (w, h) = self.grid.size();
         let (w, h) = (w as usize, h as usize);
-        let plain = self.alpha.is_none() && self.grid.is_upright() && self.method != Resampling::Cubic && w > 0 && h > 0;
+        let plain =
+            self.window.is_none() && self.alpha.is_none() && self.grid.is_upright() && self.method != Resampling::Cubic && w > 0 && h > 0;
         (plain && band.data.len() == w.checked_mul(h)?).then_some((band.data.as_slice(), w, h))
     }
 
@@ -380,7 +402,9 @@ fn warp_within(r: &Raster, fit: &Fit, o: &Options, max: usize) -> Result<(Raster
         (c.is_finite() && row.is_finite()).then_some((c, row))
     };
     let held = Holding::of((g.width as u64).saturating_mul(g.height as u64).saturating_mul(out_bands as u64).saturating_mul(4));
-    let mut out = sampled(None, r, &g, canvas, o.resampling, &source, o.name.clone())?;
+    let method = Method::Sample(o.resampling).used_on(r);
+    let bands = project_bands(None, r, &g, &canvas, method, &source, Area::whole(&g), None)?;
+    let mut out = canvas.finish(r, &g, bands, method, o.name.clone())?;
     if let Some(natural) = widened_from {
         out.lost.push(Note::loss(
             LossCode::ApproximatedWarpGrid,
@@ -494,6 +518,15 @@ impl Grid {
     /// Cells of `cell` (x, y) in `crs` covering `bounds` (`[min x, min y, max x, max y]`), their
     /// corners on `origin` plus whole cells, so grids with the same origin and cell line up.
     pub fn snapped(crs: Crs, bounds: [f64; 4], cell: (f64, f64), origin: (f64, f64)) -> Result<Grid, String> {
+        Self::snap(crs, bounds, cell, origin, Some(max_samples()))
+    }
+
+    /// Snap a grid whose samples will be written in blocks. TIFF dimensions still fit in u32.
+    pub fn snapped_for_stream(crs: Crs, bounds: [f64; 4], cell: (f64, f64), origin: (f64, f64)) -> Result<Grid, String> {
+        Self::snap(crs, bounds, cell, origin, None)
+    }
+
+    fn snap(crs: Crs, bounds: [f64; 4], cell: (f64, f64), origin: (f64, f64), max: Option<usize>) -> Result<Grid, String> {
         let [x0, y0, x1, y1] = bounds;
         let (cx, cy) = cell;
         if !(cx.is_finite() && cy.is_finite() && cx > 0.0 && cy > 0.0) {
@@ -514,12 +547,14 @@ impl Grid {
             return Err("the origin and cellSize can't make a grid over this area".into());
         }
         let (w, h) = (((max_x - min_x) / cx).round().max(1.0), ((max_y - min_y) / cy).round().max(1.0));
-        let max = max_samples();
-        if w * h > max as f64 {
+        if let Some(max) = max.filter(|max| w * h > *max as f64) {
             return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
                 "The output grid exceeds this operation's memory limit. Use a larger cell size or a smaller extent.\n\nRequested grid: {} × {} cells\nCell size: {cx}\nMemory limit: {max} cells",
                 w as u64, h as u64
             )));
+        }
+        if w > f64::from(u32::MAX) || h > f64::from(u32::MAX) {
+            return Err("the output dimensions exceed the TIFF limit: use a larger cell size or a smaller extent".into());
         }
         Ok(Grid { crs, min_x, max_y, cell_x: cx, cell_y: cy, width: w as usize, height: h as usize })
     }
@@ -532,14 +567,18 @@ impl Grid {
 
 /// The bounds in `crs` of `r`'s footprint, and about the size of its pixel there.
 pub fn footprint_in(r: &Raster, crs: Crs) -> Result<([f64; 4], f64), String> {
+    footprint_on(r, crs, r.transform, (r.width, r.height))
+}
+
+/// A raster file's full footprint and pixel size, using the grid from its header.
+pub fn footprint_on(r: &Raster, crs: Crs, t: GeoTransform, size: (u32, u32)) -> Result<([f64; 4], f64), String> {
     r.require_coordinates_coded()?;
     let re = Reproject::new(r.crs, crs)?;
-    let t = r.transform;
     let place = |c: f64, row: f64| {
         let p = t.to_world(c, row);
         re.forward(p.x, p.y)
     };
-    let (w, h) = (f64::from(r.width), f64::from(r.height));
+    let (w, h) = (f64::from(size.0), f64::from(size.1));
     let bounds = footprint(w, h, &place).ok_or_else(|| format!("{} can't be placed in {}", r.name, crs.label()))?;
     let cell = pixel_size(w, h, &place).ok_or_else(|| format!("the size of {}'s pixel can't be worked out: give a cellSize", r.name))?;
     Ok((bounds, cell))
@@ -900,11 +939,10 @@ fn project_with(threads: Option<usize>, r: &Raster, g: &Grid, method: Method, na
         let (c, row) = t.to_pixel(Coord::new(px, py));
         (c.is_finite() && row.is_finite()).then_some((c, row))
     };
-    // The method that runs, as the result reports it (a palette image's classes are never mixed).
-    match method.used_on(r) {
-        Method::Sample(m) => sampled(threads, r, g, canvas, m, &source, name),
-        Method::Average | Method::Mode => aggregated(threads, r, g, canvas, method == Method::Mode, &source, name),
-    }
+    let method = method.used_on(r);
+    let area = Area::whole(g);
+    let bands = project_bands(threads, r, g, &canvas, method, &source, area, None)?;
+    canvas.finish(r, g, bands, method, name)
 }
 
 /// A polygon [`rasterize`] burns: its parts, each an exterior ring and its holes in
@@ -1182,17 +1220,22 @@ impl ExactSizeIterator for Rows<'_> {}
 /// to [`STEP`] points, which are then exact throughout. The next stretch is up to twice as long as
 /// one that was taken.
 fn row_positions(x_at: &dyn Fn(usize) -> f64, y: f64, source: &Source, out: &mut [Option<(f64, f64)>]) {
-    let Some(last) = out.len().checked_sub(1) else { return };
+    row_positions_in(x_at, y, source, 0, out.len(), out);
+}
+
+fn row_positions_in(x_at: &dyn Fn(usize) -> f64, y: f64, source: &Source, first: usize, width: usize, out: &mut [Option<(f64, f64)>]) {
+    let Some(last) = width.checked_sub(1) else { return };
+    let past = first.saturating_add(out.len());
     let exact = |i: usize| source(x_at(i), y);
     let mut set = |i: usize, p: Option<(f64, f64)>| {
-        if let Some(slot) = out.get_mut(i) {
+        if let Some(slot) = i.checked_sub(first).and_then(|i| out.get_mut(i)) {
             *slot = p;
         }
     };
     let (mut a, mut pa) = (0, exact(0));
     set(0, pa);
     let mut long = LONG;
-    while a < last {
+    while a < last && a < past {
         let mut b = (a + long).min(last);
         let mut pb = exact(b);
         let curve = loop {
@@ -1223,7 +1266,7 @@ fn row_positions(x_at: &dyn Fn(usize) -> f64, y: f64, source: &Source, out: &mut
             (b, pb) = if n / 2 >= STEP { (mid, middle) } else { (a + STEP, exact(a + STEP)) };
         };
         let n = b - a;
-        for k in a + 1..b {
+        for k in (a + 1).max(first)..b.min(past) {
             set(k, curve.as_ref().map_or_else(|| exact(k), |c| Some(c.at((k - a) as f64 / n as f64))));
         }
         set(b, pb);
@@ -1275,28 +1318,59 @@ impl Curve {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Area {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
+
+impl Area {
+    fn whole(g: &Grid) -> Self {
+        Self { x: 0, y: 0, width: g.width, height: g.height }
+    }
+}
+
+fn project_bands(
+    threads: Option<usize>,
+    r: &Raster,
+    g: &Grid,
+    canvas: &Canvas,
+    method: Method,
+    source: &Source,
+    area: Area,
+    window: Option<Window>,
+) -> Result<Vec<Vec<f32>>, String> {
+    match method {
+        Method::Sample(m) => sampled(threads, r, g, canvas, m, source, area, window),
+        Method::Average | Method::Mode => aggregated(threads, r, g, canvas, method == Method::Mode, source, area, window),
+    }
+}
+
 /// `r` on the grid `g`, each cell sampled at its centre's image position (`source`), on
 /// `threads` threads (none: as many as pay off).
 fn sampled(
     threads: Option<usize>,
     r: &Raster,
     g: &Grid,
-    canvas: Canvas,
+    canvas: &Canvas,
     method: Resampling,
     source: &Source,
-    name: String,
-) -> Result<Raster, String> {
-    let (w, h) = canvas.grid.size();
+    area: Area,
+    window: Option<Window>,
+) -> Result<Vec<Vec<f32>>, String> {
+    let (ow, oh) = (area.width, area.height);
+    let grid = if window.is_some() { r.display_grid() } else { canvas.grid };
+    let sampler = Sampler { grid, window, r, method, alpha: canvas.alpha_src, round: !r.data_type.starts_with("Float") };
+    let (w, h) = sampler.size();
     let (w, h) = (f64::from(w), f64::from(h));
-    let (ow, oh) = (g.width, g.height);
-    let method = if matches!(r.color, ColorHint::Palette(_)) { Resampling::Nearest } else { method };
-    let sampler = Sampler { grid: canvas.grid, r, method, alpha: canvas.alpha_src, round: !r.data_type.starts_with("Float") };
     // One band as stored, with no alpha made for it: what [`Canvas::set`] writes, cell by cell.
     let plain = sampler.plain_band().filter(|_| canvas.out_bands == 1);
     let empty = if canvas.clear { 0.0 } else { canvas.outside };
     let mut bands = canvas.bands(ow, oh)?;
     if ow == 0 {
-        return canvas.finish(r, g, bands, Method::Sample(method), name);
+        return Ok(bands);
     }
     let x_at = |ox: usize| g.min_x + (ox as f64 + 0.5) * g.cell_x;
     // A cell's work in `MIN_ROW_WORK`'s units (some 30 ns): its pixels read per band, and its
@@ -1315,8 +1389,8 @@ fn sampled(
         threads,
         || (vec![None; ow], vec![f32::NAN; canvas.nb]),
         |(coords, px), oy, mut line| {
-            let y = g.max_y - (oy as f64 + 0.5) * g.cell_y;
-            row_positions(&x_at, y, source, coords);
+            let y = g.max_y - ((area.y + oy) as f64 + 0.5) * g.cell_y;
+            row_positions_in(&x_at, y, source, area.x, g.width, coords);
             if let (Some(plain), [cells]) = (plain, line.as_mut_slice()) {
                 for (cell, at) in cells.iter_mut().zip(coords.iter()) {
                     if let Some((c, row)) = *at
@@ -1341,7 +1415,7 @@ fn sampled(
             }
         },
     )?;
-    canvas.finish(r, g, bands, Method::Sample(method), name)
+    Ok(bands)
 }
 
 /// `r` on the grid `g`, each cell the mean (or, with `mode`, the most frequent value, with GDAL's
@@ -1353,29 +1427,25 @@ fn aggregated(
     threads: Option<usize>,
     r: &Raster,
     g: &Grid,
-    canvas: Canvas,
+    canvas: &Canvas,
     mode: bool,
     source: &Source,
-    name: String,
-) -> Result<Raster, String> {
-    let (w, h) = (r.width as usize, r.height as usize);
-    let (ow, oh) = (g.width, g.height);
-    let mode = mode || matches!(r.color, ColorHint::Palette(_));
+    area: Area,
+    window: Option<Window>,
+) -> Result<Vec<Vec<f32>>, String> {
+    let (ow, oh) = (area.width, area.height);
     let round = !r.data_type.starts_with("Float");
-    let nearest = Sampler { grid: canvas.grid, r, method: Resampling::Nearest, alpha: None, round };
+    let grid = if window.is_some() { r.display_grid() } else { canvas.grid };
+    let nearest = Sampler { grid, window, r, method: Resampling::Nearest, alpha: None, round };
     let mut bands = canvas.bands(ow, oh)?;
     if ow == 0 {
-        return canvas.finish(r, g, bands, if mode { Method::Mode } else { Method::Average }, name);
+        return Ok(bands);
     }
     let x_at = |i: usize| g.min_x + i as f64 * g.cell_x;
-    // A source that spans -180° to 180° wraps at ±180°. One turn of longitude is `360 / pixel`
-    // columns: the image's width when it spans exactly that, a little more or less when its edges
-    // are a pixel short of ±180° or past it.
-    let pixel = r.transform.pixel_width.abs();
-    let (west, east) = (r.transform.origin_x, r.transform.origin_x + w as f64 * r.transform.pixel_width);
-    let wrap =
-        (r.crs.is_geographic() && pixel > 0.0 && (west + 180.0).abs() <= pixel && (east - 180.0).abs() <= pixel).then_some(360.0 / pixel);
-    let each = Aggregate { r, canvas: &canvas, nearest, mode, round, wrap, eastward: g.cell_x > 0.0 };
+    let (w, h) = nearest.size();
+    let (w, h) = (w as usize, h as usize);
+    let wrap = longitude_wrap(window.map_or(r.transform, |w| w.transform), r.crs, w);
+    let each = Aggregate { r, canvas, nearest, mode, round, wrap, eastward: g.cell_x > 0.0 };
     // A cell's work in `MIN_ROW_WORK`'s units (some 30 ns): its corners, and the pixels it takes
     // per band (the source's pixels, shared among the cells that cover them).
     // A thread's scratch: two edges of corners and, for Mode, the pixels of its largest cell.
@@ -1407,14 +1477,126 @@ fn aggregated(
             if last.is_some_and(|l| l + 1 == oy) {
                 std::mem::swap(top, bottom);
             } else {
-                row_positions(&x_at, g.max_y - oy as f64 * g.cell_y, source, top);
+                row_positions_in(&x_at, g.max_y - (area.y + oy) as f64 * g.cell_y, source, area.x, g.width + 1, top);
             }
-            row_positions(&x_at, g.max_y - (oy + 1) as f64 * g.cell_y, source, bottom);
+            row_positions_in(&x_at, g.max_y - (area.y + oy + 1) as f64 * g.cell_y, source, area.x, g.width + 1, bottom);
             *last = Some(oy);
             each.row(s, &mut line);
         },
     )?;
-    canvas.finish(r, g, bands, if mode { Method::Mode } else { Method::Average }, name)
+    Ok(bands)
+}
+
+/// The pixel width of a turn for a source that spans -180° to 180°.
+fn longitude_wrap(t: GeoTransform, crs: Crs, width: usize) -> Option<f64> {
+    let pixel = t.pixel_width.abs();
+    let (west, east) = (t.origin_x, t.origin_x + width as f64 * t.pixel_width);
+    (crs.is_geographic() && pixel > 0.0 && (west + 180.0).abs() <= pixel && (east - 180.0).abs() <= pixel).then_some(360.0 / pixel)
+}
+
+/// Full-image placement shared by every tile of a projection.
+pub struct BlockProjection<'a> {
+    grid: &'a Grid,
+    size: (u32, u32),
+    transform: GeoTransform,
+    re: Reproject,
+    canvas: Canvas,
+    method: Method,
+    wrap: Option<f64>,
+}
+
+impl<'a> BlockProjection<'a> {
+    pub fn new(r: &Raster, transform: GeoTransform, size: (u32, u32), grid: &'a Grid, method: Method) -> Result<Self, String> {
+        r.require_coordinates_coded()?;
+        Ok(Self {
+            grid,
+            size,
+            transform,
+            re: Reproject::new(r.crs, grid.crs)?,
+            canvas: Canvas::of(r, false),
+            method: method.used_on(r),
+            wrap: longitude_wrap(transform, r.crs, size.0 as usize),
+        })
+    }
+
+    pub fn template(&self, r: &Raster, name: String) -> Result<Raster, String> {
+        let g = Grid { width: 1, height: 1, ..*self.grid };
+        self.canvas.finish(r, &g, self.canvas.bands(1, 1)?, self.method, name)
+    }
+
+    fn source(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        let (x, y) = self.re.back(x, y)?;
+        let (c, row) = self.transform.to_pixel(Coord::new(x, y));
+        (c.is_finite() && row.is_finite()).then_some((c, row))
+    }
+
+    /// Source bounds (half-open), and the largest input footprint of one Mode cell.
+    /// Scan the actual sample centres or corners, with the same row interpolation as the
+    /// sampler. Projections need not be monotone even inside one tile.
+    pub fn window(&self, tile: [u32; 4]) -> Result<(Option<[u32; 4]>, usize), String> {
+        let [x, y, width, height] = tile.map(|n| n as usize);
+        let corners = !matches!(self.method, Method::Sample(_));
+        let offset = if corners { 0.0 } else { 0.5 };
+        let extra = usize::from(corners);
+        let g = self.grid;
+        let mut points = vec![None; width + extra];
+        let mut previous = if self.method == Method::Mode { points.clone() } else { Vec::new() };
+        let mut lo = (f64::INFINITY, f64::INFINITY);
+        let mut hi = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut cell = 0;
+        let (sw, sh) = self.size;
+        let x_at = |i: usize| g.min_x + (i as f64 + offset) * g.cell_x;
+        for row in y..y + height + extra {
+            crate::control::check()?;
+            row_positions_in(&x_at, g.max_y - (row as f64 + offset) * g.cell_y, &|x, y| self.source(x, y), x, g.width + extra, &mut points);
+            for (c, r) in points.iter().flatten().copied() {
+                if corners || (c >= 0.0 && c < f64::from(sw) && r >= 0.0 && r < f64::from(sh)) {
+                    lo = (lo.0.min(c), lo.1.min(r));
+                    hi = (hi.0.max(c), hi.1.max(r));
+                }
+            }
+            if self.method == Method::Mode {
+                for (top, bottom) in previous.windows(2).zip(points.windows(2)) {
+                    if let ([Some(tl), Some(tr)], [Some(bl), Some(br)]) = (top, bottom) {
+                        cell =
+                            cell.max(quad_covered_pixels([*tl, *tr, *br, *bl], sw as usize, sh as usize, self.wrap, g.cell_x > 0.0, 1.0));
+                    }
+                }
+                std::mem::swap(&mut points, &mut previous);
+            }
+        }
+        // A seam-crossing aggregate may read either end even when a source edge is
+        // slightly short of, or past, ±180°. Include both ends in that case.
+        if corners && self.wrap.is_some_and(|turn| hi.0 - lo.0 >= turn / 2.0) {
+            lo.0 = 0.0;
+            hi.0 = f64::from(sw);
+        }
+        let halo = match self.method {
+            Method::Sample(Resampling::Cubic) => 3.0,
+            Method::Sample(Resampling::Bilinear) => 2.0,
+            _ => 1.0,
+        };
+        let bound = |v: f64, n: u32| v.clamp(0.0, f64::from(n)) as u32;
+        let (x0, y0) = (bound(lo.0.floor() - halo, sw), bound(lo.1.floor() - halo, sh));
+        let (x1, y1) = (bound(hi.0.ceil() + halo, sw), bound(hi.1.ceil() + halo, sh));
+        Ok(((x0 < x1 && y0 < y1).then_some([x0, y0, x1, y1]), cell))
+    }
+
+    /// Evaluate a tile with a window from [`Self::window`], or fill a tile outside the source.
+    pub fn tile(&self, tile: [u32; 4], part: Option<(&Raster, (u32, u32))>, mode_cell: usize) -> Result<Vec<Vec<f32>>, String> {
+        let [x, y, width, height] = tile.map(|n| n as usize);
+        let Some((r, at)) = part else { return self.canvas.bands(width, height) };
+        let area = Area { x, y, width, height };
+        let window = Window { size: self.size, at, transform: self.transform };
+        let threads = (self.method == Method::Mode).then(|| {
+            aggregated_threads(r.width as usize, r.height as usize, width, height, self.canvas.nb).min(mode_threads(
+                mode_cell,
+                self.canvas.nb,
+                width,
+            ))
+        });
+        project_bands(threads, r, self.grid, &self.canvas, self.method, &|x, y| self.source(x, y), area, Some(window))
+    }
 }
 
 /// A thread's scratch in [`aggregated`].
@@ -1452,7 +1634,8 @@ impl Aggregate<'_> {
     /// One row, between the corners in `s`, into `line` (its slice of each band).
     fn row(&self, s: &mut Corners, line: &mut [&mut [f32]]) {
         let (r, canvas, nearest, mode, round) = (self.r, self.canvas, &self.nearest, self.mode, self.round);
-        let (w, h) = (r.width as usize, r.height as usize);
+        let (w, h) = nearest.size();
+        let (w, h) = (w as usize, h as usize);
         let alpha = canvas.alpha_src;
         let Corners { top, bottom, values, weights, sums, cell, pace, .. } = s;
         let ow = top.len().saturating_sub(1);
@@ -1525,7 +1708,13 @@ impl Aggregate<'_> {
                             continue;
                         }
                         inside = true;
-                        let idx = j * w + i;
+                        let idx = match nearest.window {
+                            Some(_) => {
+                                let Some(idx) = nearest.index(i, j) else { continue };
+                                idx
+                            }
+                            None => j * w + i,
+                        };
                         // An alpha with no value (the raster's no-data) or below 0 weighs nothing.
                         let opacity = alpha
                             .and_then(|a| r.bands.get(a))
@@ -2257,7 +2446,7 @@ mod tests {
         for data_type in ["Float32", "Int16"] {
             let r = utm(w, h, values.clone(), data_type);
             for method in [Resampling::Nearest, Resampling::Bilinear] {
-                let sampler = Sampler { grid: r.file_grid(), r: &r, method, alpha: None, round: data_type == "Int16" };
+                let sampler = Sampler { grid: r.file_grid(), window: None, r: &r, method, alpha: None, round: data_type == "Int16" };
                 let band = sampler.plain_band().unwrap();
                 let places = |n: u32| {
                     let n = f64::from(n);
@@ -2272,7 +2461,11 @@ mod tests {
                     assert_eq!(sampler.plain(band, c, row).to_bits(), out[0].to_bits(), "{data_type} {method:?} at {c}, {row}");
                 }
             }
-            assert!(Sampler { grid: r.file_grid(), r: &r, method: Resampling::Cubic, alpha: None, round: false }.plain_band().is_none());
+            assert!(
+                Sampler { grid: r.file_grid(), window: None, r: &r, method: Resampling::Cubic, alpha: None, round: false }
+                    .plain_band()
+                    .is_none()
+            );
         }
     }
 
@@ -2517,8 +2710,10 @@ mod tests {
     /// One output cell from `x0` to `x1` whose corners the `source` places on the 8 × 2 image.
     fn one_cell(r: &Raster, x0: f64, x1: f64, mode: bool, source: &Source) -> Option<f32> {
         let g = Grid { crs: Crs::LonLat, min_x: x0, max_y: 90.0, cell_x: x1 - x0, cell_y: 180.0, width: 1, height: 1 };
-        let out = aggregated(Some(1), r, &g, Canvas::of(r, false), mode, source, "seam".into()).unwrap();
-        out.value(0, 0, 0)
+        let canvas = Canvas::of(r, false);
+        let method = if mode { Method::Mode } else { Method::Average };
+        let bands = aggregated(Some(1), r, &g, &canvas, mode, source, Area::whole(&g), None).unwrap();
+        canvas.finish(r, &g, bands, method, "seam".into()).unwrap().value(0, 0, 0)
     }
 
     /// An output cell across ±180° of a source that spans the globe takes the pixels either side of
@@ -2599,7 +2794,7 @@ mod tests {
         let source = |x: f64, y: f64| Some((x, f64::from(n) - y));
         let run = crate::control::Control::cancelled_at_look(2);
         let _installed = crate::control::install(Some(run.clone()));
-        let out = aggregated(Some(1), &r, &g, Canvas::of(&r, false), false, &source, "big".into());
+        let out = aggregated(Some(1), &r, &g, &Canvas::of(&r, false), false, &source, Area::whole(&g), None);
         assert_eq!(out.unwrap_err(), crate::control::CANCELLED);
         assert_eq!(run.looked(), 3);
     }
@@ -2616,7 +2811,7 @@ mod tests {
         let source = |x: f64, y: f64| Some((x, f64::from(n) - y));
         let run = crate::control::Control::cancelled_at_look(3);
         let _installed = crate::control::install(Some(run.clone()));
-        let out = aggregated(Some(1), &r, &g, Canvas::of(&r, false), false, &source, "big".into());
+        let out = aggregated(Some(1), &r, &g, &Canvas::of(&r, false), false, &source, Area::whole(&g), None);
         assert_eq!(out.unwrap_err(), crate::control::CANCELLED);
         assert_eq!(run.looked(), 4);
     }
@@ -2634,7 +2829,7 @@ mod tests {
         let source = |x: f64, y: f64| Some((x, f64::from(n) - y));
         let run = crate::control::Control::cancelled_at_look(4);
         let _installed = crate::control::install(Some(run.clone()));
-        let out = aggregated(Some(1), &r, &g, Canvas::of(&r, false), true, &source, "big".into());
+        let out = aggregated(Some(1), &r, &g, &Canvas::of(&r, false), true, &source, Area::whole(&g), None);
         assert_eq!(out.unwrap_err(), crate::control::CANCELLED);
         assert_eq!(run.looked(), 5);
     }
@@ -2787,5 +2982,15 @@ mod tests {
         assert_eq!(output_band_count(&rgba), 4);
         assert_eq!(output_band_count(&gray), 2);
         assert_eq!(output_band_count(&flt), 1);
+    }
+
+    #[test]
+    fn project_raster_blocks_plan_a_billion_cells() {
+        let bounds = [0.0, 0.0, 29_001.0, 35_841.0];
+        let spec = (Crs::LonLat, bounds, (1.0, 1.0), (0.0, 0.0));
+        let refused = Grid::snapped(spec.0, spec.1, spec.2, spec.3).err().unwrap();
+        assert!(refused.contains("memory-budget-exceeded"), "{refused}");
+        let streamed = Grid::snapped_for_stream(spec.0, spec.1, spec.2, spec.3).unwrap();
+        assert_eq!((streamed.width, streamed.height), (29_001, 35_841));
     }
 }

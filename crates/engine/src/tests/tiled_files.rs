@@ -3504,3 +3504,137 @@ fn a_block_export_never_writes_another_type_than_asked() {
     assert!(said(&s, mark).join("\n").contains("UInt8 written as Float32"), "{:?}", said(&s, mark));
     assert_eq!(rustgis_data::raster::read_path(&out).unwrap().data_type, "Float32");
 }
+
+#[test]
+fn project_raster_blocks_match_whole_pixels() {
+    let d = dir("project-blocks");
+    let path = checkerboard(&d);
+    let mut whole = Session::new(Project::default());
+    whole.run("layer.addData", &json!({"path": path})).unwrap();
+    let mut tiled = Session::new(Project::default());
+    {
+        let _held = HeldWhole::at(1_000_000);
+        tiled.run("layer.addData", &json!({"path": path})).unwrap();
+    }
+    assert!(raster(&tiled, "checks").tiled);
+    for method in ["nearest", "bilinear", "cubic", "average", "mode"] {
+        let mut params = json!({"layer": "checks", "name": method, "crs": 3857, "resampling": method});
+        let expected = whole.run("raster.project", &params).unwrap();
+        let out = d.join(format!("{method}.tif"));
+        params["path"] = json!(out);
+        let got = rustgis_data::threads::within_share(1, usize::MAX, || tiled.run("raster.project", &params)).unwrap();
+        for key in ["width", "height", "bands", "cellSize", "corner", "crs", "resampling"] {
+            assert_eq!(expected[key], got[key], "{method} {key}");
+        }
+        assert!(got.get("projectedFromOverview").is_none());
+        let file = rustgis_data::raster::read_path(&out).unwrap();
+        let expected = raster(&whole, method).preview_ok("checking projection parity").unwrap();
+        assert_eq!(file.nodata, expected.nodata, "{method}");
+        assert_eq!(file.crs, expected.crs, "{method}");
+        assert_eq!(file.transform, expected.transform, "{method}");
+        assert_eq!(file.color, expected.color, "{method}");
+        assert_eq!(file.band_count(), expected.band_count(), "{method}");
+        for (a, b) in file.bands.iter().zip(&expected.bands) {
+            assert!(a.data.iter().zip(&b.data).all(|(a, b)| a.to_bits() == b.to_bits()), "{method}: different pixels");
+        }
+        tiled.run("edit.undo", &Value::Null).unwrap();
+        assert!(tiled.map().layer_by_name(method).is_none());
+        assert!(out.exists());
+    }
+}
+
+#[test]
+fn project_raster_blocks_cancel_and_reopen() {
+    let d = dir("project-blocks-file");
+    let path = checkerboard(&d);
+    let mut s = Session::new(Project::default());
+    let project = d.join("Survey.rgis");
+    s.path = Some(project.clone());
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+    }
+    let cancelled = d.join("cancelled.tif");
+    let params = json!({"layer": "checks", "name": "cancelled", "crs": 3857, "path": cancelled});
+    let work = crate::cmd::imagery::project_work(&s, &params).unwrap();
+    let control = rustgis_analysis::control::Control::cancelled_at_look(200);
+    let error = rustgis_analysis::run_under("Project Raster", &control, || work().map(|_| ())).unwrap_err();
+    assert!(error.contains("cancelled"), "{error}");
+    assert!(!cancelled.exists());
+    assert!(s.map().layer_by_name("cancelled").is_none());
+
+    let params = json!({"layer": "checks", "name": "result", "crs": 3857});
+    assert!(crate::cmd::in_blocks::writes_file(&s, "raster.project", &params));
+    let made = s.run("raster.project", &params).unwrap();
+    let file = std::path::PathBuf::from(made["path"].as_str().unwrap());
+    assert!(file.starts_with(&d.0));
+    assert!(file.exists());
+    s.run("project.save", &json!({"path": project})).unwrap();
+
+    let mut reopened = Session::new(Project::default());
+    {
+        let _held = HeldWhole::at(1_000_000);
+        reopened.run("project.open", &json!({"path": project})).unwrap();
+    }
+    let linked = raster(&reopened, "result");
+    assert_eq!(linked.path.as_deref().map(std::path::Path::new), Some(file.as_path()));
+    assert!(linked.preview_ok("checking the reopened result").is_some(), "{:?}", said(&reopened, 0));
+    reopened.run("layer.remove", &json!({"layer": "result"})).unwrap();
+    assert!(reopened.map().layer_by_name("result").is_none());
+    assert!(file.exists());
+}
+
+#[test]
+fn project_raster_blocks_keep_palette_nodata_and_classes() {
+    use rustgis_data::loss::LossCode;
+    const SIDE: u32 = 1300;
+    let d = dir("project-blocks-palette");
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 1.0 / 1024.0, pixel_height: -1.0 / 1024.0 };
+    let samples = (0..SIDE * SIDE).map(|i| if i % 2 == 0 { 1.0 } else { 2.0 }).collect();
+    let mut colors = vec![[0, 0, 0, 255]; 256];
+    colors[1] = [10, 50, 90, 255];
+    colors[2] = [190, 150, 110, 255];
+    let mut input = Raster::new("classes", SIDE, SIDE, vec![samples], gt, Crs::LonLat, None, ColorHint::Palette(colors), "UInt8").unwrap();
+    input.bands[0].classes = vec![String::new(), "Water".into(), "Land".into()];
+    let path = d.join("classes.tif");
+    rustgis_data::raster::cogwrite::write_file(&input, 0, &path).unwrap();
+    let mut s = Session::new(Project::default());
+    {
+        let _held = HeldWhole::at(100_000);
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+    }
+    let added = raster(&s, "classes");
+    assert!(added.tiled);
+    assert_eq!(added.preview_ok("checking the input overview").unwrap().overview, Some((SIDE, SIDE)));
+    let out = d.join("projected.tif");
+    let mark = s.notice_mark();
+    let cell = 1.0 / 1024.0;
+    let result = s
+        .run(
+            "raster.project",
+            &json!({
+                "layer": "classes", "path": out, "resampling": "cubic", "origin": [10, 46], "cellSize": cell,
+                "extent": [10.0 - cell, 46.0 - f64::from(SIDE) * cell, 10.0 + f64::from(SIDE) * cell, 46.0],
+            }),
+        )
+        .unwrap();
+    assert_eq!(result["resampling"], "nearest");
+    let reopened = rustgis_data::raster::read_path(&out).unwrap();
+    let preview = raster(&s, "classes projected").preview_ok("checking class metadata").unwrap();
+    for raster in [&reopened, preview] {
+        assert_eq!(raster.color, input.color);
+        assert_eq!(raster.nodata, Some(0.0));
+        assert_eq!(raster.bands[0].classes, input.bands[0].classes);
+        assert!(raster.bands[0].data.iter().all(|&v| v == 1.0 || v == 2.0 || v == 0.0));
+    }
+    assert_eq!((reopened.width, reopened.height), (SIDE + 1, SIDE));
+    let (out_rows, out_tail) = reopened.bands[0].data.as_chunks::<{ SIDE as usize + 1 }>();
+    let (src_rows, src_tail) = input.bands[0].data.as_chunks::<{ SIDE as usize }>();
+    assert!(out_tail.is_empty() && src_tail.is_empty());
+    assert_eq!(out_rows.len(), src_rows.len());
+    for (out, src) in out_rows.iter().zip(src_rows) {
+        assert_eq!(out.first(), Some(&0.0));
+        assert_eq!(out.get(1..), Some(src.as_slice()));
+    }
+    assert!(s.notices_since(mark).iter().all(|n| !matches!(n.loss(), Some(LossCode::DroppedClassNames | LossCode::DroppedColorTable))));
+}
