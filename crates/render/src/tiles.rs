@@ -794,7 +794,8 @@ fn quad(p: &rustgis_tiles::Placement, origin: [f64; 2]) -> TileQuad {
 
 /// Draws one tile layer into `pm`: straight in, or (blended) on a layer of its own composited
 /// with its blend mode over what's beneath. `scratch` holds that layer between calls, so the
-/// blended layers of one draw share one allocation.
+/// blended layers of one draw share one allocation; with no memory for it the layer isn't drawn,
+/// which is its error.
 fn draw_layer(pm: &mut Pixmap, t: &TileLayer, frame: &Frame, labels: bool, scratch: &mut Option<Pixmap>) -> rustgis_tiles::Drawn {
     if t.blend == Blend::Normal {
         return rustgis_tiles::draw(pm, &spec(t), t.opacity, frame, labels);
@@ -805,11 +806,10 @@ fn draw_layer(pm: &mut Pixmap, t: &TileLayer, frame: &Frame, labels: bool, scrat
             s.fill(tiny_skia::Color::TRANSPARENT);
         }
     } else {
-        *scratch = Pixmap::new(pm.width(), pm.height());
+        *scratch = crate::shadow::try_pixmap(pm.width(), pm.height());
     }
     let Some(own) = scratch.as_mut() else {
-        log::debug!("no room to blend tile layer '{}' ({}x{}): drawing it unblended", t.name, pm.width(), pm.height());
-        return rustgis_tiles::draw(pm, &spec(t), t.opacity, frame, labels);
+        return rustgis_tiles::Drawn { error: Some(crate::single_image::NO_BLEND.to_string()), ..Default::default() };
     };
     let d = rustgis_tiles::draw(own, &spec(t), t.opacity, frame, labels);
     let paint = PixmapPaint { blend_mode: crate::blend_mode(t.blend), ..PixmapPaint::default() };
@@ -2062,6 +2062,34 @@ pub(crate) mod tests {
             near(&mut m, "over one between them");
             m.tiles.remove(1);
         }
+    }
+
+    /// With no memory to blend it a tile layer isn't drawn as if it were Normal: it is left out,
+    /// and said (#3998).
+    #[test]
+    fn a_tile_layer_with_no_memory_to_blend_it_is_left_out_and_said() {
+        use super::{Flat, Pixmap, Place, draw};
+        use rustgis_map::effects::Blend;
+        serve();
+        let mut m = Map::new("Map");
+        m.tiles.push(TileLayer::new("Red", TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png"));
+        pixel(&mut m);
+        let camera = Camera { center: lonlat_to_merc(Coord::new(10.0, 50.0)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 200.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        let drawn = |m: &Map, limit| {
+            let mut pm = Pixmap::new(200, 100).unwrap();
+            let before = crate::shadow::PIXMAP_LIMIT.replace(limit);
+            let out = draw(&mut pm, m, &[0], &view, Place::Flat(&Flat::Mercator, ""), false, None);
+            crate::shadow::PIXMAP_LIMIT.set(before);
+            (pm.pixel(100, 50).unwrap().alpha(), out.errors)
+        };
+        for blend in [Blend::Color, Blend::Multiply] {
+            m.tiles[0].blend = blend;
+            assert_eq!(drawn(&m, None), (255, Vec::new()), "{blend:?}");
+            assert_eq!(drawn(&m, Some(1)), (0, vec!["Red: there isn't enough memory to blend its picture".to_string()]), "{blend:?}");
+        }
+        m.tiles[0].blend = Blend::Normal;
+        assert_eq!(drawn(&m, Some(1)), (255, Vec::new()));
     }
 
     /// So does one over a masked tile layer (#2530), which is drawn alone too.

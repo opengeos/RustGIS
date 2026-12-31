@@ -288,6 +288,9 @@ fn zoom_res(zoom: u8, tile_size: u32) -> f64 {
     2.0 * HALF_WORLD / (f64::from(tile_size.max(1)) * 2f64.powi(i32::from(zoom)))
 }
 
+/// Why a blended tile layer isn't drawn: there is no memory for the picture it is blended from.
+pub(crate) const NO_BLEND: &str = "there isn't enough memory to blend its picture";
+
 /// Draws the layer over `pm` (the view's pixels) from one picture: whether it is still on its
 /// way, and the error of one that failed. `None` when the view's picture can't be asked for (it
 /// crosses the antimeridian, or the service failed to draw it): the layer is drawn in tiles
@@ -295,7 +298,7 @@ fn zoom_res(zoom: u8, tile_size: u32) -> f64 {
 pub(crate) fn draw(pm: &mut Pixmap, req: &Request, t: &TileLayer, view: &View, flat: &Flat) -> Option<(bool, Option<String>)> {
     let short = std::cell::Cell::new(false);
     let (pending, error) = draw_noting(pm, req, t, view, flat, &short)?;
-    Some((pending, error.or_else(|| short.get().then(|| "there isn't enough memory to blend its picture".to_string()))))
+    Some((pending, error.or_else(|| short.get().then(|| NO_BLEND.to_string()))))
 }
 
 /// [`draw`], with `short` set when a picture isn't drawn for want of the memory to blend it.
