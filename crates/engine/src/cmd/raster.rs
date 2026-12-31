@@ -1786,10 +1786,14 @@ impl PreparedDownload {
 
     /// Use the prepared data only for the file name and read options it was opened with.
     pub(super) fn for_request(self, name: &str, p: &Value) -> Option<DownloadRead> {
-        // A null is an option not given: the app leaves it out of what it reads with.
-        let same = |key: &str| self.options.get(key).filter(|v| !v.is_null()) == p.get(key).filter(|v| !v.is_null());
+        let package = matches!(self.read, DownloadRead::Package(_));
+        // A null is an option not given: the app leaves it out of what it reads with. So is a
+        // package's blank name or layer.
+        let blank = |key: &str, v: &Value| package && ["name", "layer"].contains(&key) && v.as_str().is_some_and(|s| s.trim().is_empty());
+        let given = |key: &str, of: Option<&Value>| of.filter(|v| !v.is_null() && !blank(key, v)).cloned();
+        let same = |key: &str| given(key, self.options.get(key)) == given(key, p.get(key));
         // A package's one dataset is read under the name asked for it.
-        let named = !matches!(self.read, DownloadRead::Package(_)) || same("name");
+        let named = !package || same("name");
         (self.name == name && named && DOWNLOAD_READ_OPTIONS.iter().all(|key| same(key))).then_some(self.read)
     }
 }

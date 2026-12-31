@@ -313,8 +313,8 @@ fn a_package_the_app_downloaded_is_added_as_it_was_read() {
     assert!(chosen.join("Chile").is_dir() && s.map().layers.is_empty());
     let id = s.download_started();
     assert!(s.download_landed_page(id, chile(), name.clone(), &p, read));
-    // An option given as null is one left out.
-    let result = s.run("layer.addDownload", &json!({"id": id, "url": url, "layer": p["layer"], "x": null})).unwrap();
+    // An option given as null, and a blank name, is one left out.
+    let result = s.run("layer.addDownload", &json!({"id": id, "url": url, "layer": p["layer"], "x": null, "name": " "})).unwrap();
     assert_eq!(names(&s), ["towns"]);
     assert_eq!(result["package"]["folder"], json!(chosen.join("Chile").display().to_string()));
     // Read for some of its datasets, the read is taken for those and no others.

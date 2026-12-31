@@ -10505,9 +10505,11 @@ impl RustGisApp {
                         self.add_download(landed, current);
                     }
                     Err(e) => {
-                        // Stopped because its permission ended, that is what is said.
+                        // Stopped because its permission ended, that is what is said. Asked first:
+                        // the check gives up the claim that says which command it was for.
+                        let asked = self.session.download_asked(landed.id);
                         let e = self.session.download_continues(landed.id).err().unwrap_or(e);
-                        self.landed_failed(landed.id, &landed.url, &landed.params, e);
+                        self.landed_failed_as(landed.id, &landed.url, &landed.params, e, asked);
                     }
                 }
             }
@@ -10857,8 +10859,20 @@ impl RustGisApp {
     /// Its toast says it as the command that asked for the download: what it was to add, and that
     /// nothing was added when that is all the command does.
     fn landed_failed(&mut self, id: u64, url: &str, p: &Value, e: String) {
-        // Asked before the claim is given up below.
+        // Asked before the claim is given up.
         let asked = self.session.download_asked(id);
+        self.landed_failed_as(id, url, p, e, asked);
+    }
+
+    /// [`Self::landed_failed`] for the command `asked`, read before the claim was given up.
+    fn landed_failed_as(
+        &mut self,
+        id: u64,
+        url: &str,
+        p: &Value,
+        e: String,
+        asked: Option<(Option<&'static str>, rustgis_engine::StartedOn)>,
+    ) {
         self.ui.recorded_downloads.remove(&id);
         self.session.request_failed(p, &e);
         self.session.download_failed(id);
@@ -14030,6 +14044,42 @@ mod record_tests {
             assert_eq!(omitted, usize::from(succeeded), "{outcome}: {notices:?}");
             assert_eq!(notices.iter().filter(|n| n.error).count(), usize::from(!succeeded), "{outcome}: {notices:?}");
         }
+    }
+
+    /// A worker's read stopped because its permission ended says why, still as the command that asked
+    /// for the download (#5086).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_read_stopped_by_its_permission_names_its_command() {
+        use rustgis_engine::policy;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct Live(AtomicBool);
+        impl policy::Revocation for Live {
+            fn allows(&self, _: policy::Effects) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+        let mut app = RustGisApp::with_sample();
+        let url = "https://example.org/Chile.ppkx";
+        let live = Arc::new(Live(AtomicBool::new(true)));
+        let scope = policy::Scope::agent(policy::AgentAccess::Allow, false, "stopped-read", None, live.clone());
+        app.session.with_scope(scope, |s| s.request_url(&json!({"url": url}))).unwrap().unwrap();
+        let request = app.session.take_url_requests().pop().unwrap();
+        let id = app.session.download_started_for(&request).unwrap();
+        let landed = crate::serviceui::Landed { id, url: url.into(), params: request.params().clone(), origin: None };
+        let read = Arc::new(std::sync::Mutex::new(Some(Err("cancelled".to_string()))));
+        app.ui.page_reads.push((landed, read, Arc::new(AtomicBool::new(false))));
+        live.0.store(false, Ordering::SeqCst);
+        let mark = app.session.notice_mark();
+        app.poll_data_downloads();
+        let errors: Vec<_> = app.session.notices_since(mark).iter().filter(|n| n.error).cloned().collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(!errors[0].text.contains("cancelled"), "{errors:?}");
+        assert_eq!(errors[0].failed().and_then(|failed| failed.asked), Some("layer.addUrl"), "{errors:?}");
+        assert!(!app.session.download_under_way(id) && app.ui.page_reads.is_empty());
     }
 
     /// A download claimed on another map gives up before taking a worker slot.
