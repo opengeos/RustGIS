@@ -4002,6 +4002,7 @@ mod tests {
         app.ui.right = None;
         app.run_by_user("task.new", json!({"name": "Third", "steps": []})).unwrap();
         assert_eq!((app.ws.task.as_str(), &app.ws.task_edit), ("Second", &typed));
+        assert!(app.session.notices.last().unwrap().text.contains("Created Third"));
         assert_eq!(app.ui.right, Some(crate::RightPane::Tasks));
     }
 

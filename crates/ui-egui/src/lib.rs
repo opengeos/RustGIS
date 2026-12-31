@@ -5523,10 +5523,14 @@ impl RustGisApp {
         let made = self.run(id, params)?;
         // The other panes show the project's active item, which the new one is.
         if pane == RightPane::Tasks
-            && self.ws.task_edit.is_none()
             && let Some(task) = made.get("task").and_then(Value::as_str)
         {
-            workspacepanes::show_task(&mut self.ws, task);
+            if self.ws.task_edit.is_some() {
+                self.session
+                    .notify(format!("Created {task}. The step you are editing stays open. Choose the new task in the list."), false);
+            } else {
+                workspacepanes::show_task(&mut self.ws, task);
+            }
         }
         self.ui.open_right(pane);
         Ok(made)

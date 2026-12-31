@@ -3334,10 +3334,7 @@ fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             // A click opens the steps; running them all at once is a deliberate
                             // choice, in the context menu.
                             if resp.clicked() {
-                                app.ws.task = n.clone();
-                                app.ws.task_step = 0;
-                                // An edit open on another task's step mustn't be saved into this one.
-                                app.ws.task_edit = None;
+                                crate::workspacepanes::show_task(&mut app.ws, &n);
                                 app.ui.open_right(RightPane::Tasks);
                             }
                             resp.context_menu(|ui| {
