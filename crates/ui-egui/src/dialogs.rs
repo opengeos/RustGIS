@@ -1984,6 +1984,9 @@ fn postgis_export(app: &RustGisApp) -> Result<Value, String> {
     if d.d.trim().is_empty() {
         return Err(tl!("Give the table a name").to_string());
     }
+    for (what, name) in [("schema", d.c.trim()), ("table", d.d.trim())] {
+        rustgis_engine::data::source::postgis::check_name(what, name).map_err(|e| e.to_string())?;
+    }
     if let Some(l) = app.session.map().layer(id) {
         rustgis_engine::cmd::share::selected_only(&p, l)?;
     }
@@ -1992,7 +1995,8 @@ fn postgis_export(app: &RustGisApp) -> Result<Value, String> {
 
 /// Export Features to a PostGIS table: connects first when no database is connected
 /// (`pg.connect`), then writes the layer on a thread of its own (`pg.exportLayer`). A layer that is
-/// gone, an empty box and an empty selection are said before a connection is made.
+/// gone, an empty box, a name PostgreSQL wouldn't take and an empty selection are said before a
+/// connection is made.
 #[cfg(not(target_arch = "wasm32"))]
 fn export_to_postgis(app: &mut RustGisApp) -> Result<(), String> {
     app.dialogs.error = None;
@@ -2003,6 +2007,8 @@ fn export_to_postgis(app: &mut RustGisApp) -> Result<(), String> {
         if address.is_empty() {
             return Err(tl!("Give the connection of a PostGIS database").to_string());
         }
+        // On the UI thread, as Add From Database connects: the session keeps the connection, and the
+        // wait for a server that can't be reached ends by itself (`CONNECT_TIMEOUT`).
         app.run("pg.connect", json!({"connection": address, "password": app.dialogs.b}))?;
         // The password is the session's to keep, not the dialog's.
         app.dialogs.b.clear();
@@ -4008,7 +4014,7 @@ fn buttons_with_enter(
         // PostGIS).
         let export_table_name = matches!(app.dialogs.open, Some("exportLayer" | "exportTable"))
             && app.services.download.is_none()
-            && (app.dialogs.mode == POSTGIS || app.dialogs.mode == "gpkg" && !matches!(app.dialogs.gpkg_mode, "" | "newFile"));
+            && (app.dialogs.mode == POSTGIS || (app.dialogs.mode == "gpkg" && !matches!(app.dialogs.gpkg_mode, "" | "newFile")));
         if enabled && !export_table_name && app.dialogs.open.is_some_and(|which| NO_BOX.contains(&which)) {
             focus_dialog_box(app, ui, submit.id);
         }
@@ -7375,9 +7381,13 @@ mod tests {
         h.state_mut().dialogs.selected_only = false;
         let table = std::mem::take(&mut h.state_mut().dialogs.d);
         assert_eq!(export(&mut h), "Give the table a name");
+        h.state_mut().dialogs.d = "gis.cities".into();
+        assert!(export(&mut h).contains("table: 'gis.cities' isn't a name PostgreSQL takes"));
         h.state_mut().dialogs.d = table;
         h.state_mut().dialogs.c = " ".into();
         assert_eq!(export(&mut h), "Give the schema of the table");
+        h.state_mut().dialogs.c = "s".repeat(64);
+        assert!(export(&mut h).contains("isn't a name PostgreSQL takes"));
         h.state_mut().dialogs.c = "public".into();
         // Nothing listens at that address: its failure is said, and the boxes keep what was typed.
         let e = export(&mut h);
