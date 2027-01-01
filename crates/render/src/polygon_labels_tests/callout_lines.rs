@@ -538,6 +538,8 @@ fn an_underline_takes_room_among_the_names() {
     use rustgis_map::symbology::CalloutStyle;
     const CROWDS: [f64; 6] = [0.011, 0.012, 0.013, 0.0135, 0.014, 0.0145];
     for repel in [true, false] {
+        // (Repel keeps two names whose rooms, with no padding, overlap by its tolerance on each side.)
+        let within = if repel { 2.0 * repel::TOLERANCE + 0.01 } else { 0.2 };
         let shown = [CalloutStyle::Simple, CalloutStyle::Underline].map(|style| {
             let (mut shown, mut underlined) = (0, [0; 2]);
             for apart in CROWDS {
@@ -577,7 +579,7 @@ fn an_underline_takes_room_among_the_names() {
                         for other in labels.iter().filter(|o| o.text != l.text) {
                             let said = format!("repel {repel}, {apart} apart, locked {locked}: {} and {}", other.text, l.text);
                             let theirs = boxes_extent(&label_boxes(other).0).unwrap();
-                            assert!(!repel::overlaps(&repel::grown(&own, -0.2), &theirs), "{said}: their room");
+                            assert!(!repel::overlaps(&repel::grown(&own, -within), &theirs), "{said}: their room");
                             let letters = boxes_extent(&text::letter_boxes(other)).unwrap();
                             let off = repel::grown(&repel::moved(&letters, [other.x, other.y]), text::CALLOUT_WIDTH / 2.0);
                             assert!(!repel::crosses(line, &off), "{said}: its underline");
