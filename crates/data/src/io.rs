@@ -6260,26 +6260,41 @@ fn starts_as_wkt(text: &str) -> bool {
 /// A WKT column found: one named like geometry whose first value reads as WKT, passing over
 /// `<Null>` and WKT that doesn't read, which are counted when the rows are read. Any other text
 /// first, or no value that reads, leaves the column an attribute, which keeps its text.
-fn found_wkt(headers: &[String], rows: &[impl TextRow], budget: Option<&CsvReadBudget<'_>>) -> Result<Option<usize>> {
+/// In that case also return how many rows looked like geometry but could not be read.
+fn found_wkt(headers: &[String], rows: &[impl TextRow], budget: Option<&CsvReadBudget<'_>>) -> Result<(Option<usize>, usize)> {
+    let mut unreadable = 0;
     // The name first: looking for a column's value costs up to a pass over the rows.
     for (i, header) in headers.iter().enumerate() {
         if !WKT_NAMES.iter().any(|name| header.trim().eq_ignore_ascii_case(name)) {
             continue;
         }
+        let explicitly_wkt = ["wkt", "ewkt", "wkt_geom"].iter().any(|name| header.trim().eq_ignore_ascii_case(name));
+        let mut failed = 0;
+        let mut other_text = false;
         for (n, row) in rows.iter().enumerate() {
             if n.is_multiple_of(4096) {
                 crate::progress::check()?;
             }
             let Some(text) = row.cell(i).map(str::trim).filter(|s| !s.is_empty() && !Value::is_null_marker(s)) else { continue };
             if csv_parse_wkt(text, budget, 0)?.is_some() {
-                return Ok(Some(i));
+                if other_text {
+                    // A later geometry must not cause an ordinary text field to be discarded.
+                    failed = 0;
+                    break;
+                }
+                return Ok((Some(i), 0));
             }
             if !starts_as_wkt(text) {
-                break;
+                if !explicitly_wkt {
+                    break;
+                }
+                other_text = true;
             }
+            failed += 1;
         }
+        unreadable = unreadable.max(failed);
     }
-    Ok(None)
+    Ok((None, unreadable))
 }
 
 /// The columns of delimited text or a sheet, and those its geometry is read from when none are
@@ -6310,7 +6325,7 @@ fn columns_of_with_budget(
     budget: Option<&CsvReadBudget<'_>>,
 ) -> Result<Columns> {
     let xy = if crs.is_none_or(Crs::is_geographic) { found_xy_in_rows(headers, rows, types)? } else { found_projected_xy(headers) };
-    let wkt = if xy.is_some() { None } else { found_wkt(headers, rows, budget)? };
+    let wkt = if xy.is_some() { None } else { found_wkt(headers, rows, budget)?.0 };
     let name = |i: usize| headers.get(i).map(|h| h.trim().to_string());
     Ok(Columns {
         names: headers.iter().map(|h| h.trim().to_string()).collect(),
@@ -6985,7 +7000,8 @@ where
     };
     let xy = x.zip(y);
     // A WKT column: the one named, or (without x/y columns) one found.
-    let wkt = if wkt_given.is_some() || xy.is_some() { wkt_given } else { found_wkt(headers, rows, csv_budget.as_ref())? };
+    let (wkt, unreadable) =
+        if wkt_given.is_some() || xy.is_some() { (wkt_given, 0) } else { found_wkt(headers, rows, csv_budget.as_ref())? };
     // A WKT column is geometry. Walk the attribute columns in order without an index of them.
     let columns = || headers.iter().enumerate().filter(|(i, _)| Some(*i) != wkt);
     let width = headers.len() - usize::from(wkt.is_some());
@@ -7146,7 +7162,8 @@ where
             )),
         }
     }
-    let (mut bad_wkt, mut zm_rows, mut mixed_rows) = (0usize, 0usize, 0usize);
+    let (mut bad_wkt, mut zm_rows, mut mixed_rows) = (unreadable, 0usize, 0usize);
+    let mut curved_rows = 0;
     let mut zm_by_kind = [false; 3];
     let (mut extra_cells, mut extra_rows) = (0usize, 0usize);
     let mut grouped_text = String::new();
@@ -7170,6 +7187,7 @@ where
                     Some(parsed) => {
                         srid = srid.or(parsed.srid);
                         zm_rows += usize::from(parsed.losses.ordinates);
+                        curved_rows += u64::from(parsed.curved);
                         for (seen, lost) in zm_by_kind.iter_mut().zip(parsed.ordinates_by_kind) {
                             *seen |= lost;
                         }
@@ -7325,6 +7343,7 @@ where
     }
     ds.zm_dropped |= zm_rows > 0;
     report.messages.count_infinite_zm(zm_rows as u64);
+    report.messages.count_curves(curved_rows);
     let total_decimal_commas = decimal_commas[0] + decimal_commas[1];
     if total_decimal_commas > 0 {
         let cells = if total_decimal_commas == 1 { "cell" } else { "cells" };
@@ -7351,9 +7370,10 @@ where
         ));
     }
     if bad_wkt > 0 {
+        let kept = if wkt.is_none() { "; the column was kept as text" } else { "" };
         report.messages.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedGeometry,
-            format!("{bad_wkt} rows had geometry that isn't readable WKT"),
+            format!("{bad_wkt} rows had geometry that isn't readable WKT{kept}"),
         ));
     }
     if wkt.is_some() {
