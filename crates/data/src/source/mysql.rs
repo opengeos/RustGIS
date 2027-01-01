@@ -747,6 +747,28 @@ pub fn tables(conn: &Conn) -> Result<Vec<Table>> {
     Ok(out)
 }
 
+/// How many tables and views of the databases [`tables`] lists have no geometry column. `None` when
+/// the server takes too long to say.
+pub fn non_spatial(conn: &Conn) -> Result<Option<usize>> {
+    let types: Vec<String> = GEOMETRY_TYPES.iter().map(|t| format!("'{t}'")).collect();
+    let system: Vec<String> = SYSTEM_SCHEMAS.iter().map(|t| format!("'{t}'")).collect();
+    let sql = conn.server.timed(
+        &format!(
+            "SELECT COUNT(*) FROM (SELECT TABLE_NAME FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA NOT IN ({}) AND (DATABASE() IS NULL OR TABLE_SCHEMA = DATABASE()) \
+             GROUP BY TABLE_SCHEMA, TABLE_NAME HAVING SUM(LOWER(DATA_TYPE) IN ({})) = 0) AS t",
+            system.join(", "),
+            types.join(", ")
+        ),
+        PROBE_TIMEOUT,
+    );
+    let rows: Option<Vec<mysql::Row>> = conn.with(|c| match c.query(sql.as_str()) {
+        Err(e) if Server::timed_out(&e) => Ok(None),
+        r => r.map(Some),
+    })?;
+    Ok(rows.as_deref().and_then(|r| r.first()).and_then(|r| int_of(at(r, 0))).and_then(|n| usize::try_from(n).ok()))
+}
+
 /// The table named `name` (`table`, `schema.table`, `…:column`).
 pub fn find_table(conn: &Conn, name: &str) -> Result<Table> {
     db_rows::find(&tables(conn)?, name, Table::parts)
@@ -1937,6 +1959,35 @@ mod tests {
         assert!(losses[0].contains("1 row was left out") && losses[0].contains("EPSG:"), "{}", losses[0].text);
         let clean = open("clean");
         assert!(!clean.info().notes.iter().any(|n| n.contains("doesn't fix a coordinate system")), "{:?}", clean.info().notes);
+    }
+
+    /// Tables and views without a geometry column are counted, and one with such a column isn't.
+    #[test]
+    #[ignore = "needs a live MySQL or MariaDB database with table creation rights in RUSTGIS_TEST_MYSQL"]
+    fn mysql_live_tables_without_geometry_are_counted() {
+        let Ok(given) = std::env::var("RUSTGIS_TEST_MYSQL") else { return };
+        let _alone = live_alone();
+        let super::super::duckdb::Database::Mysql(address) = super::super::duckdb::Database::parse(&given) else {
+            panic!("not a connection")
+        };
+        let conn = connect(&address, true).unwrap_or_else(|e| panic!("{e}"));
+        let run = |sql: String| conn.with(|c| c.query_drop(sql.as_str())).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let name = format!("rustgis_others_{}", std::process::id());
+        struct Dropped<'a>(&'a Conn, &'a str);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.with(|c| c.query_drop(format!("DROP VIEW IF EXISTS {}_view", self.1)));
+                let _ = self.0.with(|c| c.query_drop(format!("DROP TABLE IF EXISTS {0}_sites, {0}_plain", self.1)));
+            }
+        }
+        let _dropped = Dropped(&conn, &name);
+        let count = || non_spatial(&conn).unwrap_or_else(|e| panic!("{e}")).unwrap();
+        let before = count();
+        run(format!("CREATE TABLE {name}_sites (id INT PRIMARY KEY, geom POINT)"));
+        assert_eq!(count(), before);
+        run(format!("CREATE TABLE {name}_plain (id INT PRIMARY KEY, result TEXT)"));
+        run(format!("CREATE VIEW {name}_view AS SELECT * FROM {name}_plain"));
+        assert_eq!(count(), before + 2);
     }
 
     /// A walk hands on every row a complete read gives, with the same ids, for a table with a key

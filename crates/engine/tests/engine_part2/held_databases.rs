@@ -676,6 +676,55 @@ impl Drop for ExportDb {
     }
 }
 
+/// What adding the whole database at `address`, or its table `layer`, says it left out for having no
+/// geometry column: how many, and with which loss.
+#[cfg(not(target_arch = "wasm32"))]
+fn said_non_spatial(s: &mut Session, address: &str, layer: Option<&str>) -> Vec<(usize, Option<rustgis_data::loss::LossCode>)> {
+    let mark = s.notice_mark();
+    s.run("layer.addDatabase", &json!({"database": address, "layer": layer})).unwrap();
+    let ending = " table(s) or view(s) not added: no geometry column";
+    s.notices_since(mark)
+        .iter()
+        .filter_map(|n| {
+            let count = n.text.strip_suffix(ending)?.rsplit(' ').next()?.parse().ok()?;
+            Some((count, n.loss()))
+        })
+        .collect()
+}
+
+/// Adding a whole PostGIS database counts its tables and views without a geometry column, as
+/// adding a DuckDB file does (#6402): not PostGIS's own, nor each partition of one.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_add_database_counts_the_tables_without_geometry_live() {
+    use rustgis_data::loss::LossCode::DroppedTable;
+    let Some(mut live) = ExportDb::open(&["others_sites", "others_plain", "others_parts"]) else { return };
+    let [sites, plain, parts] = [0, 1, 2].map(|i| format!("public.{}", live.tables[i]));
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {sites} (id int PRIMARY KEY, geom geometry(Point, 4326));
+             INSERT INTO {sites} VALUES (1, ST_SetSRID(ST_MakePoint(5, 6), 4326));"
+        ))
+        .unwrap();
+    let mut s = live.session();
+    let url = live.url.clone();
+    // PostGIS's own tables aren't counted, and the test needs a database without others.
+    assert_eq!(said_non_spatial(&mut s, &url, None), [], "the database has tables of its own without geometry");
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {plain} (id int PRIMARY KEY, result text);
+             CREATE VIEW {plain}_view AS SELECT * FROM {plain};
+             CREATE TABLE {parts} (id int) PARTITION BY RANGE (id);
+             CREATE TABLE {parts}_a PARTITION OF {parts} FOR VALUES FROM (0) TO (9);
+             CREATE TABLE {parts}_b PARTITION OF {parts} FOR VALUES FROM (9) TO (19);"
+        ))
+        .unwrap();
+    assert_eq!(said_non_spatial(&mut s, &url, None), [(3, Some(DroppedTable))]);
+    // One asked for by name leaves nothing out.
+    assert_eq!(said_non_spatial(&mut s, &url, Some(&sites)), []);
+}
+
 /// A shape edit must not replace a stored curve type with the segments drawn on the map (#6167).
 /// Exercise the command path in the live PostGIS job, including an attribute-only save.
 #[cfg(not(target_arch = "wasm32"))]
