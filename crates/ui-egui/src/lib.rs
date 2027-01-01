@@ -119,6 +119,7 @@ mod problemreport;
 mod profilelayout;
 mod publicationwizard;
 mod readbudgetui;
+mod roadtypes;
 mod scalelistui;
 mod setup;
 #[cfg(not(target_arch = "wasm32"))]
@@ -2416,6 +2417,8 @@ pub struct RustGisApp {
     pub dialogs: dialogs::Dialogs,
     /// The Query tab's preview and the last UI pass that requested it.
     definition_query_count: Option<(u64, matchcount::Count)>,
+    /// Whether the active layer has road types, which the Symbology pane offers a style for.
+    road_types: roadtypes::Look,
     pub gp: panes::GpForm,
     /// While a command runs whose file is offered as a download ([`Self::run_offering`]): what is
     /// said once the host takes it.
@@ -2902,6 +2905,7 @@ impl RustGisApp {
             map: mapview::MapView::default(),
             dialogs: dialogs::Dialogs::default(),
             definition_query_count: None,
+            road_types: Default::default(),
             gp: panes::GpForm::default(),
             offering: None,
             #[cfg(test)]
@@ -5994,8 +5998,8 @@ impl RustGisApp {
             if id == "raster.measure" && rustgis_engine::cmd::imagery::measure_reads_ahead(&self.session, &params) {
                 return readjob::run(self, "raster.measure", params);
             }
-            if id == "layer.sizeBy" {
-                return readjob::run(self, "layer.sizeBy", params);
+            if let Some(command) = ["layer.sizeBy", "layer.styleRoads"].into_iter().find(|command| *command == id) {
+                return readjob::run(self, command, params);
             }
             // Preparing every layer's geometry goes over all of it, a plugin's Python and packages
             // are downloaded, and a Zarr summary reads a slice a date: on that thread too, with
@@ -6175,20 +6179,29 @@ impl RustGisApp {
         }
         let mark = self.session.notice_mark();
         let ahead = rustgis_engine::cmd::reads::read_ahead(&mut self.session, "identify", params).inspect_err(|error| {
-            // The last click's answer isn't this one's: it closes, as Explore's does.
-            self.map.popup = None;
+            // A failed read is a blank place, as an Explore click's is: an unpinned pop-up
+            // closes, a pinned one stays, and an older candidate lets go.
+            if !self.map.popup_pinned {
+                self.map.popup = None;
+            }
+            self.map.clear_pending_identify();
             self.command_failed("identify", error, mark);
         })?;
         let info = ahead.identify_candidates().cloned().unwrap_or(Value::Null);
         let coord = |key| params.get(key).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
         if let (false, Some(lon), Some(lat)) = (info.is_null(), coord("lon"), coord("lat")) {
-            let map = self.session.project.active_map;
-            let mut popup = mapview::Popup::new(info.clone(), rustgis_engine::geom::Coord::new(lon, lat), map, self.session.opened);
-            popup.capture_layers(self.session.map());
-            self.map.popup = Some(popup);
-            mapview::start_pixel_read(self, ahead);
+            // As an Explore click's installation: a real feature replaces the pop-up, a WMS-only
+            // ask waits in the background while a pinned pop-up shows, and a newer Identify
+            // invalidates an older blank click's hidden candidate. The command never owns the
+            // selection, as it always has — not even here, where embedding pages may run it.
+            mapview::install_identify(self, info.clone(), rustgis_engine::geom::Coord::new(lon, lat), ahead, false);
         } else {
-            self.map.popup = None;
+            // A blank place: an unpinned pop-up closes; while pinned it stays, as an Explore
+            // click's. A newer Identify also lets go of an older click's hidden candidate.
+            if !self.map.popup_pinned {
+                self.map.popup = None;
+            }
+            self.map.clear_pending_identify();
         }
         Ok(info)
     }
@@ -12242,6 +12255,7 @@ impl RustGisApp {
         holdwatch::step(self, || tl_raw!("split map window"), |app| splitwindow::show(app, &ctx));
         // After every place the Layer Properties pane is drawn, its window included: a count no
         // pane drew this frame is dropped.
+        self.road_types.frame();
         if self.definition_query_count.as_ref().is_some_and(|(pass, _)| *pass != ctx.cumulative_pass_nr()) {
             self.definition_query_count = None;
         }
