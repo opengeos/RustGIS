@@ -3139,7 +3139,8 @@ commands described here aren't on the tab or part of the extension, and run whet
 - **Ortho Mapping** and **Reality Mapping** workspaces mosaic georeferenced images into an
   orthomosaic, or elevation rasters into a surface model that exports as a 3D mesh (OBJ).
   A workspace's mosaic is made in the projected coordinate system all its images are in, on cells
-  the size of the finest image's pixel, and the run says so. Set `crs` (`imagery.workspace`,
+  the size of the finest image's pixel, and the run says so. A see-through cell of an image with
+  alpha counts as no data, so the images below show there. Set `crs` (`imagery.workspace`,
   `imagery.workspaceOptions`) to make it in another projected system, or `"EPSG:4326"` for
   degrees; its `cellSize` is then in that system's units. Without a `crs`, a workspace stays in
   degrees, saying why, when its images are in different coordinate systems or when it has a cell

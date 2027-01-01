@@ -4616,6 +4616,7 @@ fn fill_gaps(bands: &mut Vec<Vec<f32>>, first: &Raster, color: &ColorHint, (w, h
     // A later input of another type, or a resampled one, may bring decimals under an 8-bit type.
     let mut bytes = first.data_type == "UInt8";
     let mut gaps = 0;
+    rustgis_data::progress::begin(bands.iter().map(|b| rasterops::pieces(b.len())).sum());
     for band in bands.iter() {
         if !bytes {
             break;
@@ -4683,6 +4684,7 @@ fn hide_gaps(
     // Without an alpha band, the first band stands for the one to add.
     let key_band = alpha.as_ref().map_or(0, |(band, _)| *band);
     let Some(key) = bands.get(key_band) else { return Ok(None) };
+    rustgis_data::progress::begin(bands.iter().map(|b| rasterops::pieces(b.len())).sum());
     for (index, band) in bands.iter().enumerate() {
         let beside = alpha.as_ref().is_some_and(|(band, colour)| index != *band && !colour.contains(&index));
         let hidden = |(v, key): (&f32, &f32)| {
@@ -4927,14 +4929,11 @@ fn other_way_round((a, at): (&Raster, usize), (b, bt): (&Raster, usize)) -> Stri
 
 /// Whether one of `first` and `r` is a three-band colour image and the other one with alpha too, as
 /// a mosaic with gaps and a clip are of three-band ones: the first is then opaque
-/// ([`rasterops::opaque_beside`]). Not where `first`'s no-data value would take opaque cells as none.
+/// ([`rasterops::opaque_beside`]).
 fn opaque_joins_alpha(first: &Raster, r: &Raster) -> bool {
     let opaque = |r: &Raster| r.band_count() == 3 && r.color == ColorHint::Rgb { alpha: false };
     let clear = |r: &Raster| r.band_count() == 4 && r.color == ColorHint::Rgb { alpha: true };
-    let top = raster::alpha_max(&first.data_type);
-    (opaque(first) && clear(r) || clear(first) && opaque(r))
-        && r.data_type == first.data_type
-        && first.nodata.is_none_or(|nodata| nodata as f32 != top)
+    (opaque(first) && clear(r) || clear(first) && opaque(r)) && r.data_type == first.data_type
 }
 
 /// Whether `r` can join a mosaic on `first`'s grid: one coordinate system, cell size and band count
@@ -4965,6 +4964,15 @@ fn mosaic_matches(first: &Raster, r: &Raster) -> Result<(), String> {
         ));
     }
     if opaque_joins_alpha(first, r) {
+        // The mosaic's no-data value would take every opaque cell as none.
+        let opaque = raster::alpha_max(&first.data_type);
+        if first.nodata.is_some_and(|nodata| nodata as f32 == opaque) {
+            return Err(format!(
+                "{}'s no-data value is {opaque}, which is also what opaque is, so it can't join a mosaic where only one of it and {} has a \
+                 transparency band: give another input first, or mosaic it apart",
+                first.name, r.name
+            ));
+        }
         return Ok(());
     }
     if r.band_count() != first.band_count() {

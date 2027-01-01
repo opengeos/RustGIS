@@ -3105,7 +3105,8 @@ impl<'a> ClassMeans<'a> {
 
 /// `bands` bands of `images` laid onto a north-up grid in `crs` of `cols` × `rows` cells of `cell`
 /// (in its units) from `extent`'s north-west corner: a cell takes the first image's value under
-/// its centre, or with `mean` the mean of all of theirs; no-data where none has one. Rows go on
+/// its centre, or with `mean` the mean of all of theirs; no-data where none has one. A cell an image's
+/// alpha draws see-through gives its colour and alpha bands none while another image has one. Rows go on
 /// several threads and count toward the run's progress, and a cancelled run stops (#1291).
 pub fn mosaic(
     images: &[&Raster],
@@ -3127,6 +3128,17 @@ pub fn mosaic(
         let (cc, rr) = r.transform.to_pixel(c);
         let (cc, rr) = (r.wrap_col(cc).floor(), rr.floor());
         (cc >= 0.0 && rr >= 0.0 && cc < f64::from(r.width) && rr < f64::from(r.height)).then_some((cc as i64, rr as i64))
+    };
+    // Each image's alpha and colour bands, and its cells they are see-through in.
+    let hidden: Vec<_> = images
+        .iter()
+        .map(|r| r.color.alpha(r.band_count()).and_then(|(alpha, colour)| Some((r.see_through_cells(colour.start)?, alpha, colour))))
+        .collect();
+    let shows = |image: usize, band: usize, i: usize| {
+        !hidden
+            .get(image)
+            .and_then(Option::as_ref)
+            .is_some_and(|(hides, alpha, colour)| (band == *alpha || colour.contains(&band)) && hides(i))
     };
     // Each row as a slice of every band, for one thread to fill.
     let mut by_band: Vec<_> = out.iter_mut().map(|b| b.chunks_mut(cols)).collect();
@@ -3154,13 +3166,18 @@ pub fn mosaic(
                     });
                 }
                 for (bi, band) in line.iter_mut().enumerate() {
-                    let vals = images.iter().zip(at.iter()).filter_map(|(r, a)| a.and_then(|(cc, rr)| r.value(bi, cc, rr)));
+                    let vals = images.iter().zip(at.iter()).enumerate().filter_map(|(k, (r, a))| {
+                        let (cc, rr) = (*a)?;
+                        r.value(bi, cc, rr).filter(|_| shows(k, bi, rr as usize * r.width as usize + cc as usize))
+                    });
                     let v = if mean {
                         let (sum, k) = vals.fold((0.0f64, 0usize), |(s, k), v| (s + v as f64, k + 1));
                         (k > 0).then_some((sum / k as f64) as f32)
                     } else {
                         vals.into_iter().next()
                     };
+                    // See-through in every image it lies in: as the first of them has it, alpha and all.
+                    let v = v.or_else(|| images.iter().zip(at.iter()).find_map(|(r, a)| a.and_then(|(cc, rr)| r.value(bi, cc, rr))));
                     if let (Some(v), Some(slot)) = (v, band.get_mut(col)) {
                         *slot = v;
                     }
@@ -3231,12 +3248,17 @@ pub struct Aligned {
 /// The cells [`map_pieces`] and [`fill_missing`] take at a time.
 const PIECE_CELLS: usize = 1 << 20;
 
+/// How many pieces [`map_pieces`] makes of `cells` cells, for its caller to start the count of.
+pub fn pieces(cells: usize) -> usize {
+    cells.div_ceil(PIECE_CELLS)
+}
+
 /// `f` of each run of up to a million of `cells` cells, in their order, on several threads when there
-/// are enough; a cancelled run stops between them.
+/// are enough; a cancelled run stops between them. Each counts toward the run's progress, which the
+/// caller starts ([`pieces`]), as it may map several bands.
 pub fn map_pieces<R: Send>(cells: usize, f: impl Fn(Range<usize>) -> R + Sync) -> Result<Vec<R>, String> {
-    let pieces: Vec<usize> = (0..cells.div_ceil(PIECE_CELLS)).collect();
+    let pieces: Vec<usize> = (0..pieces(cells)).collect();
     let threads = crate::parallel::threads_for_rows(pieces.len(), cells, 0);
-    crate::control::begin(pieces.len());
     crate::parallel::try_map_shared_on(
         &pieces,
         threads,
@@ -3253,9 +3275,9 @@ pub fn map_pieces<R: Send>(cells: usize, f: impl Fn(Range<usize>) -> R + Sync) -
 pub fn fill_missing(bands: &mut [Vec<f32>], fill: f32) -> Result<usize, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let equal = AtomicUsize::new(0);
-    crate::control::begin(bands.iter().map(|b| b.len().div_ceil(PIECE_CELLS)).sum());
+    crate::control::begin(bands.iter().map(|b| pieces(b.len())).sum());
     for band in bands {
-        let threads = crate::parallel::threads_for_rows(band.len().div_ceil(PIECE_CELLS), band.len(), 0);
+        let threads = crate::parallel::threads_for_rows(pieces(band.len()), band.len(), 0);
         crate::parallel::for_each_row(
             band.chunks_mut(PIECE_CELLS),
             threads,

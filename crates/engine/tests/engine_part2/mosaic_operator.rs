@@ -226,6 +226,29 @@ fn see_through_cells_never_count() {
     assert_eq!((&m.bands[0].data[..], &m.bands[3].data[..]), (&[100.0, 60.0, 0.0, 10.0][..], &[255.0, 255.0, 0.0, 200.0][..]));
 }
 
+/// A workspace's mosaic leaves them out too, in the first image's place and in a mean.
+#[test]
+fn see_through_cells_dont_cover_a_workspaces_images() {
+    let image = |name: &str, red: &[f32], alpha: &[f32]| {
+        let mut r = tile(name, 0, 4, &[red, red, red, alpha], None, "UInt8");
+        r.color = ColorHint::Rgb { alpha: true };
+        r
+    };
+    let mut s = session([
+        image("under", &[100.0, 50.0, 0.0, 9.0], &[255.0, 255.0, 0.0, 255.0]),
+        image("over", &[0.0, 60.0, 0.0, 11.0], &[0.0, 255.0, 0.0, 255.0]),
+    ]);
+    s.run("imagery.workspace", &json!({"kind": "ortho", "name": "Site", "images": ["over", "under"]})).unwrap();
+    for (method, red) in [("first", [100.0, 60.0, 11.0]), ("mean", [100.0, 55.0, 10.0])] {
+        s.run("imagery.workspaceOptions", &json!({"name": "Site", "crs": "EPSG:32633", "cellSize": 10, "method": method})).unwrap();
+        let v = s.run("imagery.mosaic", &json!({"name": "Site"})).unwrap();
+        let m = raster(&s, &v);
+        assert_eq!([0, 1, 3].map(|i| m.bands[0].data[i]), red, "{method}");
+        let hidden = m.see_through_cells(0).unwrap();
+        assert_eq!([0, 1, 2, 3].map(hidden), [false, false, true, false], "{method}");
+    }
+}
+
 /// The mosaic of `inputs` as its GeoTIFF gives it back, and its layer's raster.
 fn written(s: &mut Session, inputs: &[&str], operator: &str) -> (Raster, Raster) {
     // A file of its own: tests run at the same time name their tiles alike.
@@ -350,9 +373,11 @@ fn a_mosaic_that_gained_alpha_takes_more_three_band_tiles() {
     let m = mosaic(&mut s, &["holed", "gained"], "first");
     assert_eq!((m.nodata, &m.bands[0].data[..]), (Some(0.0), &[1.0, 2.0, 0.0, 7.0, 4.0][..]));
     assert_eq!(m.bands[3].data, [255.0, 255.0, 0.0, 255.0, 255.0]);
-    for inputs in [["gained", "wide"], ["wide", "gained"], ["white", "gained"]] {
+    for (inputs, why) in
+        [(["gained", "wide"], "has 3 bands"), (["wide", "gained"], "has 4 bands"), (["white", "gained"], "white's no-data value is 255")]
+    {
         let e = s.run("raster.mosaic", &json!({"inputs": inputs})).unwrap_err();
-        assert!(e.contains("bands"), "{inputs:?}: {e}");
+        assert!(e.contains(why), "{inputs:?}: {e}");
     }
 }
 
