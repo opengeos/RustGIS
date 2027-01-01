@@ -180,13 +180,16 @@ fn bump_task_run(ws: &mut WorkspaceState) -> u64 {
 
 /// Switching tasks shows `name` in the Tasks pane from its first step. A step being edited is closed, and
 /// one still running no longer writes to the pane.
-pub(crate) fn show_task(ws: &mut WorkspaceState, name: &str) {
+pub(crate) fn show_task(app: &mut RustGisApp, name: &str) {
+    let ws = &mut app.ws;
     if ws.task == name {
         return;
     }
     ws.task = name.to_string();
     ws.task_step = 0;
-    ws.task_edit = None;
+    if ws.task_edit.take().is_some() {
+        app.session.notify(tl!("The task changed. The unsaved step edit was discarded."), false);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = bump_task_run(ws);
 }
@@ -302,18 +305,14 @@ pub fn tasks(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     message(app, ui);
     record_row(app, ui, t);
     let tasks = app.session.project.tasks.clone();
+    if !tasks.iter().any(|t| t.name == app.ws.task) {
+        show_task(app, tasks.first().map_or("", |t| t.name.as_str()));
+    }
     if tasks.is_empty() {
         ui.label(
             egui::RichText::new(tl!("No tasks yet. Record one, or make one from your geoprocessing history with Analyze › Task.")).weak(),
         );
         return;
-    }
-    if !tasks.iter().any(|t| t.name == app.ws.task) {
-        app.ws.task = tasks.first().map(|t| t.name.clone()).unwrap_or_default();
-        app.ws.task_step = 0;
-        app.ws.task_edit = None;
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = bump_task_run(&mut app.ws);
     }
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("task_pick")
@@ -322,7 +321,7 @@ pub fn tasks(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             .show_ui(ui, |ui| {
                 for t in &tasks {
                     if ui.selectable_label(t.name == app.ws.task, t.name.as_str()).clicked() {
-                        show_task(&mut app.ws, &t.name);
+                        show_task(app, &t.name);
                     }
                 }
             })

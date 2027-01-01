@@ -3334,7 +3334,7 @@ fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             // A click opens the steps; running them all at once is a deliberate
                             // choice, in the context menu.
                             if resp.clicked() {
-                                crate::workspacepanes::show_task(&mut app.ws, &n);
+                                crate::workspacepanes::show_task(app, &n);
                                 app.ui.open_right(RightPane::Tasks);
                             }
                             resp.context_menu(|ui| {

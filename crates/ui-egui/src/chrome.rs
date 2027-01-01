@@ -3957,6 +3957,16 @@ mod tests {
         assert!(super::search_disabled(&app, "layer.definitionQuery").is_none(), "offered for a feature layer");
     }
 
+    fn task_harness(app: RustGisApp) -> egui_kittest::Harness<'static, RustGisApp> {
+        egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        )
+    }
+
     /// A new task, report, presentation or notebook asked for by the user, from Command Search or
     /// with a key of their own, opens its pane on what was made (#6402); a script's opens none.
     #[test]
@@ -3973,7 +3983,8 @@ mod tests {
             app.run(id, Value::Null).unwrap();
             assert_ne!(app.ui.right, Some(pane), "{id} run by a script");
             app.ui.keymap.assign(crate::keymap::Chord::parse("Alt+Shift+K").unwrap(), id, Value::Null);
-            let mut h = egui_kittest::Harness::builder().build_ui_state(|ui, app| super::shortcuts(app, ui.ctx()), app);
+            let mut h = task_harness(app);
+            h.run();
             h.key_press_modifiers(Modifiers::ALT | Modifiers::SHIFT, Key::K);
             h.run();
             let app = h.state();
@@ -3995,7 +4006,7 @@ mod tests {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            crate::workspacepanes::show_task(&mut app.ws, "First");
+            crate::workspacepanes::show_task(&mut app, "First");
             assert!(app.ws.task_run_pending);
         }
         let steps = json!([{"title": "Title", "command": "map.zoomFull", "params": {}}]);
@@ -4007,13 +4018,7 @@ mod tests {
         use egui::accesskit::Role;
         use egui_kittest::kittest::{NodeT, Queryable};
         app.ui.keymap.assign(crate::keymap::Chord::parse("Ctrl+Shift+K").unwrap(), "task.new", json!({"name": "Third", "steps": []}));
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).with_max_steps(64).build_ui_state(
-            |ui, app: &mut RustGisApp| {
-                app.logic(ui.ctx());
-                app.ui(ui);
-            },
-            app,
-        );
+        let mut h = task_harness(app);
         h.run();
         let ribbon_edit = h.get_by_role_and_label(Role::Button, "Edit").accesskit_node().id();
         h.get_by_role_and_label(Role::CheckBox, "Edit Steps").click();
@@ -4033,6 +4038,15 @@ mod tests {
         assert_eq!(app.ws.task, "Second");
         assert!(app.session.notices.last().unwrap().text.contains("Created Third"));
         assert_eq!(app.ui.right, Some(crate::RightPane::Tasks));
+
+        let app = h.state_mut();
+        app.run("task.remove", json!({"task": "Second"})).unwrap();
+        assert!(app.ws.task_edit.is_none());
+        assert!(app.session.notices.last().unwrap().text.contains("discarded"));
+        app.run_by_user("task.new", json!({"name": "Second", "steps": []})).unwrap();
+        assert_eq!(app.ws.task, "Second");
+        assert_eq!(app.ws.task_step, 0);
+        assert!(app.ws.task_edit.is_none());
     }
 
     /// Command Search's Mosaic Rasters opens its Workflows section (#2907) rather than being greyed

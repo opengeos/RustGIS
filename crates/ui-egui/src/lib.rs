@@ -5534,7 +5534,7 @@ impl RustGisApp {
                     false,
                 );
             } else {
-                workspacepanes::show_task(&mut self.ws, task);
+                workspacepanes::show_task(self, task);
             }
         }
         self.ui.open_right(pane);
@@ -5566,6 +5566,10 @@ impl RustGisApp {
     /// Reconciles UI handles (active edit drags, annotations, pending symbology pick, table views)
     /// with the current session after a command or peer project replacement.
     fn sync_after_session_change(&mut self) {
+        // Removing the last task must retire its draft before another can reuse its name.
+        if !self.ws.task.is_empty() && !self.session.project.tasks.iter().any(|t| t.name == self.ws.task) {
+            workspacepanes::show_task(self, "");
+        }
         // Nested commands (including scripts) can replace rows too; never retarget a chosen
         // vertex or held gesture to the replacement feature at the same row.
         crate::vertexedit::cancel_stale_drag(self);
@@ -8852,7 +8856,7 @@ impl RustGisApp {
                             self.session.say(left_out);
                         }
                         if let Some(task) = r.get("task").and_then(Value::as_str) {
-                            workspacepanes::show_task(&mut self.ws, task);
+                            workspacepanes::show_task(self, task);
                             self.ws.task_editing = true;
                         }
                         self.ui.open_right(RightPane::Tasks);
