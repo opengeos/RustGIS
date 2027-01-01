@@ -88,9 +88,14 @@ pub(in crate::cmd::layout) fn read_class_details<'p>(
         _ => return Err("the legend's frame isn't a map frame".into()),
     };
     let mut read = serde_json::Map::new();
+    let mut held = 0;
     for (layer, classes) in given_details(p) {
         let classes = match part_fields(classes)? {
-            Some(fields) => read_layer(map, legend_layer(map, layer)?, &fields, (scale, &env), &mut said)?,
+            Some(fields) => {
+                let details = read_layer(map, legend_layer(map, layer)?, &fields, (scale, &env), held, &mut said)?;
+                held += details.as_object().map_or(0, serde_json::Map::len);
+                details
+            }
             None => classes.clone(),
         };
         read.insert(layer.clone(), classes);
@@ -114,8 +119,16 @@ struct ClassRead {
 /// The details of each class of the layers named `name` (any case) that draws a feature at
 /// 1:`scale` on the page of `env`: its first one's values of `fields`, a missing or blank one empty,
 /// which takes that part off. What is cut, taken from features that differ, empty or not read is
-/// added to `said`.
-fn read_layer(map: &Map, name: &str, fields: &[PartField], (scale, env): (f64, &Env), said: &mut DetailsSaid) -> Result<Value, String> {
+/// added to `said`. With the `held` classes read before, more than a legend can give details are
+/// refused as they pass that many, so a layer of very many classes doesn't copy a text for each.
+fn read_layer(
+    map: &Map,
+    name: &str,
+    fields: &[PartField],
+    (scale, env): (f64, &Env),
+    held: usize,
+    said: &mut DetailsSaid,
+) -> Result<Value, String> {
     let listed: std::collections::HashSet<String> = class_rows(map, name).into_iter().collect();
     // Every class met, in the legend's order, and what was read of those with a feature.
     let (mut classes, mut met) = (Vec::new(), std::collections::HashSet::new());
@@ -124,7 +137,11 @@ fn read_layer(map: &Map, name: &str, fields: &[PartField], (scale, env): (f64, &
     let mut rest: std::collections::BTreeMap<String, usize> = Default::default();
     // Not a layer the legend lists without classes, a heat map say, though its renderer has some.
     let lists = |l: &rustgis_map::Layer| l.has_feature_classes() && !crate::render::layout::class_row_labels(l).is_empty();
-    for l in map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name) && lists(l)) {
+    let mut layers: Vec<&rustgis_map::Layer> = map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name) && lists(l)).collect();
+    // Those the frame draws come first, so that one that is off or out of its scale range gives only
+    // the classes they have no feature in.
+    layers.sort_by_key(|l| !map.draws_at(l, scale));
+    for l in layers {
         let ds = &l.dataset;
         let at = fields
             .iter()
@@ -143,6 +160,11 @@ fn read_layer(map: &Map, name: &str, fields: &[PartField], (scale, env): (f64, &
                 classes.push(class.label.clone());
             }
             let Some(row) = class.row else { continue };
+            // One past it is let in, as it may leave with another layer's `rest`: the details are
+            // counted again once read.
+            if held.saturating_add(read.len()) > MAX_LEGEND_LABELS {
+                return Err(format!("{} {MAX_LEGEND_LABELS} classes", CLASS_DETAILS.too_many));
+            }
             let text = |fi: &usize| {
                 let value = ds.value(row, *fi);
                 if value.is_null() { String::new() } else { value.to_string() }

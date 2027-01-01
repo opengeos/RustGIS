@@ -1151,7 +1151,7 @@ pub(in crate::cmd::layout) struct ByClass {
     key: &'static str,
     pub(in crate::cmd::layout) shape: &'static str,
     /// Of more classes than a legend holds.
-    too_many: &'static str,
+    pub(in crate::cmd::layout) too_many: &'static str,
     /// Of a layer without classes, after its name.
     no_classes: &'static str,
 }

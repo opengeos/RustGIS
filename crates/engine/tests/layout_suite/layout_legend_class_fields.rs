@@ -297,6 +297,33 @@ fn layers_of_one_name_are_read_together() {
     assert!(said.len() == 1 && said[0].0.ends_with("the title of 1 class, from 'name' ('Qa')"), "{said:?}");
 }
 
+/// Of two layers of one name, the one the frame draws gives the details, wherever it is in the map;
+/// one that is off or out of its scale range gives those of the classes that only it has.
+#[test]
+fn a_drawn_layer_comes_before_a_hidden_one_of_its_name() {
+    for (case, hide) in
+        [("off", (|l| l.visible = false) as fn(&mut rustgis_map::Layer)), ("out of its scale range", |l| l.min_scale = Some(1.0))]
+    {
+        for hidden in ["Units", "More"] {
+            let (mut s, legend) = units();
+            let more = "x,y,unit,name\n1,1,Ks,Second\n2,2,Kg,Granite\n";
+            s.run("layer.addDataText", &json!({"fileName": "more.csv", "text": more, "name": "More"})).unwrap();
+            s.run("layer.symbology", &json!({"layer": "More", "type": "unique", "field": "unit"})).unwrap();
+            for l in s.map_mut().layers.iter_mut().filter(|l| l.name == "Units" || l.name == "More") {
+                if l.name == hidden {
+                    hide(l);
+                }
+                l.name = "Units".into();
+            }
+            give(&mut s, legend, json!({"Units": {"title": "name"}}));
+            let read = details(&s, legend)["Units"].clone();
+            let ks = if hidden == "Units" { "Second" } else { "Shale" };
+            assert_eq!(read["Ks"], json!({"title": ks}), "{hidden} {case}");
+            assert_eq!((&read["Kg"], &read["Tv"]), (&json!({"title": "Granite"}), &json!({"title": "Basalt"})), "{hidden} {case}");
+        }
+    }
+}
+
 /// The label of one's `<all other values>` is that row's in the other too, where it is a class: its
 /// features are counted with those, and it isn't read.
 #[test]
@@ -371,6 +398,33 @@ fn fields_that_cannot_be_read_are_refused_and_change_nothing() {
     }
     // The code beside that label is free.
     give(&mut s, legend, json!({"Units": {"code": "unit"}}));
+}
+
+/// A legend gives details to at most 1000 classes, read from fields too.
+#[test]
+fn more_classes_than_a_legend_details_are_refused() {
+    for (classes, more) in [(1000, 0), (1001, 0), (600, 401)] {
+        let mut s = world();
+        for (name, n) in [("Many", classes), ("More", more)].into_iter().filter(|(_, n)| *n > 0) {
+            let rows: String = (0..n).map(|i| format!("1,1,c{i},Title {i}\n")).collect();
+            let file = json!({"fileName": "many.csv", "text": format!("x,y,kind,name\n{rows}"), "name": name});
+            s.run("layer.addDataText", &file).unwrap();
+            s.run("layer.symbology", &json!({"layer": name, "type": "unique", "field": "kind"})).unwrap();
+        }
+        s.run("layout.new", &json!({"template": "map"})).unwrap();
+        let legend: u64 = s.project.layouts[0].elements.iter().find(|e| e.kind.code() == "legend").unwrap().id.into();
+        let fields = json!({"title": "name"});
+        let given = if more > 0 { json!({"Many": fields, "More": fields}) } else { json!({"Many": fields}) };
+        let out = s.run("layout.update", &json!({"element": legend, "classDetails": given}));
+        if classes + more > 1000 {
+            let err = out.unwrap_err();
+            assert!(err.contains("a legend can give details to at most 1000 classes"), "{err}");
+            assert_eq!(details(&s, legend), Value::Null);
+        } else {
+            out.unwrap();
+            assert_eq!(details(&s, legend)["Many"].as_object().unwrap().len(), classes);
+        }
+    }
 }
 
 /// A layer read from its file a part at a time holds the view's features alone.
