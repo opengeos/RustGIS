@@ -196,7 +196,7 @@ fn read_layer(map: &Map, name: &str, fields: &[PartField], scale: f64, said: &mu
         let features = counted(features, "feature", "features");
         said.push((
             None,
-            format!("'{name}': class details weren't read for '{label}', the row of {features} in no class: give them by that label"),
+            format!("'{name}': class details weren't read for the {features} under '{label}', as that row can hold several classes: give them by that label"),
         ));
     }
     Ok(Value::Object(details))

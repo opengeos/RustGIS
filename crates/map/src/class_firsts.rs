@@ -12,9 +12,10 @@ use crate::{Layer, Renderer};
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClassFirsts {
     /// Each class, in the legend's order. Classes under one label are one, and one under the label
-    /// of `rest` is left out: its row stands for those features too.
+    /// of `rest` is left out: its row stands for those features too, and `rest` counts its own.
     pub classes: Vec<ClassFirst>,
-    /// How many features are in none of them, when some are, and the label of their legend row.
+    /// The label of the legend row of the features in no class, when there are some, and how many
+    /// features are under that row.
     pub rest: Option<(String, usize)>,
 }
 
@@ -25,6 +26,8 @@ pub struct ClassFirst {
     pub label: String,
     /// The row of its first feature; `None` when it has none.
     pub row: Option<usize>,
+    /// How many features it has.
+    pub features: usize,
     /// For each field asked about, whether another of its features has another value than the first.
     pub differs: Vec<bool>,
 }
@@ -42,8 +45,8 @@ impl Layer {
     /// `None` for a layer drawn without classes of features.
     ///
     /// One walk over the rows, which reads the field the classes are of and `fields`, where they
-    /// haven't differed in the class yet. It keeps a row number and a flag a field for each class,
-    /// and with a filter a mask of a byte a row. It looks at Cancel, where the caller's thread has
+    /// haven't differed in the class yet. It keeps a row number, a count and a flag a field for each
+    /// class, and with a filter a mask of a byte a row. It looks at Cancel, where the caller's thread has
     /// one ([`rustgis_data::progress::check`]). A layer that holds only the features of its view is
     /// refused, as is one with too many to class by its expression.
     pub fn class_firsts(&self, scale: f64, env: &Env, fields: &[usize]) -> Result<Option<ClassFirsts>, String> {
@@ -80,7 +83,10 @@ impl Layer {
             }
             walked += 1;
             match class.and_then(|i| found.get_mut(i)) {
-                Some(class) => class.take(row, fields, other),
+                Some(class) => {
+                    class.features += 1;
+                    class.take(row, fields, other);
+                }
                 None => rest += 1,
             }
             looked.is_ok()
@@ -94,6 +100,7 @@ impl Layer {
             match out.classes.get_mut(at) {
                 // The earlier of the two takes the other's first feature as one of its own.
                 Some(held) => {
+                    held.features += class.features;
                     if class.row.is_some_and(|row| held.row.is_none_or(|first| row < first)) {
                         std::mem::swap(&mut held.row, &mut class.row);
                     }
@@ -110,7 +117,15 @@ impl Layer {
         if rest > 0 {
             let fallback = entries.into_iter().find(|e| e.fallback).or_else(|| renderer.no_data_legend(ds, None));
             out.rest = fallback.map(|e| (e.label, rest));
-            out.classes.retain(|class| out.rest.as_ref().is_none_or(|(of, _)| *of != class.label));
+            if let Some((label, features)) = &mut out.rest {
+                out.classes.retain(|class| {
+                    let apart = class.label != *label;
+                    if !apart {
+                        *features += class.features;
+                    }
+                    apart
+                });
+            }
         }
         Ok(Some(out))
     }
@@ -160,8 +175,9 @@ mod tests {
         l.class_firsts(1e6, &Env::default(), &[]).unwrap().unwrap()
     }
 
-    fn classes(of: &[(&str, Option<usize>)]) -> Vec<ClassFirst> {
-        of.iter().map(|(label, row)| ClassFirst { label: label.to_string(), row: *row, differs: Vec::new() }).collect()
+    /// Classes with the row of their first feature and how many they have.
+    fn classes(of: &[(&str, Option<usize>, usize)]) -> Vec<ClassFirst> {
+        of.iter().map(|(label, row, n)| ClassFirst { label: label.to_string(), row: *row, features: *n, differs: Vec::new() }).collect()
     }
 
     const ROWS: [(&str, Option<i64>); 5] = [("b", Some(9)), ("c", None), ("a", Some(1)), ("b", Some(2)), ("a", Some(3))];
@@ -170,9 +186,9 @@ mod tests {
     #[test]
     fn each_class_has_its_first_kept_row() {
         let mut l = layer(&ROWS);
-        assert_eq!(firsts(&l), ClassFirsts { classes: classes(&[("a", Some(2)), ("b", Some(0)), ("c", Some(1))]), rest: None });
+        assert_eq!(firsts(&l), ClassFirsts { classes: classes(&[("a", Some(2), 2), ("b", Some(0), 2), ("c", Some(1), 1)]), rest: None });
         l.definition_query = Some("n >= 2".into());
-        assert_eq!(firsts(&l).classes, classes(&[("a", Some(4)), ("b", Some(0)), ("c", None)]));
+        assert_eq!(firsts(&l).classes, classes(&[("a", Some(4), 1), ("b", Some(0), 2), ("c", None, 0)]));
     }
 
     /// A class differs in a field when any of its drawn features has another value than the first, those
@@ -207,14 +223,15 @@ mod tests {
             class_labels.insert(k.into(), "Both".into());
         }
         let found = firsts(&l);
-        assert_eq!(found.classes, classes(&[("Both", Some(0))]));
+        assert_eq!(found.classes, classes(&[("Both", Some(0), 4)]));
         assert_eq!(found.rest, Some((crate::symbology::OTHER_VALUES.to_string(), 1)));
-        // The fallback's label on a class too: one row stands for both, so the class isn't told apart.
+        // The fallback's label on a class too: one row stands for both, so the class isn't told apart,
+        // and its two features are counted with the other.
         let Renderer::Unique { class_labels, other_label, .. } = &mut l.renderer else { panic!() };
         class_labels.insert("a".into(), "Other".into());
         *other_label = Some("Other".into());
         let found = firsts(&l);
-        assert_eq!((found.classes, found.rest), (classes(&[("Both", Some(0))]), Some(("Other".into(), 1))));
+        assert_eq!((found.classes, found.rest), (classes(&[("Both", Some(0), 2)]), Some(("Other".into(), 3))));
     }
 
     /// Ranges take the number's first row in each, and a missing number is in none of them.
@@ -223,11 +240,11 @@ mod tests {
         let mut l = layer(&ROWS);
         let Renderer::Unique { expression, .. } = &mut l.renderer else { panic!() };
         *expression = Some("if(n > 5, 'c', 'a')".into());
-        assert_eq!(firsts(&l).classes, classes(&[("a", Some(1)), ("b", None), ("c", Some(0))]));
+        assert_eq!(firsts(&l).classes, classes(&[("a", Some(1), 4), ("b", None, 0), ("c", Some(0), 1)]));
         l.renderer =
             Renderer::graduated_manual_open(&l.dataset, "n", &[2.0], Ramp::Ember, Symbol::default_for(GeometryType::Point, 0)).unwrap();
         let found = firsts(&l);
-        assert_eq!(found.classes, classes(&[("up to 2", Some(2)), ("more than 2", Some(0))]));
+        assert_eq!(found.classes, classes(&[("up to 2", Some(2), 2), ("more than 2", Some(0), 2)]));
         assert_eq!(found.rest, Some(("No data".into(), 1)));
     }
 

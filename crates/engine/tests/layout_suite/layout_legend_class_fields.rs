@@ -189,7 +189,7 @@ fn a_class_without_a_feature_and_the_other_values_are_said_and_kept() {
                 None
             ),
             (
-                "'Units': class details weren't read for '<all other values>', the row of 1 feature in no class: give them by that label"
+                "'Units': class details weren't read for the 1 feature under '<all other values>', as that row can hold several classes: give them by that label"
                     .to_string(),
                 None
             ),
@@ -202,6 +202,22 @@ fn a_class_without_a_feature_and_the_other_values_are_said_and_kept() {
     assert_eq!(details(&s, legend), kept);
 }
 
+/// A class under the label of `<all other values>` has one row with it: it isn't read, and the notice
+/// counts the features of both.
+#[test]
+fn a_class_under_the_other_values_label_is_counted_with_them() {
+    let (mut s, legend) = units();
+    let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Units").unwrap();
+    let rustgis_map::Renderer::Unique { classes, class_labels, other_label, .. } = &mut layer.renderer else { panic!("unique values") };
+    classes.retain(|(k, _)| k != "Tv");
+    class_labels.insert("Qa".into(), "Rest".into());
+    *other_label = Some("Rest".into());
+    give(&mut s, legend, json!({"Units": {"code": "unit"}}));
+    assert_eq!(details(&s, legend), json!({"Units": {"Ks": {"code": "Ks"}}}));
+    let unread = "'Units': class details weren't read for the 3 features under 'Rest', as that row can hold several classes: give them by that label";
+    assert_eq!(said(&mut s), [(unread.to_string(), None)]);
+}
+
 /// Graduated Colors' classes are ranges, named as the layer shows them.
 #[test]
 fn classes_of_ranges_are_read_too() {
@@ -211,6 +227,9 @@ fn classes_of_ranges_are_read_too() {
     give(&mut s, legend, json!({"Units": {"title": "name"}}));
     let of = |title: &str| json!({"title": title});
     assert_eq!(details(&s, legend), json!({"Units": {"1 – 2": of("Alluvium"), "2 – 50": of("Basalt"), "50 – 70": of("Shale")}}));
+    assert_eq!(said(&mut s), [differ("the title of 1 class, from 'name' ('1 – 2')")]);
+    give(&mut s, legend, json!({"Units": {"code": "unit"}}));
+    assert_eq!(said(&mut s), []);
 }
 
 /// Classes given by an expression that reads the map's scale are those the frame draws.
