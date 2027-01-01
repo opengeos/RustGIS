@@ -156,10 +156,17 @@ impl<'a> Matcher<'a> {
     /// `skipped` unreadable rows during chunked traversal), or whose query left out (`filtered`)
     /// every selected feature.
     fn check_selection(&self, found: usize, filtered: usize, skipped: usize) -> Result<()> {
+        Keep { query: None, ids: self.ids, unread: self.unread.saturating_add(skipped) }.check_selection(found, filtered)
+    }
+}
+
+impl Keep<'_> {
+    /// [`Matcher::check_selection`], the rows skipped among `unread`.
+    pub(crate) fn check_selection(&self, found: usize, filtered: usize) -> Result<()> {
         let Some(ids) = self.ids else { return Ok(()) };
         let missing = ids.len().saturating_sub(found);
         if missing > 0 {
-            let unread = self.unread.saturating_add(skipped);
+            let unread = self.unread;
             if unread > 0 {
                 return Err(DataError::Format(format!(
                     "{missing} selected feature(s) could not be exported ({unread} feature(s) in the source could not be read)"
@@ -802,7 +809,7 @@ fn write_chunks_as(
 /// Counts attributes a GeoJSON or GeoPackage writer replaces with null. Other formats have
 /// their own loss reports or keep the number as text. Only fields the writer exports count.
 pub fn numbers_written_as_null<'a>(rows: impl IntoIterator<Item = crate::RowRef<'a>>, fields: &[Field], ext: &str) -> usize {
-    if !matches!(ext, "geojson" | "json" | "gpkg") {
+    if !matches!(ext, "geojson" | "json" | "gpkg" | "xlsx") {
         return 0;
     }
     rows.into_iter()

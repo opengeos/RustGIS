@@ -380,7 +380,7 @@ impl Before {
             // For every command: adding a layer can put a map on them too, or make one.
             new_map_basemap: s.new_map_basemap,
             new_map_paper: s.new_map_paper,
-            map_uses_view: id == "map.new" && s.project.coordinate_system.is_some(),
+            map_uses_view: id == "map.new" && (s.project.coordinate_system.is_some() || s.new_map_view != (None, None)),
             restores: s.restores,
         })
     }
@@ -886,6 +886,14 @@ mod tests {
         replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
         assert_eq!(restored.map().basemap, Basemap::Midnight);
 
+        // One put at a setup's extent depends on the view's size, so it is saved whole.
+        live.new_map_view.1 = Some(rustgis_geom::Extent::new(-10.0, 35.0, 30.0, 60.0));
+        live.run("map.new", &Value::Null).unwrap();
+        let Recorded::Entry { checkpoint, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+        assert!(checkpoint);
+        live.run("edit.undo", &Value::Null).unwrap();
+        live.new_map_view.1 = None;
+
         // The blank basemap's paper goes with it, and what the replaying session has comes back.
         let paper = rustgis_map::Rgba::rgb(0x66, 0x33, 0x44);
         (live.new_map_basemap, live.new_map_paper) = (Some(Basemap::Blank), Some(paper));
@@ -1035,6 +1043,27 @@ mod tests {
         live.run("project.rename", &json!({"name": "later"})).unwrap();
         let Recorded::Entry { checkpoint, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
         assert!(!checkpoint);
+    }
+
+    /// Taking and deleting a checkpoint don't change the project, so the recovery journal has neither,
+    /// and the edit after them is replayed (#6077).
+    #[test]
+    fn a_deleted_checkpoint_leaves_the_recovery_of_later_edits() {
+        let mut live = Session::new(Project::default());
+        let base = live.state();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let out = captured.clone();
+        live.on_journal = Some(Box::new(move |_, event| out.lock().unwrap().push(event)));
+        live.run("project.checkpoint", &json!({"name": "a"})).unwrap();
+        live.run("project.deleteCheckpoint", &json!({"name": "a"})).unwrap();
+        live.run("project.rename", &json!({"name": "later"})).unwrap();
+        let recorded = std::mem::take(&mut *captured.lock().unwrap());
+        let [Recorded::Entry { bytes, checkpoint: false, .. }] = &recorded[..] else {
+            panic!("expected the rename alone, got {} events", recorded.len());
+        };
+        let mut restored = Session::new(Project::default());
+        Replay::new(base, &restored).step(&mut restored, bytes).map_err(|e| e.reason).unwrap();
+        assert_eq!(restored.project.name, "later");
     }
 
     /// Replaying a checkpoint restore is refused both at top level and if reached during replay
