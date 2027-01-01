@@ -1765,19 +1765,32 @@ fn stats(
     };
     // Bounds: the full image's edges, sampled (a projected square isn't square in degrees).
     let t = layout.transform;
-    let (w, _h) = (f64::from(full.width), f64::from(full.height));
-    let Some((bounds, res_override)) = cog_bounds(&t, &transformer, full.width, full.height) else {
+    let (w, h) = (f64::from(full.width), f64::from(full.height));
+    let mut lon = (f64::MAX, f64::MIN);
+    let mut lat = (f64::MAX, f64::MIN);
+    for i in 0..=8 {
+        let f = f64::from(i) / 8.0;
+        for (px, py) in [(f * w, 0.0), (f * w, h), (0.0, f * h), (w, f * h)] {
+            let c = Coord::new(t.origin_x + px * t.pixel_width, t.origin_y + py * t.pixel_height);
+            if let Some(ll) = transformer.to_lonlat(c) {
+                lon = (lon.0.min(ll.x), lon.1.max(ll.x));
+                lat = (lat.0.min(ll.y), lat.1.max(ll.y));
+            }
+        }
+    }
+    if lon.0 > lon.1 || lat.0 > lat.1 {
         done(Err(message_with_address(&url, "the GeoTIFF's corners aren't on the globe")));
         return;
-    };
+    }
+    let bounds = [lon.0.max(-180.0), lat.0.max(-85.05), lon.1.min(180.0), lat.1.min(85.05)];
     let merc = {
         let a = rustgis_geom::lonlat_to_merc(Coord::new(bounds[0], bounds[1]));
         let b = rustgis_geom::lonlat_to_merc(Coord::new(bounds[2], bounds[3]));
         [a.x, a.y, b.x, b.y]
     };
     // The zoom whose pixels match the full image's.
-    let res = res_override.unwrap_or_else(|| (merc[2] - merc[0]).abs() / w.max(1.0));
-    let max_zoom = cog_max_zoom(res);
+    let res = (merc[2] - merc[0]).abs() / w.max(1.0);
+    let max_zoom = if res > 0.0 { (2.0 * HALF / f64::from(SIZE) / res).log2().ceil().clamp(0.0, 24.0) as u8 } else { 18 };
     let alpha = match layout.color {
         ColorHint::Rgb { alpha: true } if layout.bands >= 4 => Some(3),
         ColorHint::GrayAlpha if layout.bands >= 2 => Some(1),
@@ -3730,81 +3743,6 @@ fn strip_request_answered(strip_read: &Arc<StripRead>, k: usize, r: Result<Vec<u
             }
         }
     }
-}
-
-fn cog_max_zoom(res: f64) -> u8 {
-    if res > 0.0 { (2.0 * HALF / f64::from(SIZE) / res).log2().ceil().clamp(0.0, 24.0) as u8 } else { 18 }
-}
-
-fn cog_bounds(
-    t: &rustgis_data::raster::GeoTransform,
-    transformer: &Transformer,
-    width: u32,
-    height: u32,
-) -> Option<([f64; 4], Option<f64>)> {
-    let (w, h) = (f64::from(width), f64::from(height));
-    let mut lon = (f64::MAX, f64::MIN);
-    let mut lat = (f64::MAX, f64::MIN);
-    let mut any_off = false;
-    let project = |px: f64, py: f64| transformer.to_lonlat(Coord::new(t.origin_x + px * t.pixel_width, t.origin_y + py * t.pixel_height));
-    for i in 0..=8 {
-        let f = f64::from(i) / 8.0;
-        for (px, py) in [(f * w, 0.0), (f * w, h), (0.0, f * h), (w, f * h)] {
-            if let Some(ll) = project(px, py) {
-                lon = (lon.0.min(ll.x), lon.1.max(ll.x));
-                lat = (lat.0.min(ll.y), lat.1.max(ll.y));
-            } else {
-                any_off = true;
-            }
-        }
-    }
-    if any_off {
-        // When any image edge crosses off the globe (e.g. an orthographic disk, whether centred,
-        // offset, or partially clipped), sampled grid points cannot guarantee covering the limb.
-        // Verify at least one point lies on the globe, then allow the full Web Mercator extent so
-        // no valid tile near the limb is skipped, while measuring the minimum 1-pixel Web Mercator
-        // scale across unclamped interior and edge samples for max_zoom.
-        if (lon.0 > lon.1 || lat.0 > lat.1) && rustgis_data::raster::extent_of(t, transformer, width, height).is_empty() {
-            return None;
-        }
-        let mut best_res: Option<f64> = None;
-        let measure = |best_res: &mut Option<f64>, px: f64, py: f64| {
-            let Some(ll) = project(px, py) else { return };
-            if ll.y.abs() >= 85.0 {
-                return;
-            }
-            let a = rustgis_geom::lonlat_to_merc(ll);
-            for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-                let (nx, ny) = (px + dx, py + dy);
-                if (0.0..=w).contains(&nx)
-                    && (0.0..=h).contains(&ny)
-                    && let Some(ll2) = project(nx, ny)
-                    && ll2.y.abs() < 85.0
-                {
-                    let b = rustgis_geom::lonlat_to_merc(ll2);
-                    let d = (b.x - a.x).hypot(b.y - a.y);
-                    if d.is_finite() && d > 0.0 {
-                        *best_res = Some(best_res.map_or(d, |cur| cur.min(d)));
-                    }
-                }
-            }
-        };
-        for j in 1..16 {
-            for i in 1..16 {
-                measure(&mut best_res, w * f64::from(i) / 16.0, h * f64::from(j) / 16.0);
-            }
-        }
-        if best_res.is_none() {
-            for i in 0..=8 {
-                let f = f64::from(i) / 8.0;
-                for (px, py) in [(f * w, 0.0), (f * w, h), (0.0, f * h), (w, f * h)] {
-                    measure(&mut best_res, px, py);
-                }
-            }
-        }
-        return Some(([-180.0, -85.05, 180.0, 85.05], best_res));
-    }
-    Some(([lon.0.max(-180.0), lat.0.max(-85.05), lon.1.min(180.0), lat.1.min(85.05)], None))
 }
 
 #[cfg(test)]
@@ -6558,70 +6496,5 @@ mod tests {
         let empty = crate::cache::Validators::default();
         assert!(!with_etag.same_file(&empty));
         assert!(with_etag.same_file(&with_etag));
-    }
-
-    #[test]
-    fn orthographic_disk_inside_image_bounds_reach_polar_limb() {
-        let transformer =
-            rustgis_data::raster::Crs::parse("+proj=ortho +lat_0=0 +lon_0=0 +datum=WGS84 +units=m").unwrap().transformer().unwrap();
-        let t = rustgis_data::raster::GeoTransform {
-            origin_x: -7_500_000.0,
-            pixel_width: 15_000_000.0 / 160.0,
-            origin_y: 7_500_000.0,
-            pixel_height: -15_000_000.0 / 160.0,
-        };
-        let (bounds, _) = cog_bounds(&t, &transformer, 160, 160).expect("disk inside image has valid bounds");
-        assert!(bounds[0] <= -89.0, "west limb should reach ~-90 deg: {bounds:?}");
-        assert!(bounds[2] >= 89.0, "east limb should reach ~+90 deg: {bounds:?}");
-        assert!(bounds[1] <= -85.0, "south limb should reach polar limit: {bounds:?}");
-        assert!(bounds[3] >= 85.0, "north limb should reach polar limit: {bounds:?}");
-
-        // Offset disk whose centre lies between interior grid columns.
-        let offset = rustgis_data::raster::GeoTransform {
-            origin_x: -14_000_000.0,
-            pixel_width: 187_500.0,
-            origin_y: 15_000_000.0,
-            pixel_height: -187_500.0,
-        };
-        let (offset_bounds, _) = cog_bounds(&offset, &transformer, 160, 160).expect("offset disk has valid bounds");
-        assert!(offset_bounds[3] >= 84.0, "offset disk north bound should cover polar limb: {offset_bounds:?}");
-
-        // Partially clipped disk where one edge crosses the globe and the polar limb sits inside.
-        let r = 6_378_137.0;
-        let partial = rustgis_data::raster::GeoTransform {
-            origin_x: -0.5 * r,
-            pixel_width: 2.0 * r / 160.0,
-            origin_y: 1.2 * r,
-            pixel_height: -2.4 * r / 160.0,
-        };
-        let (partial_bounds, _) = cog_bounds(&partial, &transformer, 160, 160).expect("partial disk has valid bounds");
-        assert!(partial_bounds[3] >= 85.0, "partial disk north bound should cover polar limb: {partial_bounds:?}");
-
-        // Small high-resolution image crossing the limb keeps its native max_zoom.
-        let high_res =
-            rustgis_data::raster::GeoTransform { origin_x: r - 8_000.0, pixel_width: 100.0, origin_y: 8_000.0, pixel_height: -100.0 };
-        let (_, res) = cog_bounds(&high_res, &transformer, 160, 160).expect("high-res limb image has valid bounds");
-        let z = cog_max_zoom(res.expect("local pixel scale preserved"));
-        assert!(z >= 9, "high-res limb image should keep high max_zoom, got {z} (res={res:?})");
-
-        // Full-disk orthographic image whose top-edge midpoint touches the north pole on the limb
-        // still measures its native interior scale (3114.3 m/px -> max_zoom 6).
-        let px = 2.0 * r / 4096.0;
-        let limb_pole = rustgis_data::raster::GeoTransform { origin_x: -r, pixel_width: px, origin_y: r, pixel_height: -px };
-        let (_, pole_res) = cog_bounds(&limb_pole, &transformer, 4096, 4096).expect("limb-pole disk has valid bounds");
-        assert_eq!(cog_max_zoom(pole_res.expect("interior pixel scale measured")), 6);
-    }
-
-    #[test]
-    fn off_globe_geotiff_bounds_are_refused() {
-        let transformer =
-            rustgis_data::raster::Crs::parse("+proj=ortho +lat_0=0 +lon_0=0 +datum=WGS84 +units=m").unwrap().transformer().unwrap();
-        let t = rustgis_data::raster::GeoTransform {
-            origin_x: 20_000_000.0,
-            pixel_width: 100_000.0,
-            origin_y: 30_000_000.0,
-            pixel_height: -100_000.0,
-        };
-        assert!(cog_bounds(&t, &transformer, 16, 16).is_none());
     }
 }

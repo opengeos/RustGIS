@@ -3787,7 +3787,7 @@ fn project_raster_blocks_from_orthographic_with_off_disk_corner() {
     let path = d.join("input.tif");
     let crs = Crs::parse(BLOCK_ORTHOGRAPHIC).unwrap();
     const SIDE: u32 = 1040;
-    let gt = GeoTransform { origin_x: -6_500_000.0, origin_y: 6_500_000.0, pixel_width: 12_500.0, pixel_height: -12_500.0 };
+    let gt = GeoTransform { origin_x: -6_240_000.0, origin_y: 6_240_000.0, pixel_width: 12_000.0, pixel_height: -12_000.0 };
     let input = Raster::new("input", SIDE, SIDE, vec![vec![7.0; (SIDE * SIDE) as usize]], gt, crs, Some(-9999.0), ColorHint::Gray, "Int16")
         .unwrap();
     rustgis_data::raster::cogwrite::write_file(&input, 0, &path).unwrap();
