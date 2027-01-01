@@ -10551,8 +10551,8 @@ fn read_dbf(
         .saturating_add(count_bytes(counts.not_utf8.capacity()))
         .saturating_add(count_bytes(counts.unread_dates.capacity()))
         .saturating_add(count_bytes(counts.nonfinite.capacity()))
-        // Null-marker counts fill on demand, up to the schema width, with room to grow.
-        .saturating_add(count_bytes(ds.fields.len().saturating_mul(3).max(8)));
+        // Null-marker and rounding counts fill on demand, up to the schema width, with room to grow.
+        .saturating_add(count_bytes(ds.fields.len().saturating_mul(3).max(8)).saturating_mul(2));
     let mut builder = ReadBuilder::new(&ds.fields);
     let row_budget = allowance.checked_sub(fixed).ok_or_else(too_large)?;
     if builder.held_bytes() > row_budget {
@@ -10573,7 +10573,7 @@ fn read_dbf(
                 if builder.held_bytes().saturating_add(dbf_attr_bytes(&record, &ds.fields)) > conversion_room {
                     return Err(too_large());
                 }
-                let attrs = dbf_attrs(&mut record, &ds.fields, &mut counts, &[])?;
+                let attrs = dbf_attrs(&mut record, &ds.fields, &decimals, &mut counts, &[])?;
                 drop(record);
                 // The decoded map only overlaps the converted values during conversion.
                 builder.push_next(None, attrs, row_budget, too_large)?;
@@ -10659,9 +10659,15 @@ fn dbf_attr_bytes(record: &shapefile::dbase::Record, fields: &[Field]) -> usize 
 }
 
 /// Converts one record to typed values, sharing loss counts with the containing dataset.
-fn dbf_attrs(record: &mut shapefile::dbase::Record, fields: &[Field], counts: &mut DbfCounts, take_text: &[bool]) -> Result<Vec<Value>> {
+fn dbf_attrs(
+    record: &mut shapefile::dbase::Record,
+    fields: &[Field],
+    decimals: &[u8],
+    counts: &mut DbfCounts,
+    take_text: &[bool],
+) -> Result<Vec<Value>> {
     use shapefile::dbase::FieldValue;
-    let DbfCounts { unread_dates, nonfinite, null_text, .. } = counts;
+    let DbfCounts { unread_dates, nonfinite, null_text, rounded, .. } = counts;
     let no_memory = |_| DataError::Format("not enough memory for the decoded dBASE row".into());
     let mut attrs = Vec::new();
     attrs.try_reserve_exact(fields.len()).map_err(no_memory)?;
@@ -10681,7 +10687,18 @@ fn dbf_attrs(record: &mut shapefile::dbase::Record, fields: &[Field], counts: &m
                 }
             },
             Some(FieldValue::Character(Some(s))) if f.ty == FieldType::Double => match crate::dbf::number(s) {
-                Ok(Some(n)) if n.is_finite() => Value::Float(n),
+                Ok(Some(n)) if n.is_finite() => {
+                    let text = s.trim_matches(' ');
+                    match crate::source::shp_decode::wide_whole(text).filter(|_| decimals.get(k) == Some(&0)) {
+                        Some(whole) => Value::Int(whole),
+                        None => {
+                            if crate::source::shp_decode::digits_rounded(text, n) {
+                                crate::source::rounded_at(rounded, k);
+                            }
+                            Value::Float(n)
+                        }
+                    }
+                }
                 Ok(Some(_)) => {
                     *nonfinite += 1;
                     Value::Null
@@ -10731,6 +10748,8 @@ struct DbfCounts {
     unread_dates: Vec<usize>,
     nonfinite: Vec<usize>,
     null_text: Vec<usize>,
+    /// Numbers whose whole digits changed ([`crate::source::rounded_at`]).
+    rounded: Vec<usize>,
     not_utf8: Vec<usize>,
     /// The name of the encoding `not_utf8` is of.
     encoding: &'static str,
@@ -10738,7 +10757,14 @@ struct DbfCounts {
 
 impl DbfCounts {
     fn new(fields: usize, not_utf8: Vec<usize>, encoding: &'static str) -> Self {
-        DbfCounts { unread_dates: vec![0; fields], nonfinite: vec![0; fields], null_text: Vec::new(), not_utf8, encoding }
+        DbfCounts {
+            unread_dates: vec![0; fields],
+            nonfinite: vec![0; fields],
+            null_text: Vec::new(),
+            rounded: Vec::new(),
+            not_utf8,
+            encoding,
+        }
     }
 }
 
@@ -10760,12 +10786,14 @@ pub(crate) fn nonfinite_note(fields: &[Field], counts: &[usize]) -> Option<crate
 /// Reports date, numeric and `<Null>` cells read as null, and text that isn't UTF-8, identically
 /// for tables and Shapefiles.
 fn dbf_notices(ds: &Dataset, report: &mut ReadReport, counts: &DbfCounts) {
-    let DbfCounts { unread_dates, nonfinite, null_text, not_utf8, encoding } = counts;
+    let DbfCounts { unread_dates, nonfinite, null_text, rounded, not_utf8, encoding } = counts;
     let name = &ds.name;
     report.unread_dates = crate::source::unread_dates_note(&ds.fields, unread_dates);
     report.messages.extend(report.unread_dates.iter().map(|n| n.clone().prefixed(name)));
     report.messages.extend(nonfinite_note(&ds.fields, nonfinite).map(|n| n.prefixed(name)));
     report.messages.extend(crate::source::null_text_note(&ds.fields, null_text).map(|n| n.prefixed(name)));
+    report.rounded_dates = crate::source::rounded_dates_note(&ds.fields, rounded);
+    report.messages.extend(report.rounded_dates.iter().map(|n| n.clone().prefixed(name)));
     report.messages.extend(crate::source::not_utf8_note(&ds.fields, not_utf8, encoding).map(|n| n.prefixed(name)));
 }
 
@@ -11082,7 +11110,6 @@ where
     // The datum grids the read began with, for the layer's box in longitude/latitude.
     let generation = crate::raster::crs::grid_generation();
     let mut counts = DbfCounts::new(ds.fields.len(), Vec::new(), encoding.name());
-    let mut rounded = Vec::new();
     let mut builder = ReadBuilder::new(&ds.fields);
     let mut source_kind = GeometryType::None;
     let mut row = vec![0; table.row_len];
@@ -11106,25 +11133,17 @@ where
         if pairs >= records {
             // Counted, those that can't be read too; without a `.shx` up to the first of those,
             // past which the file can't be followed.
-            let mut shape = shape;
-            loop {
-                crate::progress::check()?;
-                extra_shapes += 1;
-                let malformed = matches!(shape, DecodedShape::Malformed);
-                extra_unreadable += usize::from(malformed || matches!(shape, DecodedShape::MissingOrdinates));
-                // The budget for the next shape doesn't count this one.
-                drop(shape);
-                if malformed && !indexed {
+            extra_shapes += 1;
+            if matches!(shape, DecodedShape::Malformed | DecodedShape::MissingOrdinates) {
+                extra_unreadable += 1;
+                if !indexed && matches!(shape, DecodedShape::Malformed) {
                     lost_extra = true;
                     break;
                 }
-                match shapes.next(available(&builder), too_large)? {
-                    Some(next) => shape = next,
-                    None => break,
-                }
             }
-            break;
-        };
+            // Drop this geometry before the next record uses the same scratch budget.
+            continue;
+        }
         pairs += 1;
         lost_track = matches!(shape, DecodedShape::Malformed) && !indexed;
         let record = rows.read_exact(&mut row);
@@ -11185,7 +11204,7 @@ where
             &mut counts.null_text,
             &mut counts.not_utf8,
             &mut counts.nonfinite,
-            &mut rounded,
+            &mut counts.rounded,
         );
         // A zero-decimal declaration can still contain a fraction. Keep
         // exact integer cells, but never round a fraction on the next save.
@@ -11243,8 +11262,6 @@ where
         report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text));
     }
     dbf_notices(&ds, &mut report, &counts);
-    report.rounded_dates = crate::source::rounded_dates_note(&ds.fields, &rounded);
-    report.messages.extend(report.rounded_dates.iter().map(|n| n.clone().prefixed(name)));
     ds.geometry_type = dominant_type(&ds);
     // Shapes whose coordinates aren't numbers, or a Shapefile whose `.shp` header declares a
     // geometry type (even when no shapes could be read), must not silently turn a spatial layer
@@ -21040,6 +21057,58 @@ mod tests {
             let src = crate::source::open_path(&path, None).unwrap();
             let batch = src.read(&crate::source::Request::all()).unwrap();
             assert!(batch.rounded_dates.is_empty());
+        }
+    }
+
+    /// A table without shapes keeps long whole numbers as a Shapefile's does, and says those no
+    /// number here holds.
+    #[test]
+    fn dbf_table_keeps_long_whole_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = three_named_points(dir.path());
+        let dbf = std::fs::read(path.with_extension("dbf")).unwrap();
+        // The number column, 18 characters wide, holding `cells` with `decimals` declared.
+        let read = |kind: u8, decimals: u8, cells: [&str; 3]| {
+            let mut dbf = dbf.clone();
+            dbf[32 + 32 + 11] = kind;
+            dbf[32 + 32 + 17] = decimals;
+            for (i, text) in cells.iter().enumerate() {
+                let end = dbf_record_at(&dbf, i + 1);
+                dbf[end - 18..end].copy_from_slice(format!("{text:>18}").as_bytes());
+            }
+            let table = dir.path().join("table.dbf");
+            std::fs::write(&table, dbf).unwrap();
+            let (ds, report) = read_path(&table).unwrap();
+            let cells: Vec<_> = ds.features.iter().map(|f| f.attrs[1].clone()).collect();
+            (ds.fields[1].ty, cells, report)
+        };
+        for kind in *b"NF" {
+            let (ty, cells, report) = read(kind, 0, ["9007199254740993", "-12345678901234567", "12"]);
+            assert_eq!(ty, FieldType::Integer);
+            assert_eq!(cells, [Value::Int(9_007_199_254_740_993), Value::Int(-12_345_678_901_234_567), Value::Int(12)]);
+            assert!(report.messages.is_empty() && report.rounded_dates.is_none(), "{report:?}");
+            let (ty, cells, report) = read(kind, 1, ["9007199254740993.0", "1.5", "9007199254740992.0"]);
+            assert_eq!(ty, FieldType::Double);
+            assert_eq!(cells, [9_007_199_254_740_992.0, 1.5, 9_007_199_254_740_992.0].map(Value::Float));
+            let note = report.rounded_dates.unwrap();
+            assert_eq!(note.loss, Some(crate::loss::LossCode::ChangedRounded));
+            assert!(note.text.contains("1 number was rounded") && note.text.contains("'n'"), "{note:?}");
+            assert_eq!(report.messages.len(), 1);
+        }
+    }
+
+    /// A `.dbf` that ends inside its header, between two columns too, is refused: the columns it
+    /// lost are unknown.
+    #[test]
+    fn shapefile_with_a_cut_dbf_header_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = three_named_points(dir.path());
+        let dbf = std::fs::read(path.with_extension("dbf")).unwrap();
+        for len in [20, 64, 80, 96] {
+            std::fs::write(path.with_extension("dbf"), &dbf[..len]).unwrap();
+            assert!(read_path(&path).unwrap_err().to_string().contains(".dbf header is cut short"), "{len}");
+            #[cfg(not(target_arch = "wasm32"))]
+            assert!(crate::source::open_path(&path, None).is_err(), "{len}");
         }
     }
 

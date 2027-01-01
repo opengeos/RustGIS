@@ -526,6 +526,11 @@ pub(crate) fn not_utf8_at(counts: &mut Vec<usize>, k: usize) {
     unread_dates_by(counts, k, 1);
 }
 
+/// Counts one more number whose whole digits changed as it was read, in the field at `k`.
+pub(crate) fn rounded_at(counts: &mut Vec<usize>, k: usize) {
+    unread_dates_by(counts, k, 1);
+}
+
 /// [`unread_date`], `n` more times.
 pub(crate) fn unread_dates_by(counts: &mut Vec<usize>, k: usize, n: usize) {
     if n == 0 {

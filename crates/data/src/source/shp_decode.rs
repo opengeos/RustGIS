@@ -398,17 +398,12 @@ impl Table {
                 _ => {
                     let (mut was_nonfinite, mut unread) = (false, false);
                     let v = value(c, b, decoder, &mut was_nonfinite, &mut unread);
-                    // Check the whole digits the field actually gives. Zeros
-                    // supplied by an exponent are not part of the written ID.
-                    // Whole numbers up to 2^53 are exact, so rounding changes whole
-                    // digits only by giving a whole number. Skip the slow check for
-                    // the rest: most decimals are written with over 15 digits.
                     if matches!(c.ty, b'N' | b'F')
-                        && matches!(v, Value::Float(f) if f.fract() == 0.0)
+                        && let Value::Float(f) = v
                         && let Ok(text) = std::str::from_utf8(trimmed(b))
-                        && crate::query::whole_digits_round(text.trim_start_matches(['-', '+']))
+                        && digits_rounded(text, f)
                     {
-                        super::unread_date(rounded, k);
+                        super::rounded_at(rounded, k);
                     }
                     if matches!(v, Value::Text(_)) && declared.malformed(padded(b)) {
                         super::not_utf8_at(not_utf8, k);
@@ -445,6 +440,23 @@ fn trimmed(b: &[u8]) -> &[u8] {
     b.get(b.iter().position(|c| *c != b' ').unwrap_or(b.len())..).unwrap_or(&[])
 }
 
+/// The whole number a zero-decimal N or F column writes as `text`, when a Double can't be trusted
+/// to hold its digits. Wide columns have a Double schema, but a long ID must keep them.
+pub(crate) fn wide_whole(text: &str) -> Option<i64> {
+    if text.len() < 16 {
+        return None;
+    }
+    text.parse::<i64>().ok().filter(|i| i.unsigned_abs() > 1 << 53)
+}
+
+/// Whether reading `text` as `value` changed digits before the point. Checks the whole digits the
+/// field actually gives: zeros supplied by an exponent are not part of the written ID.
+pub(crate) fn digits_rounded(text: &str, value: f64) -> bool {
+    // Whole numbers up to 2^53 are exact, so rounding changes whole digits only by giving a whole
+    // number. Skip the slow check for the rest: most decimals are written with over 15 digits.
+    value.fract() == 0.0 && crate::query::whole_digits_round(text.trim_start_matches(['-', '+']))
+}
+
 /// A number and whether it was present but nonfinite, using the same parse for both.
 fn finite_value(value: Option<f64>, nonfinite: &mut bool, convert: impl FnOnce(f64) -> Value) -> Value {
     match value {
@@ -474,12 +486,8 @@ fn value(c: &Column, b: &[u8], encoding: &dyn shapefile::dbase::Encoding, nonfin
             };
             let integer = c.out == FieldType::Integer;
             // Parse whole integers exactly before accepting decimal or exponent notation.
-            // Wide N and F columns have a Double schema, but a zero-decimal
-            // ID beyond the exact range of a Double must keep its digits.
             if c.decimals == 0
-                && (integer || t.len() >= 16)
-                && let Ok(i) = t.parse::<i64>()
-                && (integer || i.unsigned_abs() > 1 << 53)
+                && let Some(i) = if integer { t.parse().ok() } else { wide_whole(t) }
             {
                 return Value::Int(i);
             }
