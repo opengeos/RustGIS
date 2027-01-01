@@ -293,6 +293,21 @@ fn labels_carry_their_field_size_colours_and_place() {
         kinds(&loss),
         [("label_style", "1 label classes besides Default aren't published"), ("label_style", "not published: bold, the font")]
     );
+    l.labels.classes.clear();
+    (l.labels.default.bold, l.labels.default.font, l.labels.default.slide) = (false, None, true);
+    assert_eq!(kinds(&styled(l).1), [("label_style", "not published: labels that slide along their lines when dragged")]);
+    // A label moved by hand, along its line or off it, however its class's labels move.
+    let line = Some(rustgis_map::line_place::LinePlace { along: 0.5, side: rustgis_map::line_place::LineSide::Left });
+    for line in [line, None] {
+        l.labels.default.moved = vec![rustgis_map::symbology::MovedLabel { id: 1, at: [8.0, 47.0], line }];
+        l.labels.default.slide = true;
+        let both = "not published: labels that slide along their lines when dragged, the places labels were moved to by hand";
+        assert_eq!(kinds(&styled(l).1), [("label_style", both)]);
+        l.labels.default.slide = false;
+        assert_eq!(kinds(&styled(l).1), [("label_style", "not published: the places labels were moved to by hand")]);
+    }
+    l.labels.default.moved.clear();
+    l.labels.classes.push(rustgis_map::symbology::LabelClass { name: "Major".into(), ..l.labels.default.clone() });
     l.labels.default.field = "upper(street)".into();
     let (st, loss) = styled(l);
     assert_eq!(st.label_config, None);
@@ -937,7 +952,7 @@ fn a_raster_layer_is_uploaded_with_its_colormap_and_stretch() {
     use rustgis_map::{RasterRenderer, Stretch};
     let (mut m, id) = with_raster();
     let l = m.layer_mut(id).unwrap();
-    l.raster.as_mut().unwrap().style.renderer = RasterRenderer::Stretch { band: 0, ramp: Ramp::Viridis, invert: false };
+    l.raster.as_mut().unwrap().style.renderer = RasterRenderer::Stretch { band: 0, ramp: Ramp::Viridis, invert: false, stops: None };
     l.raster.as_mut().unwrap().style.stretch = Stretch::PercentClip { low: 2.0, high: 2.0 };
     let shows = |l: &Layer| Shows::Upload(format!("k-l{}", l.id));
     let plan = map::plan(&m, "k", &shows, &[]).unwrap();
@@ -952,7 +967,7 @@ fn a_raster_layer_is_uploaded_with_its_colormap_and_stretch() {
     let l = m.layer_mut(id).unwrap();
     let st = &mut l.raster.as_mut().unwrap().style;
     (st.renderer, st.stretch, st.gamma) =
-        (RasterRenderer::Stretch { band: 0, ramp: Ramp::Turbo, invert: false }, Stretch::HistogramEqualize, 1.5);
+        (RasterRenderer::Stretch { band: 0, ramp: Ramp::Turbo, invert: false, stops: None }, Stretch::HistogramEqualize, 1.5);
     let mut items = Vec::new();
     let styled = style::raster(l, &mut Losses { layer: "dem", items: &mut items });
     assert_eq!(styled.style_config, None);
@@ -1195,7 +1210,7 @@ fn a_colour_stretch_on_a_raster_geolens_takes_for_elevation_is_said_to_draw_as_h
         let (mut m, id) = raster_of(values, data_type);
         let l = m.layer_mut(id).unwrap();
         let st = &mut l.raster.as_mut().unwrap().style;
-        (st.renderer, st.stretch) = (RasterRenderer::Stretch { band: 0, ramp: Ramp::Viridis, invert: false }, Stretch::MinMax);
+        (st.renderer, st.stretch) = (RasterRenderer::Stretch { band: 0, ramp: Ramp::Viridis, invert: false, stops: None }, Stretch::MinMax);
         let mut items = Vec::new();
         let styled = style::raster(l, &mut Losses { layer: "dem", items: &mut items });
         assert_eq!(styled.style_config.unwrap()["builder"]["colormap"], "viridis", "the stretch is still sent");
@@ -1278,7 +1293,7 @@ fn a_one_band_style_of_a_colour_raster_is_said_to_be_left_out() {
     use rustgis_map::{RasterRenderer, Stretch};
     let (mut m, id) = bands_of(3, "UInt8", rustgis_data::raster::ColorHint::Rgb { alpha: false });
     let l = m.layer_mut(id).unwrap();
-    let ramp = RasterRenderer::Stretch { band: 2, ramp: Ramp::Viridis, invert: false };
+    let ramp = RasterRenderer::Stretch { band: 2, ramp: Ramp::Viridis, invert: false, stops: None };
     for (renderer, said) in [
         (ramp, vec!["its Stretch renderer of band 3 isn't published: GeoLens draws the raster's own colours"]),
         (RasterRenderer::Rgb { red: 0, green: 1, blue: 2 }, vec![]),
@@ -1393,19 +1408,25 @@ fn the_thumbnail_draws_only_the_layers_the_map_publishes() {
 #[test]
 fn a_gray_ramp_is_geolens_gray_and_one_running_the_other_way_is_said() {
     use rustgis_map::{RasterRenderer, Stretch};
-    let said = |ramp: Ramp, invert: bool| {
+    let drawn = |ramp: Ramp, invert: bool, stops: Option<rustgis_map::raster::RasterStops>| {
         let (mut m, id) = with_raster();
         let l = m.layer_mut(id).unwrap();
         let st = &mut l.raster.as_mut().unwrap().style;
-        (st.renderer, st.stretch) = (RasterRenderer::Stretch { band: 0, ramp, invert }, Stretch::MinMax);
+        (st.renderer, st.stretch) = (RasterRenderer::Stretch { band: 0, ramp, invert, stops }, Stretch::MinMax);
         let mut items = Vec::new();
         let styled = style::raster(l, &mut Losses { layer: "dem", items: &mut items });
         (styled.style_config.unwrap()["builder"].get("colormap").cloned(), items.into_iter().map(|i| i.detail).collect::<Vec<_>>())
     };
+    let said = |ramp, invert| drawn(ramp, invert, None);
     // RustGIS's default raster ramp runs black to white, as GeoLens's gray does.
     assert_eq!(said(Ramp::gray(), false), (Some(json!("gray")), vec![]));
     assert_eq!(said(Ramp::gray(), true), (None, vec!["its gray ramp is drawn the other way round".to_string()]));
     assert_eq!(said(Ramp::Greys, true), (Some(json!("gray")), vec![]));
     assert_eq!(said(Ramp::Greys, false), (None, vec!["its Greys ramp is drawn the other way round".to_string()]));
     assert_eq!(said(Ramp::Viridis, true), (None, vec!["its inverted Viridis ramp isn't published, so it is drawn in grey".to_string()]));
+    // Colours at fixed values (#4002) aren't published either, nor the ramp under them.
+    let at = vec![(0.0, Rgba::rgb(0, 0, 0)), (9.0, Rgba::rgb(9, 9, 9))];
+    let stops = rustgis_map::raster::RasterStops::new(at, false).ok();
+    let grey = "its colours at fixed values aren't published, so it is drawn in grey".to_string();
+    assert_eq!(drawn(Ramp::Viridis, false, stops), (None, vec![grey]));
 }

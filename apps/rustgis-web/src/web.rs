@@ -82,9 +82,27 @@ pub fn start() {
         {
             create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
         }
-        // The language of what is said should the app not start; the app sets its own once it does.
-        let asked = param(&query(), "lang").and_then(|code| rustgis_ui_egui::i18n::Lang::from_code(&code));
+        // `?lang=de` picks the interface language for this visit, also of what is said should the app
+        // not start.
+        let asked = param(&query(), "lang").and_then(|code| {
+            let known = rustgis_ui_egui::i18n::Lang::from_code(&code);
+            if known.is_none() {
+                log::warn!("?lang={code}: no such interface language; following the browser's");
+            }
+            known
+        });
         rustgis_ui_egui::i18n::set_current(asked.unwrap_or_else(rustgis_ui_egui::i18n::system_lang));
+        let allow_links = crate::embed::startup_links_allowed(embedded);
+        // `?setup=<url>` is read before the app starts: the map it starts with is the setup's.
+        install_fetcher();
+        let setup = match params(&query(), "setup", 1).into_iter().next().filter(|_| allow_links) {
+            // Beside the app on a self-hosted page, its name is enough (`?setup=lesson1.rgissetup`).
+            Some(url) => {
+                let url = crate::host_js::resolve(&url);
+                Some((fetch_setup(&url).await, url))
+            }
+            None => None,
+        };
         let result = eframe::WebRunner::new()
             .start(
                 canvas,
@@ -95,7 +113,6 @@ pub fn start() {
                     let notes = Notes::default();
                     let host_queue = crate::host_js::Queue::default();
                     let q = query();
-                    let allow_links = crate::embed::startup_links_allowed(embedded);
                     let project = if allow_links { params(&q, "project", 1).into_iter().next() } else { None };
                     let mut app = RustGisApp::with_sample().with_services(services(
                         inbox.clone(),
@@ -107,6 +124,13 @@ pub fn start() {
                         host_queue.clone(),
                     ));
                     app.embedded = embedded;
+                    app.web_preview = preview;
+                    if let Some(l) = asked {
+                        app.ui.language = l.code().to_string();
+                    }
+                    if let Some((fetched, url)) = setup {
+                        app.open_setup_link(&url, fetched, asked);
+                    }
                     // Settings › Start-up, unless `?blank`, `?projection=EPSG:3010` (a preset id,
                     // `mercator`, `globe`) or `?extent=minLon,minLat,maxLon,maxLat` says otherwise
                     // for this visit.
@@ -124,13 +148,6 @@ pub fn start() {
                         let on = !matches!(v.as_str(), "0" | "false" | "off");
                         if let Err(e) = app.run("ui.map.gpu", serde_json::json!({"on": on, "remember": false})) {
                             log::warn!("?gpu: {e}");
-                        }
-                    }
-                    // `?lang=de` picks the interface language for this visit.
-                    if let Some(code) = param(&q, "lang") {
-                        match rustgis_ui_egui::i18n::Lang::from_code(&code) {
-                            Some(l) => app.ui.language = l.code().to_string(),
-                            None => log::warn!("?lang={code}: no such interface language; following the browser's"),
                         }
                     }
                     // `#zoom/lat/lon/bearing/pitch` (a MapLibre map link) places the map; without
@@ -269,6 +286,41 @@ pub fn start() {
             }
         }
     });
+}
+
+/// Map tiles and other downloads come through the browser's fetch (the app repaints when they
+/// arrive).
+fn install_fetcher() {
+    rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::set_fetcher_with_origin(|url, ceiling, done, omit| {
+        wasm_bindgen_futures::spawn_local(crate::request::handoff(
+            move |capture, still| async move { fetch_reached(&url, ceiling, capture, still, omit).await },
+            done,
+        ));
+    });
+}
+
+/// How long the app waits for the setup its address names before it starts without it, and how
+/// often it looks whether the setup has come.
+const SETUP_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const SETUP_LOOK_MS: i32 = 50;
+
+/// The setup at `url`, downloaded as any file is, or why it isn't here.
+async fn fetch_setup(url: &str) -> Result<Vec<u8>, String> {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let land = slot.clone();
+    rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::download_detailed_with_origin(
+        url,
+        rustgis_ui_egui::SETUP_MAX_BYTES,
+        Box::new(move |r| {
+            let r = r.map(|fetched| fetched.bytes).map_err(|failure| failure.coded_message());
+            *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        }),
+    );
+    let take = || slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let began = web_time::Instant::now();
+    let landed = crate::request::landed_within(take, || began.elapsed() < SETUP_WAIT, || delay(SETUP_LOOK_MS)).await?;
+    // Given up on, the download still ends by itself, and nothing reads it.
+    landed.unwrap_or_else(|| Err(rustgis_ui_egui::tl!("it took too long to arrive").into()))
 }
 
 /// Up to `max` values of a query parameter that may repeat (`?data=a&data=b`), percent-decoded.
@@ -528,12 +580,24 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, data_upload: b
             read.push((name, Vec::new()));
             continue;
         }
+        if mark.is_empty() && rustgis_engine::map::cim::is_file(&name) && size > rustgis_engine::map::cim::MAX_BYTES as f64 {
+            let mb = (rustgis_engine::map::cim::MAX_BYTES >> 20).to_string();
+            let text = rustgis_ui_egui::i18n::fmt("{name} is larger than {mb} MB", &[("name", &name), ("mb", &mb)]);
+            notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
+            continue;
+        }
         let shortcut = mark == rustgis_ui_egui::SHORTCUT_PICK || (mark.is_empty() && name.to_ascii_lowercase().ends_with(".rgisshortcuts"));
         if shortcut && size > rustgis_ui_egui::SHORTCUT_FILE_MAX_BYTES as f64 {
             notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push((rustgis_ui_egui::tl!("Shortcut file exceeds the size limit.").into(), true));
+            continue;
+        }
+        if mark.is_empty()
+            && let Some(text) = rustgis_ui_egui::setup_file_too_large(&name, size)
+        {
+            notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
             continue;
         }
         if mark.starts_with(rustgis_ui_egui::GCP_PICK) && size > rustgis_ui_egui::GCP_FILE_MAX_BYTES as f64 {
@@ -794,8 +858,8 @@ async fn fetch_reached(
                 let request = arcgis.as_deref().unwrap_or(login_url);
                 // URL parsing in a browser can normalize a numeric or escaped hostname. Judge
                 // that actual destination against the already checked, prepared address.
-                let normalized = web_sys::Url::new(request).map_err(|_| "not a valid request address")?;
-                address::check_reach(&normalized.href(), ceiling)?;
+                let normalized = web_sys::Url::new(request).map_err(|_| "not a valid request address")?.href();
+                address::check_reach(&normalized, ceiling)?;
                 let others = prepared.signed || arcgis.is_some() || login.is_some() || copernicus.is_some();
                 let authenticated = others || earthdata.is_some();
                 let redirects = crate::request::redirects_for(earthdata.is_some(), others, url);
@@ -851,14 +915,19 @@ async fn fetch_reached(
                 // it goes to Harmony, whose redirect is followed and its landing address checked
                 // below (`redirects_for`).
                 init.set_redirect(redirect_mode(redirects));
-                // A credential-bearing address goes nowhere else: no referrer from it, no cookies with it.
-                // An anonymous request sends no cookies either.
+                // Anonymous requests and those carrying a login omit cookies. OSM requires a
+                // referrer for public tiles (#6306). Send only the origin, never the page path or query.
                 if arcgis.is_some() || login.is_some() || token.is_some() || prepared.anonymous {
-                    init.set_referrer_policy(web_sys::ReferrerPolicy::NoReferrer);
+                    let policy = if crate::request::public_osm_tile_origin(&normalized, prepared.anonymous, authenticated) {
+                        web_sys::ReferrerPolicy::Origin
+                    } else {
+                        web_sys::ReferrerPolicy::NoReferrer
+                    };
+                    init.set_referrer_policy(policy);
                     init.set_credentials(web_sys::RequestCredentials::Omit);
                 }
                 let follows = redirects == crate::request::Redirects::Follow;
-                Ok((window, normalized.href(), init, abort, range, tail, max, destination, bound.to_string(), authenticated, follows, !bare && login.is_none()))
+                Ok((window, normalized, init, abort, range, tail, max, destination, bound.to_string(), authenticated, follows, !bare && login.is_none()))
             },
             |(window, request, init, abort, range, tail, max, url, bound, authenticated, follows, carries)| {
                 (window.fetch_with_str_and_init(&request, &init), abort, range, tail, max, url, bound, authenticated, follows, carries)
@@ -1398,13 +1467,6 @@ fn services(
             resume(result);
         });
     });
-    // Map tiles come through the browser's fetch (the app repaints when they arrive).
-    rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::set_fetcher_with_origin(|url, ceiling, done, omit| {
-        wasm_bindgen_futures::spawn_local(crate::request::handoff(
-            move |capture, still| async move { fetch_reached(&url, ceiling, capture, still, omit).await },
-            done,
-        ));
-    });
     // Their pictures are decoded by the browser, off the page's thread.
     rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::set_image_decoder(|bytes, done| {
         wasm_bindgen_futures::spawn_local(async move {
@@ -1657,12 +1719,16 @@ fn services(
                     rustgis_ui_egui::tl!("RustGIS items")
                 };
                 rfd::AsyncFileDialog::new().add_filter(label, exts)
+            } else if purpose == "arcgisProject" {
+                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("ArcGIS Pro layers"), crate::picker::ARCGIS_PROJECT_EXTS)
             } else if purpose == "qgisProject" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("QGIS project"), crate::picker::QGIS_PROJECT_EXTS)
             } else if purpose == "ramp" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Colour ramps"), crate::picker::RAMP_EXTS)
             } else if purpose == "layout" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("RustGIS layout"), crate::picker::LAYOUT_EXTS)
+            } else if purpose == "setup" {
+                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("RustGIS setup"), crate::picker::SETUP_EXTS)
             } else if purpose == "plugin" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("RustGIS plugin"), crate::picker::PLUGIN_EXTS)
             } else if delimited.is_some() {

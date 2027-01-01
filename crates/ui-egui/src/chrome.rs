@@ -1297,7 +1297,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
                     && !crate::boxedit::drawing(app)
                     && !crate::circleedit::drawing(app)
                     // A frame being drawn on a layout in this window.
-                    && !((app.layout.tool.is_some() || app.layout.navigate) && !crate::layoutview::detached(app))
+                    && !((app.layout.tool.is_some() || app.layout.drawing_text() || app.layout.navigate) && !crate::layoutview::detached(app))
             }
         }
         && ctx.input_mut(|i| {
@@ -1511,7 +1511,7 @@ fn nudges_in(app: &RustGisApp, pane: Pane) -> bool {
 /// An element selected in the open layout, with `pane`'s keys acting on it: the layout is in the
 /// view, or `pane` is its window's.
 fn element_in(app: &RustGisApp, pane: Pane) -> bool {
-    crate::layoutview::on_layout(app, pane) && app.layout.selected.is_some()
+    crate::layoutview::on_layout(app, pane) && !app.layout.drawing_text() && app.layout.selected.is_some()
 }
 
 /// Whether Undo takes off the last vertex of what is being drawn: a sketch on the map in view,
@@ -1629,6 +1629,9 @@ fn repeat_stops(app: &RustGisApp, held: Pane, pane: Pane) -> bool {
 fn typing(app: &RustGisApp, ctx: &egui::Context) -> bool {
     let pass = ctx.cumulative_pass_nr();
     ctx.egui_wants_keyboard_input()
+        // Escape releases the vertex coordinate field before shortcuts run.
+        // Leave it for that field rather than switching to the Explore tool.
+        || (app.layout.drawing_text() && crate::widgets::escaped_this_pass(ctx).is_some())
         || crate::completion::menu_is_open(ctx)
         || crate::crspicker::list_is_open(ctx)
         || crate::searchbox::had_focus(&app.ui.search, pass)
@@ -2058,6 +2061,7 @@ fn search_action(id: &str) -> Option<SearchAction> {
         // Add From Database with Load for editing ticked.
         "pg.connect" | "pg.addLayer" => Dialog("pgAddLayer"),
         "pg.saveEdits" => Dialog("pgSave"),
+        "pg.exportLayer" => Dialog("pgExportLayer"),
         "pg.discardEdits" => Dialog("pgDiscard"),
         "gpkg.addLayer" => Dialog("gpkgAddLayer"),
         "gpkg.saveEdits" => Dialog("gpkgSave"),
@@ -2089,6 +2093,7 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "style.import" => OpenItem("importStyles"),
         "style.importQgis" => OpenItem("qgisStyle"),
         "project.importGeolibre" => OpenItem("geolibreProject"),
+        "project.importArcgisPro" => OpenItem("arcgisProject"),
         "project.importQgis" => OpenItem("qgisProject"),
         "style.save" => SaveItem("styles"),
         "style.exportQgis" => SaveItem("qgisStyle"),
@@ -2205,6 +2210,15 @@ fn search_disabled(app: &RustGisApp, id: &str) -> Option<&'static str> {
         (search_action(id).is_none() && app.session.registry.get(id).is_some_and(rustgis_engine::CommandSpec::needs_input))
             .then_some("it needs input: open it from its pane or button, or run it from a script or the assistant")
     })
+}
+
+/// Where a command's button is, for its row in Command Search; said when the setup in use hides it.
+fn found_at(app: &RustGisApp, location: &str) -> String {
+    if crate::setup::hides(app, location) {
+        crate::i18n::fmt("{place} (hidden by the setup)", &[("place", &crate::i18n::location_raw(location))])
+    } else {
+        crate::i18n::location(location)
+    }
 }
 
 /// Matches registry and UI command rows against the same lowercased query.
@@ -2490,7 +2504,7 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
                 && app.session.extensions().blocks(c.id).is_none()
                 && command_matches(c.id, label, c.location, &ql)
             {
-                hits.push((c.id.to_string(), tl!(label).to_string(), crate::i18n::location(c.location)));
+                hits.push((c.id.to_string(), tl!(label).to_string(), found_at(app, c.location)));
             }
         }
         let lang = app.lang().code();
@@ -2533,8 +2547,11 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
             if id == "ui.touchInterface" && app.touch.is_none() {
                 continue;
             }
+            if id == "ui.setup.leave" && app.setup.name().is_none() {
+                continue;
+            }
             if command_matches(id, label, loc, &ql) {
-                hits.push((id.into(), tl!(label).into(), crate::i18n::location(loc)));
+                hits.push((id.into(), tl!(label).into(), found_at(app, loc)));
             }
         }
         // A command whose label is the query comes first, so Enter runs it rather than one that

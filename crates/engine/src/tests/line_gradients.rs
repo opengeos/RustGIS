@@ -198,6 +198,8 @@ fn moved_strokes_dont_say_it_again_and_copies_do() {
     for (kept, text) in [(fading, unseen), (marked, undrawn), (lettered, undrawn)] {
         let mut wider = kept.clone();
         wider["width"] = json!(4);
+        let mut widest = kept.clone();
+        widest["width"] = json!(6);
         let calls = [
             (json!({"strokes": [plain, kept]}), true),
             (json!({"strokes": [other, kept]}), false),
@@ -206,6 +208,9 @@ fn moved_strokes_dont_say_it_again_and_copies_do() {
             (json!({"strokes": [kept]}), false),
             (json!({"strokes": [wider]}), false),
             (json!({"strokes": [wider, wider]}), true),
+            (json!({"strokes": [kept, wider]}), false),
+            // One moved to the place of one that is changed.
+            (json!({"strokes": [wider, widest]}), false),
             (json!({"index": 0, "strokes": [wider]}), true),
             (json!({"index": 0, "strokes": [kept]}), false),
         ];
@@ -222,7 +227,10 @@ fn moved_strokes_dont_say_it_again_and_copies_do() {
     // A cap too, which markers don't draw with.
     let capped = json!({"cap": "flat", "markers": {"mark": "circle"}});
     let wider = json!({"cap": "flat", "width": 4, "markers": {"mark": "circle"}});
+    let widest = json!({"cap": "flat", "width": 6, "markers": {"mark": "circle"}});
     let reset = json!({"markers": {"mark": "circle"}});
+    let wide_reset = json!({"width": 4, "markers": {"mark": "circle"}});
+    let flat_line = json!({"cap": "flat"});
     let calls = [
         (json!({"strokes": [capped]}), true),
         (json!({"strokes": [plain, capped]}), false),
@@ -239,6 +247,13 @@ fn moved_strokes_dont_say_it_again_and_copies_do() {
         // Inserting a default marker stroke before a moved capped stroke does not notify.
         (json!({"strokes": [capped]}), true),
         (json!({"strokes": [reset, capped]}), false),
+        // One moved to the place of one that is changed: its cap kept, then left out.
+        (json!({"strokes": [capped, wider]}), true),
+        (json!({"strokes": [wider, widest]}), false),
+        (json!({"strokes": [widest, reset]}), true),
+        // One removed, another moved, and one made wider: it isn't taken for the one removed.
+        (json!({"strokes": [flat_line, plain, reset]}), false),
+        (json!({"strokes": [plain, wide_reset]}), false),
         (json!({"index": 0, "strokes": [capped]}), true),
     ];
     for (mut call, want) in calls {
@@ -305,4 +320,25 @@ fn a_qgis_interpolated_line_fades() {
     assert_eq!(s.map().layer_by_name("flows").unwrap_or_else(|| panic!("{r}")).line_strokes[0].gradient, want);
     assert!(needs(&s));
     assert_eq!(r.to_string().matches(note).count(), 1, "{r}");
+}
+
+/// The fixture's gradient expression reads back as written, and the project requires
+/// `line-gradient-expressions` for it, so an older reader refuses it rather than drawing every line
+/// alike and saving it without the expression.
+#[test]
+fn a_gradient_expression_reads_back_and_is_required() {
+    let text = include_str!("../../../../schema/fixtures/line_gradient_expressions.rgis");
+    let mut fixture = Project::from_json(text).unwrap();
+    assert!(fixture.take_read_notices(&crate::project::ALL_PARTS).is_empty());
+    let kept = |p: &Project| p.maps[0].layers[0].symbol_by.gradient_to.clone();
+    let want = Some("if(@map_scale > 1e6, '#E53935', '#1E88E5')".to_string());
+    assert_eq!(kept(&fixture), want);
+    let saved = serde_json::to_value(&fixture).unwrap();
+    assert_eq!(saved["requires"], json!([crate::project::LINE_GRADIENTS, crate::project::LINE_GRADIENT_EXPRESSIONS]));
+    assert_eq!(kept(&Project::from_json(&saved.to_string()).unwrap()), want);
+    // So does a layer file.
+    let file = crate::project::layer_file_bytes(&fixture.maps[0].layers[0]).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&file).unwrap()["requires"], saved["requires"]);
+    fixture.maps[0].layers[0].symbol_by.gradient_to = None;
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!([crate::project::LINE_GRADIENTS]));
 }
