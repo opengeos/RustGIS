@@ -955,11 +955,11 @@ impl<'a> WktParser<'a> {
 
     fn coord(&mut self) -> Result<Coord, WktError> {
         let vertex = self.vertex()?;
-        self.retain(vertex)
+        self.count_and_store_vertex(vertex)
     }
 
     // Count the generated vertices too, before growing any of the ordinate arrays.
-    fn retain(&mut self, Vertex { at, z, m }: Vertex) -> Result<Coord, WktError> {
+    fn count_and_store_vertex(&mut self, Vertex { at, z, m }: Vertex) -> Result<Coord, WktError> {
         self.coords += 1;
         if self.coords > MAX_WKT_COORDS {
             return Err("too many coordinates".into());
@@ -1116,7 +1116,7 @@ impl<'a> WktParser<'a> {
         if !vertex.at.x.is_finite() || !vertex.at.y.is_finite() {
             return Err("invalid point on a curve".into());
         }
-        let point = self.retain(vertex)?;
+        let point = self.count_and_store_vertex(vertex)?;
         self.workspace.reserve_one(line, 4)?;
         line.push(point);
         Ok(())

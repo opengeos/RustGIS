@@ -6265,7 +6265,7 @@ fn found_wkt(headers: &[String], rows: &[impl TextRow], budget: Option<&CsvReadB
     let candidates = headers.iter().enumerate().filter(|(_, header)| WKT_NAMES.iter().any(|name| header.trim().eq_ignore_ascii_case(name)));
     let mut failed_columns = Vec::new();
     let mut last_failure = 0;
-    let mut beside = 0;
+    let mut column_bytes = 0;
     for (i, _) in candidates.clone() {
         let mut failed = 0;
         let mut end = 0;
@@ -6274,7 +6274,7 @@ fn found_wkt(headers: &[String], rows: &[impl TextRow], budget: Option<&CsvReadB
                 crate::progress::check()?;
             }
             let Some(text) = row.cell(i).map(str::trim).filter(|s| !s.is_empty() && !Value::is_null_marker(s)) else { continue };
-            if csv_parse_wkt(text, budget, beside)?.is_some() {
+            if csv_parse_wkt(text, budget, column_bytes)?.is_some() {
                 return Ok((Some(i), 0));
             }
             // Not a geometry, such as the definition of a coordinate system in a column named `wkt`.
@@ -6290,9 +6290,9 @@ fn found_wkt(headers: &[String], rows: &[impl TextRow], budget: Option<&CsvReadB
                 if count == 1 {
                     return Ok((None, failed));
                 }
-                beside = allocation_block(count.saturating_mul(size_of::<(usize, usize)>()));
+                column_bytes = allocation_block(count.saturating_mul(size_of::<(usize, usize)>()));
                 if let Some(budget) = budget
-                    && budget.scratch.saturating_add(beside) > *budget.left
+                    && budget.scratch.saturating_add(column_bytes) > *budget.left
                 {
                     return Err(csv_budget_error(*budget.left));
                 }
@@ -17884,6 +17884,17 @@ mod tests {
         let (ds, _) = read_csv("id,n\na,\"1,234,567.0\"\nb,\"2,000,000\"\n", "t").unwrap();
         assert_eq!(ds.fields[1].ty, FieldType::Double);
         assert_eq!(ds.value(0, 1), &Value::Float(1234567.0));
+    }
+
+    #[test]
+    fn wkt_detection_stops_before_expanding_a_curve_after_plain_text() {
+        let headers = vec!["wkt".to_string()];
+        let curve = vec!["CIRCULARSTRING(1 0,2 1,3 0)".to_string()];
+        let mut left = 256;
+        let budget = CsvReadBudget { left: &mut left, scratch: 0 };
+        assert!(found_wkt(&headers, std::slice::from_ref(&curve), Some(&budget)).is_err());
+        let rows = [vec!["Main Street".to_string()], curve];
+        assert_eq!(found_wkt(&headers, &rows, Some(&budget)).unwrap(), (None, 0));
     }
 
     #[test]
