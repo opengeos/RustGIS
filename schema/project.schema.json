@@ -1551,6 +1551,7 @@
           "layer-tone",
           "layer-tone-mask",
           "layer-joins",
+          "gpkg-not-whole",
           "layer-credit",
           "layer-credit-sources",
           "add-data-credit",
@@ -1562,7 +1563,6 @@
           "line-arrows",
           "line-gradients",
           "line-gradient-expressions",
-          "size-legend-values",
           "tile-resampling",
           "tile-source-style",
           "pmtiles-flavour",
@@ -1624,7 +1624,8 @@
           "blend-tones",
           "select-table",
           "delete-table-rows",
-          "raster-color-stops"
+          "raster-color-stops",
+          "size-legend-values"
         ],
         "type": "string"
       },
@@ -1846,6 +1847,7 @@
     "layer-tone",
     "layer-tone-mask",
     "layer-joins",
+    "gpkg-not-whole",
     "layer-credit",
     "layer-credit-sources",
     "add-data-credit",
@@ -1857,7 +1859,6 @@
     "line-arrows",
     "line-gradients",
     "line-gradient-expressions",
-    "size-legend-values",
     "tile-resampling",
     "tile-source-style",
     "pmtiles-flavour",
@@ -1919,7 +1920,8 @@
     "blend-tones",
     "select-table",
     "delete-table-rows",
-    "raster-color-stops"
+    "raster-color-stops",
+    "size-legend-values"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2
