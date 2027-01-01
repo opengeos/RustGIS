@@ -7434,7 +7434,35 @@ pub(crate) fn style_read_notices<'a>(
             ));
         }
     }
+    notices.extend(legend_values_undrawn(&layers, &styles));
     notices
+}
+
+/// The values a file chooses for legends of sizes past the most a legend draws, which the command
+/// refuses: they are kept in the file, and no row stands for them (#3388).
+fn legend_values_undrawn(
+    layers: &[&rustgis_map::Layer],
+    styles: &[&project::StyleItem],
+) -> Option<(rustgis_data::loss::LossCode, notice_text::NoticeText)> {
+    use notice_text::NoticeText;
+    use rustgis_map::{Renderer, symbol_by::MAX_LEGEND_VALUES};
+    let of_style = |s: &project::StyleItem| match &s.renderer {
+        Renderer::Proportional { legend_values, .. } => legend_values.len(),
+        _ => 0,
+    };
+    let read = layers.iter().map(|l| (&l.name, l.legend_values().len())).chain(styles.iter().map(|s| (&s.name, of_style(s))));
+    let (mut n, mut names) = (0usize, Vec::new());
+    for (name, count) in read.filter(|(_, count)| *count > MAX_LEGEND_VALUES) {
+        n = n.saturating_add(count - MAX_LEGEND_VALUES);
+        names.push(format!("'{}'", project::short_name(name)).into());
+    }
+    (n > 0).then(|| {
+        let text = NoticeText::format(
+            "{n} legend value(s) in {names} not drawn: a legend of sizes draws the {limit} smallest of those chosen",
+            [("n", n.to_string().into()), ("names", NoticeText::list_capped(names)), ("limit", MAX_LEGEND_VALUES.to_string().into())],
+        );
+        (rustgis_data::loss::LossCode::DroppedOverLimit, text)
+    })
 }
 
 /// Fill or outline levels read otherwise and settings that didn't read, each named only for the

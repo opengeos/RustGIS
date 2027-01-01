@@ -1240,9 +1240,9 @@ fn legend_values_param(p: &Value) -> Result<Option<Vec<f64>>, String> {
         Some(Value::Array(a)) => a.iter().map(|v| v.as_f64().filter(|v| v.is_finite())).collect::<Option<Vec<f64>>>(),
         Some(_) => None,
     };
-    let mut values = values
-        .filter(|v| v.len() <= MAX_LEGEND_VALUES)
-        .ok_or_else(|| format!("legendValues is a list of 1 to {MAX_LEGEND_VALUES} numbers, or null for the legend's own"))?;
+    let mut values = values.filter(|v| v.len() <= MAX_LEGEND_VALUES).ok_or_else(|| {
+        format!("legendValues is a list of 1 to {MAX_LEGEND_VALUES} numbers, or null or an empty list for the legend's own")
+    })?;
     values.sort_by(f64::total_cmp);
     values.dedup();
     Ok(Some(values))

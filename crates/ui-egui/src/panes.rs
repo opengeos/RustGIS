@@ -8857,16 +8857,16 @@ fn legend_values_row(app: &mut RustGisApp, ui: &mut Ui, id: u32, field: &str, va
         ui.data_mut(|d| d.insert_temp(key, (text, edit, false)));
     }
     if bad {
-        ui.label(egui::RichText::new(tl!("Type up to six numbers separated by commas")).size(11.5).color(t.red));
+        ui.label(egui::RichText::new(tl!("Type up to six numbers, like 1000, 5000, 10000")).size(11.5).color(t.red));
     }
 }
 
-/// Numbers typed with spaces, commas or semicolons between them; `None` when one doesn't read, or
-/// starts with a zero before another digit: the `000` of 1,000,000, whose commas group its digits.
+/// Numbers typed with a semicolon, or a comma and a space, between them; `None` when one doesn't
+/// read. A comma or a space alone may group a number's digits (1,250,500) or be its decimal mark
+/// (0,5), so neither parts two numbers.
 fn parse_numbers(text: &str) -> Option<Vec<f64>> {
-    let grouped = |p: &str| p.len() > 1 && p.starts_with('0') && p.as_bytes()[1].is_ascii_digit();
-    let number = |p: &str| p.parse().ok().filter(|v: &f64| v.is_finite() && !grouped(p));
-    text.split([' ', ',', ';']).filter(|p| !p.is_empty()).map(number).collect()
+    let number = |p: &str| p.parse().ok().filter(|v: &f64| v.is_finite());
+    text.split(';').flat_map(|t| t.trim_end_matches(',').split(", ")).map(str::trim).filter(|p| !p.is_empty()).map(number).collect()
 }
 
 /// A marker size in points, from 0 to `most`.
@@ -13877,12 +13877,12 @@ pub(crate) mod tests {
             h.key_press(Key::Enter);
             h.run_steps(3);
         };
-        let wrong = "Type up to six numbers separated by commas";
+        let wrong = "Type up to six numbers, like 1000, 5000, 10000";
         let steps = h.state().session.undo_depth();
         write(&mut h, "5000000; 1000000, 10000000");
         assert_eq!((values(&h), h.state().session.undo_depth()), (vec![1e6, 5e6, 1e7], steps + 1));
         assert!(h.query_by_label(wrong).is_none());
-        for bad in ["1, many", "1 2 3 4 5 6 7", "1,000,000"] {
+        for bad in ["1, many", "1, 2, 3, 4, 5, 6, 7", "1,000,000", "1,250,500", "1 250 500", "0,5"] {
             write(&mut h, bad);
             assert_eq!((values(&h), h.state().session.undo_depth()), (vec![1e6, 5e6, 1e7], steps + 1), "{bad}");
             h.get_by_label(wrong);

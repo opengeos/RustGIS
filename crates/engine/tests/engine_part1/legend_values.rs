@@ -138,3 +138,27 @@ fn legend_values_read_back_and_are_required() {
     s.run("layer.sizeBy", &json!({"layer": "towns", "legendValues": []})).unwrap();
     assert!(!requires(&s.project));
 }
+
+/// A file edited by hand may choose more values than a legend draws, in any order: they read
+/// smallest first and once each, and the ones left out are said, with how many and where.
+#[test]
+fn a_files_legend_values_are_sorted_and_the_ones_past_six_are_said() {
+    let fixture: Value = serde_json::from_str(include_str!("../../../../schema/fixtures/size_legend_values.rgis")).unwrap();
+    let open = |values: Value| {
+        let mut file = fixture.clone();
+        let layer = &mut file["maps"][0]["layers"][0];
+        let own = layer["renderer"]["Proportional"]["legend_values"].as_array_mut().expect("the fixture's values");
+        *own = values.as_array().unwrap().clone();
+        let mut s = new_session(Project::default());
+        let mark = s.notice_mark();
+        s.run("project.openText", &json!({"text": file.to_string()})).unwrap();
+        let said: Vec<String> =
+            s.notices_since(mark).iter().map(|n| n.text.to_string()).filter(|t| t.contains("legend value(s)")).collect();
+        (s.map().layers[0].legend_values().to_vec(), said)
+    };
+    assert_eq!(open(json!([6e6, 1e6, 5e6, 1e6, 2e6, 4e6, 3e6])), (vec![1e6, 2e6, 3e6, 4e6, 5e6, 6e6], Vec::new()));
+    let (kept, said) = open(json!([8e6, 7e6, 6e6, 1e6, 5e6, 2e6, 4e6, 3e6]));
+    assert_eq!(kept.len(), 8, "nothing is taken from the file");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("2 legend value(s) in 'towns' not drawn"), "{said:?}");
+}

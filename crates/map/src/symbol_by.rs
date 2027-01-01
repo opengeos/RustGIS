@@ -114,12 +114,21 @@ pub struct SizeBy {
     pub scaling: SizeScaling,
     /// The values its legend rows stand for, smallest first (#3388); none: `min`, the middle and
     /// `max`. At most [`MAX_LEGEND_VALUES`] are drawn.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_legend_values")]
     pub legend_values: Vec<f64>,
 }
 
 /// The most values a legend of sizes or widths can be told to draw.
 pub const MAX_LEGEND_VALUES: usize = 6;
+
+/// Reads a legend's values as the command leaves them: smallest first, each once. Those past
+/// [`MAX_LEGEND_VALUES`] are kept and not drawn, which opening the file says.
+pub(crate) fn de_legend_values<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<f64>, D::Error> {
+    let mut values = Vec::<f64>::deserialize(d)?;
+    values.sort_by(f64::total_cmp);
+    values.dedup();
+    Ok(values)
+}
 
 /// The values chosen for a legend of sizes, of `own` as saved; `None` when none are, and the legend
 /// draws the range's ends and middle.

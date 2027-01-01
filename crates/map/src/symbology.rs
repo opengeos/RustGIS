@@ -1333,7 +1333,7 @@ pub enum Renderer {
         max: f64,
         /// The values its legend draws a marker for, smallest first (#3388); none: `min`, the middle
         /// and `max`. At most [`crate::symbol_by::MAX_LEGEND_VALUES`] are drawn.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::symbol_by::de_legend_values")]
         legend_values: Vec<f64>,
     },
 }
