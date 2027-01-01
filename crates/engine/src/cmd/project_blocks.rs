@@ -125,8 +125,10 @@ pub(super) fn run(
         said.extend(written.into_iter().map(|n| (n, false)));
         let then: super::super::workflows::Then = Box::new(|s, v| {
             let id = v.get("layer").and_then(serde_json::Value::as_u64).and_then(|id| u32::try_from(id).ok());
-            if let Some(layer) = id.and_then(|id| s.map().layer(id)) {
-                v["name"] = json!(layer.name);
+            if let Some(layer) = id.and_then(|id| s.map().layer(id))
+                && let Some(o) = v.as_object_mut()
+            {
+                o.insert("name".into(), json!(layer.name));
             }
         });
         in_blocks::file_layer_with_info(

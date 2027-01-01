@@ -1765,30 +1765,11 @@ fn stats(
     };
     // Bounds: the full image's edges, sampled (a projected square isn't square in degrees).
     let t = layout.transform;
-    let (w, h) = (f64::from(full.width), f64::from(full.height));
-    let mut lon = (f64::MAX, f64::MIN);
-    let mut lat = (f64::MAX, f64::MIN);
-    for i in 0..=8 {
-        let f = f64::from(i) / 8.0;
-        for (px, py) in [(f * w, 0.0), (f * w, h), (0.0, f * h), (w, f * h)] {
-            let c = Coord::new(t.origin_x + px * t.pixel_width, t.origin_y + py * t.pixel_height);
-            if let Some(ll) = transformer.to_lonlat(c) {
-                lon = (lon.0.min(ll.x), lon.1.max(ll.x));
-                lat = (lat.0.min(ll.y), lat.1.max(ll.y));
-            }
-        }
-    }
-    if lon.0 > lon.1 || lat.0 > lat.1 {
-        // An orthographic disk can lie wholly inside the image with none of its edges on the globe.
-        let extent = rustgis_data::raster::extent_of(&t, &transformer, full.width, full.height);
-        if extent.is_empty() {
-            done(Err(message_with_address(&url, "the GeoTIFF's corners aren't on the globe")));
-            return;
-        }
-        lon = (extent.min_x, extent.max_x);
-        lat = (extent.min_y, extent.max_y);
-    }
-    let bounds = [lon.0.max(-180.0), lat.0.max(-85.05), lon.1.min(180.0), lat.1.min(85.05)];
+    let (w, _h) = (f64::from(full.width), f64::from(full.height));
+    let Some(bounds) = cog_bounds(&t, &transformer, full.width, full.height) else {
+        done(Err(message_with_address(&url, "the GeoTIFF's corners aren't on the globe")));
+        return;
+    };
     let merc = {
         let a = rustgis_geom::lonlat_to_merc(Coord::new(bounds[0], bounds[1]));
         let b = rustgis_geom::lonlat_to_merc(Coord::new(bounds[2], bounds[3]));
@@ -3749,6 +3730,85 @@ fn strip_request_answered(strip_read: &Arc<StripRead>, k: usize, r: Result<Vec<u
             }
         }
     }
+}
+
+fn cog_bounds(t: &rustgis_data::raster::GeoTransform, transformer: &Transformer, width: u32, height: u32) -> Option<[f64; 4]> {
+    let (w, h) = (f64::from(width), f64::from(height));
+    let mut lon = (f64::MAX, f64::MIN);
+    let mut lat = (f64::MAX, f64::MIN);
+    let sample = |px: f64, py: f64| transformer.to_lonlat(Coord::new(t.origin_x + px * t.pixel_width, t.origin_y + py * t.pixel_height));
+    let expand = |lon: &mut (f64, f64), lat: &mut (f64, f64), ll: Coord| {
+        *lon = (lon.0.min(ll.x), lon.1.max(ll.x));
+        *lat = (lat.0.min(ll.y), lat.1.max(ll.y));
+    };
+    for i in 0..=8 {
+        let f = f64::from(i) / 8.0;
+        for (px, py) in [(f * w, 0.0), (f * w, h), (0.0, f * h), (w, f * h)] {
+            if let Some(ll) = sample(px, py) {
+                expand(&mut lon, &mut lat, ll);
+            }
+        }
+    }
+    if lon.0 > lon.1 || lat.0 > lat.1 {
+        // An orthographic disk can lie wholly inside the image with none of its edges on the globe.
+        let extent = rustgis_data::raster::extent_of(t, transformer, width, height);
+        if extent.is_empty() {
+            return None;
+        }
+        lon = (extent.min_x, extent.max_x);
+        lat = (extent.min_y, extent.max_y);
+        // Refine the disk's limb by bisecting between valid and invalid interior grid samples so
+        // polar latitudes between sample rows aren't clipped.
+        const N: usize = 16;
+        let pt = |i: usize, j: usize| (w * i as f64 / N as f64, h * j as f64 / N as f64);
+        let mut grid = [[None; N + 1]; N + 1];
+        for (j, row) in grid.iter_mut().enumerate() {
+            for (i, cell) in row.iter_mut().enumerate() {
+                let (px, py) = pt(i, j);
+                *cell = sample(px, py);
+                if let Some(ll) = *cell {
+                    expand(&mut lon, &mut lat, ll);
+                }
+            }
+        }
+        let mut bisect = |mut inside: (f64, f64), mut outside: (f64, f64)| {
+            for _ in 0..20 {
+                let mid = (0.5 * (inside.0 + outside.0), 0.5 * (inside.1 + outside.1));
+                if let Some(ll) = sample(mid.0, mid.1) {
+                    expand(&mut lon, &mut lat, ll);
+                    inside = mid;
+                } else {
+                    outside = mid;
+                }
+            }
+        };
+        for (j, row) in grid.iter().enumerate() {
+            for (i, cell) in row.iter().enumerate() {
+                let cur = cell.is_some();
+                if let Some(right) = row.get(i + 1)
+                    && cur != right.is_some()
+                {
+                    let (a, b) = (pt(i, j), pt(i + 1, j));
+                    if cur {
+                        bisect(a, b);
+                    } else {
+                        bisect(b, a);
+                    }
+                }
+                if let Some(below) = grid.get(j + 1).and_then(|r| r.get(i))
+                    && cur != below.is_some()
+                {
+                    let (a, b) = (pt(i, j), pt(i, j + 1));
+                    if cur {
+                        bisect(a, b);
+                    } else {
+                        bisect(b, a);
+                    }
+                }
+            }
+        }
+    }
+    Some([lon.0.max(-180.0), lat.0.max(-85.05), lon.1.min(180.0), lat.1.min(85.05)])
 }
 
 #[cfg(test)]
@@ -6502,5 +6562,35 @@ mod tests {
         let empty = crate::cache::Validators::default();
         assert!(!with_etag.same_file(&empty));
         assert!(with_etag.same_file(&with_etag));
+    }
+
+    #[test]
+    fn orthographic_disk_inside_image_bounds_reach_polar_limb() {
+        let transformer =
+            rustgis_data::raster::Crs::parse("+proj=ortho +lat_0=0 +lon_0=0 +datum=WGS84 +units=m").unwrap().transformer().unwrap();
+        let t = rustgis_data::raster::GeoTransform {
+            origin_x: -7_500_000.0,
+            pixel_width: 15_000_000.0 / 160.0,
+            origin_y: 7_500_000.0,
+            pixel_height: -15_000_000.0 / 160.0,
+        };
+        let bounds = cog_bounds(&t, &transformer, 160, 160).expect("disk inside image has valid bounds");
+        assert!(bounds[0] <= -89.0, "west limb should reach ~-90 deg: {bounds:?}");
+        assert!(bounds[2] >= 89.0, "east limb should reach ~+90 deg: {bounds:?}");
+        assert!(bounds[1] <= -85.0, "south limb should reach polar limit: {bounds:?}");
+        assert!(bounds[3] >= 85.0, "north limb should reach polar limit: {bounds:?}");
+    }
+
+    #[test]
+    fn off_globe_geotiff_bounds_are_refused() {
+        let transformer =
+            rustgis_data::raster::Crs::parse("+proj=ortho +lat_0=0 +lon_0=0 +datum=WGS84 +units=m").unwrap().transformer().unwrap();
+        let t = rustgis_data::raster::GeoTransform {
+            origin_x: 20_000_000.0,
+            pixel_width: 100_000.0,
+            origin_y: 30_000_000.0,
+            pixel_height: -100_000.0,
+        };
+        assert!(cog_bounds(&t, &transformer, 16, 16).is_none());
     }
 }
