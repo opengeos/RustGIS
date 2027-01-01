@@ -530,19 +530,18 @@ fn compatible(
             l.dataset.geometry_type.label()
         ));
     }
-    let mut required: Vec<&str> = l.renderer.field().into_iter().collect();
-    required.extend(l.marker_rotation.as_ref().map(|m| m.field.as_str()));
-    required.extend(l.size_by.as_ref().map(|s| s.field.as_str()));
-    required.extend(l.extrusion.as_ref().and_then(|e| e.field.as_deref()));
-    required.extend(l.extrusion.as_ref().and_then(|e| e.base_field.as_deref()));
-    if let Some(d) = &l.diagram {
-        required.extend(d.categories.iter().map(|c| c.field.as_str()));
+    // Check even hidden classes: turning labels back on must still work.
+    use rustgis_map::FieldRead;
+    let mut required = Vec::new();
+    let mut numeric = Vec::new();
+    for field in l.named_fields().chain(l.labels.in_order().flat_map(|class| class.named_fields())) {
+        match field {
+            FieldRead::Fallback(_) => continue,
+            FieldRead::Number(name) => numeric.push(name),
+            FieldRead::Value(_) => {}
+        }
+        required.push(field.name());
     }
-    required.extend(l.labels.in_order().filter(|c| c.by.text.is_none()).map(|c| c.field.as_str()));
-    // The fields a callout's line starts at (#4558). Like the label text field above, whatever the
-    // labels' state: turned on later they would draw without their lines, and nothing would say so.
-    required.extend(l.labels.in_order().filter(|c| c.callout.is_some()).flat_map(|c| c.callout_from.iter().flatten().map(String::as_str)));
-    required.extend(l.time.as_ref().map(|t| t.field.as_str()));
     let candidate = Dataset::new("", geometry, fields.to_vec());
     // A name reads the first field it matches ignoring case, as the engine reads it everywhere.
     let read_before = |name: &str| l.dataset.field_index(name).and_then(|i| l.dataset.fields.get(i));
@@ -565,19 +564,6 @@ fn compatible(
             moved.join(", ")
         ));
     }
-    let mut numeric: Vec<&str> = Vec::new();
-    if matches!(l.renderer, rustgis_map::symbology::Renderer::Graduated { .. } | rustgis_map::symbology::Renderer::Proportional { .. }) {
-        numeric.extend(l.renderer.field());
-    }
-    numeric.extend(l.marker_rotation.as_ref().map(|m| m.field.as_str()));
-    numeric.extend(l.size_by.as_ref().map(|s| s.field.as_str()));
-    numeric.extend(l.extrusion.as_ref().and_then(|e| e.field.as_deref()));
-    numeric.extend(l.extrusion.as_ref().and_then(|e| e.base_field.as_deref()));
-    if let Some(d) = &l.diagram {
-        numeric.extend(d.categories.iter().map(|c| c.field.as_str()));
-    }
-    // The fields a callout's line starts at are numbers while the map draws its line (#4558).
-    numeric.extend(l.labels.in_order().filter(|c| c.callout.is_some()).flat_map(|c| c.callout_from.iter().flatten().map(String::as_str)));
     // And what a priority reads (#4826), which would rank none by text such as "1,200".
     let ranks: Vec<_> = l.labels.in_order().filter_map(|c| query::parse_fields(c.priority.as_deref()?, &l.dataset).ok()).collect();
     let ranking = |i: usize| ranks.iter().any(|e| query::reads_field(e, i));
@@ -683,8 +669,7 @@ fn compatible(
         check(&filter.where_)?;
     }
     for class in l.labels.in_order() {
-        let by = &class.by;
-        for e in [&class.where_, &by.text, &by.size, &by.color, &by.angle, &class.priority].into_iter().filter_map(|e| e.as_deref()) {
+        for e in class.expressions() {
             check(e)?;
         }
     }
@@ -865,6 +850,25 @@ fn reload_tiles(s: &mut Session, p: &Value) -> CmdResult {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use rustgis_data::loss::{Counted, Finder, Note, Notes, Tally};
+
+    #[test]
+    fn a_replacement_must_keep_the_label_guide_key() {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+        use rustgis_map::symbology::LabelGuide;
+
+        let name = Field::new("name", FieldType::Text);
+        let key = Field::new("route", FieldType::Text);
+        let ds = Dataset::new("stops", GeometryType::Point, vec![name.clone(), key.clone()]);
+        let mut layer = rustgis_map::Layer::new(1, ds);
+        layer.labels.default.field = "name".into();
+        layer.labels.default.guide = Some(LabelGuide { layer: "lines".into(), field: Some("route".into()) });
+        let check = |layer: &rustgis_map::Layer, fields: &[Field]| super::compatible(layer, GeometryType::Point, fields, "stops.fgb");
+        assert!(check(&layer, &[name.clone(), key]).is_ok());
+        let missing = check(&layer, std::slice::from_ref(&name)).unwrap_err();
+        assert!(missing.contains("route"), "{missing}");
+        layer.labels.default.guide = Some(LabelGuide { layer: "lines".into(), field: None });
+        assert!(check(&layer, &[name]).is_ok());
+    }
 
     #[test]
     fn a_replacement_without_the_callout_line_fields_is_refused() {
