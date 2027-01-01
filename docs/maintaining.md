@@ -1225,7 +1225,8 @@ packaging/package.sh <version>  # writes dist/ for the host platform
 
 A maintainer's `automerge` label approves a pull request and adds it to the merge queue once its
 required checks pass. The labeller needs write access, and can't use it on their own pull request
-(unless the workflow runs as them). Pushing again or removing the label turns auto-merge off and dismisses the approval the label gave.
+(unless the workflow runs as them). Pushing again removes the label. Whenever it comes off,
+auto-merge is turned off and the approval it gave is dismissed.
 
 A maintainer's `claude-autofix` label has Claude bring a pull request up to date: it merges the base
 branch and resolves any conflicts, then fixes the open review comments it agrees with, replies to
