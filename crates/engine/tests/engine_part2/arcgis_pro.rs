@@ -28,6 +28,27 @@ fn arcgis_no_renderer_opens_data_and_undo_removes_the_map() {
 }
 
 #[test]
+fn arcgis_keeps_a_non_spatial_source_as_a_table() {
+    let f = Folder::new("standalone-table");
+    std::fs::write(f.0.join("towns.csv"), "name,population\nLima,7\n").unwrap();
+    let mut towns = layer();
+    towns["featureTable"]["dataConnection"]["dataset"] = json!("towns.csv");
+    let mut s = new_session(Project::default());
+    let maps = s.project.maps.len();
+    let out = s.run(ID, &params(&f, towns)).unwrap();
+    assert_eq!(out["layers"], json!([]), "the table must not get a placeholder layer");
+    assert!(s.map().layers.is_empty());
+    assert_eq!(s.project.tables.len(), 1);
+    assert_eq!(s.project.tables[0].dataset.features.len(), 1);
+    assert!(out["notes"].as_array().unwrap().iter().any(|note| {
+        note["layer"] == "Towns" && note["kind"] == "approximated" && note["text"].as_str().unwrap().contains("standalone table")
+    }));
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project.maps.len(), maps);
+    assert!(s.project.tables.is_empty());
+}
+
+#[test]
 fn arcgis_feature_dataset_json() {
     let f = Folder::new("dataset-json");
     let mut towns = layer();

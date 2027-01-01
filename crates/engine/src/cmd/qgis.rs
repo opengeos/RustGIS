@@ -379,6 +379,7 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
     for (index, layer) in tree_layers.chain(project.main_annotations.iter().map(|l| (None, l))) {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let before: std::collections::HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
+        let tables_before = tables_imported;
         let tiles = s.map().tiles.len();
         // The tiles a web tile layer landed on the map as, when it is one.
         let mut landed_on = None;
@@ -397,7 +398,7 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
         {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
-        if arcgis && !matches!(result, Ok(Some(_))) && s.map().layers.len() == before.len() {
+        if arcgis && !matches!(result, Ok(Some(_))) && s.map().layers.len() == before.len() && tables_imported == tables_before {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             if result.is_err() {
                 report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisLayer, super::arcgis_pro::source_failure(layer));
@@ -482,7 +483,7 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
     let notes: Vec<Value> = report.notes.iter().map(note_json).collect();
     if arcgis {
         super::arcgis_pro::notify(s, &report);
-        if added.is_empty() {
+        if added.is_empty() && tables_imported == 0 {
             return Err("No ArcGIS Pro layer could be opened".into());
         }
     } else if !report.notes.is_empty() {
