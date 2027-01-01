@@ -162,3 +162,20 @@ fn a_files_legend_values_are_sorted_and_the_ones_past_six_are_said() {
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("2 legend value(s) in 'towns' not drawn"), "{said:?}");
 }
+
+/// Sizes by a field kept unused, as under a single symbol, are said too: their legend draws them
+/// again once they are used.
+#[test]
+fn legend_values_past_six_are_said_of_sizes_kept_unused() {
+    let mut file: Value = serde_json::from_str(include_str!("../../../../schema/fixtures/size_legend_values.rgis")).unwrap();
+    let layers = file["maps"][0]["layers"].as_array_mut().unwrap();
+    let (single, mut by) = (layers[1]["renderer"].clone(), layers[1]["size_by"].clone());
+    by["legend_values"] = json!([1, 2, 3, 4, 5, 6, 7]);
+    (layers[0]["renderer"], layers[0]["size_by"]) = (single, by);
+    let mut s = new_session(Project::default());
+    let mark = s.notice_mark();
+    s.run("project.openText", &json!({"text": file.to_string()})).unwrap();
+    assert!(s.map().layers[0].legend_values().is_empty(), "not in use");
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.to_string()).collect();
+    assert!(said.iter().any(|t| t.contains("1 legend value(s) in 'towns' not drawn")), "{said:?}");
+}

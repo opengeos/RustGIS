@@ -7439,21 +7439,24 @@ pub(crate) fn style_read_notices<'a>(
 }
 
 /// The values a file chooses for legends of sizes past the most a legend draws, which the command
-/// refuses: they are kept in the file, and no row stands for them (#3388).
+/// refuses: they are kept in the file, and no row stands for them (#3388). A size by field kept
+/// unused counts too, as its legend would draw once it is used again.
 fn legend_values_undrawn(
     layers: &[&rustgis_map::Layer],
     styles: &[&project::StyleItem],
 ) -> Option<(rustgis_data::loss::LossCode, notice_text::NoticeText)> {
     use notice_text::NoticeText;
     use rustgis_map::{Renderer, symbol_by::MAX_LEGEND_VALUES};
-    let of_style = |s: &project::StyleItem| match &s.renderer {
-        Renderer::Proportional { legend_values, .. } => legend_values.len(),
+    let past = |values: &[f64]| values.len().saturating_sub(MAX_LEGEND_VALUES);
+    let of = |renderer: &Renderer| match renderer {
+        Renderer::Proportional { legend_values, .. } => past(legend_values),
         _ => 0,
     };
-    let read = layers.iter().map(|l| (&l.name, l.legend_values().len())).chain(styles.iter().map(|s| (&s.name, of_style(s))));
+    let of_layer = |l: &rustgis_map::Layer| of(&l.renderer) + l.size_by.as_ref().map_or(0, |by| past(&by.legend_values));
+    let read = layers.iter().map(|l| (&l.name, of_layer(l))).chain(styles.iter().map(|s| (&s.name, of(&s.renderer))));
     let (mut n, mut names) = (0usize, Vec::new());
-    for (name, count) in read.filter(|(_, count)| *count > MAX_LEGEND_VALUES) {
-        n = n.saturating_add(count - MAX_LEGEND_VALUES);
+    for (name, more) in read.filter(|(_, more)| *more > 0) {
+        n = n.saturating_add(more);
         names.push(format!("'{}'", project::short_name(name)).into());
     }
     (n > 0).then(|| {
