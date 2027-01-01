@@ -3,8 +3,9 @@ use super::*;
 use crate::cmd::reads::{read_ahead, read_land};
 use rustgis_analysis::control::Control;
 
-fn said(s: &Session) -> Vec<String> {
-    s.notices.iter().map(|n| n.text.clone()).collect()
+/// Each notice, with its loss code.
+fn said(s: &Session) -> Vec<(String, Option<rustgis_data::loss::LossCode>)> {
+    s.notices.iter().map(|n| (n.text.clone(), n.loss())).collect()
 }
 
 /// What `stac.collections` and `stac.addAsset` ask of a STAC server is read on a thread, with Cancel, and
@@ -51,7 +52,7 @@ fn stac_collections_and_items_are_read_on_their_thread() {
         }
         assert!(s.map().layers.is_empty(), "{command} {path}");
         assert_eq!(said(&s), said(&here), "{command} {path}");
-        assert!(said(&s).iter().any(|n| n.contains("anonymous")), "{command} {path}: {:?}", said(&s));
+        assert!(said(&s).iter().any(|(n, _)| n.contains("anonymous")), "{command} {path}: {:?}", said(&s));
 
         // Cancelled before it asks, nothing is asked: the server still answers the command after.
         let q = ask();
@@ -109,6 +110,7 @@ fn a_long_stac_listing_is_parsed_on_its_thread_with_cancel() {
         assert!(s.notices.is_empty(), "{path}: {:?}", said(&s));
         assert_eq!(read_land(&mut s, read).unwrap(), answer, "{path}");
         assert_eq!(said(&s), said(&here), "{path}");
+        assert!(said(&s).iter().all(|(_, loss)| loss.is_some()), "{path}: {:?}", said(&s));
 
         for look in 1..=looks {
             let mut s = Session::new(Project::default());
