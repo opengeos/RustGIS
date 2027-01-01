@@ -194,13 +194,13 @@ pub(crate) fn command(app: &mut RustGisApp, p: &Value) -> Result<Value, String> 
     Ok(json!({"name": app.setup.name(), "everything": app.setup.everything(), "mine": mine(app)}))
 }
 
-/// Opens the setup of [`BUILT_IN`] named `id`, as its file would be.
+/// Opens the setup of [`BUILT_IN`] named `id`, as its file would be: with every group of its tabs.
 fn open_built_in(app: &mut RustGisApp, id: &Value) -> Result<(), String> {
     let (_, name, tabs) = BUILT_IN.iter().find(|(i, ..)| id.as_str() == Some(*i)).ok_or_else(|| {
         let ids = BUILT_IN.map(|(id, ..)| id).join(", ");
         i18n::fmt("builtIn is one of: {names}", &[("names", &ids)])
     })?;
-    let setup = json!({"format": FORMAT, "version": VERSION, "name": tl!(*name), "interface": {"tabs": tabs, "tab": "Home"}});
+    let setup = json!({"format": FORMAT, "version": VERSION, "name": tl!(*name), "interface": {"tabs": tabs, "groups": {}, "tab": "Home"}});
     open_text(app, tl!(*name), tl!(*name), &setup.to_string())
 }
 
@@ -215,7 +215,8 @@ fn set_mine(app: &mut RustGisApp, list: &Value) -> Result<(), String> {
     let known = |v: &Value| OWN_PARTS.into_iter().find(|part| v.as_str() == Some(*part));
     let parts: Option<Vec<&str>> = list.as_array().and_then(|list| list.iter().map(known).collect());
     let parts = parts.ok_or_else(|| i18n::fmt("mine is a list of: {names}", &[("names", &OWN_PARTS.join(", "))]))?;
-    let parts = parts.join(",");
+    // Each once, in one order.
+    let parts = OWN_PARTS.into_iter().filter(|part| parts.contains(part)).collect::<Vec<_>>().join(",");
     if let Some(save) = &app.services.save_pref {
         save(MINE, &parts);
     }
@@ -351,7 +352,7 @@ fn open_text(app: &mut RustGisApp, file: &str, stem: &str, text: &str) -> Result
     lay_over(app);
     let mut read = Read::default();
     // The extensions first: they bring tabs the setup may name.
-    read_settings(app, &mut read, &setup);
+    read_settings(app, &mut read, &setup, &mine(app));
     if let Some(on) = read.prefs.get(crate::extensionsui::SETTING) {
         *app.setup.extensions.borrow_mut() = std::mem::take(&mut read.extensions);
         app.setup.overlay.borrow_mut().insert(crate::extensionsui::SETTING.into(), on.clone());
@@ -471,9 +472,9 @@ fn own_pref(app: &RustGisApp, key: &str) -> Option<String> {
     app.setup.own.as_ref().and_then(|(load, _)| load.as_ref()).and_then(|load| load(key))
 }
 
-fn read_settings(app: &RustGisApp, read: &mut Read, setup: &Value) {
+/// Reads the settings of `setup`, but for the parts that are `mine`.
+fn read_settings(app: &RustGisApp, read: &mut Read, setup: &Value, mine: &[&'static str]) {
     let Some(settings) = part(read, setup, "settings") else { return };
-    let mine = mine(app);
     for (key, value) in settings {
         let named_part = if key == "worldviewDetail" { "worldview" } else { key };
         if let Some(part) = mine.iter().find(|part| **part == named_part) {
@@ -873,7 +874,8 @@ fn replaceable(app: &mut RustGisApp, path: &std::path::Path) -> Result<(), Strin
     let setup = parse(&text)?;
     // Read with every extension on: the tab and groups of one that is off are ones this version knows.
     let was = app.session.replace_extensions(extensions::State::default());
-    read_settings(app, &mut read, &setup);
+    // All of it counts, also what the user keeps as their own.
+    read_settings(app, &mut read, &setup, &[]);
     read_map(&mut read, &setup);
     read_interface(app, &mut read, &setup);
     app.session.replace_extensions(was);
@@ -955,7 +957,19 @@ fn asked_ribbon(app: &RustGisApp, p: &Value) -> Result<Option<ribbon::HiddenOnRi
     if interface.is_empty() {
         return Ok(None);
     }
+    let lists = |v: &Value| v.as_object().is_some_and(|by_tab| by_tab.values().all(Value::is_array));
+    if interface.iter().any(|(key, v)| if key == "tabs" { !v.is_array() } else { !lists(v) }) {
+        return Err(tl!("tabs is a list of tabs, and groups has a list of groups for each tab").into());
+    }
     let mut read = Read::default();
+    // What is a plugin's is known here, but no setup holds it.
+    let by_tab = interface.get("groups").and_then(Value::as_object);
+    let in_groups = by_tab
+        .into_iter()
+        .flatten()
+        .flat_map(|(tab, list)| list.as_array().into_iter().flatten().filter_map(Value::as_str).chain([tab.as_str()]));
+    let in_tabs = interface.get("tabs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    in_tabs.chain(in_groups).filter(|name| name.starts_with("plugin:")).for_each(|name| read.skip(name));
     read_interface(app, &mut read, &json!({"interface": interface}));
     if !read.skipped.is_empty() {
         return Err(i18n::fmt("No such tab or group: {names}", &[("names", &read.names())]));
@@ -972,7 +986,7 @@ fn shown_on_ribbon(app: &RustGisApp, (hidden_tabs, hidden_groups): &ribbon::Hidd
     let mut by_tab = Map::new();
     for tab in tabs.clone() {
         let hidden = |g: &str| hidden_groups.iter().any(|(t, h)| *t == tab && h == g);
-        let all: Vec<(String, String)> = groups::of_tab(app, &tab).into_iter().filter(|(id, _)| !id.starts_with("plugin:")).collect();
+        let all: Vec<(String, String)> = own_groups(app, &tab);
         if all.iter().any(|(id, _)| hidden(id)) {
             by_tab.insert(tab.clone(), all.into_iter().map(|(id, _)| id).filter(|id| !hidden(id)).collect());
         }
@@ -985,6 +999,11 @@ fn own_tabs(app: &RustGisApp) -> Vec<(String, String)> {
     let mut tabs = ribbon::all_tabs(app);
     tabs.retain(|(id, _)| !ribbon::FIXED_TABS.contains(&id.as_str()) && !id.starts_with("plugin:"));
     tabs
+}
+
+/// The groups of `tab` a setup can hide, as (id, caption): none of plugins'.
+fn own_groups(app: &RustGisApp, tab: &str) -> Vec<(String, String)> {
+    groups::of_tab(app, tab).into_iter().filter(|(id, _)| !id.starts_with("plugin:")).collect()
 }
 
 /// The setup file of what is set now, with the `chosen` parts and a ribbon without what is
@@ -1138,7 +1157,7 @@ pub(crate) fn mine_menu(app: &mut RustGisApp, ui: &mut Ui) {
 fn ribbon_editor(app: &RustGisApp, ui: &mut Ui, hidden: &mut ribbon::HiddenOnRibbon) {
     egui::CollapsingHeader::new(tl!("Choose the tabs and groups")).show(ui, |ui| {
         ui.weak(tl!("For the setup only: your ribbon stays as it is."));
-        match ribbon::ribbon_tree(ui, app, &own_tabs(app), hidden) {
+        match ribbon::ribbon_tree(ui, &own_tabs(app), |tab| own_groups(app, tab), hidden) {
             Some((tab, None)) => match hidden.0.iter().position(|t| *t == tab) {
                 Some(at) => drop(hidden.0.remove(at)),
                 None => hidden.0.push(tab),

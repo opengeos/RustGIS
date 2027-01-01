@@ -4550,17 +4550,17 @@ fn plugin_tab(app: &mut RustGisApp, ui: &mut Ui, plugin: &str) {
 pub(crate) type HiddenOnRibbon = (Vec<String>, Vec<(String, String)>);
 
 /// The ribbon's tabs as a tree of checkboxes, those `hidden` cleared: each tab's own, and an arrow
-/// that opens those of its groups, for vector and raster layers alike. Returns what was clicked: a
-/// tab, or a group of it.
+/// that opens those of its groups (`groups_of` it), for vector and raster layers alike. Returns what
+/// was clicked: a tab, or a group of it.
 pub(crate) fn ribbon_tree(
     ui: &mut Ui,
-    app: &RustGisApp,
     tabs: &[(String, String)],
+    groups_of: impl Fn(&str) -> Vec<(String, String)>,
     hidden: &HiddenOnRibbon,
 ) -> Option<(String, Option<String>)> {
     let mut clicked = None;
     for (tab, caption) in tabs {
-        if let Some(group) = ribbon_tab_row(ui, app, tab, caption, hidden) {
+        if let Some(group) = ribbon_tab_row(ui, tab, caption, &groups_of(tab), hidden) {
             clicked = Some((tab.clone(), group));
         }
     }
@@ -4568,11 +4568,10 @@ pub(crate) fn ribbon_tree(
 }
 
 /// A tab of [`ribbon_tree`]: `Some(None)` when its own checkbox was clicked, or the group whose was.
-fn ribbon_tab_row(ui: &mut Ui, app: &RustGisApp, tab: &str, caption: &str, hidden: &HiddenOnRibbon) -> Option<Option<String>> {
+fn ribbon_tab_row(ui: &mut Ui, tab: &str, caption: &str, groups: &[(String, String)], hidden: &HiddenOnRibbon) -> Option<Option<String>> {
     let mut clicked = None;
     let mut shown = !hidden.0.iter().any(|h| h == tab);
     use egui::collapsing_header::{CollapsingState, paint_default_icon};
-    let groups = groups::of_tab(app, tab);
     let mut state = CollapsingState::load_with_default_open(ui.ctx(), ui.make_persistent_id(("ribbon_tab_row", tab)), false);
     let row = ui.horizontal(|ui| {
         let arrow = ui.add_enabled_ui(!groups.is_empty(), |ui| state.show_toggle_button(ui, paint_default_icon)).inner;
@@ -4592,7 +4591,7 @@ fn ribbon_tab_row(ui: &mut Ui, app: &RustGisApp, tab: &str, caption: &str, hidde
         // Under the tab's name, past its checkbox. Only here: the arrow's own width is the indent too.
         ui.spacing_mut().indent = 40.0;
         state.show_body_indented(&row.response, ui, |ui| {
-            for (group, caption) in &groups {
+            for (group, caption) in groups {
                 let mut on = !hidden.1.iter().any(|(t, g)| t == tab && g == group);
                 if ui.checkbox(&mut on, caption.as_str()).clicked() {
                     clicked = Some(Some(group.clone()));
@@ -4616,7 +4615,7 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
         let mut all = all_tabs(app);
         all.retain(|(id, _)| !FIXED_TABS.contains(&id.as_str()));
         big_form_menu(ui, app, "settings", "Ribbon", "Choose which tabs and groups the ribbon shows.", move |ui, app| {
-            if let Some((tab, group)) = ribbon_tree(ui, app, &all, &hidden) {
+            if let Some((tab, group)) = ribbon_tree(ui, &all, |tab| groups::of_tab(app, tab), &hidden) {
                 let _ = app.run("ui.customizeRibbon", json!({"tab": tab, "group": group}));
             }
         });
