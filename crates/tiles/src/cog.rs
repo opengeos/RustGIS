@@ -3746,7 +3746,6 @@ fn cog_bounds(
     let mut lon = (f64::MAX, f64::MIN);
     let mut lat = (f64::MAX, f64::MIN);
     let mut any_off = false;
-    let mut sample_pt: Option<(f64, f64, Coord)> = None;
     let project = |px: f64, py: f64| transformer.to_lonlat(Coord::new(t.origin_x + px * t.pixel_width, t.origin_y + py * t.pixel_height));
     for i in 0..=8 {
         let f = f64::from(i) / 8.0;
@@ -3754,7 +3753,6 @@ fn cog_bounds(
             if let Some(ll) = project(px, py) {
                 lon = (lon.0.min(ll.x), lon.1.max(ll.x));
                 lat = (lat.0.min(ll.y), lat.1.max(ll.y));
-                sample_pt.get_or_insert((px, py, ll));
             } else {
                 any_off = true;
             }
@@ -3764,41 +3762,47 @@ fn cog_bounds(
         // When any image edge crosses off the globe (e.g. an orthographic disk, whether centred,
         // offset, or partially clipped), sampled grid points cannot guarantee covering the limb.
         // Verify at least one point lies on the globe, then allow the full Web Mercator extent so
-        // no valid tile near the limb is skipped, while preserving the image's native pixel scale
-        // for max_zoom.
+        // no valid tile near the limb is skipped, while measuring the minimum 1-pixel Web Mercator
+        // scale across unclamped interior and edge samples for max_zoom.
         if (lon.0 > lon.1 || lat.0 > lat.1) && rustgis_data::raster::extent_of(t, transformer, width, height).is_empty() {
             return None;
         }
-        if sample_pt.is_none() {
-            'interior: for j in 1..16 {
-                for i in 1..16 {
-                    let (px, py) = (w * f64::from(i) / 16.0, h * f64::from(j) / 16.0);
-                    if let Some(ll) = project(px, py) {
-                        sample_pt = Some((px, py, ll));
-                        break 'interior;
-                    }
-                }
+        let mut best_res: Option<f64> = None;
+        let measure = |best_res: &mut Option<f64>, px: f64, py: f64| {
+            let Some(ll) = project(px, py) else { return };
+            if ll.y.abs() >= 85.0 {
+                return;
             }
-        }
-        let local_res = sample_pt.and_then(|(px, py, ll)| {
             let a = rustgis_geom::lonlat_to_merc(ll);
-            let mut best: Option<f64> = None;
             for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
                 let (nx, ny) = (px + dx, py + dy);
                 if (0.0..=w).contains(&nx)
                     && (0.0..=h).contains(&ny)
                     && let Some(ll2) = project(nx, ny)
+                    && ll2.y.abs() < 85.0
                 {
                     let b = rustgis_geom::lonlat_to_merc(ll2);
                     let d = (b.x - a.x).hypot(b.y - a.y);
                     if d.is_finite() && d > 0.0 {
-                        best = Some(best.map_or(d, |cur| cur.min(d)));
+                        *best_res = Some(best_res.map_or(d, |cur| cur.min(d)));
                     }
                 }
             }
-            best
-        });
-        return Some(([-180.0, -85.05, 180.0, 85.05], local_res));
+        };
+        for j in 1..16 {
+            for i in 1..16 {
+                measure(&mut best_res, w * f64::from(i) / 16.0, h * f64::from(j) / 16.0);
+            }
+        }
+        if best_res.is_none() {
+            for i in 0..=8 {
+                let f = f64::from(i) / 8.0;
+                for (px, py) in [(f * w, 0.0), (f * w, h), (0.0, f * h), (w, f * h)] {
+                    measure(&mut best_res, px, py);
+                }
+            }
+        }
+        return Some(([-180.0, -85.05, 180.0, 85.05], best_res));
     }
     Some(([lon.0.max(-180.0), lat.0.max(-85.05), lon.1.min(180.0), lat.1.min(85.05)], None))
 }
@@ -6599,6 +6603,13 @@ mod tests {
         let (_, res) = cog_bounds(&high_res, &transformer, 160, 160).expect("high-res limb image has valid bounds");
         let z = cog_max_zoom(res.expect("local pixel scale preserved"));
         assert!(z >= 9, "high-res limb image should keep high max_zoom, got {z} (res={res:?})");
+
+        // Full-disk orthographic image whose top-edge midpoint touches the north pole on the limb
+        // still measures its native interior scale (3114.3 m/px -> max_zoom 6).
+        let px = 2.0 * r / 4096.0;
+        let limb_pole = rustgis_data::raster::GeoTransform { origin_x: -r, pixel_width: px, origin_y: r, pixel_height: -px };
+        let (_, pole_res) = cog_bounds(&limb_pole, &transformer, 4096, 4096).expect("limb-pole disk has valid bounds");
+        assert_eq!(cog_max_zoom(pole_res.expect("interior pixel scale measured")), 6);
     }
 
     #[test]
