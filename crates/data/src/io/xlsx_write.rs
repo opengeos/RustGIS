@@ -1,6 +1,7 @@
 //! Writes a layer's attributes as an `.xlsx` workbook (ECMA-376): one sheet named after the layer,
 //! a bold header row that stays in view, text as inline strings (never formulas), numbers, yes/no
-//! and dates as such. Geometry isn't written.
+//! and dates as such. Geometry isn't written, but a point layer's places can go in two columns
+//! ([`with_places`]).
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -10,7 +11,7 @@ use crate::capped::Limit;
 use crate::error::ErrorCode;
 use crate::loss::{LossCode, Note};
 use crate::raster::Crs;
-use crate::{DataError, Dataset, Date, DateTime, Result, ValueRef};
+use crate::{DataError, Dataset, Date, DateTime, Field, FieldType, Geometry, GeometryType, Result, Value, ValueRef};
 
 /// The most rows (the header's included), columns and characters in a cell an Excel sheet holds.
 const MAX_ROWS: usize = 1_048_576;
@@ -145,6 +146,63 @@ pub(super) fn notes(ds: &Dataset, target: &str) -> Result<Vec<Note>> {
         notes.push(Note::plain(format!("{target}: the sheet is named '{sheet}', as Excel can't name one '{}'", ds.name)));
     }
     Ok(notes)
+}
+
+/// The point layer `ds` as a table: each feature's longitude and latitude (WGS 84) in two columns,
+/// named as a CSV's are, then its attributes; with what an export of it to `target` says of the
+/// places the columns can't hold.
+pub fn with_places(ds: &Dataset, target: &str) -> Result<(Dataset, Vec<Note>)> {
+    if ds.geometry_type != GeometryType::Point {
+        return Err(DataError::Format("longitude and latitude columns are for a point layer".into()));
+    }
+    let to = ds.lonlat_conversion().map_err(DataError::Format)?;
+    let names = super::csv_coordinate_names(&ds.fields);
+    let fields = names.iter().map(|name| Field::new(name, FieldType::Double)).chain(ds.fields.iter().cloned()).collect();
+    let mut table = Dataset::new(ds.name.clone(), GeometryType::None, fields);
+    let (mut several, mut none, mut unplaced) = (0usize, 0usize, 0usize);
+    for row in ds.features.rows() {
+        crate::progress::check()?;
+        let shape = row.geometry();
+        let point = shape.as_deref().and_then(Geometry::label_point).filter(|c| c.is_finite());
+        let place = point.and_then(|c| match Dataset::converted_to_lonlat(&to, &Geometry::Point(c)).as_deref() {
+            Some(Geometry::Point(c)) if c.is_finite() => Some(*c),
+            _ => None,
+        });
+        match shape.as_deref() {
+            None => {}
+            Some(_) if point.is_none() => none += 1,
+            Some(_) if place.is_none() => unplaced += 1,
+            Some(Geometry::Point(_)) => {}
+            Some(Geometry::MultiPoint(points)) if points.len() == 1 => {}
+            Some(_) => several += 1,
+        }
+        let cell = |at: Option<f64>| at.map_or(Value::Null, Value::Float);
+        let places = [cell(place.map(|c| c.x)), cell(place.map(|c| c.y))];
+        table.push_next(None, places.into_iter().chain(row.values().map(|v| v.to_value())).collect());
+    }
+    let mut notes = Vec::new();
+    if several > 0 {
+        let what = if several == 1 { "1 feature has" } else { &format!("{several} features have") };
+        let text = format!("{target}: {what} more than one point (a multipoint, line or polygon): only one is written, as a row holds one");
+        notes.push(Note::loss(LossCode::DroppedGeometry, text));
+    }
+    if none > 0 {
+        let what = if none == 1 { "1 feature has" } else { &format!("{none} features have") };
+        let text = format!("{target}: {what} a geometry with no point to write, so the longitude and latitude are empty");
+        notes.push(Note::loss(LossCode::DroppedGeometry, text));
+    }
+    if unplaced > 0 {
+        let what = if unplaced == 1 { "1 feature has" } else { &format!("{unplaced} features have") };
+        let text = format!("{target}: {what} a place that can't be given in longitude and latitude, so those are empty");
+        notes.push(Note::loss(LossCode::DroppedGeometry, text));
+    }
+    let [x, y] = names;
+    if x != "longitude" || y != "latitude" {
+        notes.push(Note::plain(format!(
+            "{target}: the coordinates are in columns '{x}' and '{y}', as the layer has a field of the usual name"
+        )));
+    }
+    Ok((table, notes))
 }
 
 /// The sheet up to its first cell: the header row stays in view.

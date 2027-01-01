@@ -2,7 +2,7 @@
 //! stays text, what a sheet can't hold is said, and a sheet past Excel's limits is refused (#6396).
 
 use rustgis_data::capped::Limit;
-use rustgis_data::io::{export_losses_notes, write_bytes, write_bytes_noted_within, write_path};
+use rustgis_data::io::{export_losses_notes, with_places, write_bytes, write_bytes_noted_within, write_path};
 use rustgis_data::loss::LossCode;
 use rustgis_data::raster::Crs;
 use rustgis_data::{Coord, Dataset, Date, DateTime, Field, FieldType, Geometry, GeometryType, Value, sheets, zip};
@@ -160,4 +160,69 @@ fn xlsx_export_words_its_counts_by_number() {
         points.push_next(Some(Geometry::Point(Coord::new(x, 0.0))), vec![Value::Text("a".into())]);
     }
     assert_eq!(texts(&points), ["out.xlsx: the geometry of 2 features isn't written to an Excel file, only their attributes"]);
+}
+
+/// Each point's longitude and latitude in two columns before the attributes, whatever system the
+/// layer is in, and what two columns can't hold said.
+#[test]
+fn xlsx_places_are_longitude_and_latitude() {
+    let mut ds = Dataset::new("wells", GeometryType::Point, vec![Field::new("code", FieldType::Text)]);
+    ds.crs = Crs::from_epsg(32632);
+    ds.held_in = Crs::from_epsg(32632).unwrap();
+    let at = |x: f64, y: f64| Coord::new(x, y);
+    // The central meridian of UTM 32 N is 9° E, and its northing 0 the equator.
+    for (shape, code) in [
+        (Some(Geometry::Point(at(500_000.0, 0.0))), "0123"),
+        (Some(Geometry::MultiPoint(vec![at(500_000.0, 0.0), at(600_000.0, 0.0)])), "two"),
+        (Some(Geometry::MultiPoint(vec![at(500_000.0, 0.0)])), "one"),
+        (Some(Geometry::MultiPoint(Vec::new())), "empty"),
+        (None, "none"),
+    ] {
+        ds.push_next(shape, vec![Value::Text(code.into())]);
+    }
+    let (table, notes) = with_places(&ds, "out.xlsx").unwrap();
+    assert_eq!(table.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["longitude", "latitude", "code"]);
+    for (row, placed) in [(0, true), (1, true), (2, true), (3, false), (4, false)] {
+        let got = [0, 1].map(|c| table.value(row, c).to_value());
+        match got {
+            [Value::Float(x), Value::Float(y)] if placed => assert!((x - 9.0).abs() < 1e-9 && y.abs() < 1e-9, "row {row}: {x}, {y}"),
+            got => assert!(!placed && got == [Value::Null, Value::Null], "row {row}: {got:?}"),
+        }
+    }
+    let said: Vec<_> = notes.into_iter().map(|n| (n.loss, n.text)).collect();
+    assert_eq!(
+        said,
+        [
+            (
+                Some(LossCode::DroppedGeometry),
+                "out.xlsx: 1 feature has more than one point (a multipoint, line or polygon): only one is written, as a row holds one"
+                    .to_string()
+            ),
+            (
+                Some(LossCode::DroppedGeometry),
+                "out.xlsx: 1 feature has a geometry with no point to write, so the longitude and latitude are empty".to_string()
+            ),
+        ]
+    );
+    // The sheet holds them as numbers, and says nothing of geometry left out.
+    let back = read_back(&table);
+    let named = |name: &str| back.value(0, back.field_index(name).unwrap()).to_value();
+    // A whole number reads back as an integer.
+    let longitude = named("longitude");
+    assert!(longitude == Value::Int(9) || matches!(longitude, Value::Float(x) if (x - 9.0).abs() < 1e-9), "{longitude:?}");
+    assert_eq!(named("code"), Value::Text("0123".into()));
+    assert!(export_losses_notes(&table, "xlsx", None, "out.xlsx").unwrap().is_empty());
+}
+
+#[test]
+fn xlsx_places_leave_a_field_of_their_name_alone() {
+    let mut ds = Dataset::new("wells", GeometryType::Point, vec![Field::new("Longitude", FieldType::Text)]);
+    ds.push_next(Some(Geometry::Point(Coord::new(1.5, 2.5))), vec![Value::Text("east".into())]);
+    let (table, notes) = with_places(&ds, "out.xlsx").unwrap();
+    assert_eq!(table.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["lon", "latitude", "Longitude"]);
+    assert_eq!([0, 1].map(|c| table.value(0, c).to_value()), [Value::Float(1.5), Value::Float(2.5)]);
+    assert_eq!(table.value(0, 2).to_value(), Value::Text("east".into()));
+    assert!(notes.len() == 1 && notes[0].text.contains("'lon' and 'latitude'"), "{notes:?}");
+    let lines = Dataset::new("roads", GeometryType::Polyline, Vec::new());
+    assert!(with_places(&lines, "out.xlsx").unwrap_err().to_string().contains("point layer"));
 }

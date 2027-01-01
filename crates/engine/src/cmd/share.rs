@@ -72,7 +72,7 @@ pub fn commands() -> Vec<C> {
             .export("Export Features", layer_work)
             .view()
             .when(need_layer)
-            .params(r#"{"layer"?, "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx|*.xlsx", "selectedOnly"?: "true to write only the selected features the definition query keeps, refused when there are none (default: false, every feature it keeps)", "crs"?: "EPSG:… (or WKT) for a GeoPackage, Shapefile or FlatGeobuf, EPSG:… for a GeoParquet (default: the layer's system; only for a layer without one, the project's, omitting its vertical part if the layer's heights aren't known to match; EPSG:4326 if no usable system), or for a CSV's coordinate columns, x and y in a projected one (default: EPSG:4326); refused for .xlsx, which holds no geometry", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the layer's name)", "geoparquet"?: "1.1 (default, read by more programs) | 2.0 (Parquet's own geometry type, whose row-group statistics let readers skip the parts of the file outside an area), for a GeoParquet", "covering"?: "true to keep the bbox column with each row's box, false to leave it out, for a GeoParquet (default: kept in 1.1, left out in 2.0)", "spatialOrder"?: "true to write the rows reordered by location (a Hilbert curve through their boxes' centres), so reads of an area skip more of the file, false to keep the layer's order, for a GeoParquet (default: reordered in 2.0, kept in 1.1; kept, with a notice, for a layer written from its source a chunk at a time or a definition query that reads @row_number)"} Applies the layer's definition query and reports how many features it leaves out."#),
+            .params(r#"{"layer"?, "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx|*.xlsx", "selectedOnly"?: "true to write only the selected features the definition query keeps, refused when there are none (default: false, every feature it keeps)", "crs"?: "EPSG:… (or WKT) for a GeoPackage, Shapefile or FlatGeobuf, EPSG:… for a GeoParquet (default: the layer's system; only for a layer without one, the project's, omitting its vertical part if the layer's heights aren't known to match; EPSG:4326 if no usable system), or for a CSV's coordinate columns, x and y in a projected one (default: EPSG:4326); refused for .xlsx, which holds no geometry", "xy"?: "true to write each point's longitude and latitude (WGS 84) in two columns before its attributes, for an .xlsx of a point layer (default: false)", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the layer's name)", "geoparquet"?: "1.1 (default, read by more programs) | 2.0 (Parquet's own geometry type, whose row-group statistics let readers skip the parts of the file outside an area), for a GeoParquet", "covering"?: "true to keep the bbox column with each row's box, false to leave it out, for a GeoParquet (default: kept in 1.1, left out in 2.0)", "spatialOrder"?: "true to write the rows reordered by location (a Hilbert curve through their boxes' centres), so reads of an area skip more of the file, false to keep the layer's order, for a GeoParquet (default: reordered in 2.0, kept in 1.1; kept, with a notice, for a layer written from its source a chunk at a time or a definition query that reads @row_number)"} Applies the layer's definition query and reports how many features it leaves out."#),
         C::new("share.exportTable", "Export Table", "Publish › Output", |s, p| super::exports::write_here(s, p, "share.exportTable")).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Export Table", table_work)
         .params(
@@ -171,6 +171,24 @@ pub(crate) fn ids_to_export(l: &rustgis_map::Layer) -> Result<std::collections::
 /// The GeoParquet options of a layer's export (`share.exportLayer`).
 pub const PARQUET_KEYS: [&str; 3] = ["geoparquet", "covering", "spatialOrder"];
 
+/// Whether an export of layer `l` writes its points' longitude and latitude, from `xy`, which only
+/// an Excel file (extension `ext`) of a point layer takes; the front end checks a request with it
+/// before asking for a file.
+pub fn xy_columns(p: &Value, ext: &str, l: &rustgis_map::Layer) -> Result<bool, String> {
+    use rustgis_data::GeometryType::{Polygon, Polyline};
+    match p.get("xy") {
+        None | Some(Value::Null | Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) if ext != "xlsx" => {
+            Err("xy is for an Excel file (.xlsx), which holds no geometry: the other formats write the points themselves".into())
+        }
+        Some(Value::Bool(true)) if matches!(l.dataset.geometry_type, Polyline | Polygon) => {
+            Err(format!("xy is for a point layer: {} has lines or polygons, which two columns can't hold", l.name))
+        }
+        Some(Value::Bool(true)) => Ok(true),
+        Some(_) => Err("xy must be true or false".into()),
+    }
+}
+
 /// Whether `p` gives any of the GeoParquet options.
 pub fn parquet_keys_given(p: &Value) -> bool {
     PARQUET_KEYS.iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()))
@@ -181,6 +199,9 @@ pub fn parquet_keys_given(p: &Value) -> bool {
 pub fn refuse_layer_keys_for_table(p: &Value) -> Result<(), String> {
     if parquet_keys_given(p) {
         return Err("geoparquet, covering and spatialOrder are for a layer's GeoParquet export: a table is written as plain Parquet".into());
+    }
+    if p.get("xy").is_some_and(|v| !v.is_null()) {
+        return Err("xy is for a point layer's export: a table has no points".into());
     }
     if p.get("selectedOnly").is_some_and(|v| !v.is_null()) {
         return Err("selectedOnly is for a layer's export: a table's writes every row its definition query keeps".into());
@@ -1179,6 +1200,10 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
     let asked = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(Crs::parse_coded).transpose()?;
     // Checked now, so a bad table option is refused before the export starts.
     let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let xy = xy_columns(p, &ext, &l)?;
+    if xy && asked.is_some() {
+        return Err(format!("{path}: xy writes longitude and latitude (WGS 84), so \"crs\" doesn't apply"));
+    }
     if ext == "xlsx" && asked.is_some() {
         return Err(format!("{path}: an Excel file has no geometry, so \"crs\" doesn't apply"));
     }
@@ -1208,7 +1233,7 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
             Some(ids) => boxes.export_notes_of(map, &l, ids)?,
             None => boxes.export_notes(map, &l)?,
         };
-        let mut wrote = write_layer((&l, only.as_ref()), &path, &path, asked, project, (gpkg, layout, parquet_given), download)?;
+        let mut wrote = write_layer((&l, only.as_ref()), &path, &path, asked, project, (gpkg, layout, parquet_given, xy), download)?;
         if unused > 0 {
             wrote.notes.push(unused_selection_note(&path, &l.name, unused));
         }
@@ -1286,7 +1311,8 @@ pub fn gpkg_dates_note(ds: &rustgis_data::Dataset, ext: &str, path: &str) -> Vec
 /// layer with no system of its own). When `ids` is `Some`, only features with those ids that pass
 /// the definition query are written (`None` writes every feature the query keeps; see
 /// [`rustgis_data::export::Keep`]). A GeoPackage table goes where `gpkg` says. With `download`,
-/// the file is built in memory within that room and returned instead ([`Wrote::download`]).
+/// the file is built in memory within that room and returned instead ([`Wrote::download`]). With
+/// `xy`, an Excel file of points has their longitude and latitude ([`xy_columns`]).
 /// Notices name the output `shown` (either `path`, or the temporary file's upload name).
 pub(crate) fn write_layer(
     (l, ids): (&rustgis_map::Layer, Option<&std::collections::HashSet<u64>>),
@@ -1294,7 +1320,7 @@ pub(crate) fn write_layer(
     shown: &str,
     asked: Option<Crs>,
     project: Option<Crs>,
-    (gpkg, layout, parquet_given): (GpkgTable, ParquetLayout, bool),
+    (gpkg, layout, parquet_given, xy): (GpkgTable, ParquetLayout, bool, bool),
     download: Option<Room>,
 ) -> Result<Wrote, String> {
     let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -1343,6 +1369,8 @@ pub(crate) fn write_layer(
     // keep the layer's own system unless told another, or take the project's when it has none.
     let (crs, default_note) = match asked {
         Some(c) => (c, None),
+        // The system of the two columns.
+        None if xy => (Crs::LonLat, None),
         None => rustgis_data::io::default_export_in(ds, path, project),
     };
     // Another body's layer projected onto another ellipsoid would be wrong data, not a wrong name.
@@ -1437,6 +1465,10 @@ pub(crate) fn write_layer(
         }
         (e.written, e.left_out, e.skipped, table, unfit, e.null_numbers, moved, format_notes, dates)
     } else {
+        // The places as two more columns, before the attributes.
+        let placed =
+            if xy { Some(rustgis_data::io::with_places(ds, path).map_err(|e| super::exports::data_error(&e, path))?) } else { None };
+        let (ds, place_notes) = placed.as_ref().map_or((ds, &[][..]), |(table, notes)| (table, notes.as_slice()));
         let mut format_notes =
             rustgis_data::io::export_losses_notes_in(ds, &ext, rustgis_data::io::name_field(ds), path, crs).map_err(|e| e.to_string())?;
         // The layer's box in longitude/latitude comes back with the write, taken from the places
@@ -1450,11 +1482,13 @@ pub(crate) fn write_layer(
             rustgis_data::io::write_path_placed(ds, Path::new(&path), crs, &gpkg, layout)
                 .map_err(|e| super::exports::data_error(&e, path))?
         };
-        lonlat_extent = Some(lonlat);
+        // The sheet's table has no places of its own.
+        lonlat_extent = (!xy).then_some(lonlat);
         let PathWritten { left_out, table, notes, declaration_changes: changes } = written;
         declaration_changes = changes;
         // What the writer says of the file: features left out, values changed, old parts kept.
         format_notes.extend(notes);
+        format_notes.extend(place_notes.iter().cloned());
         let unfit = if parquet { rustgis_data::source::parquet::values_note(ds, path) } else { None };
         let null_numbers = rustgis_data::export::numbers_written_as_null(&ds.features, &ds.fields, &ext);
         let mut dates = read_notes(path, &ds.name, &unreadable);

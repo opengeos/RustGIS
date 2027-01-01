@@ -9482,11 +9482,12 @@ impl RustGisApp {
                 }
                 if !table && let Some(l) = self.session.map().layer(id) {
                     rustgis_engine::cmd::share::selected_only(p, l)?;
+                    rustgis_engine::cmd::share::xy_columns(p, &ext, l)?;
                 }
                 let name = self.export_file_name(id, if ext == "shp" { "zip" } else { &ext }, table, annotation_export)?;
                 let (command, target) = if table { ("share.exportTable", "table") } else { ("share.exportLayer", "layer") };
                 let mut args = json!({target: id});
-                for key in std::iter::once("selectedOnly").chain(PARQUET_KEYS) {
+                for key in ["selectedOnly", "xy"].into_iter().chain(PARQUET_KEYS) {
                     if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
                         args[key] = v.clone();
                     }
@@ -9634,6 +9635,7 @@ impl RustGisApp {
                 let id = if table { self.export_table_target(p)? } else { self.export_target(p)? };
                 if !table && let Some(l) = self.session.map().layer(id) {
                     rustgis_engine::cmd::share::selected_only(p, l)?;
+                    rustgis_engine::cmd::share::xy_columns(p, &ext, l)?;
                 }
                 let name = self.export_file_name(id, &ext, table, annotation_export)?;
                 let opened = self.session.opened;
@@ -9684,7 +9686,7 @@ impl RustGisApp {
                         }
                         let mut args = json!({"path": path});
                         args[target_key] = json!(id);
-                        for key in ["mode", "tableName", "selectedOnly"].into_iter().chain(PARQUET_KEYS) {
+                        for key in ["mode", "tableName", "selectedOnly", "xy"].into_iter().chain(PARQUET_KEYS) {
                             if let Some(v) = base.get(key).filter(|v| !v.is_null()) {
                                 args[key] = v.clone();
                             }
@@ -9710,7 +9712,7 @@ impl RustGisApp {
                     let path = if typed { path } else { format!("{path}.{ext_for_path}") };
                     let mut args = json!({"path": path});
                     args[target_key] = json!(id);
-                    for key in ["mode", "tableName", "selectedOnly"].into_iter().chain(PARQUET_KEYS) {
+                    for key in ["mode", "tableName", "selectedOnly", "xy"].into_iter().chain(PARQUET_KEYS) {
                         if let Some(v) = base.get(key).filter(|v| !v.is_null()) {
                             args[key] = v.clone();
                         }
