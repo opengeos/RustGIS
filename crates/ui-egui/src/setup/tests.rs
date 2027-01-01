@@ -121,6 +121,85 @@ fn an_address_without_a_setup_file_gives_no_name() {
     }
 }
 
+/// Each built-in setup shows its own tabs and Settings and Help, and is left as a file's is.
+#[test]
+fn the_built_in_setups_show_their_tabs() {
+    for (id, name, tabs) in super::BUILT_IN {
+        let mut app = started(&prefs(&[("hidden_tabs", "Edit")]));
+        app.run("ui.setup", json!({"builtIn": id})).unwrap();
+        assert_eq!(app.setup.name(), Some(name));
+        let shown: Vec<String> = ribbon::all_tabs(&app).into_iter().map(|(t, _)| t).filter(|t| !app.ui.hidden_tabs.contains(t)).collect();
+        let own: Vec<&str> = shown.iter().map(String::as_str).filter(|t| !ribbon::FIXED_TABS.contains(t)).collect();
+        assert_eq!(own, tabs, "every tab it names is here, and no other shows");
+        assert!(ribbon::FIXED_TABS.iter().all(|t| shown.iter().any(|s| s == t)));
+        app.run("ui.setup", json!({"leave": true})).unwrap();
+        assert_eq!(app.ui.hidden_tabs, ["Edit"]);
+    }
+    let mut app = started(&prefs(&[]));
+    let why = app.run("ui.setup", json!({"builtIn": "exam"})).unwrap_err();
+    assert!(why.contains("explore, make"), "{why}");
+}
+
+/// What the user keeps as their own stays as it is when a setup names it, with a notice, and the
+/// rest of the setup applies. The choice is saved as theirs, also with a setup in use.
+#[test]
+fn a_setup_leaves_alone_what_is_always_mine() {
+    let saved = prefs(&[("language", "de"), ("ui_scale", "1.5")]);
+    let mut app = started(&saved);
+    let scale = app.ui.interface_scale;
+    open(&mut app, setup(json!({"map": {"basemap": "blank"}}))).unwrap();
+    app.run("ui.setup", json!({"mine": ["language", "scale"]})).unwrap();
+    assert_eq!(saved.lock().unwrap().get(super::MINE).map(String::as_str), Some("language,scale"));
+
+    open(&mut app, lesson()).unwrap();
+    assert_eq!((app.ui.language.as_str(), app.ui.interface_scale), ("de", scale));
+    assert!(app.ui.measurement_imperial, "the rest is the setup's");
+    let said = app.session.notices.iter().filter(|n| n.text.contains("Kept as yours")).count();
+    assert_eq!(said, 1);
+    // Kept, the setup's settings become the user's, but not those.
+    app.run("ui.setup", json!({"keep": true})).unwrap();
+    assert_eq!(saved.lock().unwrap().get("language").map(String::as_str), Some("de"));
+
+    app.run("ui.setup", json!({"mine": []})).unwrap();
+    open(&mut app, lesson()).unwrap();
+    assert_eq!(app.ui.language, "pt");
+    assert!(app.run("ui.setup", json!({"mine": ["extensions"]})).is_err(), "only what a person's own needs decide");
+}
+
+/// Without saved preferences (a shell with none), the choice lasts while the app is open.
+#[test]
+fn what_is_always_mine_holds_without_saved_preferences() {
+    let mut app = RustGisApp::with_sample();
+    app.ui.language = "de".into();
+    app.run("ui.setup", json!({"mine": ["language"]})).unwrap();
+    open(&mut app, lesson()).unwrap();
+    assert_eq!(app.ui.language, "de");
+}
+
+/// The command saves the tabs and groups it is given, not the ribbon's; a name that isn't here, or
+/// tabs without the ribbon part, saves nothing.
+#[test]
+fn a_setup_is_saved_with_the_tabs_and_groups_asked_for() {
+    let dir = std::env::temp_dir().join(format!("rustgis-setup-ribbon-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lesson.rgissetup").display().to_string();
+    let mut app = started(&prefs(&[("hidden_tabs", "Edit")]));
+    for bad in [
+        json!({"save": path, "tabs": ["Home", "Hom"]}),
+        json!({"save": path, "groups": {"Style": ["Efects"]}}),
+        json!({"save": path, "tabs": ["Home"], "parts": ["theme"]}),
+    ] {
+        assert!(app.run("ui.setup", bad.clone()).is_err(), "{bad}");
+        assert!(!std::path::Path::new(&path).exists());
+    }
+    app.run("ui.setup", json!({"save": path, "tabs": ["Home", "Style"], "groups": {"Style": ["Drawing", "Effects"]}})).unwrap();
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(file["interface"]["tabs"], json!(["Home", "Style"]));
+    assert_eq!(file["interface"]["groups"], json!({"Style": ["Effects", "Drawing"]}));
+    assert_eq!((app.ui.hidden_tabs.as_slice(), app.ui.hidden_groups.len()), (&["Edit".to_string()][..], 0), "the ribbon is as it was");
+}
+
 /// The app as it starts with `prefs`.
 fn started(prefs: &Prefs) -> RustGisApp {
     let (load, save) = (prefs.clone(), prefs.clone());
@@ -268,7 +347,7 @@ fn show_everything_goes_back_to_the_setup() {
         assert!(app.ui.hidden_tabs.is_empty() && app.ui.hidden_groups.is_empty());
         app.ui.tab = "View".into();
     }
-    assert_eq!(app.run("ui.setup", json!({})).unwrap(), json!({"name": "Lesson 1", "everything": true}));
+    assert_eq!(app.run("ui.setup", json!({})).unwrap(), json!({"name": "Lesson 1", "everything": true, "mine": []}));
     app.run("ui.setup", json!({"everything": false})).unwrap();
     assert_eq!((app.ui.hidden_tabs.clone(), app.ui.hidden_groups.clone()), hidden);
     assert_eq!(app.ui.tab, "Home", "not left on a tab that is hidden again");
@@ -496,7 +575,7 @@ fn plugins_are_not_in_a_saved_setup_and_stay_as_the_user_has_them() {
     app.run("ui.customizeRibbon", json!({"tab": "Plugins", "group": "Plugins"})).unwrap();
     app.ui.tab = places[0].0.clone();
     let every: Vec<&str> = super::PARTS.iter().map(|(id, ..)| *id).collect();
-    let file = super::to_file(&app, "All", &every);
+    let file = super::to_file(&app, "All", &every, &(app.ui.hidden_tabs.clone(), app.ui.hidden_groups.clone()));
     assert!(!file.to_string().contains("plugin:") && !file.to_string().contains(id), "{file}");
     open(&mut app, file).unwrap();
     for (tab, group) in places {
