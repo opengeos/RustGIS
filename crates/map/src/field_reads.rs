@@ -19,7 +19,8 @@ impl LabelClass {
     }
 }
 
-/// How a setting uses a named field. A fallback is stored but currently
+/// How a setting uses a named field. `Value` requires an existing field and
+/// `Number` also requires it to stay numeric. `Fallback` is stored but
 /// superseded by an expression or disabled callout.
 #[derive(Clone, Copy)]
 pub enum FieldRead<'a> {

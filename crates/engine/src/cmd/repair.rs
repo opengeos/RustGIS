@@ -440,7 +440,7 @@ fn install(s: &mut Session, prepared: Prepared, reloading: bool) -> Result<(), S
             {
                 return Err(stale());
             }
-            compatible(l, dataset.geometry_type, &dataset.fields, &input.path)?;
+            compatible_editable(s.map(), l, &dataset, &input.path)?;
             super::gpkg::kind_kept(&l.name, &l.dataset, &dataset)?;
             let l = s.map_mut().layer_mut(id).ok_or("the layer no longer exists")?;
             notes.extend(l.removed_source_fields_note(&dataset.fields).map(rustgis_data::loss::Note::plain));
@@ -510,6 +510,36 @@ fn moved_to(before: &rustgis_data::Dataset, after: &rustgis_data::Dataset, name:
     let now = after.fields.get(after.field_index(&was.name)?)?;
     let alike = |d: &rustgis_data::Dataset| d.fields.iter().filter(|f| f.name.eq_ignore_ascii_case(&was.name)).count();
     (now.name != was.name && (alike(before) > 1 || alike(after) > 1)).then(|| format!("`{}` becomes `{}`", was.name, now.name))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compatible_editable(map: &rustgis_map::Map, l: &rustgis_map::Layer, dataset: &rustgis_data::Dataset, path: &str) -> Result<(), String> {
+    compatible(l, dataset.geometry_type, &dataset.fields, path)?;
+    // Guides use resident lines only. Match the renderer's first layer of this
+    // name and check the live classes, even if labels are temporarily hidden.
+    if map.layer_by_name(&l.name).is_none_or(|first| first.id != l.id) {
+        return Ok(());
+    }
+    for labelled in &map.layers {
+        for guide in labelled.labels.in_order().filter_map(|class| class.guide.as_ref()) {
+            let Some(key) = guide.field.as_deref() else { continue };
+            if !guide.layer.eq_ignore_ascii_case(&l.name) || l.dataset.field_index(key).is_none() {
+                continue;
+            }
+            let reason = if dataset.field_index(key).is_none() {
+                format!("no field `{key}`")
+            } else if let Some(change) = moved_to(&l.dataset, dataset, key) {
+                change
+            } else {
+                continue;
+            };
+            return Err(format!(
+                "{path}: {reason}. Labels on {} use `{key}` to match lines on {}. Choose a file that keeps that field.",
+                labelled.name, l.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Check configured fields and expressions against declarations, not rows: valid empty data works.
@@ -850,6 +880,28 @@ fn reload_tiles(s: &mut Session, p: &Value) -> CmdResult {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use rustgis_data::loss::{Counted, Finder, Note, Notes, Tally};
+
+    #[test]
+    fn a_replacement_must_keep_the_key_on_the_guide_lines() {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+
+        let mut map = rustgis_map::Map::new("Routes");
+        let key = |name| Field::new(name, FieldType::Text);
+        let lines = |fields| Dataset::new("Lines", GeometryType::Polyline, fields);
+        let id = map.add_dataset(lines(vec![key("KEEP"), key("keep")]));
+        map.layer_mut(id).unwrap().labels.default.field.clear();
+        let stops = map.add_dataset(Dataset::new("Stops", GeometryType::Point, vec![key("KEEP")]));
+        map.layer_mut(stops).unwrap().labels.default.guide =
+            Some(rustgis_map::LabelGuide { layer: "lines".into(), field: Some("KEEP".into()) });
+        let check = |map: &rustgis_map::Map, fields| super::compatible_editable(map, map.layer(id).unwrap(), &lines(fields), "new.gpkg");
+        assert!(check(&map, vec![key("KEEP")]).is_ok());
+        let missing = check(&map, vec![]).unwrap_err();
+        assert!(missing.contains("KEEP") && missing.contains("Stops"), "{missing}");
+        let moved = check(&map, vec![key("keep")]).unwrap_err();
+        assert!(moved.contains("`KEEP` becomes `keep`"), "{moved}");
+        map.layer_mut(stops).unwrap().labels.default.guide.as_mut().unwrap().field = None;
+        assert!(check(&map, vec![]).is_ok());
+    }
 
     #[test]
     fn a_replacement_must_keep_the_label_guide_key() {
