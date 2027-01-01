@@ -31,7 +31,7 @@ fn align_lines_elements_up_with_the_selection_or_the_page() {
     // The answer lists what moved: the first and third boxes move to the second's right edge; the second stays.
     let moved: Vec<u64> = r["moved"].as_array().unwrap().iter().map(|m| m["element"].as_u64().unwrap()).collect();
     assert_eq!(moved, [id[0], id[2]]);
-    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("left out")), "nothing was kept, nothing is said");
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("left in place")), "nothing was kept, nothing is said");
     assert_eq!([xy(&s, id[0]).0, xy(&s, id[1]).0, xy(&s, id[2]).0], [70.0, 50.0, 80.0]);
     s.run("layout.align", &json!({"elements": id, "to": "middle", "relativeTo": "page"})).unwrap();
     let h = lay(&s).height;
@@ -74,7 +74,7 @@ fn a_locked_element_stays_marks_the_edge_and_is_said() {
     let mark = s.notice_mark();
     s.run("layout.align", &json!({"elements": id, "to": "left"})).unwrap();
     assert_eq!((xy(&s, id[0]).0, xy(&s, id[1]).0), (10.0, 10.0));
-    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("left out") && n.text.contains("locked")));
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("left in place") && n.text.contains("locked")));
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn an_anchored_element_is_left_out_and_does_not_mark_the_edge() {
     s.run("layout.align", &json!({"elements": id, "to": "left"})).unwrap();
     // The other two line up with each other (60), not with the anchored one (10), which stays.
     assert_eq!([xy(&s, id[0]).0, xy(&s, id[1]).0, xy(&s, id[2]).0], [10.0, 60.0, 60.0]);
-    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("left out") && n.text.contains("frame's map")));
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("left in place") && n.text.contains("frame's map")));
 }
 
 #[test]
@@ -156,6 +156,17 @@ fn a_move_that_takes_an_element_past_the_page_says_so() {
     let mark = s.notice_mark();
     s.run("layout.align", &json!({"elements": [id[1]], "to": "right", "relativeTo": "page"})).unwrap();
     assert!(!s.notices_since(mark).is_empty(), "the element now runs off the left edge");
+}
+
+#[test]
+fn a_move_out_of_the_supported_range_is_refused_whole() {
+    let mut s = world();
+    // Lining the small box up with the right edge of the wide one would put it at x = 9989.
+    let id = boxes(&mut s, &[(4999.0, 0.0, 5000.0, 10.0), (0.0, 20.0, 10.0, 10.0), (100.0, 40.0, 10.0, 10.0)]);
+    let before = lay(&s).clone();
+    let e = s.run("layout.align", &json!({"elements": id, "to": "right"})).unwrap_err();
+    assert!(e.to_string().contains("5000"), "{e}");
+    assert_eq!(*lay(&s), before, "a refused call moves nothing");
 }
 
 #[test]

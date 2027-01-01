@@ -28,13 +28,16 @@ fn chosen(l: &Layout, p: &Value) -> Result<Vec<u32>, String> {
     Ok(ids.into_iter().collect())
 }
 
+/// Why a profile beside its frame isn't moved on its own: it goes with the frame.
+const BY_FRAME: &str = "it is placed by its frame and goes with it";
+
 /// Why a command leaves the element where it is, if it does, and whether it still marks the edge
 /// the others line up with: only a locked element does. One that goes with its frame or is drawn
 /// where its frame's map shows a place isn't where its own box says.
 fn pinned(l: &Layout, id: u32) -> Option<(&'static str, bool)> {
     let e = l.element(id)?;
     if matches!(&e.kind, ElementKind::Profile(p) if !l.is_free_profile(p)) {
-        Some(("it is placed by its frame and goes with it", false))
+        Some((BY_FRAME, false))
     } else if e.anchor.is_some() {
         Some(("it is drawn where its frame's map shows a place", false))
     } else if e.locked {
@@ -67,13 +70,21 @@ fn apply(s: &mut Session, li: usize, command: &str, vertical: bool, shifts: &[(u
     let l = s.project.layouts.get_mut(li).ok_or("open a layout first")?;
     let before: Vec<(f64, f64)> = l.elements.iter().map(|e| (e.x, e.y)).collect();
     let off_before = rustgis_render::layout::elements_off_page_placed(l, maps);
-    for &(id, by) in shifts.iter().filter(|(_, by)| by.is_finite() && by.abs() > 1e-9) {
+    // Every new place is checked first, so a refused call moves nothing: the range `layout.update` keeps x and y in.
+    for &(id, by) in shifts {
+        let at = l.element(id).map_or(0.0, |e| if vertical { e.y } else { e.x });
+        if !by.is_finite() || !(-5000.0..=5000.0).contains(&(at + by)) {
+            let name = l.element(id).map_or("", |e| e.name.as_str());
+            return Err(format!("{command} would take '{name}' outside -5000 to 5000 mm: choose elements that lie closer together"));
+        }
+    }
+    for &(id, by) in shifts.iter().filter(|(_, by)| by.abs() > 1e-9) {
         if let Some(e) = l.element_mut(id) {
             if vertical { e.y += by } else { e.x += by }
         }
     }
     // Only after a move: a refit with nothing moved could resize a profile under a "moved nothing" answer.
-    if shifts.iter().any(|(_, by)| by.is_finite() && by.abs() > 1e-9) {
+    if shifts.iter().any(|(_, by)| by.abs() > 1e-9) {
         l.fit_profiles();
     }
     // Every element whose place changed, a profile that went with its frame too.
@@ -89,11 +100,19 @@ fn apply(s: &mut Session, li: usize, command: &str, vertical: bool, shifts: &[(u
         .into_iter()
         .filter(|now| !off_before.iter().any(|was| was.id == now.id && same_off_page(now, was)))
         .collect();
-    let names: Vec<String> =
-        kept.iter().take(5).map(|(id, why)| format!("'{}' ({why})", l.element(*id).map_or("", |e| e.name.as_str()))).collect();
-    let more = if kept.len() > 5 { ", …" } else { "" };
-    if !kept.is_empty() {
-        s.warn(format!("{command}: {} element(s) left out: {}{more}", kept.len(), names.join(", ")));
+    // A profile goes with its frame, so "left in place" would be false of it: the two are said apart.
+    let mut said = Vec::new();
+    for (follows, what) in [(false, "left in place"), (true, "not moved on their own and go with their frame")] {
+        let group: Vec<_> = kept.iter().filter(|(_, why)| (*why == BY_FRAME) == follows).collect();
+        let names: Vec<String> =
+            group.iter().take(5).map(|(id, why)| format!("'{}' ({why})", l.element(*id).map_or("", |e| e.name.as_str()))).collect();
+        let more = if group.len() > 5 { ", …" } else { "" };
+        if !group.is_empty() {
+            said.push(format!("{command}: {} element(s) {what}: {}{more}", group.len(), names.join(", ")));
+        }
+    }
+    for text in said {
+        s.warn(text);
     }
     say_off_pages(s, &off);
     if moved.is_empty() {

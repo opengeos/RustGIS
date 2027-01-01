@@ -1560,7 +1560,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.distribute={"elements":[4,5,6],"axis":"horizontal"}` keeps the first along the axis where
   it is and spaces the others after it, up to the furthest edge of the row, with equal gaps or,
   with `"by":"centers"`, equal distances between centres; it needs three elements that can move,
-  and refuses boxes wider together than the row they span. A turned element lines up by the box
+  and, by gaps, refuses boxes wider together than the row they span (by centres they may overlap).
+  A move that would take an element past ±5000 mm is refused, and nothing moves. A turned element lines up by the box
   its turn takes up, and a hidden one counts like any other. An element that is locked, is drawn
   where its frame's map shows a place, or is a profile beside its frame is left out and a notice
   names it; a locked one still marks the edge the others line up with in `layout.align`, and is
