@@ -61,9 +61,10 @@ fn names_field(classes: &Value) -> bool {
 /// by class does, in the same saved form, and drawing it costs no read. The command is what is asked
 /// again after the data changes.
 ///
-/// It runs on the calling thread, the app's for a click, as the command changes the legend by what it
-/// reads and a layout command has no background path (#1562): one walk over the rows in memory, as
-/// `layer.symbology` makes there to find the same classes. In a release build, 20 million features
+/// It runs on the calling thread, which in the app is the window's, as no control of a pane gives
+/// fields: a task, a script or the Assistant does. One that did would prepare this ahead, as
+/// `layer.sizeBy` does its range. It is one walk over the rows in memory, as `layer.symbology` makes
+/// on that thread to find the same classes (#1562). In a release build, 20 million features
 /// take 0.6 s and 50 million 1.6 s, and with three fields that agree in every class, the longest,
 /// 1.6 s and 4 s, where making the classes takes 1.1 s and 2.7 s. A layer read from its file a part
 /// at a time, whose walk would read it whole, is refused ([`rustgis_map::Layer::class_firsts`]).

@@ -5,6 +5,7 @@ pub mod adapt;
 pub mod antimeridian;
 pub mod arcgis_style;
 pub mod camera;
+pub mod cim;
 mod class_firsts;
 pub mod color;
 pub mod content;
