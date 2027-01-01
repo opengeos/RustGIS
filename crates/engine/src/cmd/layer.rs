@@ -469,7 +469,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer"?, "field"?: numeric field name|null (point layers: each marker sized by its value, keeping its Unique Values or Graduated Colors class's colours; Proportional Symbols: their own field only, left out or as it is, to change their sizes and values; line layers: each line's width by its value, under a single symbol or those classes, as a stream network by its Strahler order; null: the classes' own sizes or widths; left out: the mapping's field, to change its other settings), "min"?: number (the value drawn smallest; default the field's smallest, or the mapping's), "max"?: number (the value drawn largest, above min; default the field's largest, or the mapping's), "minSize"?: points (1/96 inch; the smallest marker size or line width; default 4 for points, 0.5 for lines, or the mapping's; Proportional Symbols: their own), "maxSize"?: points (1/96 inch; the largest; default 24 for points, 6 for lines, or the mapping's; Proportional Symbols: their own; at most 400), "scaling"?: "area"|"radius" (area: the marker's area grows with the value, as Proportional Symbols; radius: its size or a line's width grows in a straight line, as MapLibre's; default area for points, radius for lines, or the mapping's)} (values past min or max take the end's size; a null or non-numeric value keeps its class's size or width)"#),
         C::new("layer.symbolBy", "Symbol by Expression", "Style › Drawing", symbol_by).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_feature_layer)
-            .params(r#"{"layer"?, "size"?: expression|null (a point's marker size in points of 1/96 inch), "fill"?: expression|null (the fill colour: '#RRGGBB', a CSS colour name or 'r,g,b[,a]' as color_rgb gives it), "stroke"?: expression|null (the outline colour, a line's colour), "strokeWidth"?: expression|null (the outline's width in points of 1/96 inch, a line's width), "angle"?: expression|null (point layers: each marker turned by it, in degrees clockwise, in place of layer.markerRotation's field)} (each expression in the language of queries, per feature, @map_scale the map's scale, @page_feature_id, @page_name and @page_number the map series page (null off a series page); a key left out keeps its expression, null or "" removes it; where an expression gives null the symbol's own value is drawn)"#),
+            .params(r#"{"layer"?, "size"?: expression|null (a point's marker size in points of 1/96 inch), "fill"?: expression|null (the fill colour: '#RRGGBB', a CSS colour name or 'r,g,b[,a]' as color_rgb gives it), "stroke"?: expression|null (the outline colour, a line's colour), "strokeWidth"?: expression|null (the outline's width in points of 1/96 inch, a line's width), "angle"?: expression|null (point layers: each marker turned by it, in degrees clockwise, in place of layer.markerRotation's field), "gradientFrom"?: expression|null (line layers: the colour the line starts in, on its strokes that have a gradient, layer.lineStrokes), "gradientTo"?: expression|null (the colour it ends in; an end without an expression keeps the gradient's own colour)} (each expression in the language of queries, per feature, @map_scale the map's scale, @page_feature_id, @page_name and @page_number the map series page (null off a series page); a key left out keeps its expression, null or "" removes it; where an expression gives null the symbol's own value is drawn)"#),
         C::new("layer.strokeLevels", "Stroke Levels", "Style › Drawing", |s, p| {
             let on = b(p, "on");
             // The outline level: a level, or null for none; left out keeps it.
@@ -1320,13 +1320,14 @@ pub(crate) fn size_by_ahead(s: &Session, p: &Value) -> Option<super::reads::Read
 /// `layer.symbolBy`: sets (or removes) the expressions a layer's symbol takes per feature, each
 /// checked against its fields first.
 fn symbol_by(s: &mut Session, p: &Value) -> CmdResult {
-    const KEYS: [&str; 5] = ["size", "fill", "stroke", "strokeWidth", "angle"];
+    const KEYS: [&str; 7] = ["size", "fill", "stroke", "strokeWidth", "angle", "gradientFrom", "gradientTo"];
     let id = s.layer_id(p)?;
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     if l.is_raster() || l.graphics {
         return Err("this works on feature layers".into());
     }
     let mut by = l.symbol_by.clone();
+    let mut unfaded = false;
     for key in KEYS {
         let text = match p.get(key) {
             None => continue,
@@ -1339,6 +1340,12 @@ fn symbol_by(s: &mut Session, p: &Value) -> CmdResult {
             if matches!(key, "size" | "angle") && l.geometry_type() != GeometryType::Point {
                 return Err(format!("{key} works on point layers"));
             }
+            if key.starts_with("gradient") {
+                if l.geometry_type() != GeometryType::Polyline {
+                    return Err(format!("{key} works on line layers"));
+                }
+                unfaded = !l.draws_stroke_gradients();
+            }
             rustgis_data::query::parse_with_diagnostics(t, &l.dataset)
                 .map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, key))?;
         }
@@ -1347,13 +1354,25 @@ fn symbol_by(s: &mut Session, p: &Value) -> CmdResult {
             "fill" => &mut by.fill,
             "stroke" => &mut by.stroke,
             "strokeWidth" => &mut by.stroke_width,
-            _ => &mut by.angle,
+            "angle" => &mut by.angle,
+            "gradientFrom" => &mut by.gradient_from,
+            _ => &mut by.gradient_to,
         };
         *slot = text;
     }
     l.symbol_by = by;
-    let b = &l.symbol_by;
-    Ok(json!({"size": b.size, "fill": b.fill, "stroke": b.stroke, "strokeWidth": b.stroke_width, "angle": b.angle}))
+    let (b, name) = (l.symbol_by.clone(), l.name.clone());
+    if unfaded {
+        s.notify_text(
+            crate::notice_text::NoticeText::format(
+                "{layer}: the gradient colours are kept but not drawn: none of its strokes is drawn with a gradient",
+                [("layer", name.into())],
+            ),
+            false,
+        );
+    }
+    Ok(json!({"size": b.size, "fill": b.fill, "stroke": b.stroke, "strokeWidth": b.stroke_width, "angle": b.angle,
+        "gradientFrom": b.gradient_from, "gradientTo": b.gradient_to}))
 }
 
 /// What each stroke of `after` was `before`, one for one, as strokes are added, moved and removed: the
@@ -4719,12 +4738,12 @@ fn read_json_path(p: &Value, path: &str, prepare: bool) -> Result<JsonFileRead, 
         && ["layer", "crs"].iter().any(|k| ps(p, k).is_some_and(|v| !v.trim().is_empty()))
         && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= floor);
     let text = if streams_geojson(p, path) {
-        let (stamp, tiles) = if prepare { stamped(path) } else { (None, Vec::new()) };
+        let stamp = if prepare { file_stamp(path) } else { None };
         let name = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("layer");
         match GeoJsonSource::open_or_read(Path::new(path), name) {
             Ok(OpenedGeoJson::Collection(source)) => {
                 let whole = if prepare { rows_for_opening(source.as_ref(), p) } else { None };
-                return Ok(JsonFileRead::Opened(Box::new(Opened { stamp, tiles, source: Ok(source), whole })));
+                return Ok(JsonFileRead::Opened(Box::new(Opened { stamp, tiles: Vec::new(), source: Ok(source), whole })));
             }
             Ok(OpenedGeoJson::Whole(text)) => text,
             Err(rustgis_data::DataError::Unsupported(_)) => {
@@ -4891,6 +4910,18 @@ fn materialize_copy(
     p: &Value,
     path: Option<&str>,
 ) -> rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)> {
+    let (ds, report, _) = materialize_copy_on(src, p, path, rustgis_data::threads::max() > 1)?;
+    Ok((ds, report))
+}
+
+fn materialize_copy_on(
+    src: &dyn rustgis_data::source::FeatureSource,
+    p: &Value,
+    path: Option<&str>,
+    allow_overlap: bool,
+) -> rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport, bool)> {
+    #[cfg(target_arch = "wasm32")]
+    let _ = allow_overlap;
     use rustgis_data::source::split::materialize;
     // Only a file on this computer: a web address is copied with no record to publish to. Nor is
     // one read otherwise than as the file is (its main geometry column, in the system it declares,
@@ -4909,28 +4940,123 @@ fn materialize_copy(
         if let Some(why) = read_otherwise {
             let (ds, mut report) = materialize(src)?;
             report.messages.push(format!("{path}: {why}, so RustGIS keeps no record to publish edits back to it"));
-            return Ok((ds, report));
+            return Ok((ds, report, false));
         }
         // The record must be older than the rows it describes, and `src` reads through the handle
         // it opened before the file was hashed: the rows are read through the file opened again
         // after (only its footer is read to open it). One that opens otherwise than `src` did was
         // replaced meanwhile, and one that fails to open or read is copied as before; each is
         // copied through `src`, with no record.
-        let (read, files) = rustgis_data::sync::FileSync::around(Path::new(path), || {
-            let Ok(again) = rustgis_data::source::open_path(Path::new(path), parquet_layer(p, path)) else {
-                return (materialize(src), Unrecorded::Unread);
+        // When the file fits comfortably in scratch memory and we have multiple threads, read its
+        // bytes once and hash them in parallel with decoding the exact same immutable bytes: no
+        // TOCTOU race and the SHA-256 pass overlaps with Parquet decoding.
+        let overlap_limit = rustgis_data::memory::thread_scratch().min(64 << 20) as u64;
+        let overlap_bytes = if parquet_layer(p, path).is_none() && allow_overlap {
+            let mut loaded = None;
+            if let Ok(mut file) = rustgis_data::provenance::open(path)
+                && let Ok(meta) = file.metadata()
+                && meta.is_file()
+                && meta.len() <= overlap_limit
+                && let Ok(cap) = usize::try_from(meta.len())
+            {
+                let mut buf = Vec::new();
+                if buf.try_reserve_exact(cap).is_ok() {
+                    let mut chunk = [0u8; 64 << 10];
+                    let mut ok = true;
+                    loop {
+                        rustgis_data::progress::check()?;
+                        match std::io::Read::read(&mut file, &mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if (buf.len() as u64).saturating_add(n as u64) > overlap_limit {
+                                    ok = false;
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        loaded = Some((std::sync::Arc::new(buf), Some(meta)));
+                    }
+                }
+            }
+            loaded
+        } else {
+            None
+        };
+        let used_overlap = overlap_bytes.is_some();
+        let (read, files) = if let Some((bytes, meta)) = overlap_bytes {
+            use rustgis_data::source::FeatureSource as _;
+            let shared = rustgis_data::source::Shared(std::sync::Arc::clone(&bytes));
+            let name = src.info().name.as_str();
+            let probe = rustgis_data::progress::current();
+            let bytes_slice = bytes.as_slice();
+            let (read_res, hash_res) = std::thread::scope(|scope| {
+                let hash_handle = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _probe = rustgis_data::progress::install(probe);
+                    rustgis_data::sync::FileSync::of_bytes(Path::new(path), bytes_slice)
+                });
+                let decode_threads =
+                    if hash_handle.is_ok() { rustgis_data::threads::max().saturating_sub(1).max(1) } else { rustgis_data::threads::max() };
+                let read_res = rustgis_data::threads::within_share(decode_threads, usize::MAX, || {
+                    match rustgis_data::source::parquet::ParquetSource::open_shared(shared, name) {
+                        Ok(again) => {
+                            let mut info = again.info().clone();
+                            info.name.clone_from(&src.info().name);
+                            if info != *src.info() || again.coord_crs() != src.coord_crs() {
+                                (materialize(src), Unrecorded::Changed)
+                            } else {
+                                match materialize(&again) {
+                                    Err(e) if !matches!(e, rustgis_data::DataError::Cancelled) => (materialize(src), Unrecorded::Unread),
+                                    read => (read, Unrecorded::No),
+                                }
+                            }
+                        }
+                        Err(_) => (materialize(src), Unrecorded::Unread),
+                    }
+                });
+                let hash_res = match hash_handle.map(std::thread::ScopedJoinHandle::join) {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(panic)) => std::panic::resume_unwind(panic),
+                    Err(_) => rustgis_data::sync::FileSync::of_bytes(Path::new(path), bytes_slice),
+                };
+                (read_res, hash_res)
+            });
+            let hash_res = match hash_res {
+                Ok(sync) => Some(sync),
+                Err(rustgis_data::DataError::Cancelled) => return Err(rustgis_data::DataError::Cancelled),
+                Err(_) => None,
             };
-            // The layer's name may be its own, not the file's.
-            let mut info = again.info().clone();
-            info.name.clone_from(&src.info().name);
-            if info != *src.info() || again.coord_crs() != src.coord_crs() {
-                return (materialize(src), Unrecorded::Changed);
+            // Transfer provenance onto the calling thread: `FileSync::of_bytes` ran on a worker
+            // thread without thread-local capture, and `open_shared` leaves path attribution unset.
+            rustgis_data::provenance::path(Path::new(path));
+            if let Some(sync) = &hash_res {
+                sync.record_provenance(Path::new(path), meta.as_ref());
             }
-            match materialize(again.as_ref()) {
-                Err(e) if !matches!(e, rustgis_data::DataError::Cancelled) => (materialize(src), Unrecorded::Unread),
-                read => (read, Unrecorded::No),
-            }
-        })?;
+            (read_res, hash_res)
+        } else {
+            rustgis_data::sync::FileSync::around(Path::new(path), || {
+                let Ok(again) = rustgis_data::source::open_path(Path::new(path), parquet_layer(p, path)) else {
+                    return (materialize(src), Unrecorded::Unread);
+                };
+                // The layer's name may be its own, not the file's.
+                let mut info = again.info().clone();
+                info.name.clone_from(&src.info().name);
+                if info != *src.info() || again.coord_crs() != src.coord_crs() {
+                    return (materialize(src), Unrecorded::Changed);
+                }
+                match materialize(again.as_ref()) {
+                    Err(e) if !matches!(e, rustgis_data::DataError::Cancelled) => (materialize(src), Unrecorded::Unread),
+                    read => (read, Unrecorded::No),
+                }
+            })?
+        };
         let (read, unrecorded) = read;
         let (ds, mut report) = read?;
         let unread = format!(
@@ -4948,11 +5074,11 @@ fn materialize_copy(
                 _ => report.messages.push(unread),
             }
         }
-        return Ok((ds, report));
+        return Ok((ds, report, used_overlap));
     }
     #[cfg(target_arch = "wasm32")]
     let _ = (p, path);
-    materialize(src)
+    materialize(src).map(|(ds, report)| (ds, report, false))
 }
 
 /// Why [`materialize_copy`] kept no record of a file it copied, read through the file opened again.
@@ -5079,10 +5205,10 @@ impl Opened {
 
     /// Opens `path` on the read thread and reads its features there when Add Data loads them.
     fn ahead(path: &str, p: &Value, open: impl FnOnce() -> rustgis_data::Result<Box<dyn rustgis_data::source::FeatureSource>>) -> Self {
-        let (stamp, tiles) = stamped(path);
+        let stamp = file_stamp(path);
         let source = open();
         let whole = source.as_ref().ok().and_then(|source| rows_for_opening(source.as_ref(), p));
-        Self { stamp, tiles, source, whole }
+        Self { stamp, tiles: Vec::new(), source, whole }
     }
 }
 
@@ -5226,21 +5352,6 @@ fn file_stamp_beside(path: &str) -> Option<Vec<(std::ffi::OsString, u64, Option<
     Some(stamp)
 }
 
-/// [`file_stamp`] taken on the read thread, with a virtual point cloud's tile files as its list
-/// names them ([`Opened::tiles`]).
-#[cfg(not(target_arch = "wasm32"))]
-fn stamped(path: &str) -> (Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>>, Vec<std::path::PathBuf>) {
-    // The list's own stamp first: a list rewritten while its tiles are found changes it. A list
-    // whose tiles can't be found keeps only that stamp: the reader refuses what `tile_paths`
-    // does, so an opening that succeeds is of a list changed since, and the stamp no longer matches.
-    let Some(mut stamp) = file_stamp_beside(path) else { return (None, Vec::new()) };
-    let tiles =
-        if rustgis_data::vpc::is_vpc_name(path) { rustgis_data::vpc::tile_paths(Path::new(path)).unwrap_or_default() } else { Vec::new() };
-    stamp.extend(rustgis_data::vpc::tile_stamps(Path::new(path), &tiles));
-    stamp.sort();
-    (Some(stamp), tiles)
-}
-
 /// [`file_stamp`] with a virtual point cloud's tiles as `tiles` names them, without reading its
 /// list again: a list changed since changes its own stamp.
 #[cfg(not(target_arch = "wasm32"))]
@@ -5320,10 +5431,10 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
         let layer = parquet_layer(p, &path).map(str::to_string);
         let crs = given_parquet_crs(p, &path).ok()?;
         return Some(super::reads::ahead(NAME, in_place_key(&opened_name(p, &path), parquet_crs_text(p, &path), None), move || {
-            let (stamp, tiles) = stamped(&path);
+            let stamp = file_stamp(&path);
             let mut source = rustgis_data::source::open_path_with_crs(Path::new(&path), layer.as_deref(), &[], crs);
             let whole = source.as_mut().ok().and_then(|src| copied_read(src.as_mut(), fields.as_deref(), &q, Some(&path)));
-            Opened { stamp, tiles, source, whole }
+            Opened { stamp, tiles: Vec::new(), source, whole }
         }));
     }
     if rustgis_data::vpc::is_cloud_path(path) {
@@ -5332,8 +5443,24 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
         let key = in_place_key(path, text, None);
         let (path, q) = (path.to_string(), p.clone());
         return Some(super::reads::ahead(NAME, key, move || {
-            let (stamp, tiles) = stamped(&path);
-            let source = rustgis_data::source::open_path_with_crs(Path::new(&path), None, &[], crs);
+            // Stamp the list before parsing it and its tiles before reading them. Landing
+            // compares both, even if the list changed while the worker was opening it.
+            let mut stamp = file_stamp_beside(&path);
+            let mut tiles = Vec::new();
+            let source = if rustgis_data::vpc::is_vpc_name(&path) {
+                rustgis_data::source::lidar::LidarSource::open_vpc_ahead(Path::new(&path), &name, crs, |paths| {
+                    if let Some(stamp) = &mut stamp {
+                        stamp.extend(rustgis_data::vpc::tile_stamps(Path::new(&path), &paths));
+                        tiles = paths;
+                    }
+                })
+                .map(|source| Box::new(source) as Box<dyn rustgis_data::source::FeatureSource>)
+            } else {
+                rustgis_data::source::open_path_with_crs(Path::new(&path), None, &[], crs)
+            };
+            if let Some(stamp) = &mut stamp {
+                stamp.sort();
+            }
             // Read whole here when Add Data copies it: with `"stream": false`, or as an engineering
             // drawing, which is always copied ([`streams_source`]).
             let copy = |src: &dyn rustgis_data::source::FeatureSource| streams_source(src, &q).is_some_and(|(stream, _)| !stream);
@@ -21154,5 +21281,53 @@ mod geodatabase_tests {
             drop(s2);
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geoparquet_overlap_materialize_records_provenance_identically() {
+        use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-geoparquet-overlap-prov-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("sample.parquet");
+
+        let mut ds = Dataset::new("sample", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        for i in 0..8 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i), f64::from(i)))), vec![Value::Text(format!("p{i}"))]);
+        }
+        let bytes = rustgis_data::source::parquet::write(&ds).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let path_str = path.to_str().unwrap();
+        let params = serde_json::json!({"path": path_str, "stream": false});
+
+        // Open outside capture so we observe only what `materialize_copy` itself records.
+        let src = rustgis_data::source::parquet::ParquetSource::open_path(&path, "sample").unwrap();
+
+        let non_overlap = {
+            let capture = rustgis_data::provenance::Capture::start();
+            let (read_ds, report, used_overlap) = super::materialize_copy_on(&src, &params, Some(path_str), false).unwrap();
+            assert!(!used_overlap);
+            assert_eq!(read_ds.features.len(), 8);
+            assert!(report.synced.is_some());
+            capture.inputs()
+        };
+
+        let overlap = {
+            let capture = rustgis_data::provenance::Capture::start();
+            let (read_ds, report, used_overlap) = super::materialize_copy_on(&src, &params, Some(path_str), true).unwrap();
+            assert!(used_overlap, "overlap test must exercise the overlapped branch");
+            assert_eq!(read_ds.features.len(), 8);
+            assert!(report.synced.is_some());
+            capture.inputs()
+        };
+
+        assert_eq!(non_overlap.len(), 1);
+        assert!(non_overlap[0].sha256.is_some(), "non-overlapped path must record sha256");
+        assert_eq!(overlap, non_overlap, "overlapped materialize_copy must record identical provenance");
     }
 }

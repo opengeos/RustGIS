@@ -1559,6 +1559,7 @@
           "fill-levels",
           "line-arrows",
           "line-gradients",
+          "line-gradient-expressions",
           "tile-resampling",
           "tile-source-style",
           "pmtiles-flavour",
@@ -1617,7 +1618,8 @@
           "layout-picture-clip",
           "blend-add",
           "feature-blend",
-          "blend-tones"
+          "blend-tones",
+          "select-table"
         ],
         "type": "string"
       },
@@ -1847,6 +1849,7 @@
     "fill-levels",
     "line-arrows",
     "line-gradients",
+    "line-gradient-expressions",
     "tile-resampling",
     "tile-source-style",
     "pmtiles-flavour",
@@ -1905,7 +1908,8 @@
     "layout-picture-clip",
     "blend-add",
     "feature-blend",
-    "blend-tones"
+    "blend-tones",
+    "select-table"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

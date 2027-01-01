@@ -21,6 +21,7 @@ mod assistantpane;
 mod assistantpictures;
 #[cfg(not(target_arch = "wasm32"))]
 mod assistantstart;
+mod autorefresh;
 mod autosave;
 mod backstage;
 mod bookmarkpane;
@@ -122,7 +123,7 @@ mod scalelistui;
 mod setup;
 #[cfg(not(target_arch = "wasm32"))]
 pub use readbudgetui::read_budget_save_pending;
-pub use setup::file_too_large as setup_file_too_large;
+pub use setup::{MAX_BYTES as SETUP_MAX_BYTES, file_too_large as setup_file_too_large, is_setup as is_setup_file};
 #[cfg(not(target_arch = "wasm32"))]
 mod readjob;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -1889,6 +1890,8 @@ pub struct UiState {
     /// National Map, Fields of the World): their documents, searches and choices.
     pub web_services: webdataui::State,
     pub service_import: Option<serviceui::Import>,
+    /// `ui.map.autoRefresh` while it is on.
+    pub(crate) auto_refresh: Option<autorefresh::AutoRefresh>,
     pub service_group_name: String,
     /// Add From Service › Catalogue: the search and the records found.
     pub csw: cswui::State,
@@ -2179,6 +2182,7 @@ impl Default for UiState {
             service_steps: Vec::new(),
             web_services: Default::default(),
             service_import: None,
+            auto_refresh: None,
             service_group_name: "My OGC Layer".into(),
             csw: Default::default(),
             stac: Default::default(),
@@ -5091,6 +5095,21 @@ impl RustGisApp {
         self.session.new_map_view = setup::new_map_view(self);
     }
 
+    /// Opens the setup at the web address `url` (the web app's `?setup=`), given what the address
+    /// answered; one that can't be used is said in a notice. `lang` is the language the link asks for
+    /// itself (`?lang=`), which comes before the setup's. Call it before [`Self::start`], so the app
+    /// starts with the setup's map.
+    pub fn open_setup_link(&mut self, url: &str, fetched: Result<Vec<u8>, String>, lang: Option<i18n::Lang>) {
+        i18n::set_current(self.chosen_lang());
+        if let Err(e) = setup::open_link(self, url, fetched) {
+            self.session.notify(e, true);
+        }
+        if let Some(lang) = lang.map(i18n::Lang::code).filter(|l| *l != self.ui.language) {
+            self.ui.language = lang.to_string();
+            self.language_changed();
+        }
+    }
+
     /// Sets up the project the app opens with, from the Settings › Start-up preferences; a shell
     /// passes its own overrides (the web app's `?blank`, `?projection=` and `?extent=`). Call it
     /// once, after [`Self::with_services`] and before opening files. The start is not an edit to
@@ -7845,6 +7864,7 @@ impl RustGisApp {
                 self.map.trace_edges = on;
                 return Ok(serde_json::json!({"on": on}));
             }
+            "ui.map.autoRefresh" => return autorefresh::command(self, p),
             "ui.map.gpu" => {
                 self.map.gpu_enabled = p.get("on").and_then(Value::as_bool).unwrap_or(!self.map.gpu_enabled);
                 self.map.gpu_turned_off = !self.map.gpu_enabled;
@@ -11694,6 +11714,7 @@ impl RustGisApp {
         serviceui::poll(self, ctx);
         serviceui::poll_pages(self, ctx);
         arcgisui::poll_revocation(self, ctx);
+        autorefresh::poll(self, ctx, web_time::Instant::now());
         // Sources the AI Assistant or a background add brought in (not through `run`) are kept
         // too: a generation compared each frame. So is a default raster style it set.
         sourcespane::save(self);
