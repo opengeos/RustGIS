@@ -6262,21 +6262,21 @@ fn starts_as_wkt(text: &str) -> bool {
 /// first, or no value that reads, leaves the column an attribute, which keeps its text.
 /// In that case also return how many rows looked like geometry but could not be read.
 fn found_wkt(headers: &[String], rows: &[impl TextRow], budget: Option<&CsvReadBudget<'_>>) -> Result<(Option<usize>, usize)> {
-    let mut unreadable = 0;
-    // The name first: looking for a column's value costs up to a pass over the rows.
-    for (i, header) in headers.iter().enumerate() {
-        if !WKT_NAMES.iter().any(|name| header.trim().eq_ignore_ascii_case(name)) {
-            continue;
-        }
+    let candidates = headers.iter().enumerate().filter(|(_, header)| WKT_NAMES.iter().any(|name| header.trim().eq_ignore_ascii_case(name)));
+    let mut failed_columns = Vec::new();
+    let mut last_failure = 0;
+    let mut beside = 0;
+    for (i, header) in candidates.clone() {
         let explicitly_wkt = ["wkt", "ewkt", "wkt_geom"].iter().any(|name| header.trim().eq_ignore_ascii_case(name));
         let mut failed = 0;
+        let mut end = 0;
         let mut other_text = false;
         for (n, row) in rows.iter().enumerate() {
             if n.is_multiple_of(4096) {
                 crate::progress::check()?;
             }
             let Some(text) = row.cell(i).map(str::trim).filter(|s| !s.is_empty() && !Value::is_null_marker(s)) else { continue };
-            if csv_parse_wkt(text, budget, 0)?.is_some() {
+            if csv_parse_wkt(text, budget, beside)?.is_some() {
                 if other_text {
                     // A later geometry must not cause an ordinary text field to be discarded.
                     failed = 0;
@@ -6291,8 +6291,39 @@ fn found_wkt(headers: &[String], rows: &[impl TextRow], budget: Option<&CsvReadB
                 other_text = true;
             }
             failed += 1;
+            end = n + 1;
         }
-        unreadable = unreadable.max(failed);
+        if failed > 0 {
+            if failed_columns.is_empty() {
+                let count = candidates.clone().count();
+                if count == 1 {
+                    return Ok((None, failed));
+                }
+                beside = allocation_block(count.saturating_mul(size_of::<(usize, usize)>()));
+                if let Some(budget) = budget
+                    && budget.scratch.saturating_add(beside) > *budget.left
+                {
+                    return Err(csv_budget_error(*budget.left));
+                }
+                failed_columns.try_reserve_exact(count).map_err(|_| no_memory_for("unreadable WKT columns"))?;
+            }
+            failed_columns.push((i, end));
+            last_failure = last_failure.max(end);
+        }
+    }
+    // Until the last failure in each candidate, every non-null value failed. Count a row
+    // only once even if several columns failed there, without parsing the geometries again.
+    let mut unreadable = 0;
+    for (n, row) in rows.iter().take(last_failure).enumerate() {
+        if n.is_multiple_of(4096) {
+            crate::progress::check()?;
+        }
+        if failed_columns
+            .iter()
+            .any(|&(i, end)| n < end && row.cell(i).map(str::trim).is_some_and(|s| !s.is_empty() && !Value::is_null_marker(s)))
+        {
+            unreadable += 1;
+        }
     }
     Ok((None, unreadable))
 }
@@ -7370,7 +7401,7 @@ where
         ));
     }
     if bad_wkt > 0 {
-        let kept = if wkt.is_none() { "; the column was kept as text" } else { "" };
+        let kept = if wkt.is_none() { "; the original text was kept" } else { "" };
         report.messages.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedGeometry,
             format!("{bad_wkt} rows had geometry that isn't readable WKT{kept}"),

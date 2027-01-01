@@ -185,3 +185,13 @@ fn csv_wkt_curves_unreadable_column_keeps_text_with_notice() {
     assert_eq!(ds.fields.len(), 2);
     assert!(report.messages.is_empty());
 }
+
+#[test]
+fn unreadable_wkt_counts_each_row_once_across_columns() {
+    let csv = "wkt,ewkt,id\nPOINT(1,,1\nPOINT(2,POINT(3,2\n,POINT(4,3\n,,4\n";
+    let (ds, report) = rustgis_data::io::read_csv(csv, "overlap").unwrap();
+    assert_eq!(ds.fields.len(), 3);
+    assert_eq!(report.messages.len(), 1);
+    assert_eq!(report.messages[0].loss, Some(rustgis_data::loss::LossCode::DroppedGeometry));
+    assert!(report.messages[0].as_str().starts_with("3 rows"), "{:?}", report.messages);
+}
