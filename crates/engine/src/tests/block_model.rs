@@ -9,7 +9,7 @@ use super::{dem_b64, world};
 /// y 5621521–5627821: a box inside them.
 const INSIDE: [f64; 4] = [1_114_000.0, 5_622_000.0, 1_116_000.0, 5_625_000.0];
 
-fn out(name: &str) -> String {
+pub(super) fn out(name: &str) -> String {
     let dir = std::env::temp_dir().join("rustgis-block-model");
     std::fs::create_dir_all(&dir).unwrap();
     dir.join(name).to_string_lossy().into_owned()
@@ -25,7 +25,7 @@ pub(in crate::tests) fn blocked() -> (crate::Session, String) {
 }
 
 /// A GLB's JSON and binary chunk, its header and chunk lengths checked.
-fn read_glb(bytes: &[u8]) -> (Value, Vec<u8>) {
+pub(super) fn read_glb(bytes: &[u8]) -> (Value, Vec<u8>) {
     let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
     assert_eq!(&bytes[0..4], b"glTF");
     assert_eq!(u32_at(4), 2);
@@ -58,7 +58,7 @@ fn floats(doc: &Value, bin: &[u8], i: u64) -> Vec<f32> {
 }
 
 /// Mesh `m`'s positions (x, y, z) and triangle count.
-fn mesh(doc: &Value, bin: &[u8], m: usize) -> (Vec<[f32; 3]>, usize) {
+pub(super) fn mesh(doc: &Value, bin: &[u8], m: usize) -> (Vec<[f32; 3]>, usize) {
     let prim = &doc["meshes"][m]["primitives"][0];
     let pos = floats(doc, bin, prim["attributes"]["POSITION"].as_u64().unwrap());
     let a = &doc["accessors"][prim["attributes"]["POSITION"].as_u64().unwrap() as usize];
@@ -571,7 +571,7 @@ fn turned(node: &Value, v: [f64; 3]) -> [f64; 3] {
 }
 
 /// The block exported to `name` with `params`, read back.
-fn exported(s: &mut crate::Session, name: &str, mut params: Value) -> (Value, Vec<u8>) {
+pub(super) fn exported(s: &mut crate::Session, name: &str, mut params: Value) -> (Value, Vec<u8>) {
     params["path"] = json!(out(name));
     params["texture"] = json!(256);
     s.run("map.exportBlock", &params).unwrap();

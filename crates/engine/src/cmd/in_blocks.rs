@@ -393,7 +393,10 @@ impl Reading {
         };
         let wide: u64 = if wide_held || wide_stored() { 2 } else { 1 };
         let samples = u64::from(cols).saturating_mul(u64::from(rows)).saturating_mul(held.band_count().max(1) as u64).saturating_mul(wide);
-        samples <= rustgis_data::raster::max_samples() as u64
+        let max = rustgis_data::raster::max_samples();
+        #[cfg(test)]
+        let max = super::gp::PART_SAMPLES.with(std::cell::Cell::get).unwrap_or(max);
+        samples <= max as u64
     }
 
     /// The columns and rows of its file's tiles (a strip's: the image's width), which a block
@@ -414,8 +417,13 @@ impl Reading {
 
     /// The file's full grid, as a read of all of it places it: from a part of one pixel.
     pub(crate) fn grid(&self) -> Result<rustgis_data::raster::GeoTransform, String> {
+        Ok(self.part((0, 1), (0, 1))?.0.grid.0)
+    }
+
+    /// Columns `cols` and rows `rows` (half-open) of the file, read at its full size.
+    pub(crate) fn part(&self, cols: (u32, u32), rows: (u32, u32)) -> Result<super::gp::TiledPart, String> {
         let source = Source { input: &self.input, layer: &self.layer, path: &self.path, full: self.full, nodata: &self.nodata };
-        Ok(source.block((0, 1), (0, 1))?.0.grid.0)
+        source.block(cols, rows)
     }
 
     /// Reads the blocks of columns `cols` and rows `rows` (half-open, at the full size), each of

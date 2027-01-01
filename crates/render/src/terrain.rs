@@ -169,6 +169,57 @@ impl Ground {
         Some(ground)
     }
 
+    /// [`Ground::of`] for a ground whose points are `spacing` Web Mercator units apart, whatever the
+    /// view's scale (#3895): elevation tiles at the zoom whose pixels are no larger, a tenth over
+    /// counting as no larger, or the deepest read. Its water keeps the levels of the view's, read at
+    /// the view's zoom: a shore reaches far past a block, at a finer zoom over thousands of tiles.
+    pub fn at_spacing(map: &Map, camera: &Camera, spacing: f64) -> Option<Ground> {
+        let mut ground = Ground::of(map, camera)?;
+        if let Heights::Tiles { zoom, .. } = &mut ground.heights {
+            let world = 2.0 * std::f64::consts::PI * MERCATOR_R;
+            let z = (world / (256.0 * 1.1 * spacing.max(1e-9))).log2().ceil();
+            *zoom = if z.is_finite() { z.clamp(0.0, f64::from(MAX_TILE_ZOOM)) as u8 } else { 0 };
+        }
+        Some(ground)
+    }
+
+    /// Asks for the elevation tiles over the box `[x0, y0, x1, y1]` (Web Mercator) not read yet,
+    /// so that they come together; [`Ground::pending`] until they have. Nothing over a DEM.
+    pub fn ask_for(&self, [x0, y0, x1, y1]: [f64; 4]) {
+        let Heights::Tiles { url, encoding, zoom, read, pending, waiting, .. } = &self.heights else { return };
+        let half = std::f64::consts::PI * MERCATOR_R;
+        let tile = 2.0 * half / f64::from(1u32 << *zoom);
+        let last = (1u32 << *zoom) - 1;
+        let (col, row) = (|x: f64| (((x + half) / tile) as u32).min(last), |y: f64| (((half - y) / tile) as u32).min(last));
+        for y in row(y1)..=row(y0) {
+            for x in col(x0)..=col(x1) {
+                let centre = Coord::new((f64::from(x) + 0.5) * tile - half, half - (f64::from(y) + 0.5) * tile);
+                tile_height(url, *encoding, *zoom, read, pending, waiting, centre);
+            }
+        }
+    }
+
+    /// How many of the elevation tiles looked up at the detail read failed, how many were looked
+    /// up, and their zoom; `None` when none failed. A coarser tile stands in for one where it can.
+    pub fn tiles_failed(&self) -> Option<(usize, usize, u8)> {
+        let Heights::Tiles { zoom, read, .. } = &self.heights else { return None };
+        let read = read.borrow();
+        let asked = read.keys().filter(|id| id.z == *zoom).count();
+        let failed = read.iter().filter(|(id, t)| id.z == *zoom && t.is_none()).count();
+        (failed > 0).then_some((failed, asked, *zoom))
+    }
+
+    /// The level (metres, exaggerated) of the water body at a Web Mercator point, when in one.
+    pub fn water_height(&self, m: Coord) -> Option<f64> {
+        self.water.as_ref()?.level(m).map(|h| h * self.exaggeration).filter(|h| h.is_finite())
+    }
+
+    /// The elevation's own height (metres, before exaggeration, water left out) at a Web Mercator
+    /// point.
+    pub fn bare_height(&self, m: Coord) -> Option<f64> {
+        self.raw_height(m)
+    }
+
     /// Sets the water of `map`'s terrain over these heights. A water read while shore tiles were
     /// on their way, taken again from its cache, leaves these heights pending too: inside its
     /// lakes no tile is read, and a frame or an export waiting for tiles must still wait for the

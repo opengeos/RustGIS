@@ -194,6 +194,10 @@ mod table_statistics;
 mod data_explore;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/block_cell.rs"]
+mod block_cell;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/block_model.rs"]
 mod block_model;
 
