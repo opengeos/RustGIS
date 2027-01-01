@@ -31,8 +31,8 @@ Map operations are commands you can script from the command line, Python or the 
 -   **Your data, any source**
 
     GeoJSON, Shapefile, GeoPackage, GeoParquet, GeoTIFF, LiDAR and Zarr; on the desktop, File
-    Geodatabases and live PostGIS, MySQL and SQL Server; STAC, Earth Engine, Overture Maps and
-    QGIS projects, with [loss codes](user-guide/loss-codes.md).
+    Geodatabases, PostGIS, MySQL and SQL Server; STAC, Earth Engine and QGIS projects. Reads
+    report omissions or assumptions with a [loss code](user-guide/loss-codes.md).
 
     [Data](user-guide/data.md) · [Web Data](user-guide/web-data.md) · [Formats](user-guide/data-formats.md)
 
@@ -46,8 +46,8 @@ Map operations are commands you can script from the command line, Python or the 
 
 -   **Analysis**
 
-    Background overlay and proximity tools, batch runs, Model Designer and SQL selection;
-    network service areas, travel times, hot spots, kriging, imagery, zonal statistics and
+    Overlay and proximity tools, run in the background on the desktop; batch runs, Model
+    Designer and SQL selection; travel times, hot spots, kriging, imagery, zonal statistics and
     data-cube trends, plus 1,000+ optional GeoLibre/Whitebox tools.
 
     [Analysis](user-guide/analysis.md) · [Expressions](user-guide/expressions.md)
@@ -78,9 +78,9 @@ Map operations are commands you can script from the command line, Python or the 
 
 -   **Scriptable and extensible**
 
-    `rustgis-cli` and the `rustgis` Python package run commands, drive the open app and replay
-    scripts. MCP connects AI agents, and plugins add tools, commands and skills in WebAssembly
-    or as unsandboxed desktop processes.
+    `rustgis-cli` and the `rustgis` Python package run commands, drive the open desktop app and
+    replay scripts. MCP connects AI agents, and plugins add tools, commands and skills in
+    WebAssembly or as unsandboxed desktop processes.
 
     [Command Line](cli.md) · [Python](python.md) · [MCP](mcp.md) · [Plugins](plugins.md)
 
