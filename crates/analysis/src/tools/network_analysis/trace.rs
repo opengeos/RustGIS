@@ -11,7 +11,120 @@ struct Edge {
     b: usize,
     row: usize,
     length: f64,
-    both: bool,
+    /// Whether the trace may go from `a` to `b`, and from `b` to `a`.
+    forward: bool,
+    reverse: bool,
+}
+
+/// Flow along the order a line is drawn in, and against it, as bits.
+const WITH: u8 = 1;
+const AGAINST: u8 = 2;
+const BOTH_WAYS: u8 = WITH | AGAINST;
+/// What to do with the lines whose flow direction isn't known.
+pub(in crate::tools) const UNKNOWN_FLOW: &[&str] = &["both ways", "left out"];
+
+/// Which way each line flows, by a field of the network.
+struct Flow<'a> {
+    ds: &'a Dataset,
+    field: usize,
+    /// Each listed value and its ways, `None` where its direction is unknown. Empty reads the
+    /// values as the other network tools read a one-way field ([`way_of`]).
+    values: Vec<(String, Option<u8>)>,
+    /// The ways of a line whose direction is unknown: both or none.
+    unknown: u8,
+}
+
+impl<'a> Flow<'a> {
+    /// The `flowField`, `flowValues` and `unknownFlow` parameters, or `None` without a field.
+    fn read(ds: &'a Dataset, p: &Json) -> Result<Option<Self>, String> {
+        const TOOL: &str = "Trace Network";
+        let unknown = match s(p, "unknownFlow").trim() {
+            "" | "both ways" => BOTH_WAYS,
+            "left out" => 0,
+            other => return Err(format!("{TOOL}: Unknown Flow must be {}, not '{other}'", UNKNOWN_FLOW.join(" or "))),
+        };
+        let listed = match p.get("flowValues") {
+            None | Some(Json::Null) => "",
+            Some(Json::String(text)) => text,
+            Some(other) => {
+                return Err(
+                    ErrorCode::InvalidParameter.message(format!("{TOOL}: Flow Values must be text such as 1=with, 2=against, not {other}"))
+                );
+            }
+        };
+        let mut values: Vec<(String, Option<u8>)> = Vec::new();
+        for entry in listed.split([',', ';']).map(str::trim).filter(|e| !e.is_empty()) {
+            let (value, way) = entry
+                .rsplit_once('=')
+                .map(|(value, way)| (value.trim(), way.trim().to_ascii_lowercase()))
+                .filter(|(value, _)| !value.is_empty())
+                .ok_or_else(|| format!("{TOOL}: Flow Values needs entries such as 1=with, not '{entry}'"))?;
+            let ways = match way.as_str() {
+                "with" => Some(WITH),
+                "against" => Some(AGAINST),
+                "both" => Some(BOTH_WAYS),
+                "unknown" => None,
+                _ => return Err(format!("{TOOL}: Flow Values reads with, against, both and unknown, not '{entry}'")),
+            };
+            if values.iter().any(|(listed, _)| listed.eq_ignore_ascii_case(value)) {
+                return Err(format!("{TOOL}: Flow Values lists '{value}' more than once"));
+            }
+            values.push((value.to_string(), ways));
+        }
+        let name = s(p, "flowField").trim();
+        if name.is_empty() {
+            return match values.is_empty() {
+                true => Ok(None),
+                false => Err(format!("{TOOL}: Flow Values needs a Flow Field")),
+            };
+        }
+        let field =
+            ds.field_index(name).ok_or_else(|| ErrorCode::FieldNotFound.message(format!("'{}' has no field named '{name}'", ds.name)))?;
+        // In a numeric field "1" and "1.0" are the same value; in text they can be two codes.
+        if ds.fields[field].ty != FieldType::Text {
+            for (i, (value, _)) in values.iter().enumerate() {
+                let number = value.parse::<f64>().ok();
+                if number.is_some() && values[..i].iter().any(|(earlier, _)| earlier.parse().ok() == number) {
+                    return Err(format!("{TOOL}: Flow Values lists the number {value} more than once"));
+                }
+            }
+        }
+        Ok(Some(Self { ds, field, values, unknown }))
+    }
+
+    /// The ways line `row` flows, or `None` where its value doesn't say.
+    fn ways(&self, row: usize) -> Option<u8> {
+        use rustgis_data::ValueRef;
+        let value = self.ds.value(row, self.field);
+        let text = match value {
+            ValueRef::Null => return None,
+            ValueRef::Text(t) if t.trim().is_empty() => return None,
+            ValueRef::Text(t) => t.trim(),
+            ValueRef::Bool(b) => {
+                if b {
+                    "true"
+                } else {
+                    "false"
+                }
+            }
+            _ => "",
+        };
+        if self.values.is_empty() {
+            // Another number is a code of its own, such as 2 for against: it can't be guessed.
+            if value.as_f64().is_some_and(|n| ![-1., 0., 1.].contains(&n)) {
+                return None;
+            }
+            // A line closed both ways, which a road can be, says nothing about its flow.
+            return way_of(value).filter(|&ways| ways != 0);
+        }
+        // The text as written wins over an equal number: "01" and "1" can be two codes.
+        let written = self.values.iter().find(|(listed, _)| !text.is_empty() && listed.eq_ignore_ascii_case(text));
+        let listed = written.or_else(|| {
+            let number = value.as_f64()?;
+            self.values.iter().find(|(listed, _)| listed.parse() == Ok(number))
+        });
+        listed.and_then(|&(_, ways)| ways)
+    }
 }
 
 #[derive(Default)]
@@ -39,6 +152,8 @@ struct Trace {
     sources: HashMap<usize, ([usize; 2], [f64; 2])>,
     starts: Vec<Origin>,
     blocked_rows: HashSet<usize>,
+    /// Lines whose flow direction is unknown.
+    unknown: usize,
 }
 
 /// Reused across start groups. Only endpoints of fully reached edges participate.
@@ -62,10 +177,15 @@ fn endpoint(at: Coord, points: &[Coord], a: usize, b: usize) -> Option<usize> {
 }
 
 impl Trace {
-    fn build(graph: &Graph, starts: &[(u64, Placed)], barriers: &[(u64, Placed)], p: &Json) -> Result<Self, String> {
+    fn build(
+        graph: &Graph,
+        starts: &[(u64, Placed)],
+        barriers: &[(u64, Placed)],
+        flow: Option<&Flow>,
+        direction: &str,
+    ) -> Result<Self, String> {
         check()?;
         let mut pace = Pace::default();
-        let direction = s(p, "direction");
         let mut cuts = BTreeMap::<usize, Vec<(Placed, Option<usize>)>>::new();
         for (id, &(_, p)) in starts.iter().enumerate() {
             if pace.stop(4096) {
@@ -86,7 +206,10 @@ impl Trace {
             sources: HashMap::new(),
             starts: vec![Origin::Vertex(0); starts.len()],
             blocked_rows: HashSet::new(),
+            unknown: 0,
         };
+        // Segments come in row order, so each line's flow is read once.
+        let mut line = None;
         for i in 0..graph.segments() {
             if pace.stop(4096) {
                 return Err(Cancelled.into());
@@ -95,6 +218,18 @@ impl Trace {
             if crate::network::collapsed(seg.from, seg.to) {
                 continue;
             }
+            let ways = match (flow, line) {
+                (None, _) => WITH,
+                (_, Some((row, ways))) if row == seg.row => ways,
+                (Some(flow), _) => {
+                    let ways = flow.ways(seg.row).unwrap_or_else(|| {
+                        trace.unknown += 1;
+                        flow.unknown
+                    });
+                    line = Some((seg.row, ways));
+                    ways
+                }
+            };
             trace.points[seg.a] = seg.from;
             trace.points[seg.b] = seg.to;
             let mut left = seg.a;
@@ -131,7 +266,7 @@ impl Trace {
                     };
                 }
                 let edge = trace.edges.len();
-                trace.link(left, next, seg.row, direction);
+                trace.link(left, next, seg.row, ways, direction);
                 if edge < trace.edges.len()
                     && let Some(vertices) = graph.source_vertices(i)
                 {
@@ -152,26 +287,30 @@ impl Trace {
         Ok(trace)
     }
 
-    fn link(&mut self, a: usize, b: usize, row: usize, direction: &str) {
+    fn link(&mut self, a: usize, b: usize, row: usize, ways: u8, direction: &str) {
         if a == b {
             return;
         }
         let edge = self.edges.len();
-        let forward = direction != "upstream";
-        let reverse = direction != "downstream";
+        let (with, against) = (ways & WITH != 0, ways & AGAINST != 0);
+        let (forward, reverse) = match direction {
+            "upstream" => (against, with),
+            "downstream" => (with, against),
+            _ => (true, true),
+        };
         if forward {
             self.nodes[a].edges.push(edge);
         }
         if reverse {
             self.nodes[b].edges.push(edge);
         }
-        self.edges.push(Edge { a, b, row, both: forward && reverse, length: distance(self.points[a], self.points[b]) });
+        self.edges.push(Edge { a, b, row, forward, reverse, length: distance(self.points[a], self.points[b]) });
     }
 
     /// Checks Cancel during traversal and immediately before and after sorting the
     /// spans. The sort and the subsequent interval merge each finish before the
     /// next check, which for the merge is at the start of cycle counting.
-    fn walk(&self, starts: &[Origin], limit: f64, direction: &str) -> Result<Vec<Span>, String> {
+    fn walk(&self, starts: &[Origin], limit: f64) -> Result<Vec<Span>, String> {
         check()?;
         let mut pace = Pace::default();
         let mut spans = Vec::new();
@@ -201,10 +340,10 @@ impl Trace {
             match start {
                 Origin::Vertex(n) => queue.push(Reverse((0u64, n))),
                 Origin::Inside { edge, at, fraction } => {
-                    if direction != "upstream" {
+                    if self.edges[edge].forward {
                         travel(edge, at, fraction, false, 0., &mut queue);
                     }
-                    if direction != "downstream" {
+                    if self.edges[edge].reverse {
                         travel(edge, at, fraction, true, 0., &mut queue);
                     }
                 }
@@ -300,7 +439,7 @@ impl Trace {
                     if i == parent || !full[i] || self.nodes[to].stop {
                         continue;
                     }
-                    if !e.both {
+                    if !(e.forward && e.reverse) {
                         arcs[root].push(to);
                     } else if group[to] == usize::MAX {
                         group[to] = root;
@@ -369,12 +508,13 @@ fn cycles_keep_node_order_and_clear_only_the_reached_subgraph_between_starts() {
         sources: HashMap::new(),
         starts: Vec::new(),
         blocked_rows: HashSet::new(),
+        unknown: 0,
     };
     // DFS from 0 finds one back edge. Starting at the first edge's source (1) finds two.
     for (a, b) in [(1, 0), (0, 1), (0, 2), (2, 1)] {
-        trace.link(a, b, 0, "downstream");
+        trace.link(a, b, 0, WITH, "downstream");
     }
-    trace.link(3, 4, 1, "connected");
+    trace.link(3, 4, 1, WITH, "connected");
     let reach: Vec<_> = (0..5).map(|edge| Span { edge, lo: 0., hi: 1. }).collect();
     let mut scratch = CycleScratch::default();
     for _ in 0..2 {
@@ -486,6 +626,7 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
         points = points.saturating_add(if sel.is_empty() { ds.features.len() } else { sel.len() });
     }
     let ds = input(inp, p, "network")?;
+    let flow = Flow::read(ds, p)?;
     let separate = p["perStart"] == true;
     let selection = s(p, "result") == "selection";
     let index_rows = separate && !selection && !ds.lonlat_conversion()?.is_identity();
@@ -597,7 +738,24 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
     if !crate::control::uncapped() && groups.len().saturating_mul(visits) > 50_000_000 {
         return Err("Trace Network: too many visits. Combine starts or select fewer features".into());
     }
-    let trace = Trace::build(&net.graph, &starts, barriers, p)?;
+    let direction = s(p, "direction");
+    let trace = Trace::build(&net.graph, &starts, barriers, flow.as_ref().filter(|_| direction != "connected"), direction)?;
+    if let Some(flow) = &flow {
+        let field = ds.fields.get(flow.field).map_or("", |f| f.name.as_str());
+        if direction == "connected" {
+            net.notes.push(format!("{TOOL}: a connected trace goes both ways, so the flow in {field} wasn't used"));
+        } else if trace.unknown > 0 {
+            let text = format!("{TOOL}: {} line(s) of '{}' have no known flow direction in {field}", trace.unknown, ds.name);
+            if flow.unknown == 0 {
+                net.notes.push(format!("{text}, and are left out"));
+            } else {
+                net.losses.push(rustgis_data::loss::LossMessage {
+                    code: rustgis_data::loss::LossCode::AssumedTravelDirection,
+                    text: format!("{text}, and are taken as open both ways"),
+                });
+            }
+        }
+    }
     let mut scratch = CycleScratch::default();
     let mut said = crate::heights::Between::default();
     let mut sources = crate::heights::RowValues::new(ds);
@@ -606,7 +764,7 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
         check()?;
         reached(index);
         let origins = if separate { &trace.starts[index..=index] } else { &trace.starts[..] };
-        let reach = trace.walk(origins, limit, s(p, "direction"))?;
+        let reach = trace.walk(origins, limit)?;
         cycles += trace.cycles(&reach, &mut scratch)?;
         let mut rows = HashSet::new();
         let mut filtered = false;

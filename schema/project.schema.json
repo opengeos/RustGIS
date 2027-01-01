@@ -1622,6 +1622,7 @@
           "feature-blend",
           "blend-tones",
           "select-table",
+          "trace-network-flow",
           "delete-table-rows",
           "raster-color-stops"
         ],
@@ -1916,6 +1917,7 @@
     "feature-blend",
     "blend-tones",
     "select-table",
+    "trace-network-flow",
     "delete-table-rows",
     "raster-color-stops"
   ],

@@ -1890,6 +1890,21 @@ gp.run={"tool":"traceNetwork","params":{"network":"streams","starts":"spill","di
 Lines join at shared vertices, unless **Connect At** or **Level Field** says otherwise (see
 [below](#where-lines-join)). By default flow follows the vertices from first to last.
 Use `upstream` to reverse the walk or `connected` to travel both ways regardless of flow.
+
+If a field says which way each line flows, give it as **Flow Field** (`flowField`). It reads the
+values that the other network tools read in a one-way field: `1` or `FT` flows as the line is
+drawn, `-1` or `TF` against that, and `0` or `B` both ways. For other codes, list them in
+**Flow Values** (`flowValues`) as `with`, `against`, `both` or `unknown`:
+
+```text
+gp.run={"tool":"traceNetwork","params":{"network":"streams","starts":"spill","flowField":"flowdir","flowValues":"1=with, 2=against, 0=unknown"}}
+```
+
+With a list, a value that isn't in it is unknown. Without one, so is any other number, and `N`,
+which closes a road but says nothing of a flow. An empty value always is. Lines of unknown
+direction are open both ways, with an `assumed.travel-direction` loss that counts them. Set
+`unknownFlow` to `"left out"` to keep the trace off them instead, with a notice.
+
 Select features to restrict the inputs. Starts and optional `barriers`
 snap to the nearest segment within `snapDistance` metres (default 1000). A barrier stops the walk
 at the point itself. Set `includeBarriers` to false to omit the line the barrier snapped to from

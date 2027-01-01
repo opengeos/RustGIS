@@ -266,6 +266,9 @@ The same containers require `dggs-system` when Generate Tessellation or Aggregat
 (`a5Grid`, `a5Aggregate`) is given a `system` other than A5: those were A5's tools, and an older
 reader would make A5 cells, warning only that it ignored the key. A blank `system`, `A5` or none
 needs nothing.
+The same containers require `trace-network-flow` when Trace Network (`traceNetwork`) is given a
+`flowField` (#4260): an older reader would trace along the drawing order, possibly the opposite way,
+warning only that it ignored the key. A blank field or a `connected` trace needs nothing.
 The same containers require `raster-pmtiles-format` for Raster to PMTiles with a non-default
 `format`, so older readers refuse the file rather than writing PNG tiles instead of WebP.
 
