@@ -356,6 +356,44 @@ fn a_mosaic_that_gained_alpha_takes_more_three_band_tiles() {
     }
 }
 
+/// Alpha can come with a later tile, so the ones before it are held to it too: one that isn't a colour
+/// image, or whose opaque is another number, would be drawn see-through.
+#[test]
+fn a_tile_that_cant_be_opaque_beside_alpha_is_refused_in_any_order() {
+    let three = |name: &str, at: usize, data_type: &str, color: ColorHint| {
+        let mut r = tile(name, at, 2, &[&[8.0, 9.0][..]; 3], None, data_type);
+        r.color = color;
+        r
+    };
+    let rgb = || ColorHint::Rgb { alpha: false };
+    let mut clear = tile("clear", 4, 2, &[&[3.0, 4.0], &[3.0, 4.0], &[3.0, 4.0], &[255.0, 0.0]], None, "UInt8");
+    clear.color = ColorHint::Rgb { alpha: true };
+    let mut s = session([
+        three("a", 0, "UInt8", rgb()),
+        three("beside", 2, "UInt8", rgb()),
+        three("grey", 2, "UInt8", ColorHint::Gray),
+        three("float", 2, "Float32", rgb()),
+        clear,
+    ]);
+    for operator in OPERATORS {
+        for odd in ["grey", "float"] {
+            for inputs in [["a", odd, "clear"], ["a", "clear", odd]] {
+                let run = s.run("raster.mosaic", &json!({"inputs": inputs, "operator": operator}));
+                assert!(run.is_err_and(|e| e.contains(odd)), "{operator}: {inputs:?}");
+            }
+        }
+        assert_eq!(
+            mosaic(&mut s, &["a", "beside", "clear"], operator).bands[3].data,
+            [255.0, 255.0, 255.0, 255.0, 255.0, 0.0],
+            "{operator}"
+        );
+    }
+    // Without the one with alpha, they join as before.
+    for odd in ["grey", "float"] {
+        assert_eq!(mosaic(&mut s, &["a", odd], "first").band_count(), 3, "{odd}");
+    }
+}
+
 /// A grey image's GeoTIFF holds no alpha, so its gaps are marked with a byte no cell holds: in the
 /// file they are none too, not 0.
 #[test]
