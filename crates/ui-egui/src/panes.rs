@@ -8854,10 +8854,11 @@ fn proportional_size_rows(app: &mut RustGisApp, ui: &mut Ui, id: u32, values: [f
 
 /// The values a legend of sizes draws (#3388), typed as a list and set by `layer.sizeBy`; blank, the
 /// legend draws the smallest, middle and largest. What is typed is kept until it is applied, with
-/// the values it started from: it goes stale when those change.
+/// the values it started from: it goes stale when those change, and belongs to one field of one
+/// layer, in the map and the project it was typed in.
 fn legend_values_row(app: &mut RustGisApp, ui: &mut Ui, id: u32, field: &str, values: &[f64], t: &Tokens) {
     let text = values.iter().map(f64::to_string).collect::<Vec<_>>().join(", ");
-    let key = ui.scope_id().with(("legend_values", id));
+    let key = ui.scope_id().with(("legend_values", app.session.opened, app.session.project.active_map, id, field));
     let pending = ui.data(|d| d.get_temp::<(String, String, bool)>(key)).filter(|(base, _, _)| *base == text);
     let (mut edit, bad) = pending.map_or((text.clone(), false), |(_, edit, bad)| (edit, bad));
     let r = ui
@@ -13880,19 +13881,16 @@ pub(crate) mod tests {
         let mut app = RustGisApp::with_sample();
         app.run("layer.symbology", json!({"layer": "Cities", "type": "proportional", "field": "pop_max"})).unwrap();
         app.run("layer.select", json!({"layer": "Cities"})).unwrap();
-        let mut fonts = false;
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 2000.0)).build_ui_state(
-            move |ui, app: &mut RustGisApp| {
-                if !fonts {
-                    crate::theme::install_fonts(ui.ctx(), &[], None);
-                    fonts = true;
-                    return;
-                }
-                symbology(app, ui, &Tokens::light());
+        app.run("ui.pane.symbology", json!({})).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 2000.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
             },
             app,
         );
-        h.run_steps(3);
+        h.run_steps(6);
         type Harness = egui_kittest::Harness<'static, RustGisApp>;
         let values = |h: &Harness| h.state().session.map().layer_by_name("Cities").unwrap().legend_values().to_vec();
         let write = |h: &mut Harness, text: &str| {
@@ -13921,6 +13919,13 @@ pub(crate) mod tests {
         write(&mut h, "");
         assert_eq!((values(&h), h.state().session.undo_depth()), (Vec::new(), steps + 2));
         assert!(h.query_by_label(wrong).is_none());
+        // What was typed for one field isn't shown for another, whose values are blank too.
+        write(&mut h, "1, many");
+        h.get_by_label(wrong);
+        h.state_mut().run("layer.symbology", json!({"layer": "Cities", "type": "proportional", "field": "worldcity"})).unwrap();
+        h.run_steps(3);
+        assert!(h.query_by_label(wrong).is_none());
+        assert_eq!(h.get_by_role_and_label(Role::TextInput, "Legend values").value().as_deref().unwrap_or_default(), "");
     }
 
     fn layer(app: &RustGisApp, name: &str) -> u32 {
