@@ -11110,12 +11110,13 @@ where
             loop {
                 crate::progress::check()?;
                 extra_shapes += 1;
-                if matches!(shape, DecodedShape::Malformed | DecodedShape::MissingOrdinates) {
-                    extra_unreadable += 1;
-                    if !indexed && matches!(shape, DecodedShape::Malformed) {
-                        lost_extra = true;
-                        break;
-                    }
+                let malformed = matches!(shape, DecodedShape::Malformed);
+                extra_unreadable += usize::from(malformed || matches!(shape, DecodedShape::MissingOrdinates));
+                // The budget for the next shape doesn't count this one.
+                drop(shape);
+                if malformed && !indexed {
+                    lost_extra = true;
+                    break;
                 }
                 match shapes.next(available(&builder), too_large)? {
                     Some(next) => shape = next,
@@ -11700,6 +11701,42 @@ pub fn unheld_yes_no_note(fields: &[Field], counts: &[usize], target: &str) -> O
         crate::loss::LossCode::DroppedValue,
         format!("{target}: {what} written empty, in {}", named_fields(fields, counts)),
     ))
+}
+
+/// For each field, how many whole numbers past 2^53 in its Double fields a GeoPackage, GeoParquet
+/// or FlatGeobuf export (`ext`) writes rounded, as those store a decimal in binary. None for the
+/// other formats: text keeps the digits, and a Shapefile says what it leaves empty.
+pub fn rounded_whole_numbers<'a>(rows: impl IntoIterator<Item = crate::RowRef<'a>>, fields: &[Field], ext: &str) -> Vec<usize> {
+    if !matches!(ext, "gpkg" | "parquet" | "geoparquet" | "fgb") {
+        return Vec::new();
+    }
+    let mut counts = vec![0usize; fields.len()];
+    for f in rows.into_iter().filter(|f| ext != "fgb" || f.has_geometry()) {
+        for ((n, field), v) in counts.iter_mut().zip(fields).zip(f.values()) {
+            *n += usize::from(field.ty == FieldType::Double && matches!(v, ValueRef::Int(_)) && v.rounds_as_double());
+        }
+    }
+    counts
+}
+
+/// What an export to `target` says of the whole numbers it rounded ([`rounded_whole_numbers`]).
+/// `None` when there was none.
+pub fn rounded_whole_numbers_note(fields: &[Field], counts: &[usize], target: &str) -> Option<crate::loss::Note> {
+    let target: String = target.chars().map(dbf_notice_char).collect();
+    crate::source::rounded_dates_note(fields, counts).map(|n| n.prefixed(&target))
+}
+
+/// For each field, how many values a FlatGeobuf export writes as null, as its column can't hold
+/// them: a fraction in a whole-number field, text that isn't a number. Said by
+/// [`crate::source::parquet::unfit_note`].
+pub fn fgb_unfit_values<'a>(rows: impl IntoIterator<Item = crate::RowRef<'a>>, fields: &[Field]) -> Vec<usize> {
+    let mut counts = vec![0usize; fields.len()];
+    for f in rows.into_iter().filter(|f| f.has_geometry()) {
+        for ((n, field), v) in counts.iter_mut().zip(fields).zip(f.values()) {
+            *n += usize::from(crate::source::fgb::unfit(field.ty, v));
+        }
+    }
+    counts
 }
 
 /// What a GeoPackage export to `target` says of the text it wrote in date fields
@@ -20945,7 +20982,7 @@ mod tests {
         let deleted = dbf_record_at(&dbf, 1);
         dbf[deleted] = b'*';
         let repaired = |notes: &crate::loss::Notes| notes.iter().any(|note| note.loss == Some(crate::loss::LossCode::ChangedRepaired));
-        for declared in [width, width - 1, width - 2] {
+        for declared in [width, width - 1, width - 2, 0] {
             dbf[10..12].copy_from_slice(&declared.to_le_bytes());
             std::fs::write(path.with_extension("dbf"), &dbf).unwrap();
             #[cfg(not(target_arch = "wasm32"))]
@@ -20967,6 +21004,11 @@ mod tests {
                 assert_eq!(read.value(1, 1), &Value::Int(3));
             }
         }
+        // Zero is refused too when the rows do not fit.
+        std::fs::write(path.with_extension("dbf"), &dbf[..dbf.len() - 10]).unwrap();
+        assert!(read_path(&path).unwrap_err().to_string().contains("field widths"));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(crate::source::open_path(&path, None).is_err());
         // If a field width is wrong instead, the longer rows do not fit.
         dbf[10..12].copy_from_slice(&width.to_le_bytes());
         dbf[32 + 16] += 1;
@@ -20999,6 +21041,45 @@ mod tests {
             let batch = src.read(&crate::source::Request::all()).unwrap();
             assert!(batch.rounded_dates.is_empty());
         }
+    }
+
+    /// A zero-decimal column can hold whole numbers and a fraction. Typed files write each value
+    /// as their column holds it, and count those they round or leave empty.
+    #[test]
+    fn shapefile_mixed_numbers_export_as_their_column_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = three_named_points(dir.path());
+        let dbf_path = path.with_extension("dbf");
+        let mut dbf = std::fs::read(&dbf_path).unwrap();
+        for (i, text) in ["9007199254740993", "12", "1.5"].iter().enumerate() {
+            let end = dbf_record_at(&dbf, i + 1);
+            dbf[end - 18..end].copy_from_slice(format!("{text:>18}").as_bytes());
+        }
+        std::fs::write(dbf_path, dbf).unwrap();
+        let (mut ds, _) = read_path(&path).unwrap();
+        let cells = |ds: &Dataset| {
+            let mut out: Vec<_> = ds.features.iter().map(|f| (f.attrs[0].to_string(), f.attrs[1].clone())).collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out.into_iter().map(|(_, n)| n).collect::<Vec<_>>()
+        };
+        let big = 9_007_199_254_740_993;
+        assert_eq!(ds.fields[1].ty, FieldType::Double);
+        assert_eq!(cells(&ds), [Value::Int(big), Value::Int(12), Value::Float(1.5)]);
+        for ext in ["gpkg", "parquet", "fgb"] {
+            let out = dir.path().join(format!("double.{ext}"));
+            write_path(&ds, &out).unwrap();
+            assert_eq!(cells(&read_path(&out).unwrap().0), [9_007_199_254_740_992.0, 12.0, 1.5].map(Value::Float), "{ext}");
+            assert_eq!(rounded_whole_numbers(ds.features.rows(), &ds.fields, ext), [0, 1], "{ext}");
+        }
+        assert!(fgb_unfit_values(ds.features.rows(), &ds.fields).iter().all(|n| *n == 0));
+        assert!(rounded_whole_numbers(ds.features.rows(), &ds.fields, "geojson").is_empty());
+        // Read in place, the same column is Integer and still holds the fraction.
+        ds.fields[1].ty = FieldType::Integer;
+        let out = dir.path().join("integer.fgb");
+        write_path(&ds, &out).unwrap();
+        assert_eq!(cells(&read_path(&out).unwrap().0), [Value::Int(big), Value::Int(12), Value::Null]);
+        assert_eq!(fgb_unfit_values(ds.features.rows(), &ds.fields), [0, 1]);
+        assert_eq!(rounded_whole_numbers(ds.features.rows(), &ds.fields, "fgb"), [0, 0]);
     }
 
     /// A fraction that rounds up into the whole digits is reported; one that keeps them isn't.

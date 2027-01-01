@@ -11,10 +11,11 @@ use super::remote::{self, Remote};
 use super::{Batch, FeatureSampler, FeatureSource, GeometryLost, Lost, Reproject, Request, Sampler, SourceInfo, clamp_limit, stride};
 use crate::file_crs::FileCrs;
 use crate::raster::Crs;
-use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Shape, Value, Zm, wkb};
+use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Shape, Value, ValueRef, Zm, wkb};
 use flatgeobuf::geozero::{self, ColumnValue, CoordDimensions, GeomProcessor, GeozeroGeometry, PropertyProcessor, ToWkb, wkb::WkbWriter};
 use flatgeobuf::{ColumnType, FeatureProperties};
 use rustgis_geom::Extent;
+use std::borrow::Cow;
 use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1587,6 +1588,25 @@ fn filled_bytes(zm: Option<&Zm>, dims: Dims, n: usize) -> usize {
     n.saturating_mul(lists).saturating_mul(size_of::<f64>())
 }
 
+/// `value` as a number or yes/no column of type `ty` holds it, `None` for null and for one it can't
+/// hold. A Double column takes a NaN or an infinity as it is.
+fn typed(ty: FieldType, value: ValueRef<'_>) -> Option<Value> {
+    match ty {
+        FieldType::Integer => super::parquet::int_cell(value).map(Value::Int),
+        FieldType::Double => match value {
+            ValueRef::Float(x) => Some(Value::Float(x)),
+            _ => value.as_f64().map(Value::Float),
+        },
+        FieldType::Boolean => super::parquet::bool_cell(value).map(Value::Bool),
+        FieldType::Text | FieldType::Date | FieldType::DateTime => None,
+    }
+}
+
+/// Whether [`write_features`] writes `value` as null in a column of type `ty` although it isn't.
+pub(crate) fn unfit(ty: FieldType, value: ValueRef<'_>) -> bool {
+    matches!(ty, FieldType::Integer | FieldType::Double | FieldType::Boolean) && !value.is_null() && typed(ty, value).is_none()
+}
+
 /// One run of [`write_features`] of a file that `holds` what is known so far: how many were left
 /// out, or, when the features turned out to need more, what the file holds then. With
 /// `mixed_points`, a point layer's geometry of another kind (a line, a polygon) is refused: a
@@ -1692,6 +1712,16 @@ fn write_run(
             w.add_feature_geom(Wkb(wkb::encode_with(g, filled(feat.zm(), dims, g.coord_count()).as_ref())), |out| {
                 use flatgeobuf::geozero::PropertyProcessor;
                 for (i, (f, v)) in fields.iter().zip(&feat.attrs).enumerate() {
+                    // The column says how its bytes are read, whatever kind the value is.
+                    let held = match f.ty {
+                        FieldType::Integer | FieldType::Double | FieldType::Boolean => match typed(f.ty, v.view()) {
+                            Some(held) => Cow::Owned(held),
+                            None => continue,
+                        },
+                        FieldType::Text if !v.is_null() && !matches!(v, Value::Text(_)) => Cow::Owned(Value::Text(v.to_string())),
+                        _ => Cow::Borrowed(v),
+                    };
+                    let v = held.as_ref();
                     let r = match v {
                         Value::Null => continue,
                         Value::Int(x) => out.property(i, &f.name, &ColumnValue::Long(*x)),

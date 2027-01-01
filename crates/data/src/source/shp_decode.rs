@@ -257,7 +257,7 @@ pub(crate) fn read_table(mut f: impl Read, file_len: u64) -> Result<Table> {
     let rows = u64::from(u32::from_le_bytes(head.get(4..8).and_then(|b| b.try_into().ok()).unwrap_or([0; 4])));
     let header_len = u64::from(u16::from_le_bytes([head[8], head[9]]));
     let row_len = usize::from(u16::from_le_bytes([head[10], head[11]]));
-    if header_len < 33 || row_len == 0 {
+    if header_len < 33 {
         return Err(bad("the .dbf header is damaged"));
     }
     let mut columns = Vec::new();
@@ -286,7 +286,7 @@ pub(crate) fn read_table(mut f: impl Read, file_len: u64) -> Result<Table> {
         columns.push(Column { name, ty, offset, len, decimals, out });
         offset += len;
     }
-    // A stale width can omit the deletion flag or part of a field.
+    // A stale width can omit the deletion flag or part of a field, or be zero.
     // The descriptors give the minimum stride. Keep any extra padding.
     let declared_len = row_len;
     let row_len = declared_len.max(offset + 1);

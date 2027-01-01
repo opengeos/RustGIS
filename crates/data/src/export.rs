@@ -45,7 +45,7 @@ pub struct Exported {
     /// Non-finite attributes written as null in GeoJSON or GeoPackage, counted over all chunks.
     pub null_numbers: usize,
     /// Per field of the layer, values written as null because the field's type couldn't hold
-    /// them (GeoParquet; empty for the other formats). See
+    /// them (GeoParquet and FlatGeobuf; empty for the other formats). See
     /// [`crate::source::parquet::unfit_note`].
     pub unfit: Vec<usize>,
     /// Vertices beyond 85.05° north or south, written at 85.05° by an export in Web Mercator,
@@ -88,6 +88,9 @@ pub struct Exported {
     /// Per field of the layer, the values a FlatGeobuf export wrote ([`crate::io::written_values`];
     /// empty for the other formats).
     pub written_values: Vec<usize>,
+    /// Per field of the layer, whole numbers rounded in decimal fields
+    /// ([`crate::io::rounded_whole_numbers`]; empty for formats that keep their digits).
+    pub rounded_numbers: Vec<usize>,
     /// GeoParquet timestamp representation changes counted during export.
     pub date_messages: Vec<crate::loss::Note>,
     /// Output losses and sidecar notices from the GeoJSON, Shapefile and XML writers, and the heights
@@ -527,6 +530,7 @@ fn write_chunks_as(
     let mut text_in_dates = Vec::new();
     let mut unheld_yes_no = Vec::new();
     let mut written_values = Vec::new();
+    let (mut rounded_numbers, mut fgb_unfit) = (Vec::new(), Vec::new());
     // Measured ($area, $length) in the system the source gives its features in.
     // Copy only schema metadata (not `layer.features`) so in-memory chunk exports hold no second reference.
     let mut scratch = query.map(|expr| {
@@ -561,6 +565,8 @@ fn write_chunks_as(
         text_in_dates.clear();
         unheld_yes_no.clear();
         written_values.clear();
+        rounded_numbers.clear();
+        fgb_unfit.clear();
         if let Some(count) = &mut ring_sides {
             count.reset();
         }
@@ -677,7 +683,15 @@ fn write_chunks_as(
                     &crate::io::unheld_yes_no_rows(chunk.iter().map(crate::Feature::as_row), &layer.fields),
                 );
             }
+            crate::source::add_unread_dates(
+                &mut rounded_numbers,
+                &crate::io::rounded_whole_numbers(chunk.iter().map(crate::Feature::as_row), &layer.fields, ext),
+            );
             if ext == "fgb" {
+                crate::source::add_unread_dates(
+                    &mut fgb_unfit,
+                    &crate::io::fgb_unfit_values(chunk.iter().map(crate::Feature::as_row), &layer.fields),
+                );
                 crate::source::add_unread_dates(
                     &mut written_values,
                     &crate::io::written_values(chunk.iter().map(crate::Feature::as_row), &layer.fields),
@@ -765,6 +779,9 @@ fn write_chunks_as(
     };
     #[cfg(target_arch = "wasm32")]
     let _ = (&mut format_notes, &mut declaration_changes);
+    if ext == "fgb" {
+        unfit = fgb_unfit;
+    }
     let written = total.saturating_sub(left_out);
     if matches!(ext, "geojson" | "json") {
         format_notes.extend(crate::io::geojson_written_names_note(&layer.fields, written, &path.to_string_lossy()));
@@ -795,6 +812,7 @@ fn write_chunks_as(
             text_in_dates,
             unheld_yes_no,
             written_values,
+            rounded_numbers,
             date_messages,
             format_notes,
             lonlat_extent: track_extent.then_some(lonlat_extent),
