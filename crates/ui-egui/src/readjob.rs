@@ -1578,6 +1578,15 @@ pub(crate) fn under_way(app: &RustGisApp) -> Option<&'static str> {
     }
 }
 
+/// Whether an edit to a table is under way or waiting, not cancelled: a change to the project that
+/// has still to land in it.
+pub(crate) fn editing_table(app: &RustGisApp) -> bool {
+    let edits =
+        |asked: &Asked| asked.opened == app.session.opened && rustgis_engine::cmd::edit::table_edit_in_background(asked.command).is_some();
+    let running = app.reads.job.as_ref().filter(|job| job.gone.is_none() && !job.control.is_cancelled());
+    running.is_some_and(|job| edits(&job.asked)) || app.reads.waiting.iter().any(edits)
+}
+
 /// An Earth Engine request records on landing, so it must not cross into a new recording.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn earth_engine_pending(app: &RustGisApp) -> bool {

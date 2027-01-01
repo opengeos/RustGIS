@@ -254,9 +254,15 @@ fn unsaved_here(app: &RustGisApp) -> bool {
 
 /// Whether closing with unsaved changes asks about them: unless the user turned that off, and
 /// always where nothing would keep them: without a recovery folder (another copy has it, or it can't
-/// be locked), or when autosave couldn't write its last copy there.
+/// be locked), or when autosave couldn't write its last copy there. So too while there is something
+/// that copy doesn't hold: work still running, whose result would be lost, or a model changed in
+/// Model Designer and not saved to the project.
 fn asks_on_exit(app: &RustGisApp) -> bool {
-    app.ui.ask_on_exit || app.services.recovery.is_none() || crate::autosave::last_copy_failed(app)
+    app.ui.ask_on_exit
+        || app.services.recovery.is_none()
+        || crate::autosave::last_copy_failed(app)
+        || app.work_under_way()
+        || app.mb.dirty()
 }
 
 /// Whether the app may close with its unsaved changes without asking: the user turned the question
@@ -371,7 +377,8 @@ pub(crate) fn close_requested(app: &mut RustGisApp, ctx: &egui::Context) {
     let awaiting_prompt_picker = app.save_prompt.after_save_picker && app.save_prompt.after_save.is_some();
     let awaiting_save_as = app.save_prompt.save_as_picker && !app.save_prompt.after_save_picker;
     let writing = saving(app) || awaiting_prompt_picker || awaiting_save_as;
-    if !writing && (!unsaved_here(app) || keeps_to_close_unasked(app)) {
+    let unsaved = unsaved_here(app) || editing_table(app);
+    if !writing && (!unsaved || keeps_to_close_unasked(app)) {
         // Closing replaces a question still showing, as in [`ask`].
         app.save_prompt.asking = None;
         return;
@@ -388,6 +395,19 @@ pub(crate) fn close_requested(app: &mut RustGisApp, ctx: &egui::Context) {
         return;
     }
     ask(app, Discard::Quit);
+}
+
+/// Whether a table edit has still to land: an unsaved change too, though the project may have none
+/// yet.
+#[cfg(not(target_arch = "wasm32"))]
+fn editing_table(app: &RustGisApp) -> bool {
+    app.opens_files() && crate::readjob::editing_table(app)
+}
+
+/// The browser makes its table edits in place.
+#[cfg(target_arch = "wasm32")]
+fn editing_table(_app: &RustGisApp) -> bool {
+    false
 }
 
 /// A save being written on its thread (the desktop's).
@@ -806,6 +826,50 @@ mod tests {
         // As the app closes, another copy's choice to ask can still be read: it answers nothing.
         h.state_mut().ui.ask_on_exit = true;
         assert!(unanswered(h.state()));
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With Ask to Save on Exit off, closing still asks while there is something the recovery copy
+    /// doesn't hold: a table edit still to land, or a model changed in Model Designer. The edit is
+    /// asked about even in a project with nothing else unsaved, whatever the setting.
+    #[test]
+    fn closing_asks_about_what_the_recovery_copy_does_not_hold() {
+        let dir = folder("not-held");
+        let mut asked = Vec::new();
+        for (ask_on_exit, clean) in [(true, true), (false, true), (false, false)] {
+            let mut h = launch();
+            h.state_mut().services.recovery = Some(Box::new(crate::FolderStore::open(&dir).unwrap()));
+            h.state_mut().ui.ask_on_exit = ask_on_exit;
+            h.state_mut().run("layer.addDataText", json!({"fileName": "ranks.csv", "text": "name,score\na,1\n"})).unwrap();
+            if clean {
+                let file = dir.join("saved.rgis");
+                h.state_mut().run("project.saveAs", json!({"path": file})).unwrap();
+            }
+            assert_eq!(h.state().session.dirty(), !clean);
+            h.state_mut().reads_off_frame = true;
+            h.state_mut().run("edit.setValue", json!({"table": "ranks", "row": 0, "field": "score", "value": 5})).unwrap();
+            assert!(crate::readjob::editing_table(h.state()));
+            // Not a whole frame, which could land the edit first.
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            let mut output = ctx.run_ui(input, |ui| close_requested(h.state_mut(), ui.ctx()));
+            output.textures_delta.clear();
+            asked.push(h.state().save_prompt.asking == Some(Discard::Quit));
+        }
+        let mut h = launch();
+        h.state_mut().services.recovery = Some(Box::new(crate::FolderStore::open(&dir).unwrap()));
+        h.state_mut().ui.ask_on_exit = false;
+        edit(&mut h, "Changed");
+        h.state_mut().run("ui.modelDesigner", Value::Null).unwrap();
+        frames(&mut h, 2);
+        h.state_mut().mb.name = "Survey".into();
+        h.state_mut().mb.saved_as = Some("Draft".into());
+        close_window(&mut h);
+        frames(&mut h, 2);
+        asked.push(asking(&h));
+        assert_eq!(asked, [true; 4], "an edit: asks, clean; off, clean; off, unsaved; then a model");
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
     }

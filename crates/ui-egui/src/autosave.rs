@@ -102,7 +102,7 @@ pub trait RecoveryStore {
     }
     /// Removes this run's copy (the work was saved, or replaced, or the app closes cleanly).
     fn clear(&self);
-    /// Waits for queued work to finish with the desktop's clean-exit budget.
+    /// Waits for queued work to finish with the desktop's clean-exit budget; whether it did.
     fn flush(&self) -> bool {
         self.flush_for(DESKTOP_FLUSH_WAIT)
     }

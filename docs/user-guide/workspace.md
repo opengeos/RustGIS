@@ -74,7 +74,9 @@ Only the Settings checkbox changes this preference in the app. RustGIS then keep
 [recovery copy](#autosave-and-recovery) and offers them back the next time it starts; with autosave
 off, they are lost. Replacing the project still asks, and so does closing when RustGIS can't keep a
 recovery copy: while another copy of it uses the recovery folder, or when the last one couldn't be
-written, the one it makes as it closes included.
+written, the one it makes as it closes included. It also asks while a tool, a download or other
+work is still running, or when Model Designer has changes you haven't saved to the project: the
+recovery copy doesn't hold those.
 
 Commands don't ask: `project.new`, `project.open` and the rest replace the project as they always
 have when a script, a task, the AI Assistant, the command line or an attached agent runs them.
