@@ -3228,11 +3228,24 @@ pub struct Aligned {
     pub rounded: usize,
 }
 
+/// The value an image of three colour bands has for `band` of a mosaic of `bands` when that is the
+/// alpha band of other images in it: opaque, wherever one of its colours has a value.
+pub fn opaque_beside(r: &Raster, band: usize, bands: usize) -> Option<f32> {
+    let lacks = bands == 4 && band == 3 && r.band_count() == 3 && matches!(r.color, ColorHint::Rgb { alpha: false });
+    lacks.then(|| rustgis_data::raster::alpha_max(&r.data_type))
+}
+
+/// Whether any band of `r` has a value in cell `i` (row by row).
+pub fn has_value(r: &Raster, i: usize) -> bool {
+    r.bands.iter().any(|b| b.data.get(i).is_some_and(|v| r.is_valid(*v)))
+}
+
 /// `bands` bands of `images`, each lying whole cells (columns, rows) from the corner of a grid of
 /// `cols` × `rows`: a cell takes the value `overlap` picks of the images with one there, each band
 /// by itself, or NaN where none has one. A cell an image's alpha draws see-through has none in
-/// its colour and alpha bands. The images are of one pixel type; a whole-number one gets whole
-/// numbers, halves rounded away from zero (a resampled image of such a type may hold decimals).
+/// its colour and alpha bands, and a three-band colour image among ones with alpha is opaque
+/// ([`opaque_beside`]). The images are of one pixel type; a whole-number one gets whole numbers,
+/// halves rounded away from zero (a resampled image of such a type may hold decimals).
 ///
 /// Pieces go on several threads and count toward the run's progress, and a cancelled run stops.
 pub fn mosaic_aligned(
@@ -3259,7 +3272,11 @@ pub fn mosaic_aligned(
             // A piece may lie under thousands of images.
             let mut pace = crate::control::Pace::default();
             for (r, (x, y)) in images {
-                let Some(source) = r.bands.get(b) else { continue };
+                let opaque = opaque_beside(r, b, bands);
+                let source = r.bands.get(b);
+                if source.is_none() && opaque.is_none() {
+                    continue;
+                }
                 let (w, h) = (r.width as usize, r.height as usize);
                 let hidden = r
                     .color
@@ -3278,10 +3295,12 @@ pub fn mosaic_aligned(
                         return;
                     }
                     let at = (row - y) * w + (start - left);
-                    let (Some(values), Some(cells)) = (source.data.get(at..at + (end - start)), scratch.get_mut(start - from..end - from))
-                    else {
+                    let Some(cells) = scratch.get_mut(start - from..end - from) else { continue };
+                    if let Some(opaque) = opaque {
+                        cells.iter_mut().enumerate().filter(|(k, _)| has_value(r, at + k)).for_each(|(_, cell)| cell.take(opaque, overlap));
                         continue;
-                    };
+                    }
+                    let Some(values) = source.and_then(|source| source.data.get(at..at + (end - start))) else { continue };
                     for (k, (v, cell)) in values.iter().zip(cells).enumerate() {
                         if r.is_valid(*v) && !hidden.as_ref().is_some_and(|hidden| hidden(at + k)) {
                             cell.take(*v, overlap);

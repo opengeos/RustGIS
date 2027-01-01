@@ -266,7 +266,14 @@ fn byte_tiles_without_no_data_stay_bytes() {
         let (file, layer) = written(&mut s, &["all", "far"], operator);
         assert_eq!((file.data_type.as_str(), values(&file, 0)[256], values(&layer, 0)[256]), ("Float32", None, None), "{operator}");
         assert_eq!(values(&file, 0)[..256], v(&all));
-        assert_eq!(s.notices_since(mark).iter().filter(|n| n.text.contains("a GeoTIFF of it is Float32")).count(), 1, "{operator}");
+        assert_eq!(
+            s.notices_since(mark)
+                .iter()
+                .filter(|n| n.text.contains(": 1 value(s) are missing") && n.text.contains("a GeoTIFF of it is Float32"))
+                .count(),
+            1,
+            "{operator}"
+        );
     }
 }
 
@@ -298,6 +305,54 @@ fn a_colour_mosaics_gaps_are_see_through() {
         assert_eq!((file.data_type.as_str(), file.band_count(), file.nodata), ("UInt8", 3, Some(254.0)), "{operator}");
         assert_eq!(values(&file, 0), [Some(0.0), Some(255.0), None, Some(6.0)], "{operator}");
         assert_eq!(values(&file, 1), [Some(1.0), Some(2.0), Some(5.0), None], "{operator}");
+    }
+}
+
+/// A colour mosaic that gained alpha for its gaps, as a clip does, still joins more three-band tiles,
+/// in either order: they are opaque where they have a value. Images of unlike types, or whose no-data
+/// value is what opaque is, are refused as before.
+#[test]
+fn a_mosaic_that_gained_alpha_takes_more_three_band_tiles() {
+    let image = |name: &str, at: usize, red: [f32; 2], nodata: Option<f64>, data_type: &str| {
+        let mut r = tile(name, at, 2, &[&red, &red, &red], nodata, data_type);
+        r.color = ColorHint::Rgb { alpha: false };
+        r
+    };
+    let mut s = session([
+        image("a", 0, [1.0, 2.0], None, "UInt8"),
+        image("apart", 3, [3.0, 4.0], None, "UInt8"),
+        image("over", 1, [8.0, 9.0], None, "UInt8"),
+        // Its first cell has no value, so it is not opaque there.
+        image("holed", 2, [0.0, 7.0], Some(0.0), "UInt8"),
+        image("white", 1, [8.0, 9.0], Some(255.0), "UInt8"),
+        image("wide", 1, [8.0, 9.0], None, "UInt16"),
+    ]);
+    let v = s.run("raster.mosaic", &json!({"inputs": ["a", "apart"], "name": "gained"})).unwrap();
+    assert_eq!(raster(&s, &v).color, ColorHint::Rgb { alpha: true });
+    for (operator, red) in [
+        ("first", [1.0, 2.0, 9.0, 3.0, 4.0]),
+        ("last", [1.0, 8.0, 9.0, 3.0, 4.0]),
+        ("mean", [1.0, 5.0, 9.0, 3.0, 4.0]),
+        ("min", [1.0, 2.0, 9.0, 3.0, 4.0]),
+        ("max", [1.0, 8.0, 9.0, 3.0, 4.0]),
+    ] {
+        let (file, layer) = written(&mut s, &["gained", "over"], operator);
+        for m in [&file, &layer] {
+            assert_eq!((m.data_type.as_str(), m.nodata, &m.color), ("UInt8", None, &ColorHint::Rgb { alpha: true }), "{operator}");
+            assert_eq!((&m.bands[0].data[..], &m.bands[3].data[..]), (&red[..], &[255.0; 5][..]), "{operator}");
+        }
+        let (m, _) = written(&mut s, &["gained", "holed"], operator);
+        assert_eq!(m.bands[3].data, [255.0, 255.0, 0.0, 255.0, 255.0], "{operator}: no value in either");
+    }
+    let m = mosaic(&mut s, &["over", "gained"], "first");
+    assert_eq!((&m.bands[0].data[..], m.band_count(), m.bands[3].name.as_str()), (&[1.0, 8.0, 9.0, 3.0, 4.0][..], 4, "Alpha"));
+    // A first input's no-data value marks the gap as well as its alpha.
+    let m = mosaic(&mut s, &["holed", "gained"], "first");
+    assert_eq!((m.nodata, &m.bands[0].data[..]), (Some(0.0), &[1.0, 2.0, 0.0, 7.0, 4.0][..]));
+    assert_eq!(m.bands[3].data, [255.0, 255.0, 0.0, 255.0, 255.0]);
+    for inputs in [["gained", "wide"], ["wide", "gained"], ["white", "gained"]] {
+        let e = s.run("raster.mosaic", &json!({"inputs": inputs})).unwrap_err();
+        assert!(e.contains("bands"), "{inputs:?}: {e}");
     }
 }
 
@@ -380,6 +435,12 @@ fn colour_tables_are_joined_and_a_clash_is_said() {
         classes("more", 2, &[0.0, 2.0], &[black, blue, green]),
         classes("other", 2, &[0.0, 1.0], &[black, blue]),
         tile("grey", 2, 2, &[&[0.0, 1.0]], None, "UInt8"),
+        {
+            let mut r = classes("empty", 2, &[7.0, 7.0], &[black, blue]);
+            r.nodata = Some(7.0);
+            r
+        },
+        tile("bareempty", 2, 2, &[&[7.0, 7.0]], Some(7.0), "UInt8"),
         // 1 is red here, but no cell holds it.
         classes("zeros", 0, &[0.0, 0.0], &[black, red]),
     ]);
@@ -405,6 +466,12 @@ fn colour_tables_are_joined_and_a_clash_is_said() {
     assert_eq!(s.notices_since(mark).iter().filter(|n| n.loss().is_none() && n.text == bare).count(), 1);
     let gone = "first: the colour table(s) of a are not kept, as grey has none";
     assert_eq!(made(&mut s, &["grey", "a"]), (ColorHint::Gray, vec![gone.to_string()]));
+    // An input with no value has no colour to lose, nor is it drawn in another's.
+    let mark = s.notice_mark();
+    assert_eq!(made(&mut s, &["grey", "empty"]), (ColorHint::Gray, vec![]));
+    assert_eq!(made(&mut s, &["a", "empty"]), (ColorHint::Palette(vec![black, red]), vec![]));
+    assert_eq!(made(&mut s, &["a", "bareempty"]).1, Vec::<String>::new());
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("no colour table")));
     // Its GeoTIFF holds the table.
     let (file, _) = written(&mut s, &["a", "more"], "first");
     assert!(matches!(&file.color, ColorHint::Palette(t) if t[..3] == [black, red, green]), "{:?}", file.color);

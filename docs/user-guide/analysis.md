@@ -3373,7 +3373,8 @@ commands described here aren't on the tab or part of the extension, and run whet
   alpha counts as no data, and a value that comes out equal to the no-data value is said with a
   count. When the first input is 8-bit with no no-data value, and every cell is a whole number from 0
   to 255, the mosaic stays 8-bit: it has no no-data value without gaps, and marks them see-through
-  in a colour image (one without alpha gains it), or else with a number no cell holds. When none is
+  in a colour image (one without alpha gains it; joined again with three-band
+  images of its type, those count as opaque), or else with a number no cell holds. When none is
   left it takes -3.4e38, as other types do, and says that its GeoTIFF is Float32. Its colour table is the first
   input's with the colours of the values only later inputs hold; a value that two inputs hold in
   different colours keeps the earlier one's, and that is said. Its section in the
