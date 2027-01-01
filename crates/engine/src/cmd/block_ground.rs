@@ -140,7 +140,7 @@ pub(super) fn over_tiles(ground: &Ground, b: &terrain::Block, grid: Grid) -> Res
     let mut means = Means::of(grid);
     for t in 0..down {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
-        let row: Vec<f32> = (0..across).map(|s| ground.bare_height(samples.at(s, t)).map_or(f32::NAN, |h| h as f32)).collect();
+        let row: Vec<f32> = (0..across).map(|s| ground.raw_height(samples.at(s, t)).map_or(f32::NAN, |h| h as f32)).collect();
         means.add(&samples, &(0..across), &(t..t + 1), &row);
     }
     Ok(means.heights())

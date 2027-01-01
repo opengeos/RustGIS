@@ -1444,11 +1444,11 @@ Marks of an imported style were put nearer than QGIS puts them: a point's or a m
 
 ### `approximated.resolution` { #approximated.resolution }
 
-A page, or a map frame on it, was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser), and a map, on its own or in a frame, at most 8,192 a side.
+A page, or a map frame on it, was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser), and a map, on its own or in a frame, at most 8,192 a side; or a block model's ground was laid out at a coarser spacing than asked, because it holds at most 4 million points.
 
-**Where you see it:** exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser), or a map frame on it would (one that fills an A3 page at 600 dpi, or an A1 page at 300 dpi); or a PDF of the map (`share.exportMap` to a `.pdf`, Print Map) of a view wider or taller than about 2,620 points at 300 dpi, or a PNG or GeoTIFF of one exported with `"fit": true`. A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are. When only a map frame passes them, that frame is drawn at the lower dpi and the rest of the page as asked.
+**Where you see it:** exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser), or a map frame on it would (one that fills an A3 page at 600 dpi, or an A1 page at 300 dpi); or a PDF of the map (`share.exportMap` to a `.pdf`, Print Map) of a view wider or taller than about 2,620 points at 300 dpi, or a PNG or GeoTIFF of one exported with `"fit": true`; or a block diagram with a `"cell"` (`map.exportBlock`) finer than 4 million points over the block allow, whose notice gives the spacing used. A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are. When only a map frame passes them, that frame is drawn at the lower dpi and the rest of the page as asked.
 
-**What to do:** Export a smaller page to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back.
+**What to do:** Export a smaller page, or a smaller block, to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back.
 
 ### `approximated.scan-turn` { #approximated.scan-turn }
 
@@ -1476,9 +1476,9 @@ A raster warped onto its control points was made on a coarser grid than its pixe
 
 ### `approximated.terrain-tiles` { #approximated.terrain-tiles }
 
-A 3D terrain's elevation tiles couldn't be read, with no coarser tile to stand in for them, so the ground they cover has no known height and was drawn at 0 m. A lake with a level of its own keeps it.
+A 3D terrain's elevation tiles couldn't be read, with no coarser tile to stand in for them, so the ground they cover has no known height and was drawn at 0 m. A lake with a level of its own keeps it. In a block model with a `"cell"`, tiles that a coarser one stands in for are counted too.
 
-**Where you see it:** a tilted view, export or layout map frame with 3D terrain on elevation tiles (`map.terrain` with `"tiles"`), when a tile its drawn ground reads heights from fails (a server that errors or has none there). A tile still on its way, or one with a coarser tile read to stand in, isn't counted. The notice gives how many tiles.
+**Where you see it:** a tilted view, export or layout map frame with 3D terrain on elevation tiles (`map.terrain` with `"tiles"`), when a tile its drawn ground reads heights from fails (a server that errors or has none there). A tile still on its way, or one with a coarser tile read to stand in, isn't counted; or a block diagram exported with a `"cell"` (`map.exportBlock`) over elevation tiles, when a tile at the zoom its spacing needs fails, a coarser one standing in or not. The notice gives how many tiles.
 
 **What to do:** Check the terrain's tile address and that its server has tiles there, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is not asked for again at once: after fixing the server, wait for the tile cache's retry delay (60 seconds, or the delay the server asked for) before drawing again.
 

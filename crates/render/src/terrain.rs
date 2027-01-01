@@ -214,12 +214,6 @@ impl Ground {
         self.water.as_ref()?.level(m).map(|h| h * self.exaggeration).filter(|h| h.is_finite())
     }
 
-    /// The elevation's own height (metres, before exaggeration, water left out) at a Web Mercator
-    /// point.
-    pub fn bare_height(&self, m: Coord) -> Option<f64> {
-        self.raw_height(m)
-    }
-
     /// Sets the water of `map`'s terrain over these heights. A water read while shore tiles were
     /// on their way, taken again from its cache, leaves these heights pending too: inside its
     /// lakes no tile is read, and a frame or an export waiting for tiles must still wait for the
@@ -289,7 +283,7 @@ impl Ground {
 
     /// The heights' own height (metres, before exaggeration, water left out) at a Web Mercator
     /// point.
-    fn raw_height(&self, m: Coord) -> Option<f64> {
+    pub fn raw_height(&self, m: Coord) -> Option<f64> {
         match &self.heights {
             Heights::Raster { raster, wrap_width } => raster_height(raster, m, *wrap_width),
             Heights::Tiles { url, encoding, zoom, read, pending, waiting, unheighted } => {

@@ -55,6 +55,11 @@ fn said(s: &Session, mark: u64, text: &str) -> usize {
     s.notices_since(mark).iter().filter(|n| n.text.contains(text)).count()
 }
 
+/// How many notices since `mark` report the loss `code`.
+fn lost(s: &Session, mark: u64, code: LossCode) -> usize {
+    s.notices_since(mark).iter().filter(|n| n.loss() == Some(code)).count()
+}
+
 #[test]
 fn the_ground_is_laid_out_at_the_spacing_asked_at_the_dems_heights() {
     let height = |c: u32, r: u32| (c * 7 % 31) as f32 * 10.0 + (r * 5 % 17) as f32;
@@ -166,10 +171,12 @@ fn a_spacing_too_fine_for_a_model_is_coarsened_and_said() {
     let cell = answer["cell"].as_f64().unwrap();
     assert!(cell > 0.5, "{answer}");
     assert!(said(&s, mark, "finer than a model's") > 0, "{:?}", s.notices_since(mark));
+    assert!(lost(&s, mark, LossCode::ApproximatedResolution) > 0);
     // A spacing within the limit says nothing of it.
     let mark = s.notice_mark();
     ground(&mut s, "within.glb", json!({"cell": CELL}));
     assert_eq!(said(&s, mark, "finer than a model's"), 0);
+    assert_eq!(lost(&s, mark, LossCode::ApproximatedResolution), 0);
 }
 
 #[test]
@@ -196,7 +203,7 @@ fn heights(path: &str, extent: [f64; 4], cell: f64, in_place: bool, name: &str) 
     let mark = s.notice_mark();
     let (at, answer) = ground(&mut s, name, json!({"cell": cell}));
     let side = |i: usize| answer["grid"][i].as_u64().unwrap() as usize;
-    let lost = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::ApproximatedOverview)).count();
+    let lost = lost(&s, mark, LossCode::ApproximatedOverview);
     (at.iter().map(|p| p[1]).collect(), lost, (side(0), side(1)))
 }
 
@@ -311,10 +318,12 @@ fn elevation_tiles_are_read_at_the_zoom_the_spacing_needs() {
     .unwrap();
     s.run("map.zoomToExtent", &json!({"extent": [-10.0, -10.0, 10.0, 10.0]})).unwrap();
     // A pixel of zoom 11 is 76 m, of zoom 12 38 m, of zoom 13 19 m.
+    let mark = s.notice_mark();
     for (cell, zoom) in [(80.0, 11.0), (40.0, 12.0), (30.0, 13.0)] {
         let (at, _) = ground(&mut s, "tiles.glb", json!({"cell": cell}));
         assert!(at.iter().all(|p| p[1] == zoom * 100.0), "{cell} m: {:?}", &at[..3]);
     }
+    assert_eq!(lost(&s, mark, LossCode::ApproximatedTerrainTiles), 0, "{:?}", s.notices_since(mark));
     // A lake far off, with no level of its own: its shore is read at the view's zoom, not at the
     // spacing's, so no tile of that is asked for but the block's.
     let ring = json!([[20, 20], [24, 20], [24, 24], [20, 24], [20, 20]]);
@@ -337,6 +346,7 @@ fn elevation_tiles_are_read_at_the_zoom_the_spacing_needs() {
     let (at, _) = ground(&mut s, "failed.glb", json!({"cell": 16}));
     assert!(at.iter().all(|p| p[1] > 0.0 && p[1] < 1400.0), "{:?}", &at[..3]);
     assert!(said(&s, mark, "elevation tiles at zoom 14 couldn't be read") > 0, "{:?}", s.notices_since(mark));
+    assert!(lost(&s, mark, LossCode::ApproximatedTerrainTiles) > 0);
     assert_eq!(said(&s, mark, "still on their way"), 0, "{:?}", s.notices_since(mark));
     let fine = ASKED.lock().unwrap().iter().filter(|u| u.contains("/14/")).count();
     assert!((1..=16).contains(&fine), "{fine} tiles asked for at zoom 14");
