@@ -316,17 +316,30 @@ fn check_visibility_notes(out: &Value, visible: bool) {
 fn arcgis_hidden_default_stays_hidden() {
     let f = Folder::new("fallback");
     let mut s = new_session(Project::default());
-    for (use_it, visible) in [(true, false), (false, true), (true, true)] {
+    for (use_it, visible, draws) in [
+        (Some(true), Some(false), false),
+        (Some(false), Some(true), false),
+        (Some(true), Some(true), true),
+        (Some(true), None, true),
+        (None, Some(true), true),
+        (None, None, false),
+    ] {
         let mut towns = layer();
-        towns["renderer"] = json!({"type":"CIMUniqueValueRenderer","fields":["name"],"groups":[{"classes":[
-            {"values":[{"fieldValues":["Oslo"]}],"symbol":symbol()}]}],"defaultSymbol":symbol(),
-            "useDefaultSymbol":use_it,"isDefaultSymbolVisible":visible});
+        let mut renderer = json!({"type":"CIMUniqueValueRenderer","fields":["name"],"groups":[{"classes":[
+            {"values":[{"fieldValues":["Oslo"]}],"symbol":symbol()}]}],"defaultSymbol":symbol()});
+        if let Some(use_it) = use_it {
+            renderer["useDefaultSymbol"] = json!(use_it);
+        }
+        if let Some(visible) = visible {
+            renderer["isDefaultSymbolVisible"] = json!(visible);
+        }
+        towns["renderer"] = renderer;
         let out = s.run(ID, &params(&f, towns)).unwrap();
         let layer = s.map().layer_by_name("Towns").unwrap();
         let paint = layer.renderer.symbol_for(&layer.dataset, 0);
-        assert_eq!(paint.fill.a() > 0, use_it && visible);
-        assert_eq!(paint.stroke.a() > 0, use_it && visible);
-        check_visibility_notes(&out, use_it && visible);
+        assert_eq!(paint.fill.a() > 0, draws, "unmatched fill for use={use_it:?}, visible={visible:?}");
+        assert_eq!(paint.stroke.a() > 0, draws);
+        check_visibility_notes(&out, draws);
     }
 }
 

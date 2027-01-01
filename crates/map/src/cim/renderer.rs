@@ -360,7 +360,11 @@ fn unique(v: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Renderer>, String>
         }
     }
     let fallback = v.get("defaultSymbol");
-    let show_other = fallback.present() && v.get("useDefaultSymbol").enabled() && v.get("isDefaultSymbolVisible").enabled();
+    let use_default = v.get("useDefaultSymbol");
+    let default_visible = v.get("isDefaultSymbolVisible");
+    // Older exports use useDefaultSymbol. Recent exports can set only isDefaultSymbolVisible.
+    let show_other =
+        fallback.present() && use_default.enabled() && default_visible.enabled() && (use_default.is_true() || default_visible.is_true());
     let other = if fallback.present() { symbol(fallback, c)?.unwrap_or_else(clear) } else { clear() };
     let label = v.get("defaultLabel").text();
     if classes.is_empty() {

@@ -320,8 +320,9 @@ through the desktop data workflow.
 
 ### ArcGIS Pro layers and maps
 
-Choose **Project › New › ArcGIS Pro Layers…** or drop a `.lyrx` or `.mapx` file to
-make a new map. Undo removes the map. The command line, Python and scripts can run
+On the **Project › Start** page, choose **ArcGIS Pro Layers…** under **New Project**, or drop
+a `.lyrx` or `.mapx` file to make a new map. Undo removes the map. The command line, Python
+and scripts can run
 `project.importArcgisPro={"path":"places.mapx"}`. With inline JSON or XML (`text`) or
 base64 (`data`), pass `dir` for the folder that holds the data.
 
