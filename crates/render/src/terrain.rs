@@ -17,7 +17,7 @@ mod outline;
 mod water;
 
 pub(crate) use outline::Around;
-pub use outline::Outline;
+pub use outline::{Outline, Picks};
 pub use water::relief_sun;
 pub(crate) use water::{Glint, SHORE_PX, Water, paint_shore};
 
