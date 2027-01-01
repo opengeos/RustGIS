@@ -273,6 +273,15 @@ fn of_file(input: &Input, full: (u32, u32), b: &terrain::Block, grid: Grid) -> R
     Ok(means.heights())
 }
 
+/// [`over_dem`] from the file of `map`'s layer `name` a part at a time and no other way, for the
+/// `cells` across and down block `b`: an export whose parts fail reads the file whole instead.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn by_parts(map: &rustgis_map::Map, name: &str, b: &terrain::Block, (nx, ny): (usize, usize)) -> Result<Vec<f32>, String> {
+    let layer = map.layer_by_name(name).ok_or("no such layer")?;
+    let full = layer.raster.as_ref().and_then(|r| r.preview_ok("its file's size")?.overview).ok_or("held whole")?;
+    of_file(&dem_file(layer).ok_or("no file")?, full, b, Grid { nx, ny, cell: 0.0, capped: false })
+}
+
 /// Where a DEM's grid lies.
 struct Place<'a> {
     /// The DEM, or an overview of it: its system, and whether it goes once round the Earth.

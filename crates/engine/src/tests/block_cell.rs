@@ -140,7 +140,7 @@ fn a_lake_keeps_its_level_at_any_spacing() {
         "block": {"extent": BOX, "depth": 50}}),
     )
     .unwrap();
-    let (at, answer) = ground(&mut s, "lake.glb", json!({"cell": 2.0 * CELL}));
+    let (at, answer) = ground(&mut s, "cell-lake.glb", json!({"cell": 2.0 * CELL}));
     assert_eq!(answer["grid"], json!([50, 50]));
     let (mut wet, mut dry) = (0, 0);
     for p in &at {
@@ -188,14 +188,16 @@ fn checks(c: u32, r: u32) -> f32 {
 
 /// The heights of the block over `extent` of the DEM at `path`, held whole or read in place.
 #[cfg(not(target_arch = "wasm32"))]
-fn heights(path: &str, extent: [f64; 4], cell: f64, in_place: bool, name: &str) -> (Vec<f32>, usize) {
+fn heights(path: &str, extent: [f64; 4], cell: f64, in_place: bool, name: &str) -> (Vec<f32>, usize, (usize, usize)) {
     let _held = in_place.then(|| HeldWhole::at(1000));
     let mut s = block_over(path, extent, 50.0);
-    assert_eq!(s.map().layer_by_name("dem").unwrap().raster.as_ref().unwrap().tiled, in_place);
+    let held = s.map().layer_by_name("dem").unwrap().raster.as_ref().unwrap();
+    assert_eq!((held.tiled, held.preview_ok("its size").unwrap().overview.is_some()), (in_place, in_place), "{name}");
     let mark = s.notice_mark();
-    let (at, _) = ground(&mut s, name, json!({"cell": cell}));
+    let (at, answer) = ground(&mut s, name, json!({"cell": cell}));
+    let side = |i: usize| answer["grid"][i].as_u64().unwrap() as usize;
     let lost = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::ApproximatedOverview)).count();
-    (at.iter().map(|p| p[1]).collect(), lost)
+    (at.iter().map(|p| p[1]).collect(), lost, (side(0), side(1)))
 }
 
 /// A file read in place is read at its full size, a part at a time: the same ground as of the
@@ -210,29 +212,37 @@ fn a_file_read_in_place_gives_its_full_heights() {
     };
     // Web Mercator, each vertex on a cell's centre: the checks themselves.
     let plane = metres(Crs::WebMercator, 0.0, f64::from(W) * CELL);
-    let (at, lost) = heights(&plane, [9015.0, 9015.0, 14415.0, 14415.0], CELL, true, "full.glb");
+    let (at, lost, _) = heights(&plane, [9015.0, 9015.0, 14415.0, 14415.0], CELL, true, "full.glb");
     assert_eq!(lost, 0);
     for (i, h) in at.iter().enumerate() {
         let (c, r) = (300 + i as u32 % 181, 619 + i as u32 / 181);
         assert!((h - checks(c, r)).abs() < 0.5, "column {c}, row {r}: {h}");
     }
     // UTM 32 N, whose grid is turned from the box's, and a DEM round the Earth from 0 to 360°, its
-    // seam inside the box.
+    // seam inside the box: a part starts within half a cell east of it, 96 samples along.
     let utm = metres(Crs::Epsg(32632), 600_000.0, 5_000_000.0);
-    let turn = GeoTransform { origin_x: 0.0, origin_y: 60.0, pixel_width: 360.0 / 1440.0, pixel_height: -0.25 };
-    let world = written("full-world", (1440, 480), turn, Crs::LonLat, |c, r| (c * 7 % 31) as f32 * 10.0 + (r % 5) as f32);
-    for (path, extent, cell, name) in [
-        (&utm, [1_160_000.0, 5_600_000.0, 1_170_000.0, 5_606_000.0], 25.0, "utm.glb"),
-        (&world, [-500_000.0, 4_000_000.0, 400_000.0, 4_500_000.0], 20_000.0, "seam.glb"),
+    let turn = GeoTransform { origin_x: 0.0, origin_y: 60.0, pixel_width: 0.125, pixel_height: -0.125 };
+    let world = written("full-world", (2880, 960), turn, Crs::LonLat, |c, r| (c * 7 % 31) as f32 * 10.0 + (r % 5) as f32);
+    for (path, extent, cell, name, most) in [
+        (&utm, [1_160_000.0, 5_600_000.0, 1_170_000.0, 5_606_000.0], 25.0, "utm.glb", 4000),
+        (&world, [2000.0 - 96.0 * 13_900.0, -700_000.0, 2000.0 + 24.0 * 13_900.0, 700_000.0], 13_900.0, "seam.glb", 100_000),
     ] {
-        let (whole, _) = heights(path, extent, cell, false, name);
-        // Few enough samples a part that each is read in halves of halves.
-        crate::cmd::gp::PART_SAMPLES.with(|c| c.set(Some(4000)));
-        let (parts, lost) = heights(path, extent, cell, true, name);
+        let (whole, _, grid) = heights(path, extent, cell, false, name);
+        let (exported, lost, _) = heights(path, extent, cell, true, name);
+        assert_eq!((exported.len(), lost), (whole.len(), 0), "{name}");
+        assert!(exported.iter().zip(&whole).all(|(a, b)| (a - b).abs() < 0.05), "{name}");
+        // By its parts alone, few enough samples each that they are read in halves of halves.
+        let _held = HeldWhole::at(1000);
+        let s = block_over(path, extent, 50.0);
+        let map = s.map();
+        let block = crate::render::terrain::Ground::of(map, &map.camera).unwrap().block(map).unwrap();
+        crate::cmd::gp::PART_SAMPLES.with(|c| c.set(Some(most)));
+        let parts = crate::cmd::block_ground::by_parts(map, "dem", &block, grid);
         crate::cmd::gp::PART_SAMPLES.with(|c| c.set(None));
-        assert_eq!((parts.len(), lost), (whole.len(), 0), "{name}");
+        let parts = parts.unwrap();
+        assert_eq!(parts.len(), whole.len(), "{name}");
         assert!(whole.iter().any(|h| *h > 1.0), "{name}: the box is on the DEM");
-        for (i, (a, b)) in parts.iter().zip(&whole).enumerate() {
+        for (i, (a, b)) in parts.iter().map(|h| if h.is_nan() { 0.0 } else { *h }).zip(&whole).enumerate() {
             assert!((a - b).abs() < 0.05, "{name}, vertex {i}: {a} in parts, {b} whole");
         }
     }
