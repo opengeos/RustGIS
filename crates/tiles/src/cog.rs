@@ -3736,77 +3736,28 @@ fn cog_bounds(t: &rustgis_data::raster::GeoTransform, transformer: &Transformer,
     let (w, h) = (f64::from(width), f64::from(height));
     let mut lon = (f64::MAX, f64::MIN);
     let mut lat = (f64::MAX, f64::MIN);
-    let sample = |px: f64, py: f64| transformer.to_lonlat(Coord::new(t.origin_x + px * t.pixel_width, t.origin_y + py * t.pixel_height));
-    let expand = |lon: &mut (f64, f64), lat: &mut (f64, f64), ll: Coord| {
-        *lon = (lon.0.min(ll.x), lon.1.max(ll.x));
-        *lat = (lat.0.min(ll.y), lat.1.max(ll.y));
-    };
+    let mut any_off = false;
     for i in 0..=8 {
         let f = f64::from(i) / 8.0;
         for (px, py) in [(f * w, 0.0), (f * w, h), (0.0, f * h), (w, f * h)] {
-            if let Some(ll) = sample(px, py) {
-                expand(&mut lon, &mut lat, ll);
+            let c = Coord::new(t.origin_x + px * t.pixel_width, t.origin_y + py * t.pixel_height);
+            if let Some(ll) = transformer.to_lonlat(c) {
+                lon = (lon.0.min(ll.x), lon.1.max(ll.x));
+                lat = (lat.0.min(ll.y), lat.1.max(ll.y));
+            } else {
+                any_off = true;
             }
         }
     }
-    if lon.0 > lon.1 || lat.0 > lat.1 {
-        // An orthographic disk can lie wholly inside the image with none of its edges on the globe.
-        let extent = rustgis_data::raster::extent_of(t, transformer, width, height);
-        if extent.is_empty() {
+    if any_off {
+        // When any image edge crosses off the globe (e.g. an orthographic disk, whether centred,
+        // offset, or partially clipped), sampled grid points cannot guarantee covering the limb.
+        // Verify at least one point lies on the globe, then allow the full Web Mercator extent so
+        // no valid tile near the limb is skipped.
+        if (lon.0 > lon.1 || lat.0 > lat.1) && rustgis_data::raster::extent_of(t, transformer, width, height).is_empty() {
             return None;
         }
-        lon = (extent.min_x, extent.max_x);
-        lat = (extent.min_y, extent.max_y);
-        // Refine the disk's limb by bisecting between valid and invalid interior grid samples so
-        // polar latitudes between sample rows aren't clipped.
-        const N: usize = 16;
-        let pt = |i: usize, j: usize| (w * i as f64 / N as f64, h * j as f64 / N as f64);
-        let mut grid = [[None; N + 1]; N + 1];
-        for (j, row) in grid.iter_mut().enumerate() {
-            for (i, cell) in row.iter_mut().enumerate() {
-                let (px, py) = pt(i, j);
-                *cell = sample(px, py);
-                if let Some(ll) = *cell {
-                    expand(&mut lon, &mut lat, ll);
-                }
-            }
-        }
-        let mut bisect = |mut inside: (f64, f64), mut outside: (f64, f64)| {
-            for _ in 0..20 {
-                let mid = (0.5 * (inside.0 + outside.0), 0.5 * (inside.1 + outside.1));
-                if let Some(ll) = sample(mid.0, mid.1) {
-                    expand(&mut lon, &mut lat, ll);
-                    inside = mid;
-                } else {
-                    outside = mid;
-                }
-            }
-        };
-        for (j, row) in grid.iter().enumerate() {
-            for (i, cell) in row.iter().enumerate() {
-                let cur = cell.is_some();
-                if let Some(right) = row.get(i + 1)
-                    && cur != right.is_some()
-                {
-                    let (a, b) = (pt(i, j), pt(i + 1, j));
-                    if cur {
-                        bisect(a, b);
-                    } else {
-                        bisect(b, a);
-                    }
-                }
-                if let Some(below) = grid.get(j + 1).and_then(|r| r.get(i))
-                    && cur != below.is_some()
-                {
-                    let (a, b) = (pt(i, j), pt(i, j + 1));
-                    if cur {
-                        bisect(a, b);
-                    } else {
-                        bisect(b, a);
-                    }
-                }
-            }
-        }
+        return Some([-180.0, -85.05, 180.0, 85.05]);
     }
     Some([lon.0.max(-180.0), lat.0.max(-85.05), lon.1.min(180.0), lat.1.min(85.05)])
 }
@@ -6579,6 +6530,27 @@ mod tests {
         assert!(bounds[2] >= 89.0, "east limb should reach ~+90 deg: {bounds:?}");
         assert!(bounds[1] <= -85.0, "south limb should reach polar limit: {bounds:?}");
         assert!(bounds[3] >= 85.0, "north limb should reach polar limit: {bounds:?}");
+
+        // Offset disk whose centre lies between interior grid columns.
+        let offset = rustgis_data::raster::GeoTransform {
+            origin_x: -14_000_000.0,
+            pixel_width: 187_500.0,
+            origin_y: 15_000_000.0,
+            pixel_height: -187_500.0,
+        };
+        let offset_bounds = cog_bounds(&offset, &transformer, 160, 160).expect("offset disk has valid bounds");
+        assert!(offset_bounds[3] >= 84.0, "offset disk north bound should cover polar limb: {offset_bounds:?}");
+
+        // Partially clipped disk where one edge crosses the globe and the polar limb sits inside.
+        let r = 6_378_137.0;
+        let partial = rustgis_data::raster::GeoTransform {
+            origin_x: -0.5 * r,
+            pixel_width: 2.0 * r / 160.0,
+            origin_y: 1.2 * r,
+            pixel_height: -2.4 * r / 160.0,
+        };
+        let partial_bounds = cog_bounds(&partial, &transformer, 160, 160).expect("partial disk has valid bounds");
+        assert!(partial_bounds[3] >= 85.0, "partial disk north bound should cover polar limb: {partial_bounds:?}");
     }
 
     #[test]
