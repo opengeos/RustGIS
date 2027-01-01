@@ -243,6 +243,37 @@ fn classes_are_read_at_the_frames_scale() {
     assert_eq!(details(&s, legend)["Units"]["Qa"], json!({"title": "Alluvium"}));
 }
 
+/// A query that reads the map series page keeps the features of the page shown, as the frame does.
+#[test]
+fn classes_are_read_on_the_series_page_shown() {
+    let (mut s, legend) = units();
+    s.run("layout.series", &json!({"layer": "Units", "nameField": "name"})).unwrap();
+    s.run("layer.definitionQuery", &json!({"layer": "Units", "where": "unit <> 'Qa' or name = @page_name"})).unwrap();
+    // The pages are the features, counted from 0.
+    for (page, title) in [(1, "Beach sand"), (0, "Alluvium")] {
+        s.run("layout.seriesPage", &json!({"page": page})).unwrap();
+        s.notices.clear();
+        give(&mut s, legend, json!({"Units": {"title": "name"}}));
+        assert_eq!(details(&s, legend)["Units"]["Qa"], json!({"title": title}));
+        assert_eq!(said(&mut s), []);
+    }
+}
+
+/// A text is kept as the field has it, blanks at its ends too, as one given by label is; they alone
+/// don't make the features of a class differ.
+#[test]
+fn a_text_keeps_the_blanks_at_its_ends() {
+    let (mut s, legend) = units();
+    let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Units").unwrap();
+    let field = layer.dataset.field_index("name").unwrap();
+    for (row, text) in [" Sand ", "Sand"].into_iter().enumerate() {
+        layer.dataset.features.set_value(row, field, rustgis_data::Value::Text(text.into()));
+    }
+    give(&mut s, legend, json!({"Units": {"title": "name"}}));
+    assert_eq!(details(&s, legend)["Units"]["Qa"], json!({"title": " Sand "}));
+    assert_eq!(said(&mut s), []);
+}
+
 /// Two layers of one name share their details, as the legend looks them up by name: a class gets them
 /// from the first of the two that has a feature in it.
 #[test]
@@ -264,6 +295,33 @@ fn layers_of_one_name_are_read_together() {
     give(&mut s, legend, json!({"Units": {"title": "name"}}));
     let said = said(&mut s);
     assert!(said.len() == 1 && said[0].0.ends_with("the title of 1 class, from 'name' ('Qa')"), "{said:?}");
+}
+
+/// The label of one's `<all other values>` is that row's in the other too, where it is a class: its
+/// features are counted with those, and it isn't read.
+#[test]
+fn the_other_values_of_a_layer_of_the_same_name_are_not_read_either() {
+    let (mut s, legend) = units();
+    let more = "x,y,unit,name\n1,1,Rest,Mine\n2,2,Zz,Not listed\n3,3,Kg,Granite\n";
+    s.run("layer.addDataText", &json!({"fileName": "more.csv", "text": more, "name": "More"})).unwrap();
+    s.run("layer.symbology", &json!({"layer": "More", "type": "unique", "field": "unit"})).unwrap();
+    for l in &mut s.map_mut().layers {
+        let rustgis_map::Renderer::Unique { classes, other_label, .. } = &mut l.renderer else { continue };
+        *other_label = Some(if l.name == "More" { "Others" } else { "Rest" }.into());
+        classes.retain(|(k, _)| k != "Tv" && k != "Zz");
+        l.name = "Units".into();
+    }
+    s.notices.clear();
+    give(&mut s, legend, json!({"Units": {"title": "name"}}));
+    let read = details(&s, legend)["Units"].clone();
+    assert_eq!((&read["Rest"], &read["Kg"]), (&Value::Null, &json!({"title": "Granite"})));
+    let unread = |n: &str, label: &str| {
+        format!(
+            "'Units': class details weren't read for the {n} under '{label}', as that row can hold several classes: give them by that label"
+        )
+    };
+    let said: Vec<String> = said(&mut s).into_iter().map(|(text, _)| text).filter(|t| t.contains("weren't read")).collect();
+    assert!(said.len() == 2 && said.contains(&unread("2 features", "Rest")) && said.contains(&unread("1 feature", "Others")), "{said:?}");
 }
 
 /// Classes may themselves be called `code`, `title` or `text`: what such a key holds says which form
@@ -352,5 +410,7 @@ fn a_saved_command_that_reads_fields_requires_its_capability() {
             serde_json::from_value(json!({"name": "t", "title": "t", "steps": [{"title": "s", "command": id, "params": params}]})).unwrap(),
         );
         assert_eq!(needs(&p), required, "{id} {params}");
+        let reopened = Project::from_json(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&reopened.tasks).unwrap(), serde_json::to_value(&p.tasks).unwrap(), "{id} {params}");
     }
 }
