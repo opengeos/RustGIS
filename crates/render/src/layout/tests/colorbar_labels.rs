@@ -192,7 +192,29 @@ fn a_colorbar_labels_stops_at_their_values() {
     assert_eq!(boxes.blocks, std::array::from_fn::<_, 4, _>(|i| (edges[i], edges[i] + 0.25, at[i].1)));
     let (x, _, w, _) = boxes.rect;
     assert!(boxes.labels.iter().zip(edges).all(|(l, e)| (l.2.0 - x - w * e).abs() < 0.01), "each at its box's start");
-    // The values as they are, not shortened to thousands or two decimals.
-    let own = stops_scale(&[(0.001, at[0].1), (12600.0, at[1].1)], false);
-    assert_eq!(plan(&own).labels.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["0.001", "12600"]);
+    // The values as they are, not shortened to thousands or two decimals; a negative zero is 0.
+    let own = stops_scale(&[(-0.0, at[0].1), (0.001, at[1].1), (12600.0, at[2].1)], true);
+    assert_eq!(plan(&own).labels.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["0", "0.001", "12600"]);
+}
+
+/// A stop's label left out for touching another is said with the page's cut-off texts, with what
+/// to do about it; a colorbar with room for all of them says nothing.
+#[test]
+fn a_stops_label_left_out_is_said() {
+    use rustgis_map::raster::{RasterRenderer, RasterStops, Stretch};
+    let stops = [0.0, 10.0, 12.0, 40.0].map(|v| (v, Rgba::rgb(200, 200, 200))).to_vec();
+    let stops = Some(RasterStops::new(stops, false).unwrap());
+    let renderer = RasterRenderer::Stretch { band: 0, ramp: rustgis_map::Ramp::Viridis, invert: false, stops };
+    let map = ramp_map(renderer, Stretch::MinMax);
+    for (width, said) in [(40.0, true), (250.0, false)] {
+        let mut l = Layout::new("Page", 300.0, 200.0);
+        let frame = serde_json::json!({"MapFrame": {"map": "m", "center": {"x": 0, "y": 0}, "scale": 1_000_000}});
+        let frame = l.add("Frame", (60.0, 60.0, 50.0, 25.0), serde_json::from_value(frame).unwrap());
+        let bar = serde_json::json!({"Colorbar": {"frame": frame}});
+        l.add("Colorbar", (5.0, 5.0, width, 15.0), serde_json::from_value(bar).unwrap());
+        let clipped = clipped_text(&l, std::slice::from_ref(&map), 96.0, &PageInfo::default());
+        let notice = clipped_text_notice(&l, &clipped);
+        assert_eq!(notice.is_some(), said, "{width} mm: {notice:?}");
+        assert!(notice.is_none_or(|n| n.contains("text size smaller")), "{width} mm");
+    }
 }

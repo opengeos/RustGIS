@@ -1231,7 +1231,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   touch, only the one nearer the left, or the top, is drawn. Labels that don't fit in the box,
   and an end left out because the two would touch, are said with the page's cut-off texts. An RGB
   raster or a hillshade
-  without a tint has no colour scale and shows a placeholder, as does a picked layer that was
+  with neither a tint nor values of its own has no colour scale and shows a placeholder, as does a picked layer that was
   renamed or removed (it is kept by name, like a table or chart frame's layer) until another is
   picked. From a command:
   `layout.addElement={"kind":"colorbar","layer":"DEM","title":"Elevation (m)","orientation":"vertical","ticks":3,"textSize":12,"decimals":1}`.
