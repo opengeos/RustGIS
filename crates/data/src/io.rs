@@ -20776,6 +20776,25 @@ mod tests {
         }
     }
 
+    /// A fraction that rounds up into the whole digits is reported; one that keeps them isn't.
+    #[test]
+    fn shapefile_fraction_rounded_into_the_whole_digits_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = three_named_points(dir.path());
+        let dbf_path = path.with_extension("dbf");
+        let mut dbf = std::fs::read(&dbf_path).unwrap();
+        dbf[64 + 17] = 2;
+        for (i, text) in ["9000000000000.123", "4000000000000000.9", "-179.9499999999999"].iter().enumerate() {
+            let end = dbf_record_at(&dbf, i + 1);
+            dbf[end - 18..end].copy_from_slice(format!("{text:>18}").as_bytes());
+        }
+        std::fs::write(dbf_path, dbf).unwrap();
+        let (ds, report) = read_path(&path).unwrap();
+        assert_eq!(ds.value(1, 1), &Value::Float(4_000_000_000_000_001.0));
+        let note = report.rounded_dates.unwrap();
+        assert!(note.text.contains("1 number was rounded"), "{note:?}");
+    }
+
     #[test]
     fn shapefile_whole_numbers_in_wide_numeric_fields_are_integers() {
         let dir = tempfile::tempdir().unwrap();

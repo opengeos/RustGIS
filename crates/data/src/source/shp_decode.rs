@@ -400,8 +400,11 @@ impl Table {
                     let v = value(c, b, decoder, &mut was_nonfinite, &mut unread);
                     // Check the whole digits the field actually gives. Zeros
                     // supplied by an exponent are not part of the written ID.
+                    // Whole numbers up to 2^53 are exact, so rounding changes whole
+                    // digits only by giving a whole number. Skip the slow check for
+                    // the rest: most decimals are written with over 15 digits.
                     if matches!(c.ty, b'N' | b'F')
-                        && matches!(v, Value::Float(_))
+                        && matches!(v, Value::Float(f) if f.fract() == 0.0)
                         && let Ok(text) = std::str::from_utf8(trimmed(b))
                         && crate::query::whole_digits_round(text.trim_start_matches(['-', '+']))
                     {
