@@ -774,8 +774,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     and takes no patch (`null` or `{}` still takes away one kept from before). `patchWidth` sizes the
     bar's width; `patchHeight` doesn't change it.
   - **Bins**: a point layer drawn as hexagon or square bins is listed in the same way, with a bar of
-    the colours the map fills the bins with, High for the most points a bin on the map
-    holds and Low for a single point.
+    the colours the map fills the bins with, High for the most points a bin on the map holds and Low
+    for a single point. When no bin holds more than one point, all are in the High colour.
   - **Rasters drawn by classes** (Colormap, Unique Values, Classify) are listed under their name
     with the rows the Layers pane shows for them: a swatch of each class's colour and its label,
     the class name in the file when it has one, else the value or the range. The legend lists the
