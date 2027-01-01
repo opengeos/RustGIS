@@ -7,13 +7,16 @@ use common::*;
 use rustgis_engine::{Project, Session, sample};
 use serde_json::{Value, json};
 
+mod layer_editing_and_display;
 mod layer_ids;
 mod map_and_label_commands;
+mod map_view_commands;
 mod vector_style_commands;
 
 mod area_selection;
 mod class_alpha;
 mod elevation_tiles;
+mod gradient_expressions;
 mod heights_edits;
 mod label_lock_pictures;
 mod labels_convert;
