@@ -1561,13 +1561,15 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   it is and spaces the others after it, up to the furthest edge of the row, with equal gaps or,
   with `"by":"centers"`, equal distances between centres; it needs three elements that can move,
   and, by gaps, refuses boxes wider together than the row they span (by centres they may overlap).
-  A move that would take an element past ±5000 mm is refused, and nothing moves. A turned element lines up by the box
-  its turn takes up, and a hidden one counts like any other. An element that is locked, is drawn
-  where its frame's map shows a place, or is a profile beside its frame is left out and a notice
-  names it; a locked one still marks the edge the others line up with in `layout.align`, and is
-  left out of the row in `layout.distribute`. A profile goes with its frame when that moves, and
-  the answer's `moved` lists it. A notice also says which elements the move takes past the page's
-  edge. A command that moves nothing is no step to undo.
+  A move that would take an element the command moves itself past ±5000 mm is refused, and
+  nothing moves. A turned element lines up by the box its turn takes up, and a hidden one counts
+  like any other. An element that is locked is left where it is, with a notice; it still marks the
+  edge the others line up with in `layout.align`, and is left out of the row in
+  `layout.distribute`. One drawn where its frame's map shows a place, or a profile beside its
+  frame, is not moved on its own either, and a notice names it: it goes where its frame goes, so
+  it moves when the frame does (a profile is listed in the answer's `moved`, and may end past
+  ±5000 mm beside a frame at the page's edge). A notice also says which elements the move takes
+  past the page's edge. A command that moves nothing is no step to undo.
 - **Locked**, at the top of the Format pane, keeps a finished element from being changed by
   mistake: it can still be selected (a lock marks its corner, and it has no handles), but not
   moved, resized, deleted or edited, and a locked map frame's map isn't panned or zoomed. A map
