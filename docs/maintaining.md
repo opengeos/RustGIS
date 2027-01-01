@@ -154,6 +154,9 @@ older reader shows the same text and would save it without the list, which can't
 saved style, or brought by a saved step's inline text as `unique-keep-order` is; or a saved
 `layer.symbology` step of type `unique` with `"heading"`, `null` included: given alone it leaves the
 classes as they are, where an older reader ignores it and makes them anew),
+`size-legend-values` (values chosen for a legend of sizes, stored as `legend_values` on Proportional
+Symbols, a layer's or a saved style's, or on a size by field, or set by a saved `layer.symbology` or
+`layer.sizeBy` step's `"legendValues"`, where `null` and an empty list are none),
 `shaded-relief-effects` (cast shadows, sky visibility, fill light or rock colour),
 `shaded-relief-rock-hachures` (a Shaded Relief's rock hachures, stored as `rock_hachures`, left out
 when none, or set by a saved step's `"rockHachures"` object on a Shaded Relief or in a recorded
