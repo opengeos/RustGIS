@@ -4359,6 +4359,18 @@ impl Tiles {
             return Err(other_way_round((first, 1), (&r, self.rs.len() + 1)));
         }
         mosaic_matches(first, &r)?;
+        // Once one brings an alpha band the first lacks, every other has to be opaque beside it: a
+        // later one is held to it, and so are those taken before it.
+        let opaque = |r: &Raster| r.color == ColorHint::Rgb { alpha: false } && r.data_type == first.data_type;
+        let mut all = self.rs.iter().chain(std::iter::once(&r));
+        if let Some(clear) = all.clone().find(|r| r.band_count() > first.band_count())
+            && let Some(odd) = all.find(|r| r.band_count() == first.band_count() && !opaque(r))
+        {
+            return Err(format!(
+                "{} has a transparency band and {} can't be opaque beside it, as it isn't an RGB image of {}'s pixel type ({}): mosaic it apart",
+                clear.name, odd.name, first.name, first.data_type
+            ));
+        }
         // Decimals, a value out of the first type's range or alpha on another scale have no place
         // in it.
         let whole = |r: &Raster| raster::whole_number_type(&r.data_type);
