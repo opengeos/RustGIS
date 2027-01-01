@@ -69,7 +69,10 @@ pub(super) fn notify(s: &mut Session, report: &Report) {
         if count == 0 {
             continue;
         }
-        let code = n.loss.unwrap_or(LossCode::DroppedArcgisSetting);
+        let code = n.loss.unwrap_or(match n.kind {
+            rustgis_map::qgis::NoteKind::Skipped => LossCode::DroppedArcgisSetting,
+            rustgis_map::qgis::NoteKind::Approximated => LossCode::ApproximatedArcgisSetting,
+        });
         let (_, total, names) = groups.entry(code.spec().id).or_insert_with(|| (code, 0usize, BTreeSet::new()));
         *total += count;
         names.insert(if n.layer.is_empty() { "ArcGIS Pro" } else { &n.layer });
@@ -88,6 +91,8 @@ pub(super) fn notify(s: &mut Session, report: &Report) {
             (LossCode::ApproximatedArcgisSymbol, _) => "The import approximated {count} symbol details in {names}.",
             (LossCode::ApproximatedMapProjection, 1) => "The import used a different map projection for {names}.",
             (LossCode::ApproximatedMapProjection, _) => "The import used different map projections for {count} maps in {names}.",
+            (LossCode::ApproximatedArcgisSetting, 1) => "The import approximated 1 setting in {names}.",
+            (LossCode::ApproximatedArcgisSetting, _) => "The import approximated {count} settings in {names}.",
             (LossCode::DroppedArcgisSetting, 1) => "The import skipped 1 setting in {names}.",
             (LossCode::DroppedArcgisSetting, _) => "The import skipped {count} settings in {names}.",
             _ => match (code.spec().kind, count) {

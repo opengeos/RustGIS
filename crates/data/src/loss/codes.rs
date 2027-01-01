@@ -438,6 +438,13 @@ loss_codes! {
         "Check the layer in Symbology and adjust its appearance.",
         "opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.",
     ),
+    ApproximatedArcgisSetting => (
+        "approximated.arcgis-setting",
+        Approximated,
+        "An ArcGIS Pro map or layer setting was adjusted during import, such as transparency outside the supported range.",
+        "Compare the named layer with the source map and adjust its appearance if needed.",
+        "opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.",
+    ),
     DroppedQgisExport => (
         "dropped.qgis-export",
         Dropped,

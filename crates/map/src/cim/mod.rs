@@ -237,10 +237,25 @@ pub fn read(bytes: &[u8], dir: &str, report: &mut Report) -> Result<Project, Str
             c.name = if name.is_empty() { id.chars().take(100).collect() } else { name.into() };
             let checked = v.get("visibility").enabled();
             let visible = shown && checked;
-            let transparency = v.get("transparency").num().map(|n| n as f32);
-            if transparency.is_some_and(|n| !(0. ..=100.).contains(&n)) {
-                return Err("Invalid layer transparency".into());
-            }
+            let transparency = v.get("transparency");
+            let transparency = match transparency.num() {
+                Some(n) => {
+                    if !(0. ..=100.).contains(&n) {
+                        c.report.lost(
+                            &c.name,
+                            NoteKind::Approximated,
+                            LossCode::ApproximatedArcgisSetting,
+                            "transparency limited to 0–100%",
+                        );
+                    }
+                    Some(n.clamp(0., 100.) as f32)
+                }
+                None if transparency.present() => {
+                    c.lost(LossCode::DroppedArcgisSetting, "unreadable transparency");
+                    None
+                }
+                None => None,
+            };
             match v.kind() {
                 "CIMGroupLayer" => {
                     if depth >= crate::MAX_GROUP_DEPTH || project.groups.len() >= crate::MAX_GROUPS {

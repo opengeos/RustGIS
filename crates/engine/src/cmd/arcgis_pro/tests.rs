@@ -788,3 +788,44 @@ fn arcgis_size_refusal_ends_the_pending_undo_merge() {
     assert!(s.undo());
     assert!(s.map().layer_by_name("First").is_some());
 }
+
+#[test]
+fn arcgis_clamps_transparency_and_imports_the_other_layers() {
+    let f = Folder::new("transparency");
+    let mut s = Session::new(Project::default());
+    let mut other = layer();
+    other["name"] = json!("Other towns");
+    other["uRI"] = json!("other");
+    let mut towns = layer();
+    for (input, kept) in [(25., 25.), (-5., 0.), (120., 100.)] {
+        towns["transparency"] = json!(input);
+        let doc = json!({"type":"CIMLayerDocument","layers":["CIMPATH=map/towns.json","other"],
+            "layerDefinitions":[towns,other]});
+        let out = s.run(ID, &json!({"dir":f.0,"text":doc.to_string()})).unwrap();
+        let map = s.map();
+        assert_eq!(map.layer_by_name("Towns").unwrap().transparency, kept);
+        assert_eq!(map.layer_by_name("Other towns").unwrap().dataset.features.len(), 1);
+        if input == f64::from(kept) {
+            assert_eq!(out["notes"], json!([]));
+        } else {
+            assert_eq!(
+                out["notes"],
+                json!([{
+                    "layer":"Towns","kind":"approximated","loss":"approximated.arcgis-setting",
+                    "text":"transparency limited to 0–100%","count":1
+                }])
+            );
+        }
+    }
+}
+
+#[test]
+fn arcgis_notice_keeps_the_kind_of_an_uncoded_approximation() {
+    let mut s = Session::new(Project::default());
+    let mut report = Report::default();
+    report.approximated("Towns", "a drawing setting");
+    notify(&mut s, &report);
+    assert_eq!(s.notices.len(), 1);
+    assert_eq!(s.notices[0].loss(), Some(rustgis_data::loss::LossCode::ApproximatedArcgisSetting));
+    assert!(s.notices[0].text.contains("approximated 1 setting in Towns"));
+}

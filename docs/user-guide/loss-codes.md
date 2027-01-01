@@ -1156,6 +1156,14 @@ The ArcGIS Pro symbol was drawn with the nearest available shape, size or colour
 
 **What to do:** Check the layer in Symbology and adjust its appearance.
 
+### `approximated.arcgis-setting` { #approximated.arcgis-setting }
+
+An ArcGIS Pro map or layer setting was adjusted during import, such as transparency outside the supported range.
+
+**Where you see it:** opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.
+
+**What to do:** Compare the named layer with the source map and adjust its appearance if needed.
+
 ### `approximated.rock-hachures` { #approximated.rock-hachures }
 
 A Shaded Relief's rock hachures were drawn otherwise than set: seeded farther apart, as the view would hold more seeds than one drawing tries, or as part of the layer's picture in a PDF or SVG, under its mask or tone curve or when memory ran short.
