@@ -1504,13 +1504,21 @@ pub(crate) fn project_work(s: &Session, p: &Value) -> Result<super::workflows::W
     let out_name = name(p, format!("{} projected", r.name))?;
     let (spec, notes) = grid_spec(s, p, r.crs)?;
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(reading) = super::in_blocks::project_read(&input(s, p)?) {
-        reading.refused_in_script(s)?;
-        let folder = if path.is_none() { Some(super::in_blocks::results_folder(s)?) } else { None };
-        return Ok(Box::new(move || project_blocks::run(&reading, spec, notes, method, out_name, path, folder)));
-    }
+    let streaming = super::in_blocks::project_candidate(&input(s, p)?).map(|reading| {
+        let allowed = reading.refused_in_script(s);
+        let folder = if path.is_none() { super::in_blocks::results_folder(s).map(Some) } else { Ok(None) };
+        (reading, allowed, folder)
+    });
 
     Ok(Box::new(move || {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((reading, allowed, folder)) = streaming
+            && let Some(chunk) = super::in_blocks::project_read(&reading).map_err(|e| with_notes(e, &notes))?
+        {
+            allowed?;
+            return project_blocks::run(&reading, chunk, spec, notes, method, out_name, path, folder?);
+        }
+
         let mut notes = notes;
         // Kept apart from the other notes: their texts are translated where they are shown.
         let mut losses = Vec::new();

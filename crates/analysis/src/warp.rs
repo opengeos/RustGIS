@@ -193,10 +193,18 @@ impl Sampler<'_> {
     }
 
     /// Every band at image position (`c`, `row`), in pixels from the top left corner; NaN where
-    /// there's no value. The position must be inside the image.
-    fn sample(&self, c: f64, row: f64, out: &mut [f32]) {
+    /// there's no value. The position must be inside the image. Returns whether the window
+    /// was missing a pixel needed by this sample.
+    fn sample(&self, c: f64, row: f64, out: &mut [f32]) -> bool {
         let (w, h) = self.size();
-        let index = |i: i64, j: i64| self.index(i.clamp(0, i64::from(w) - 1) as usize, j.clamp(0, i64::from(h) - 1) as usize);
+        let missing = std::cell::Cell::new(false);
+        let index = |i: i64, j: i64| {
+            let idx = self.index(i.clamp(0, i64::from(w) - 1) as usize, j.clamp(0, i64::from(h) - 1) as usize);
+            if idx.is_none() && self.window.is_some() {
+                missing.set(true);
+            }
+            idx
+        };
         // The pixel under the position. The 1e-10 (as in GDAL) keeps a position a rounding error
         // below a pixel's edge in the pixel after it.
         let centre = index((c + 1e-10).floor() as i64, (row + 1e-10).floor() as i64);
@@ -204,7 +212,7 @@ impl Sampler<'_> {
             for (b, o) in out.iter_mut().enumerate() {
                 *o = self.at(b, centre).unwrap_or(f32::NAN);
             }
-            return;
+            return missing.get();
         }
         // Pixel centres are at half integers.
         let (u, v) = (c - 0.5, row - 0.5);
@@ -219,7 +227,7 @@ impl Sampler<'_> {
         // channel has no value there, as in gdalwarp.
         if (0..out.len()).all(|b| Some(b) == self.alpha || self.at(b, centre).is_none()) {
             out.fill(f32::NAN);
-            return;
+            return missing.get();
         }
         for (b, o) in out.iter_mut().enumerate() {
             let cubic = (self.method == Resampling::Cubic).then(|| self.cubic(b, &index, i0, j0, fu, fv)).flatten();
@@ -228,6 +236,7 @@ impl Sampler<'_> {
                 *o = o.round();
             }
         }
+        missing.get()
     }
 
     /// The one band sampled where its rows are the image's own and nothing weighs or adds to it,
@@ -1384,12 +1393,16 @@ fn sampled(
     let work = ow.saturating_mul(oh).saturating_mul(canvas.nb.saturating_mul(reads).saturating_add(2));
     // A thread's scratch: the row's image positions.
     let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_rows(oh, work, ow.saturating_mul(28)));
+    let missing = AtomicBool::new(false);
     crate::control::begin(oh);
     crate::parallel::for_each_row(
         Rows::of(&mut bands, ow),
         threads,
         || (vec![None; ow], vec![f32::NAN; canvas.nb]),
         |(coords, px), oy, mut line| {
+            if window.is_some() && missing.load(Ordering::Relaxed) {
+                return;
+            }
             let y = g.max_y - ((area.y + oy) as f64 + 0.5) * g.cell_y;
             row_positions_in(&x_at, y, source, area.x, g.width, coords);
             if let (Some(plain), [cells]) = (plain, line.as_mut_slice()) {
@@ -1411,11 +1424,17 @@ fn sampled(
                 if !(c >= 0.0 && row >= 0.0 && c < w && row < h) {
                     continue;
                 }
-                sampler.sample(c, row, px);
+                if sampler.sample(c, row, px) {
+                    missing.store(true, Ordering::Relaxed);
+                    return;
+                }
                 canvas.set(&mut line, ox, px);
             }
         },
     )?;
+    if missing.into_inner() {
+        return Err("the source window does not cover all pixels needed for sampling".into());
+    }
     Ok(bands)
 }
 
@@ -1789,7 +1808,10 @@ impl Aggregate<'_> {
                 if !(cx >= 0.0 && cy >= 0.0 && cx < w as f64 && cy < h as f64) {
                     continue;
                 }
-                nearest.sample(cx, cy, cell);
+                if nearest.sample(cx, cy, cell) {
+                    s.missing = true;
+                    return;
+                }
             }
             canvas.set(line, ox, cell);
         }
@@ -2472,7 +2494,7 @@ mod tests {
                 };
                 for (c, row) in places(w).flat_map(|c| places(h).map(move |row| (c, row))) {
                     let mut out = [0.0f32];
-                    sampler.sample(c, row, &mut out);
+                    assert!(!sampler.sample(c, row, &mut out));
                     assert_eq!(sampler.plain(band, c, row).to_bits(), out[0].to_bits(), "{data_type} {method:?} at {c}, {row}");
                 }
             }
@@ -3008,6 +3030,20 @@ mod tests {
             let job = BlockProjection::new(&part, gt, (2, 1), &grid, method).unwrap();
             let err = job.tile([0, 0, 1, 1], Some((&part, (0, 0))), 2).unwrap_err();
             assert!(err.contains("source window"), "{err}");
+        }
+    }
+
+    #[test]
+    fn block_samples_refuse_a_source_window_missing_a_pixel() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let part = Raster::new("part", 1, 1, vec![vec![20.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let grid = Grid::snapped(Crs::LonLat, [0.25, 0.0, 2.25, 1.0], (1.0, 1.0), (0.25, 1.0)).unwrap();
+        for method in [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic] {
+            // Nearest misses the centre pixel. The interpolators have the centre but miss a neighbour.
+            let x = u32::from(method == Resampling::Nearest);
+            let job = BlockProjection::new(&part, gt, (2, 1), &grid, Method::Sample(method)).unwrap();
+            let err = job.tile([x, 0, 1, 1], Some((&part, (0, 0))), 2).unwrap_err();
+            assert!(err.contains("source window"), "{method:?}: {err}");
         }
     }
 

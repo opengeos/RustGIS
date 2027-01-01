@@ -12,6 +12,7 @@ use super::{GridSpec, Notes, alpha_nodata_note, resampled_classes, with_notes};
 
 pub(super) fn run(
     reading: &in_blocks::Reading,
+    chunk: (u32, u32),
     spec: GridSpec,
     mut notes: Notes,
     method: warp::Method,
@@ -21,7 +22,6 @@ pub(super) fn run(
 ) -> Result<Made, String> {
     let mut read_note = gp::ReadNote::rounded(reading.layer(), 0);
     let make = || {
-        let chunk = reading.chunk().ok_or("the TIFF's tile size could not be read")?;
         let first_chunk = pixels(chunk.0, chunk.1, reading.held().band_count()).saturating_mul(16);
         if !in_blocks::affordable(first_chunk) {
             return Err(budget_error("one input TIFF tile exceeds the memory budget"));
@@ -85,8 +85,9 @@ pub(super) fn run(
                     in_blocks::write_new(folder, &name, write)
                 }
             };
-            // The refused stage is discarded before retrying, including any partial tile rows.
+            // Staging returns the integer row refusal before its final file sync.
             if needs_floats && !palette && samples == cogwrite::Samples::Source {
+                progress::check().map_err(|e| e.to_string())?;
                 samples = cogwrite::Samples::Floats;
                 read_note = before;
                 continue;
@@ -276,9 +277,9 @@ impl Blocks<'_, '_> {
                 }
             }
             let bands: Vec<_> = strip.iter().map(Vec::as_slice).collect();
-            let result = control::uncounted(|| writer.put_bands(&bands));
-            *needs_floats = writer.needs_floats();
-            result
+            control::uncounted(|| writer.put_bands(&bands)).inspect_err(|_| {
+                *needs_floats = writer.needs_floats();
+            })
         })?;
         writer.finish()
     }

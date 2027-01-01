@@ -237,7 +237,8 @@ pub(crate) fn writes_file(context: &impl super::InputSource, id: &str, params: &
     let Ok(name) = super::imagery::raster_name(context.input_context().map(), params) else { return false };
     let Ok(input) = Input::of(context, name) else { return false };
     if id == "raster.project" {
-        return project_read(&input).is_some();
+        // The source can change between permission planning and execution.
+        return project_candidate(&input).is_some();
     }
     if !resample && !in_blocks(id, params, &input) {
         return false;
@@ -318,8 +319,8 @@ pub(crate) fn plan_read(input: &Input) -> Option<Reading> {
     })
 }
 
-/// Project Raster reads the original grid of a local TIFF even when a smaller level is displayed.
-pub(crate) fn project_read(input: &Input) -> Option<Reading> {
+/// A local TIFF that could make a file when Project Raster reads its original grid.
+pub(crate) fn project_candidate(input: &Input) -> Option<Reading> {
     let (layer, path) = input.file()?;
     let full = input.held().overview?;
     let tiff = Path::new(path)
@@ -327,6 +328,16 @@ pub(crate) fn project_read(input: &Input) -> Option<Reading> {
         .and_then(|s| s.to_str())
         .is_some_and(|s| s.eq_ignore_ascii_case("tif") || s.eq_ignore_ascii_case("tiff"));
     tiff.then(|| Reading::of(input, layer, path, full))
+}
+
+/// The full-resolution tile size for Project Raster. Inspect the source on the worker,
+/// since a striped TIFF keeps using the held grid.
+pub(crate) fn project_read(reading: &Reading) -> Result<Option<(u32, u32)>, String> {
+    reading
+        .input
+        .open_guard()
+        .with(|| rustgis_data::raster::tiled_chunk_size(Path::new(&reading.path)))
+        .ok_or_else(|| "the TIFF's tile size could not be read".to_string())
 }
 
 /// Whether the work can plan for `need` bytes more: within what a job may take now

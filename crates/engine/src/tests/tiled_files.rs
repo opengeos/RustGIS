@@ -3585,6 +3585,30 @@ fn project_raster_blocks_cancel_and_reopen() {
 }
 
 #[test]
+fn project_raster_blocks_fall_back_to_the_held_grid_for_strips() {
+    use rustgis_data::loss::LossCode;
+    let d = dir("project-striped");
+    let path = d.join("striped.tif");
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.01, pixel_height: -0.01 };
+    let full = Raster::new("striped", 16, 16, vec![vec![7.0; 256]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    std::fs::write(&path, rustgis_data::raster::geotiff::write(&full, 0).unwrap()).unwrap();
+    let gt = GeoTransform { pixel_width: 0.02, pixel_height: -0.02, ..gt };
+    let mut held = Raster::new("striped", 8, 8, vec![vec![7.0; 64]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    held.overview = Some((16, 16));
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("striped", rustgis_map::RasterLayer::tiled_file(held, path.to_string_lossy()));
+    let params = json!({"layer": "striped", "name": "projected"});
+    let mark = s.notice_mark();
+    let previous = crate::cmd::in_blocks::AFFORDS.with(|limit| limit.replace(Some(0)));
+    let result = s.run("raster.project", &params);
+    crate::cmd::in_blocks::AFFORDS.with(|limit| limit.set(previous));
+    let result = result.unwrap();
+    assert_eq!(result["projectedFromOverview"], json!({"width": 8, "height": 8, "of": [16, 16]}));
+    let losses: Vec<_> = s.notices_since(mark).iter().filter_map(|n| n.loss()).collect();
+    assert_eq!(losses, vec![LossCode::ApproximatedOverview]);
+}
+
+#[test]
 fn project_raster_blocks_preserve_out_of_range_integer_nodata() {
     let d = dir("project-blocks-nodata");
     let w = 2048;

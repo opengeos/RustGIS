@@ -2888,7 +2888,14 @@ pub struct PartRead {
 /// part read decodes whole ([`read_path_part`]); `None` when they can't be read.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn chunk_size(path: &Path) -> Option<(u32, u32)> {
-    geotiff::chunk_size(path)
+    geotiff::chunk_layout(path).map(|(size, _)| size)
+}
+
+/// The full image's tile size, or `Some(None)` for strips. Returns `None` if the
+/// TIFF header cannot be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn tiled_chunk_size(path: &Path) -> Option<Option<(u32, u32)>> {
+    geotiff::chunk_layout(path).map(|(size, tiled)| tiled.then_some(size))
 }
 
 /// Bits per sample the GeoTIFF at `path` stores (the most of any sample), which a part of it is
