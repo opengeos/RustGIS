@@ -82,7 +82,8 @@ goes below 0). Neither has a CRS; STL stores them as unitless 32-bit floats, so 
 (metres) when you import it.
 
 **Data › Export** (or `share.exportLayer`, **Export Features**) writes a layer to GeoJSON, CSV,
-GeoPackage, GeoParquet, Shapefile (including a zip), FlatGeobuf, KML, KMZ or GPX (see
+GeoPackage, GeoParquet, Shapefile (including a zip), FlatGeobuf, KML, KMZ, GPX or Excel (`.xlsx`;
+see
 [Writing](data-formats.md#writing)). GeoPackage, Shapefile and FlatGeobuf use the layer's source
 coordinate system by default, and the project's (see
 [the project's coordinate system](maps.md#the-projects-coordinate-system)) for a layer with none of
@@ -227,7 +228,9 @@ rustgis-cli run --data permits.geojson \
   --cmd 'share.exportLayer={"layer":"permits","path":"county.gpkg","mode":"addTable"}'
 ```
 
-To write a layer to a new table of a PostGIS database instead, use `pg.exportLayer`, described under [Exporting a layer to a new PostGIS table](data.md#exporting-a-layer-to-a-new-postgis-table).
+To write a layer to a new table of a PostGIS database instead, pick **PostGIS** as the format in
+**Export Features** on the desktop, or use `pg.exportLayer`: see
+[Exporting a layer to a new PostGIS table](data.md#exporting-a-layer-to-a-new-postgis-table).
 
 Packages and project item files are described under [Project items](data.md#project-items).
 

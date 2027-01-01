@@ -1297,7 +1297,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
                     && !crate::boxedit::drawing(app)
                     && !crate::circleedit::drawing(app)
                     // A frame being drawn on a layout in this window.
-                    && !((app.layout.tool.is_some() || app.layout.navigate) && !crate::layoutview::detached(app))
+                    && !((app.layout.tool.is_some() || app.layout.drawing_text() || app.layout.navigate) && !crate::layoutview::detached(app))
             }
         }
         && ctx.input_mut(|i| {
@@ -1511,7 +1511,7 @@ fn nudges_in(app: &RustGisApp, pane: Pane) -> bool {
 /// An element selected in the open layout, with `pane`'s keys acting on it: the layout is in the
 /// view, or `pane` is its window's.
 fn element_in(app: &RustGisApp, pane: Pane) -> bool {
-    crate::layoutview::on_layout(app, pane) && app.layout.selected.is_some()
+    crate::layoutview::on_layout(app, pane) && !app.layout.drawing_text() && app.layout.selected.is_some()
 }
 
 /// Whether Undo takes off the last vertex of what is being drawn: a sketch on the map in view,
@@ -1629,6 +1629,9 @@ fn repeat_stops(app: &RustGisApp, held: Pane, pane: Pane) -> bool {
 fn typing(app: &RustGisApp, ctx: &egui::Context) -> bool {
     let pass = ctx.cumulative_pass_nr();
     ctx.egui_wants_keyboard_input()
+        // Escape releases the vertex coordinate field before shortcuts run.
+        // Leave it for that field rather than switching to the Explore tool.
+        || (app.layout.drawing_text() && crate::widgets::escaped_this_pass(ctx).is_some())
         || crate::completion::menu_is_open(ctx)
         || crate::crspicker::list_is_open(ctx)
         || crate::searchbox::had_focus(&app.ui.search, pass)
@@ -2058,6 +2061,7 @@ fn search_action(id: &str) -> Option<SearchAction> {
         // Add From Database with Load for editing ticked.
         "pg.connect" | "pg.addLayer" => Dialog("pgAddLayer"),
         "pg.saveEdits" => Dialog("pgSave"),
+        "pg.exportLayer" => Dialog("pgExportLayer"),
         "pg.discardEdits" => Dialog("pgDiscard"),
         "gpkg.addLayer" => Dialog("gpkgAddLayer"),
         "gpkg.saveEdits" => Dialog("gpkgSave"),
@@ -2076,7 +2080,7 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "ui.importShapefile" => Dialog("addShapefile"),
         "layer.definitionQuery" => PropertiesTab("query"),
         "layer.symbology" | "raster.symbology" | "layer.color" | "layer.outline" | "layer.lineStrokes" | "layer.fillLayers"
-        | "layer.ramp" => Pane(RightPane::Symbology),
+        | "layer.ramp" | "layer.styleRoads" => Pane(RightPane::Symbology),
         "select.byAttributes" => Dialog("selectByAttributes"),
         "select.rows" => Command("table.open"),
         "edit.addField" => Dialog("addField"),
@@ -2089,6 +2093,7 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "style.import" => OpenItem("importStyles"),
         "style.importQgis" => OpenItem("qgisStyle"),
         "project.importGeolibre" => OpenItem("geolibreProject"),
+        "project.importArcgisPro" => OpenItem("arcgisProject"),
         "project.importQgis" => OpenItem("qgisProject"),
         "style.save" => SaveItem("styles"),
         "style.exportQgis" => SaveItem("qgisStyle"),
@@ -3952,6 +3957,98 @@ mod tests {
         let mut app = RustGisApp::with_sample();
         app.session.run("layer.select", &json!({"layer": "Cities"})).unwrap();
         assert!(super::search_disabled(&app, "layer.definitionQuery").is_none(), "offered for a feature layer");
+    }
+
+    fn task_harness(app: RustGisApp) -> egui_kittest::Harness<'static, RustGisApp> {
+        egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        )
+    }
+
+    /// A new task, report, presentation or notebook asked for by the user, from Command Search or
+    /// with a key of their own, opens its pane on what was made (#6402); a script's opens none.
+    #[test]
+    fn a_new_item_opens_its_pane() {
+        use crate::RightPane;
+        for (id, pane) in [
+            ("task.new", RightPane::Tasks),
+            ("report.new", RightPane::Report),
+            ("presentation.new", RightPane::Presentation),
+            ("notebook.new", RightPane::Notebook),
+        ] {
+            let mut app = RustGisApp::with_sample();
+            app.session.run("task.new", &json!({"name": "Before", "steps": []})).unwrap();
+            app.run(id, Value::Null).unwrap();
+            assert_ne!(app.ui.right, Some(pane), "{id} run by a script");
+            app.ui.keymap.assign(crate::keymap::Chord::parse("Alt+Shift+K").unwrap(), id, Value::Null);
+            let mut h = task_harness(app);
+            h.run();
+            h.key_press_modifiers(Modifiers::ALT | Modifiers::SHIFT, Key::K);
+            h.run();
+            let app = h.state();
+            assert_eq!(app.ui.right, Some(pane), "{id} run with a key");
+            let last = app.session.project.tasks.last().map(|t| t.name.clone());
+            assert!(id != "task.new" || Some(&app.ws.task) == last.as_ref(), "the new task is the one shown");
+        }
+    }
+
+    /// A new task takes the pane from a step that is running, and leaves it to one being edited (#6402).
+    #[test]
+    fn a_new_task_keeps_the_step_being_edited() {
+        let mut app = RustGisApp::with_sample();
+        app.run_by_user("task.new", json!({"name": "First", "steps": []})).unwrap();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.ws.task_run_pending = true;
+            app.ws.message = Some(("Running…".into(), false));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::workspacepanes::show_task(&mut app, "First");
+            assert!(app.ws.task_run_pending);
+        }
+        let steps = json!([{"title": "Title", "command": "map.zoomFull", "params": {}}]);
+        app.run_by_user("task.new", json!({"name": "Second", "steps": steps})).unwrap();
+        assert_eq!((app.ws.task.as_str(), &app.ws.message), ("Second", &None));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(!app.ws.task_run_pending);
+
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        app.ui.keymap.assign(crate::keymap::Chord::parse("Ctrl+Shift+K").unwrap(), "task.new", json!({"name": "Third", "steps": []}));
+        let mut h = task_harness(app);
+        h.run();
+        let ribbon_edit = h.get_by_role_and_label(Role::Button, "Edit").accesskit_node().id();
+        h.get_by_role_and_label(Role::CheckBox, "Edit Steps").click();
+        h.run();
+        h.query_all_by_role_and_label(Role::Button, "Edit").find(|n| n.accesskit_node().id() != ribbon_edit).unwrap().click();
+        h.run();
+        h.get_by_role(Role::MultilineTextInput).click();
+        h.run();
+        h.get_by_role(Role::MultilineTextInput).type_text("Typed");
+        h.run();
+        assert_eq!(h.get_by_role(Role::MultilineTextInput).value().as_deref(), Some("Typed"));
+        h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::K);
+        h.run();
+        h.step();
+        assert_eq!(h.get_by_role(Role::MultilineTextInput).value().as_deref(), Some("Typed"));
+        let app = h.state();
+        assert_eq!(app.ws.task, "Second");
+        assert!(app.session.notices.last().unwrap().text.contains("Created Third"));
+        assert_eq!(app.ui.right, Some(crate::RightPane::Tasks));
+
+        let app = h.state_mut();
+        app.run("task.remove", json!({"task": "Second"})).unwrap();
+        assert!(app.ws.task_edit.is_none());
+        assert!(app.session.notices.last().unwrap().text.contains("discarded"));
+        app.run_by_user("task.new", json!({"name": "Second", "steps": []})).unwrap();
+        assert_eq!(app.ws.task, "Second");
+        assert_eq!(app.ws.task_step, 0);
+        assert!(app.ws.task_edit.is_none());
     }
 
     /// Command Search's Mosaic Rasters opens its Workflows section (#2907) rather than being greyed

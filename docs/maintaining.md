@@ -105,10 +105,43 @@ same files. New and changed code follows these rules; not every existing reader 
 - A program RustGIS installs from elsewhere, such as the native GeoLibre runner, is pinned to a
   known release and moved forward by a pull request.
 
+### Saved-file compatibility
+
+`crates/engine/src/project.rs::FORMAT` is the saved-document compatibility version that
+RustGIS writes, separate from the application release version; `READ_FORMAT` is the newest it
+reads. Project, map, layer and style imports check a top-level `format`, and a top-level
+`requires` (the capabilities a document needs, `CAPABILITIES` listing those this RustGIS knows),
+before interpreting their payloads. Missing metadata remains supported legacy content. Current companion writers keep their existing output.
+Every project serialization, including templates and packages, writes the current `FORMAT`,
+even when the project was loaded from an older supported file.
+These reader checks prepare for future writers; they do not protect already released readers
+or detect new information in files that omit the required version.
+
+When a future change would cause an older reader to misinterpret or lose meaningful saved
+information on resaving, name it in the document's `requires` and add the name to `CAPABILITIES`
+where it is read; a format beyond `READ_FORMAT` is for a change a capability can't describe. This
+includes additive fields that parse successfully but disappear when an older writer saves. Task,
+presentation and notebook (`.rgisnb`) documents follow the same rule; a notebook saved as `.ipynb` has no
+`requires`, and none is checked when it is read. A style file needing
+metadata is written as an object, never as the legacy array, which can't hold it.
+A payload or wrapper for such a new format belongs in that future change. Keep existing legacy
+readers and test that unsupported versions fail before typed deserialization, normalization or
+source reopening, including alternate import and package paths.
+
+Changes to saved or generated output must classify each new owning field: address, executable
+parameters, generated text or user data. Use the shared durable-output transaction and keep
+credential removal separate from execution and approval identity. Review every writer that
+consumes the owner, including packages and peer exchange. Reuse a focused regression that checks
+the written output, restoration of live fields on failure, counted notices and clean-input
+silence. Opaque data needs an explicit preservation policy; recursive removal by key name can
+destroy user data.
+
+### Release fixtures
+
 Keep historical projects and preferences in the
-[release fixtures](../crates/engine/testdata/releases/README.md). These are the original bytes
+[release fixtures](https://github.com/opengeos/RustGIS/blob/main/crates/engine/testdata/releases/README.md). These are the original bytes
 written by the release named in each filename: never regenerate, reformat or resave them.
-The [Release fixtures workflow](../.github/workflows/release-fixtures.yml) captures a small project
+The [Release fixtures workflow](https://github.com/opengeos/RustGIS/blob/main/.github/workflows/release-fixtures.yml) captures a small project
 and preferences file from each published release once its Linux archive is available, then opens
 a pull request. Actions must be allowed to create pull requests in the repository settings. If
 that setting is disabled, open a pull request from the `release-fixtures/<tag>` branch or use the
@@ -116,6 +149,8 @@ workflow's artifact to submit the fixtures. Approve the CI runs on the generated
 The `released_projects_and_preferences_still_open` test discovers
 the files by version and checks that the current reader still opens them correctly. Record a skip
 in the fixtures' README and in the test's `SKIPS` when a release has no such file format.
+
+### Capabilities
 
 New project saves, map/layer exports and layout files write format 2. Their `requires` header names only
 features present in the saved payload: `terrain-block`, `terrain-block-shape` (a block
@@ -140,7 +175,11 @@ given as `mask` by a saved `layer.tone` step),
 `layer.blend`, `map.addTiles` or `map.setTiles` step),
 `feature-blend` (a layer whose features blend with each other, stored as `feature_blend` or set as
 `features` by a saved `layer.blend` step),
+`blend-tones` (a layer or tile layer blended with Soft Light, Hard Light, Color or Luminosity, or a
+layer's features so, stored or set by the same steps),
 `layer-credit` (a layer's own credit, stored as `credit` or set by a saved `layer.credit` step),
+`layer-credit-sources` (the credits a layer made from others joins, stored as `credit_sources`: an
+older reader shows the same text and would save it without the list, which can't be had back),
 `add-data-credit` (a saved `layer.addData` or `layer.addDataBytes` step with `"credit"`, except
 `null`: a reader with `layer-credit` alone would add the data without it),
 `unique-keep-order` (Unique Values classes kept in the order they are listed in, stored as
@@ -154,6 +193,9 @@ classes as they are, where an older reader ignores it and makes them anew),
 `shaded-relief-rock-hachures` (a Shaded Relief's rock hachures, stored as `rock_hachures`, left out
 when none, or set by a saved step's `"rockHachures"` object on a Shaded Relief or in a recorded
 relief preset's settings, where `false` and `null` are none),
+`raster-color-stops` (a Stretch's or a Shaded Relief's colours at fixed values, stored as `stops`,
+left out when none, or set by a saved step's `"stops"` or `"stepped": true`, or in a recorded relief
+preset's settings),
 `shaded-relief-light` (a Shaded Relief's ambient or balanced light),
 `shaded-relief-shadow-softness` (a softness stored for a Shaded Relief's cast shadows, or set by a saved step;
 `raster.symbology` stores the default as none),
@@ -310,6 +352,10 @@ without them.
 Projects, map files and layer files with a GrADS descriptor added by path with `"undef": false`
 (#3888) require `grads-undef-kept`: the layer keeps the descriptor's `UNDEF` cells as values, and an
 older reader refuses it instead of reading them as no data and saving it again without the choice.
+The same files with a GrADS descriptor added by path with `"variable"` or `"index"` require
+`grads-grid`, as does a saved `layer.addData`, `layer.addUrl` or `layer.addDownload` command that
+gives either, and a saved `layer.repairSource` whose `"table"` names a grid of a descriptor: an older
+reader would read the first variable, level and time instead.
 By address the grid is kept as a GeoTIFF with no no-data value, which needs nothing. A saved
 `layer.addData`, `layer.addUrl` or `layer.addDownload` command with `"undef"` needs nothing either:
 an older RustGIS says it ignores the key when it runs.
@@ -352,6 +398,21 @@ that don't fit at their size and save the layer again without the setting, or ru
 A label class with an overrun (`labels.placement` with an `overrun`) requires `label-overrun`, in a
 layer, a saved style or a saved `labels.placement` step: an older reader would place the labels with
 the usual overrun and save the layer again without the setting, or run the step without it.
+
+A label moved along its line (`labels.move` with `along` or `side`) requires `label-along-line`, in
+a layer, a saved style or a saved `labels.move` step: an older reader would draw it straight across
+the line, and save it so. The label class's `slide` alone (`labels.class.update` with `"slide": true`)
+requires nothing: it only says how a drag goes, so an older reader, whose drags don't slide, shows
+every label where it is, and would save the layer again without it. It isn't a setting of
+`labels.placement`, which an older reader refuses with none of the settings it knows, stopping a task at
+that step; `labels.class.update` it runs, says that it leaves `slide` out, and goes on.
+
+A layer loaded for editing from a GeoPackage that lists rows whose stored geometry holds more than the
+layer does (`gpkg.not_whole`: curves, or parts that weren't loaded, #6170) requires `gpkg-not-whole`, in
+a project, a map file, a layer file or a saved step whose inline text is one of them: an older reader
+would merge or cut those rows without the list, and its next save to the table would delete the only
+copy of their curves or other parts. An empty list, or none (a project saved before it), requires
+nothing.
 
 A label class that repels its crowded labels (`labels.placement` with `repel` on) requires
 `label-repel`, in a layer, a saved style or a saved `labels.placement` step: an older reader would
@@ -430,12 +491,25 @@ saving it again without it. Saved `layout.addElement` and `layout.update` comman
 alignment needs nothing. A saved `layout.import` whose `text` has a justified text requires it as
 well, and a layout file (`.rgislayout`) with one lists it in its header.
 
+A text with a polygon boundary requires `layout-text-polygon` in a project, a layout file
+or a layout saved as a report template. The optional `flowPolygon` array holds 3 to 128
+corners in fractions of the text box, measured from its top left. The source stays in
+`text`, including words outside the polygon. Saved `layout.addElement` and `layout.update`
+commands giving a boundary require it, as do inline layouts in `layout.import` and
+`report.existingTemplate`, including in scripts. Omission leaves a boundary unchanged on
+update. An explicit `null` removes it. Rectangular text requires no new capability.
+
 Projects with a layout text whose marks are read (`markup` on a text element, #5198) require
 `layout-text-markup`, so an older reader refuses them instead of drawing the marks as typed and
 saving it again without it. Saved `layout.addElement` and `layout.update` commands with
 `"markup": true` require it too, since an older reader ignores the key; `false` and `null` need
 nothing. A saved `layout.import` whose `text` has such a text requires it as well, and a layout
-file (`.rgislayout`) with one lists it in its header.
+file (`.rgislayout`) with one lists it in its header. A part in a size of its own
+(`{size=8}…{/size}`) requires `layout-text-markup-size` besides, since a reader of the other marks
+draws that one as typed, also with nothing in it: in a layout, a layout file or a saved
+`layout.import`, and in a saved `layout.addElement` with `"markup": true` or `layout.update` without
+`"markup": false` whose `text` has one. A saved `layout.update` with `"markup": true` and no `text`
+requires it too, since the element it changes, known only when it runs, may hold one.
 
 Projects with a layout text drawn as typed (`literal` on a text element, #5303) require
 `layout-text-literal`, so an older reader refuses them instead of filling in its dynamic text and
@@ -557,6 +631,20 @@ commands with a non-null `"table"` (including inside tasks, notebooks, models an
 require it too, so an older reader refuses them instead of ignoring `"table"` and querying the
 active layer. A project whose tables and saved commands use neither omits the field and requires
 nothing for it.
+
+A saved `select.byAttributes` with a non-null `"table"` (#4254, #4602) requires `select-table`, so
+an older reader refuses the project instead of ignoring `"table"` and selecting in a layer. A
+`"layer"` that names a standalone table requires nothing: the saved command doesn't say which it is.
+
+A saved `edit.delete` with a non-null `"table"` (#3594, #6501) requires `delete-table-rows`. RustGIS
+0.7 to 0.9 ignore the command's parameters and would delete the features selected in the layers, so
+they refuse the project instead. 0.10 to 0.14 delete the rows, but don't know the name, so they
+refuse it too. Without `"table"` the command requires nothing.
+
+The cell that a saved `notebook.addCell` or `notebook.editCell` writes requires what its command
+lines would where they are saved themselves (#4602). A cell added as text requires nothing. A cell
+whose lines write command lines in another cell isn't followed: it requires every capability, as
+created task steps that create steps again do.
 
 Projects with a layout table whose columns are chosen (`fields` on a table element), whose text
 isn't 8 points (`text_size`) or whose header is off (`header`) require `layout-table-look`, so an
@@ -955,6 +1043,12 @@ buffer refuses them instead of drawing the polygons' own outline and saving the 
 other than 0, and a saved `layout.import` or `report.existingTemplate` when the layout text it
 carries inline holds such a frame; a layout file (`.rgislayout`) with one lists it in its header.
 
+Projects with a map frame shaped by a layer's selected features alone (`selected_only` beside the
+shape's `layer`) also require `layout-frame-shape-selected`, so a reader that knows the shape but not
+this refuses them instead of showing every polygon and saving the frame without it (#5083). A saved
+`layout.addFrame` or `layout.update` requires it when its `shape` gives `"selectedOnly": true`, and a
+saved `layout.import` or `report.existingTemplate` when the layout text it carries has such a frame.
+
 Projects with a legend that shows feature counts (`show_counts` on a legend element) require
 `layout-legend-counts`, so an older reader refuses them instead of drawing no numbers and saving
 the legend again without the setting (#3237). Saved `layout.addElement` and `layout.update`
@@ -1040,9 +1134,8 @@ saved presentation with one in a map page's title requires it too, and so does a
 `presentation.mapPage` or `presentation.updatePage` whose `title` holds one, or a saved
 `presentation.import` whose `text` has such a map page (a blank page's text is drawn with no map
 frame, so no figure fills in there). Other braces (`{scale}`, `{foo}`, `{count:}`) need nothing.
-Files read by `path` are not looked into, as for every other layout capability, and a
-presentation file (`.rgispres`) has no header to list a capability in, so an older reader opens one
-with the token printed as written.
+Files read by `path` are not looked into, as for every other layout capability. A presentation file
+(`.rgispres`) with one in a map page's title lists it in its header.
 
 Projects, map files and layer files with a layer or table held in a coordinate system of its own
 (`Dataset::held_in`: a file's system, kept since #2580) save its features in that system, exactly,
@@ -1125,9 +1218,69 @@ A proposal for a dependency answers:
 
 ## The release quality pass
 
-One maintainer takes the [release quality pass](contributing.md#releases) for each release and
+One maintainer takes the [release quality pass](#releases) for each release and
 says so in the version-bump pull request. Each point left for the pass is fixed, filed as an issue,
 or dropped with a reply on its comment; none carries into a second release unrecorded.
+
+## Releases
+
+1. Handle the review points left for the release quality pass since the last pass, in a few pull
+   requests.
+2. Bump `version` in the workspace `Cargo.toml` and merge it.
+3. Refresh third-party notices if dependencies changed (`cargo xtask notices`).
+4. Run the **Release dry run** workflow, which checks the version and builds the desktop/CLI
+   packages without publishing anything:
+   `gh workflow run release-dry-run.yml -R opengeos/RustGIS --ref main -f version=<version>`
+5. When it passes, publish a GitHub release tagged `v<version>` (the tag must match `Cargo.toml`).
+
+The **Release** workflow then builds and attaches the Windows installers, zip and MSIX, the
+macOS DMGs, the Linux tarballs, `.deb` and `.rpm` packages and AppImages, the MCP bundles
+(`.mcpb`) and `SHA256SUMS`.
+The **Docker images** workflow publishes the web app and command line images for the release, then
+lists its version in the MCP Registry (**MCP Registry** workflow, from `server.json` plus the
+release's MCP bundles, which it waits for; not for pre-releases). Nothing needs doing for that; if
+the listing fails, rerun the failed job, or run
+`gh workflow run mcp-registry.yml -R opengeos/RustGIS --ref main -f version=<version>`, which
+publishes the `server.json` of that release's tag. The listing records each bundle's checksum, so
+don't replace a `.mcpb` on a release once it's listed: clients would refuse the new file. Fix it in
+a new release instead. To try the packaging locally:
+
+```sh
+cargo build --release --locked -p rustgis -p rustgis-cli
+packaging/package.sh <version>  # writes dist/ for the host platform
+```
+
+## Labels and approvals
+
+A maintainer's `automerge` label approves a pull request and adds it to the merge queue once its
+required checks pass. The labeller needs write access, and can't use it on their own pull request
+(unless the workflow runs as them). Pushing again removes the label. Whenever it comes off,
+auto-merge is turned off and the approval it gave is dismissed.
+
+A maintainer's `claude-autofix` label has Claude bring a pull request up to date: it merges the base
+branch and resolves any conflicts, then fixes the open review comments it agrees with, replies to
+each and resolves the ones it fixed or found already fixed, and pushes the commits to the branch (a
+fork's too, when edits by maintainers are allowed). The label comes off when it's done; add it again
+for another round.
+
+The Claude review ends each inline comment with its category (`Category: bug`, security,
+performance, quality or agents-md). CI's **Preflight** job (`No defect left for the release quality pass`), which runs on pull requests and again in the
+merge queue, fails when a reply leaves a bug, security or AGENTS.md finding for the release quality
+pass, or any finding that someone else has edited. A maintainer can override it for one finding by ending a reply in its thread with
+`<!-- deferral-approved -->` and running the check again. The override isn't a reason: it records
+that a maintainer accepts the finding for the release quality pass, or judges it misclassified. A maintainer here is the repository's owner, a member of its organization or a
+collaborator, and the pull request's author may be that maintainer. Comments from
+other reviewers carry no category, so the check lets them through: those reviewers answer the
+reply themselves.
+
+The limits in `xtask/row-uses.txt` and `xtask/memory-limits.txt` only go down. CI's **Preflight**
+job (`No limit raised`), which runs on pull requests and again in the merge queue, fails when a pull request raises
+or removes one against the base commit; a new memory scenario is fine. A maintainer
+approves a deliberate raise (or a removed scenario) by commenting on the pull request, or reviewing
+it, with the line the failure prints for it on a line of its own, such as
+`<!-- ratchet-raise-approved: xtask/row-uses.txt count=790 -->` (a maintainer as for the deferral
+override above), and the check is run again. The line names the limit and its value, so a later
+push that raises it further needs a new approval.
 
 ## Review outcomes
 

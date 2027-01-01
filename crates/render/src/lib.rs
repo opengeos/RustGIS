@@ -13,6 +13,7 @@ mod block;
 pub mod cancel;
 mod canvas;
 mod chart_pixels;
+mod color_blend;
 mod diagrams;
 mod effects;
 pub mod families;
@@ -48,6 +49,7 @@ mod repel;
 pub mod report;
 mod shadow;
 mod single_image;
+mod slide_labels;
 mod square_labels;
 mod stroke_paths;
 pub mod svg;
@@ -59,6 +61,7 @@ mod text;
 mod value_mask;
 pub use label_census::{CensusLeftOut, CensusPlaced, LabelCensus, label_census};
 pub use label_line::CALLOUT_DOT;
+pub use slide_labels::{Seen, SlidLabel, leg_in_sight, share_on_ground, slide_label, turn_to_line, way_on_screen};
 pub use text::CALLOUT_WIDTH;
 mod frame_cache;
 mod layer_meshes;
@@ -72,7 +75,7 @@ pub use tiles::{Live, live as live_tiles};
 pub use rustgis_tiles;
 pub use tiles::{
     draws_pictures as tile_draws_pictures, fetch_error as tile_fetch_error, labelled_tile_layers, source_layers as tile_source_layers,
-    spec as tile_spec, style_view,
+    source_range as tile_source_range, spec as tile_spec, style_view,
 };
 
 /// Drops what is kept only to draw again sooner, for a system short of memory: the tile cache
@@ -3146,30 +3149,12 @@ fn draw_fields(layer: &rustgis_map::Layer) -> Option<Vec<usize>> {
     }
     let ds = &layer.dataset;
     let mut used = vec![false; ds.fields.len()];
-    let mut names = vec![layer.renderer.field()];
     let mut expressions = layer.drawing_expressions(None, None, true);
     expressions.extend(layer.definition_query.as_deref());
-    if let Some(r) = &layer.marker_rotation {
-        names.push(Some(&r.field));
-    }
-    if let Some(size) = &layer.size_by {
-        names.push(Some(&size.field));
-    }
-    if let Some(time) = &layer.time {
-        names.push(Some(&time.field));
-    }
-    if let Some(extrusion) = &layer.extrusion {
-        names.extend([extrusion.field.as_deref(), extrusion.base_field.as_deref()]);
-    }
-    if let Some(weight) = layer.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref()) {
-        names.push(Some(weight));
-    }
-    for class in layer.labels.in_order().filter(|_| layer.labels.enabled) {
-        names.extend([Some(class.field.as_str()), class.guide.as_ref().and_then(|guide| guide.field.as_deref())]);
-        // The fields a callout's line starts at (#4558).
-        names.extend(class.callout_from.iter().flatten().map(|name| Some(name.as_str())));
-    }
-    for name in names.into_iter().flatten() {
+    let labels = layer.labels.in_order().filter(|_| layer.labels.enabled).flat_map(|class| class.named_fields());
+    // Heat weights can also name a column literally.
+    let weight = layer.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref());
+    for name in layer.named_fields().chain(labels).map(|f| f.name()).chain(weight) {
         if let Some(slot) = ds.field_index(name).and_then(|i| used.get_mut(i)) {
             *slot = true;
         }
@@ -3292,6 +3277,9 @@ struct Candidate {
     /// Its class's priority for its feature (#4826): compared only within its tier.
     /// [`Rank::NONE`] without one.
     rank: Rank,
+    /// Estimated area spanned by sampled inside positions, smallest first. Infinity when the name
+    /// has no such position or the class doesn't try alternatives (#4861).
+    room: f32,
     priority: f64,
     /// The area of its text's box, as its class breaks it into lines, or abbreviated or on one line
     /// where it is placed so along a line: among equal priorities, the
@@ -3575,6 +3563,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             tier: 0.0,
             rank: Rank::NONE,
             priority,
+            room: f32::INFINITY,
             box_area: 0.0,
             key,
             alternatives: Vec::new(),
@@ -3615,8 +3604,9 @@ fn tile_candidate(label: PlacedLabel, priority: f64, i: usize) -> Candidate {
 }
 
 /// The order labels are placed in: the heavier first, then the layer above and the class listed
-/// first, then the higher rank among a class's own labels (#4826), then the higher priority; a
-/// priority of no number last, not first (`total_cmp` puts NaN above everything). Among those still
+/// first, then the higher rank among a class's own labels (#4826), then the least room to move inside
+/// a polygon (#4861), then the higher priority. A priority of no number comes last
+/// (`total_cmp` puts NaN above everything). Among those still
 /// equal, as points' labels are, the smaller box, which leaves more room for others (#4826).
 fn placed_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     let rank = |p: f64| if p.is_nan() { f64::NEG_INFINITY } else { p };
@@ -3624,6 +3614,7 @@ fn placed_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
         .cmp(&a.weight)
         .then_with(|| b.tier.total_cmp(&a.tier))
         .then_with(|| b.rank.total_cmp(&a.rank))
+        .then_with(|| a.room.total_cmp(&b.room))
         .then_with(|| rank(b.priority).total_cmp(&rank(a.priority)))
         .then_with(|| a.box_area.total_cmp(&b.box_area))
 }
@@ -3676,14 +3667,16 @@ enum Labels<'a> {
 /// Labels farther than this (as a fraction of the centre's scale) are left out of a tilted view.
 const LABEL_MIN_DEPTH_SCALE: f64 = 0.3;
 
-/// Adds to `attribution` the credits (`Layer::credit_shown`) of `map`'s layers that `which` takes
+/// Adds to `attribution` the credits (`Layer::credits_shown`) of `map`'s layers that `which` takes
 /// and draw (at any of `scales` when given, else any shown layer), each once and on one line: a
 /// credit typed or read with line breaks is drawn as its words.
 fn add_layer_credits(attribution: &mut Vec<String>, map: &Map, scales: Option<&[f64]>, which: impl Fn(&rustgis_map::Layer) -> bool) {
     let shown = |l: &rustgis_map::Layer| scales.map_or_else(|| map.shows(l), |ss| ss.iter().any(|&s| map.draws_at(l, s)));
-    for credit in map.layers.iter().filter(|l| which(l) && shown(l)).filter_map(rustgis_map::Layer::credit_shown) {
+    // Looked up, not searched for: a project file can list any number of them.
+    let mut seen: std::collections::HashSet<String> = attribution.iter().cloned().collect();
+    for credit in map.layers.iter().filter(|l| which(l) && shown(l)).flat_map(rustgis_map::Layer::credits_shown) {
         let credit = credit.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !attribution.contains(&credit) {
+        if seen.insert(credit.clone()) {
             attribution.push(credit);
         }
     }
@@ -8659,11 +8652,12 @@ fn draw_frame_attempt(
                             continue;
                         }
                         // A point's marks (sized with an expression's size), or its marker turned by a
-                        // field or an expression.
+                        // field or an expression. A line's strokes, with the colours one gives.
                         let turn = styler.marker_turn(row);
                         let marks = match g {
                             Geometry::Point(_) | Geometry::MultiPoint(_) => styler.marks(row, strokes),
-                            _ => std::borrow::Cow::Borrowed(strokes),
+                            Geometry::Line(_) => styler.faded(row, strokes),
+                            Geometry::Polygon(_) => std::borrow::Cow::Borrowed(strokes),
                         };
                         let waits = match g {
                             Geometry::Point(_) | Geometry::MultiPoint(_) => levels || in_turn,
@@ -8703,7 +8697,7 @@ fn draw_frame_attempt(
                                 stacked.push((mesh_tiles::Shape::of(&shape, drawn, row), 0.0, row, false))
                             }
                             Geometry::Line(parts) if !strokes.is_empty() => {
-                                if stroke_paths.draw(ctx, dest, parts, &sym, strokes) && marks_show(row) {
+                                if stroke_paths.draw(ctx, dest, parts, &sym, &marks) && marks_show(row) {
                                     approximations::marks_capped();
                                 }
                             }
@@ -8720,7 +8714,8 @@ fn draw_frame_attempt(
                         let (sym, strokes) = styler.style(row);
                         let marks = match g {
                             Geometry::Point(_) | Geometry::MultiPoint(_) => styler.marks(row, strokes),
-                            _ => std::borrow::Cow::Borrowed(strokes),
+                            Geometry::Line(_) => styler.faded(row, strokes),
+                            Geometry::Polygon(_) => std::borrow::Cow::Borrowed(strokes),
                         };
                         (sym, marks)
                     };
@@ -9108,6 +9103,7 @@ fn draw_frame_attempt(
                             let (sym, strokes) = styler.style(row);
                             (sym, strokes, &[] as &[rustgis_map::fills::FillLayer])
                         };
+                        let strokes = &*styler.faded(row, strokes);
                         // (Stacked strokes are a line's: a polygon is outlined with its symbol's.)
                         // `painted`: whether it is a polygon whose inside shows.
                         let (strokes, lanes, painted) = match (shape, raised) {
@@ -9472,8 +9468,10 @@ fn draw_frame_attempt(
                 // (Kept as longitude and latitude: the flat map draws its projection's coordinates,
                 // as its features' `geoms` are; the globe draws longitude and latitude.)
                 let moved_to = |class: &rustgis_map::LabelClass, fid: Option<u64>| {
-                    fid.and_then(|id| class.moved_to(id))
-                        .map(|[x, y]| Coord::new(x, y))
+                    // (A place along its line waits while its class places labels otherwise.)
+                    fid.and_then(|id| class.moved_label(id))
+                        .filter(|m| m.line.is_none() || class.placement.along_line())
+                        .map(|m| Coord::new(m.at[0], m.at[1]))
                         .and_then(|c| if globe.is_some() { Some(c) } else { flat.forward_checked(c) })
                         .and_then(|c| ctx.screen(c))
                 };
@@ -9614,7 +9612,7 @@ fn draw_frame_attempt(
                     // out once (its path each way too), for the first that asks.
                     let mut screen_line: Option<Option<std::sync::Arc<line_labels::Line>>> = None;
                     let marker = if is_point { styler.symbol(row).size } else { 0.0 };
-                    // Bigger polygons get priority.
+                    // Bigger polygons win ties in room to move.
                     let area = match g {
                         Geometry::Polygon(_) => {
                             // (From the extent table on every frame of the per-row path, so the first frame and the later ones rank alike.)
@@ -9765,9 +9763,31 @@ fn draw_frame_attempt(
                         let mut squared = false;
                         // The forms whole inside its polygon at its first place (`LabelPlace::inside`).
                         let mut inside = 0;
+                        let mut move_room = f32::INFINITY;
                         // Whether a lock of this label needs a saved map anchor ([`LockCandidate`]).
                         let mut needs_anchor = false;
-                        if let Some((mx, my)) = moved {
+                        // Moved along its line, beside its place on that.
+                        let slid = moved.and(fid).and_then(|id| class.moved_label(id)).filter(|m| m.line.is_some());
+                        if let (Some(at), Some(kept), Geometry::Line(parts)) = (moved, slid, g) {
+                            // (Of a tilted view's bands, the one whose ground it is on, at its scale.)
+                            if let Labels::Tilted(to, _) = &labels_to
+                                && !on_bands_ground(to, ctx.view, at)
+                            {
+                                continue;
+                            }
+                            let how = (class.line_offset * 1.33 * label_factor, class.placement == LabelPlacement::Curved);
+                            let Some(line) = kept.line else { continue };
+                            let way = || {
+                                let shape = ds_ptr.features.row(row)?.geometry()?;
+                                let shape = ds_ptr.geometry_to_lonlat(&shape).ok()?;
+                                let Geometry::Line(parts) = shape.as_ref() else { return None };
+                                let there = |c| if globe.is_some() { Some(c) } else { flat.forward_checked(c) };
+                                slide_labels::way_on_screen(parts, kept, |c| ctx.screen(there(c)?))
+                            };
+                            let beside = label_beside(ctx, parts, (at, way), line, &text, (size, spacing, face), how);
+                            let Some(((x, y), angle, glyphs)) = beside else { continue };
+                            places.push((0, x, y, angle, glyphs));
+                        } else if let Some((mx, my)) = moved {
                             places.push((0, mx as f32, my as f32, None, Vec::new()));
                         } else if let (LabelPlacement::Parallel | LabelPlacement::Curved, Geometry::Line(parts)) = (class.placement, g) {
                             let key = (lid, label_id(row), ci, 0);
@@ -10220,6 +10240,20 @@ fn draw_frame_attempt(
                             // shown, and none for a label turned by its expression, whose box this
                             // isn't. A place not tried, or with none on the map for a lock to keep
                             // (past the globe's edge), keeps its slot.
+                            // Rank competing names by the spread of the centres that fit,
+                            // first as built, then stacked (#4861). Each form's offset is constant
+                            // across these places. Shrinking and going outside are fallbacks.
+                            // Only a streamed layer can have competitors outside this dataset.
+                            let rank_by_room =
+                                tries && turned.is_none() && lock.is_none() && (complete_source || ds_ptr.features.len() > 1);
+                            let mut centres = [Extent::EMPTY; 2];
+                            let mut include = |(x, y): (f32, f32), mask: u8| {
+                                for (form, bounds) in centres.iter_mut().enumerate() {
+                                    if mask & (1 << form) != 0 {
+                                        bounds.expand(Coord::new(f64::from(x), f64::from(y)));
+                                    }
+                                }
+                            };
                             let mut later = Vec::new();
                             if let Some(place) = locked_at.filter(|_| tries && locked_later) {
                                 // Locked there: the map place it was locked at, as the first is,
@@ -10336,6 +10370,9 @@ fn draw_frame_attempt(
                                             // doesn't break goes through its places in their order.)
                                             let breaks = may_stack && shapes.get(1).is_some_and(Option::is_some);
                                             let inside = if breaks { fits & (AS_BUILT | ON_TWO) } else { 0 };
+                                            if rank_by_room && place.x.is_finite() && place.y.is_finite() {
+                                                include(there, if breaks { inside } else { fits & AS_BUILT });
+                                            }
                                             let way = (fits & !AS_BUILT != 0).then_some(class.placement);
                                             LabelPlace { way, fits, inside, ..place }
                                         }));
@@ -10362,7 +10399,8 @@ fn draw_frame_attempt(
                                 let across = |side: f64| (side / ctx.view.camera.res) as f32 + 1.0;
                                 w * label_factor <= across(e.width()) && h * label_factor <= across(e.height())
                             };
-                            if let Some(two) = two.filter(|two| room((bw, bh)) || room(*two))
+                            if (rank_by_room || two.is_some())
+                                && (room((bw, bh)) || two.is_some_and(room))
                                 && let Some(rings) = ringed(search_origin.is_some_and(|(_, clip)| clip))
                             {
                                 let off = |(w, h)| class.placement.offset(w, h, marker, is_point);
@@ -10373,10 +10411,23 @@ fn draw_frame_attempt(
                                         area_labels::box_inside(rings, there, (w * label_factor, h * label_factor))
                                     })
                                 };
-                                let of = |at| (u8::from(holds(at, (bw, bh))) * AS_BUILT) | (u8::from(holds(at, two)) * ON_TWO);
+                                let mut of = |at| {
+                                    let fits = (u8::from(holds(at, (bw, bh))) * AS_BUILT)
+                                        | (u8::from(two.is_some_and(|size| holds(at, size))) * ON_TWO);
+                                    if rank_by_room && let Some(there) = to_shown(at) {
+                                        include(there, fits);
+                                    }
+                                    // Only a name that breaks prefers inside places to its usual order.
+                                    if two.is_some() { fits } else { 0 }
+                                };
                                 inside = of((px, py));
                                 // (With one place, its label point is the first.)
                                 own_inside = if first.is_some() && own { of((lx, ly)) } else { 0 };
+                            }
+                            if let Some(bounds) = centres.iter().find(|b| !b.is_empty()) {
+                                // Count one point of width and height at a single centre, so a
+                                // row of choices has more room than a single choice.
+                                move_room = ((bounds.width() + 1.0) * (bounds.height() + 1.0)) as f32;
                             }
                             // Each place on the map, while the lock is taken (never from a tilted
                             // view): it keeps the one it took.
@@ -10421,7 +10472,7 @@ fn draw_frame_attempt(
                         // Heavier classes first (#2803; labels moved by hand before all of them,
                         // so the others keep off them), then, among equals, layers above, the
                         // classes listed first (#732), then the class's own priority (#4826), then
-                        // bigger polygons, then the smaller box (`box_area`): a class (ci ≤
+                        // less room to move, bigger polygons, then the smaller box (`box_area`): a class (ci ≤
                         // MAX_LABEL_CLASSES, 1e9 each) never outweighs a layer (1e12), nor an area
                         // (≤ 1e8) a class. A line's repeats come after its label at the middle,
                         // nearest first (lines have no area), and share its rank: a line that ranks
@@ -10555,7 +10606,9 @@ fn draw_frame_attempt(
                                         // Callouts: a label set by its feature (not along a line,
                                         // rotated or not) may move off a crowded spot, a line drawn
                                         // back to it; one moved by hand, a line's too, keeps its line.
-                                        callout_reach: if moved.is_some() || (!along_line(class.placement, g) && glyphs.is_empty()) {
+                                        callout_reach: if (moved.is_some() && slid.is_none())
+                                            || (!along_line(class.placement, g) && glyphs.is_empty())
+                                        {
                                             class.callout.unwrap_or(0.0)
                                         } else {
                                             0.0
@@ -10582,6 +10635,7 @@ fn draw_frame_attempt(
                                 weight,
                                 tier,
                                 rank,
+                                room: move_room,
                                 priority: pri - i as f64,
                                 box_area: if moved.is_some() || class.by.size.is_some() { 0.0 } else { box_area },
                                 key,
@@ -11365,6 +11419,8 @@ fn map_ground_res(view: &View, map: &Map) -> f64 {
     (view.camera.res * map.plane_ground_per_unit(view.camera.center)).max(1e-9)
 }
 
+/// tiny-skia's mode for `b`. Color and Luminosity are drawn by [`color_blend`], as tiny-skia's own
+/// ones leave dark colours too bright.
 pub(crate) fn blend_mode(b: rustgis_map::effects::Blend) -> tiny_skia::BlendMode {
     use rustgis_map::effects::Blend;
     match b {
@@ -11373,6 +11429,10 @@ pub(crate) fn blend_mode(b: rustgis_map::effects::Blend) -> tiny_skia::BlendMode
         Blend::Screen => tiny_skia::BlendMode::Screen,
         Blend::Add => tiny_skia::BlendMode::Plus,
         Blend::Overlay => tiny_skia::BlendMode::Overlay,
+        Blend::SoftLight => tiny_skia::BlendMode::SoftLight,
+        Blend::HardLight => tiny_skia::BlendMode::HardLight,
+        Blend::Color => tiny_skia::BlendMode::Color,
+        Blend::Luminosity => tiny_skia::BlendMode::Luminosity,
         Blend::Darken => tiny_skia::BlendMode::Darken,
         Blend::Lighten => tiny_skia::BlendMode::Lighten,
         Blend::Difference => tiny_skia::BlendMode::Difference,
@@ -12696,6 +12756,56 @@ fn globe_runs(g: &Globe, part: &[Coord]) -> Vec<Vec<(f32, f32)>> {
         prev = Some(v);
     }
     runs
+}
+
+/// A line's runs on the globe in screen points, as it is drawn there: bent along great circles and
+/// cut at the horizon, even where none of its own places are in sight.
+pub fn globe_line_on_screen(g: &Globe, part: &[Coord]) -> Vec<Vec<(f64, f64)>> {
+    globe_line_runs(g, part).into_iter().map(|run| run.into_iter().map(|v| g.project(v)).collect()).collect()
+}
+
+/// Whether the place drawn at `at` in `band`, one of the bands of the tilted view `to`, is on that band's
+/// own ground, not another's.
+fn on_bands_ground(to: &View, band: &View, at: (f64, f64)) -> bool {
+    let place = band.camera.to_map(at.0, at.1, band.width, band.height);
+    let Some(scale) = to.camera.depth_scale(place, to.height) else { return false };
+    let bands = to.camera.tilt_bands(to.width, to.height);
+    let own = bands.iter().find(|b| 1.0 / scale <= b.depth.1).or(bands.last());
+    own.is_some_and(|own| own.camera == band.camera)
+}
+
+/// A label kept beside its line by hand ([`rustgis_map::line_place`]), its place on the line drawn at
+/// `at`: on the whole line, as the view's edge isn't the line's. Of legs that pass there, on the one that
+/// runs the `way` its own does, and of those on its own by its share of the line.
+fn label_beside(
+    ctx: &Ctx<'_>,
+    parts: &[Vec<Coord>],
+    (at, way): ((f64, f64), impl FnOnce() -> Option<(f64, f64)>),
+    kept: rustgis_map::line_place::LinePlace,
+    name: &str,
+    text: (f32, f32, text::Face),
+    how: (f32, bool),
+) -> Option<slide_labels::Beside> {
+    let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
+    for part in parts {
+        if let Some(g) = &ctx.globe {
+            runs.extend(globe_line_on_screen(g, part));
+            continue;
+        }
+        let mut run = Vec::with_capacity(part.len());
+        for p in part {
+            match ctx.screen(*p).filter(|(x, y)| x.is_finite() && y.is_finite()) {
+                Some(p) => run.push(p),
+                None => runs.push(std::mem::take(&mut run)),
+            }
+        }
+        runs.push(run);
+    }
+    // (A tilted view's bands are flat, each at its own scale. A projection may show a line's lengths otherwise
+    // too: that isn't counted, here or where the label is picked up.)
+    let seen = ctx.globe.as_ref().map(|g| |part: &[Coord]| globe_line_on_screen(g, part));
+    let on = slide_labels::leg_in_sight(parts, &runs, at, kept.along, seen.as_ref().map(|s| s as Seen<'_>), way)?;
+    slide_labels::beside(&runs, &on, kept.side, name, text, how)
 }
 
 /// Full projected runs nearest a saved geographic anchor, independent of viewport clipping.
@@ -14924,7 +15034,7 @@ pub fn take_approximations(relays: &[&ApproximationRelay]) -> Vec<(String, rustg
     approximations::take_keyed(relays)
 }
 
-pub use approximations::{Relay as ApproximationRelay, missing_glyphs_note};
+pub use approximations::{Relay as ApproximationRelay, is_frame_shape_unmet, missing_glyphs_note};
 
 /// What to say of the elevation tiles that drew nothing of live tile layer `index`, named `layer`
 /// ([`Live::elevation`]), as (kind, notice) like [`take_approximations`]; the kinds are those a
@@ -16528,6 +16638,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            room: f32::INFINITY,
             box_area: 0.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
@@ -16588,6 +16699,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            room: f32::INFINITY,
             box_area: 0.0,
             key: (1, 0, 0, 0),
             way: None,
@@ -16643,6 +16755,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            room: f32::INFINITY,
             box_area: 0.0,
             key: (1, 0, 0, 0),
             way: None,
@@ -16683,6 +16796,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            room: f32::INFINITY,
             box_area: 0.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
@@ -16753,6 +16867,7 @@ mod tests {
                         tier: 0.0,
                         rank: Rank::NONE,
                         priority: -f64::from(i),
+                        room: f32::INFINITY,
                         box_area: 0.0,
                         key: (u32::MAX, i as u64, 0, 0),
                         alternatives,
@@ -18373,7 +18488,8 @@ mod tests {
         assert_eq!(shown(&mut m), [name(above)]);
         // Moved by hand onto the heavy one's place, the lightest still comes first.
         let fid = m.layer(below).unwrap().dataset.features[0].id;
-        m.layer_mut(below).unwrap().labels.default.moved = vec![rustgis_map::symbology::MovedLabel { id: fid, at: [2.35, 48.85] }];
+        m.layer_mut(below).unwrap().labels.default.moved =
+            vec![rustgis_map::symbology::MovedLabel { id: fid, at: [2.35, 48.85], line: None }];
         assert_eq!(shown(&mut m), [name(below)], "a label moved by hand comes first");
         m.layer_mut(below).unwrap().labels.default.moved.clear();
         // Shown all, the lighter one is drawn too.
@@ -18436,7 +18552,8 @@ mod tests {
         let mut m = map(300.0, [9.0, 2.0]);
         let id = m.layers.iter().find(|l| l.name == "Aaaa").unwrap().id;
         let fid = m.layer(id).unwrap().dataset.features[0].id;
-        m.layer_mut(id).unwrap().labels.default.moved = vec![rustgis_map::symbology::MovedLabel { id: fid, at: [center.x, center.y] }];
+        m.layer_mut(id).unwrap().labels.default.moved =
+            vec![rustgis_map::symbology::MovedLabel { id: fid, at: [center.x, center.y], line: None }];
         let moved = drawn(&mut m).into_iter().find(|l| l.text == "Aaaa").unwrap();
         assert_eq!(moved.collide.text_padding, 9.0);
     }
@@ -20707,6 +20824,7 @@ mod tests {
                 z_adjust: None,
                 tones: None,
                 rock_hachures: None,
+                stops: None,
             };
         };
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1200.0, bearing: 0.0, pitch: 0.0 };
@@ -20756,6 +20874,7 @@ mod tests {
             z_adjust: None,
             tones: None,
             rock_hachures: None,
+            stops: None,
         };
         // Drawn only zoomed out past a scale between the centre's and the far band's.
         l.max_scale = Some((centre + farthest) / 2.0);
@@ -20816,6 +20935,7 @@ mod tests {
                 z_adjust: None,
                 tones: None,
                 rock_hachures: None,
+                stops: None,
             };
             // Drawn only zoomed in past 1:1: or in a group drawn only there.
             if grouped {
@@ -23034,6 +23154,7 @@ mod tests {
             z_adjust: None,
             tones: None,
             rock_hachures: None,
+            stops: None,
         };
         let dem = map.layer_by_name("dem").unwrap().id;
         map.layer_mut(dem).unwrap().visible = false;
@@ -26649,6 +26770,8 @@ mod mask_union_tests;
 
 #[cfg(test)]
 mod additive_blend_tests;
+#[cfg(test)]
+mod blend_tones_tests;
 #[cfg(test)]
 mod feature_blend_tests;
 

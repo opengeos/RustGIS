@@ -3217,9 +3217,9 @@ fn flatgeobuf_and_geoparquet_by_address() {
         );
         let fetched = sent.load(std::sync::atomic::Ordering::Relaxed);
         assert!(fetched < total / 4, "{name}: fetched {fetched} of {total} bytes");
-        // A sample of the whole file, spread over it.
-        let s = src.read(&Request { extent: None, limit: 500, own: None }).unwrap();
-        assert!(!s.complete && s.features.len() <= 500 && s.features.len() >= 250, "{name}: {}", s.features.len());
+        // A sample of the whole file, spread over it. FlatGeobuf's runs hold one feature more than this limit.
+        let s = src.read(&Request { extent: None, limit: 513, own: None }).unwrap();
+        assert!(!s.complete && (500..=513).contains(&s.features.len()), "{name}: {}", s.features.len());
     }
 
     // Files without an index or a covering are read whole instead. Not plain.parquet: the
@@ -3772,7 +3772,7 @@ fn geojson_in_place_rejects_partial_collections_with_a_notice() {
         let src = geojson::GeoJsonSource::open_with(&p, "x", in_memory).unwrap();
         assert_eq!(src.info().count, Some(1));
         assert_eq!(src.skipped_at_open(), 1);
-        assert_eq!(src.info().notes.texts().collect::<Vec<_>>(), ["1 features had unreadable geometry"]);
+        assert_eq!(src.info().notes.texts().collect::<Vec<_>>(), ["1 feature had unreadable geometry"]);
         let (ds, streamed_report) = materialize(&src).unwrap();
         assert_eq!(ds.features, whole.features);
         assert_eq!(streamed_report.skipped, report.skipped);
