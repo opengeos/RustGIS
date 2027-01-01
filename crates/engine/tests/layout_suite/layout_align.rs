@@ -31,7 +31,7 @@ fn align_lines_elements_up_with_the_selection_or_the_page() {
     // The answer lists what moved: the first and third boxes move to the second's right edge; the second stays.
     let moved: Vec<u64> = r["moved"].as_array().unwrap().iter().map(|m| m["element"].as_u64().unwrap()).collect();
     assert_eq!(moved, [id[0], id[2]]);
-    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("not moved by it")), "nothing was kept, nothing is said");
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("not moved on their own")), "nothing was kept, nothing is said");
     assert_eq!([xy(&s, id[0]).0, xy(&s, id[1]).0, xy(&s, id[2]).0], [70.0, 50.0, 80.0]);
     s.run("layout.align", &json!({"elements": id, "to": "middle", "relativeTo": "page"})).unwrap();
     let h = lay(&s).height;
@@ -74,7 +74,7 @@ fn a_locked_element_stays_marks_the_edge_and_is_said() {
     let mark = s.notice_mark();
     s.run("layout.align", &json!({"elements": id, "to": "left"})).unwrap();
     assert_eq!((xy(&s, id[0]).0, xy(&s, id[1]).0), (10.0, 10.0));
-    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("not moved by it") && n.text.contains("locked")));
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("not moved on their own") && n.text.contains("locked")));
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn an_anchored_element_is_left_out_and_does_not_mark_the_edge() {
     s.run("layout.align", &json!({"elements": id, "to": "left"})).unwrap();
     // The other two line up with each other (60), not with the anchored one (10), which stays.
     assert_eq!([xy(&s, id[0]).0, xy(&s, id[1]).0, xy(&s, id[2]).0], [10.0, 60.0, 60.0]);
-    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("not moved by it") && n.text.contains("frame's map")));
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("not moved on their own") && n.text.contains("frame's map")));
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn every_element_kept_is_said_once_with_at_most_five_names() {
     s.run("layout.update", &json!({"element": id[1], "locked": true})).unwrap();
     let mark = s.notice_mark();
     s.run("layout.align", &json!({"elements": id, "to": "left"})).unwrap();
-    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("not moved by it")).collect();
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("not moved on their own")).collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].starts_with("layout.align: 2 element(s)") && said[0].contains("locked") && said[0].contains("frame's map"), "{said:?}");
     // Seven locked ones and two that move: the count is seven, the names five, and the rest are "…".
@@ -163,7 +163,7 @@ fn every_element_kept_is_said_once_with_at_most_five_names() {
     }
     let mark = s.notice_mark();
     s.run("layout.align", &json!({"elements": id, "to": "left"})).unwrap();
-    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("not moved by it")).collect();
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("not moved on their own")).collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("7 element(s)") && said[0].matches("(it is locked)").count() == 5 && said[0].ends_with(", …"), "{said:?}");
 }

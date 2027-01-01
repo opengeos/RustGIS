@@ -65,6 +65,7 @@ fn along(l: &Layout, id: u32, vertical: bool) -> (f64, f64) {
     if vertical { (y, h) } else { (x, w) }
 }
 
+// On the UI thread with no Cancel check: the work grows with the layout's elements (at most 500), never with data.
 /// Moves each element by its (id, shift) along the axis, puts profiles back beside their frames,
 /// and says the elements left out and the ones that now run off the page. Nothing moved is no step
 /// to undo.
@@ -112,13 +113,13 @@ fn apply(s: &mut Session, li: usize, command: &str, vertical: bool, shifts: &[(u
         .into_iter()
         .filter(|now| !off_before.iter().any(|was| was.id == now.id && same_off_page(now, was)))
         .collect();
-    // One notice for every element the command didn't move, each with its reason: a locked one stays, one that goes
-    // where its frame goes moves with it, and "left in place" would be false of that.
+    // One notice for every element the command didn't move itself, each with its reason: a locked one stays, one that
+    // goes where its frame goes moves with it (a profile is in `moved`), so it is "not moved on their own", not "left".
     if !kept.is_empty() {
         let names: Vec<String> =
             kept.iter().take(5).map(|(id, why)| format!("'{}' ({why})", l.element(*id).map_or("", |e| e.name.as_str()))).collect();
         let more = if kept.len() > 5 { ", …" } else { "" };
-        s.warn(format!("{command}: {} element(s) not moved by it: {}{more}", kept.len(), names.join(", ")));
+        s.warn(format!("{command}: {} element(s) not moved on their own: {}{more}", kept.len(), names.join(", ")));
     }
     say_off_pages(s, &off);
     // Not while a raster waits to give the project its system: the next command that changes the project takes it
