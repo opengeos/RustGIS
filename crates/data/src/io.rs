@@ -11026,24 +11026,17 @@ where
         if pairs >= records {
             // Counted, those that can't be read too; without a `.shx` up to the first of those,
             // past which the file can't be followed.
-            let mut shape = shape;
-            loop {
-                crate::progress::check()?;
-                extra_shapes += 1;
-                if matches!(shape, DecodedShape::Malformed | DecodedShape::MissingOrdinates) {
-                    extra_unreadable += 1;
-                    if !indexed && matches!(shape, DecodedShape::Malformed) {
-                        lost_extra = true;
-                        break;
-                    }
-                }
-                match shapes.next(available(&builder), too_large)? {
-                    Some(next) => shape = next,
-                    None => break,
+            extra_shapes += 1;
+            if matches!(shape, DecodedShape::Malformed | DecodedShape::MissingOrdinates) {
+                extra_unreadable += 1;
+                if !indexed && matches!(shape, DecodedShape::Malformed) {
+                    lost_extra = true;
+                    break;
                 }
             }
-            break;
-        };
+            // Drop this geometry before the next record uses the same scratch budget.
+            continue;
+        }
         pairs += 1;
         lost_track = matches!(shape, DecodedShape::Malformed) && !indexed;
         let record = rows.read_exact(&mut row);
