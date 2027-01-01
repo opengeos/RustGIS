@@ -1567,8 +1567,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   edge the others line up with in `layout.align`, and is left out of the row in
   `layout.distribute`. One drawn where its frame's map shows a place, or a profile beside its
   frame, is not moved on its own either, and a notice names it: it goes where its frame goes, so
-  it moves when the frame does (a profile is listed in the answer's `moved`, and may end past
-  ±5000 mm beside a frame at the page's edge). A notice also says which elements the move takes
+  it moves when the frame does. The answer's `moved` lists the stored x and y that changed, so a
+  profile is listed and an anchored element is not, and a profile may end past ±5000 mm beside a
+  frame at the page's edge. A notice also says which elements the move takes
   past the page's edge. A command that moves nothing is no step to undo.
 - **Locked**, at the top of the Format pane, keeps a finished element from being changed by
   mistake: it can still be selected (a lock marks its corner, and it has no handles), but not

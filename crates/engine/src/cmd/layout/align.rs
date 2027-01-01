@@ -100,7 +100,8 @@ fn apply(s: &mut Session, li: usize, command: &str, vertical: bool, shifts: &[(u
         }
         return Err(msg);
     }
-    // Every element whose place changed, a profile that went with its frame too.
+    // Every element whose stored x or y changed, a profile that went with its frame too. An anchored element is drawn
+    // from its frame, so its stored place stays and it is not listed; the off-page notice uses the drawn place.
     let moved: Vec<Value> = l
         .elements
         .iter()
