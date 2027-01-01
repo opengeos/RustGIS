@@ -100,7 +100,7 @@ pub fn commands() -> Vec<C> {
         ),
         C::new("analysis.viewshed", "Visibility Analysis", "Analyze › Workflows", viewshed).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Viewshed", viewshed_work)
-            .params(r#"{"layer": elevation raster name|id, "lon", "lat", "band"?: 1-based, "height"?: observer metres, 0 to 10,000 (default 1.7), "radius"?: metres (default: the whole raster), "heights"?: "nearest" (default) | "bilinear" (the ground along each ray), "name"?: output, "ran"?: (internal: a viewshed the app has worked out)}"#),
+            .params(r#"{"layer": elevation raster name|id, "lon", "lat", "band"?: 1-based, "height"?: observer metres, 0 to 10,000 (default 1.7), "radius"?: metres (default: the whole raster), "heights"?: "bilinear" (default) | "nearest" (the ground along each ray), "name"?: output, "ran"?: (internal: a viewshed the app has worked out)}"#),
         C::new("analysis.lineOfSight", "Line Of Sight", "Analyze › Workflows", line_of_sight)
             .read_ahead("Line Of Sight", true, |s, p, _| Ok(line_of_sight_ahead(s, p).into()))
             .roles(&[])
@@ -304,6 +304,18 @@ impl Input {
             super::raster::pixels_of(Some(rl), &l.name, "planning the source read and keeping the displayed grid as a fallback", missing)?;
         let file = rl.path.clone().filter(|_| rl.tiled);
         Ok(Input { held, layer: l.id, layer_name: l.name.clone(), file, open_guard: rl.open_guard.clone() })
+    }
+
+    /// A layer whose file is read again at full size, whether or not it is read in place.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn of_file(
+        layer: u32,
+        layer_name: &str,
+        held: std::sync::Arc<Raster>,
+        path: &str,
+        open_guard: rustgis_data::open_guard::Kept,
+    ) -> Input {
+        Input { held, layer, layer_name: layer_name.to_string(), file: Some(path.to_string()), open_guard }
     }
 
     /// The raster layer named `name`.
@@ -733,7 +745,7 @@ pub(crate) fn ground_prepared(s: &mut Session, input: &Input, along: &Along, com
 /// A raster a command's work reads ([`Input::read`]), counted in
 /// [`rustgis_data::memory::held`] while it is held when it was read from its file.
 pub(crate) struct Read {
-    raster: std::sync::Arc<Raster>,
+    pub(crate) raster: std::sync::Arc<Raster>,
     _count: Option<std::sync::Arc<rustgis_data::memory::Holding>>,
     /// For a part of a file ([`Input::read_part`]), where it lies in the grid it was read from.
     #[cfg(not(target_arch = "wasm32"))]
@@ -845,6 +857,19 @@ impl Drop for RunReads {
             self.end();
         }
     }
+}
+
+/// Runs `work` so the files it reads are read at full size ([`Input::read`]), and gives what to
+/// say of those reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn noting_reads<T>(work: impl FnOnce() -> T) -> (T, Vec<rustgis_data::loss::Note>) {
+    let mut run = RunReads::start();
+    let done = work();
+    let read: Vec<super::gp::ReadNote> = run.end().into_iter().map(|r| r.note).collect();
+    let (plain, losses) = super::gp::tiled_read_said(&read, "its");
+    let plain = plain.into_iter().map(rustgis_data::loss::Note::plain);
+    let losses = losses.into_iter().map(|lost| rustgis_data::loss::Note::loss(lost.code, lost.text));
+    (done, plain.chain(losses).collect())
 }
 
 /// Runs `work` (command `name`'s) so the raster layers read in place it reads are read from their
@@ -1427,13 +1452,13 @@ pub(crate) fn made_or_ran(s: &mut Session, p: &Value, command: &str) -> CmdResul
     let (_, name, work) = background_raster(command).ok_or_else(|| format!("{command} makes no raster"))?;
     if let Some(ran) = p.get("ran").filter(|v| !v.is_null()) {
         let id = ran.as_u64().ok_or("ran is the number of a run the app worked out")?;
-        let at = s.raster_results.iter().position(|(k, _)| *k == id).ok_or("that run is no longer kept: run it again")?;
-        if s.raster_results[at].1.ran.is_some_and(|(made_by, _)| made_by != name) {
+        let at = s.work.raster_results.iter().position(|(k, _)| *k == id).ok_or("that run is no longer kept: run it again")?;
+        if s.work.raster_results[at].1.ran.is_some_and(|(made_by, _)| made_by != name) {
             return Err(format!("that run made another command's raster, not {name}'s"));
         }
-        let c = s.raster_results[at].1.continuation.clone().ok_or("the raster has no initiating authority")?;
+        let c = s.work.raster_results[at].1.continuation.clone().ok_or("the raster has no initiating authority")?;
         s.continuation_owner(&c)?;
-        let (_, m) = s.raster_results.remove(at);
+        let (_, m) = s.work.raster_results.remove(at);
         s.crs_used_elsewhere.extend(m.crs_used.iter().cloned());
         s.crs_converted_elsewhere.extend(m.crs_converted.iter().cloned());
         return s.resume(&c, |s| add_made(s, m))?;
@@ -1526,7 +1551,7 @@ pub(crate) fn raster_start_raw(s: &mut Session, op: crate::policy::Authorized<cr
     // number of downloads meanwhile pushes a run out. Past them a new run is refused before any
     // work is made for it, rather than forgetting an older one, whose landing would then be told
     // its project was closed.
-    if s.raster_runs.len() >= MAX_RASTER_RUNS {
+    if s.work.raster_runs.len() >= MAX_RASTER_RUNS {
         return Err("too many Analysis runs are under way: wait for one to finish".into());
     }
     let current = continuation.clone();
@@ -1534,7 +1559,7 @@ pub(crate) fn raster_start_raw(s: &mut Session, op: crate::policy::Authorized<cr
     let work = crate::render::rustgis_tiles::cache::with_still(still, || start(s, p))?;
     s.next_pending = s.next_pending.wrapping_add(1);
     let id = s.next_pending;
-    s.raster_runs.push((id, continuation.clone()));
+    s.work.raster_runs.push((id, continuation.clone()));
     Ok(RasterRun { id, name, work, map: s.map().instance_id(), continuation, capture_inputs: s.capture_project_inputs() })
 }
 
@@ -1542,13 +1567,13 @@ pub(crate) fn raster_start_raw(s: &mut Session, op: crate::policy::Authorized<cr
 /// Whether a run from [`raster_start`] still waits for its raster: opening or creating a project
 /// drops the runs of the previous one.
 pub fn raster_waiting(s: &Session, id: u64) -> bool {
-    s.raster_runs.iter().any(|(n, c)| *n == id && s.check_continuation(c).is_ok())
+    s.work.raster_runs.iter().any(|(n, c)| *n == id && s.check_continuation(c).is_ok())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Forgets a run from [`raster_start`] that won't land (it failed, or its thread couldn't start).
 pub fn raster_abandon(s: &mut Session, id: u64) {
-    s.raster_runs.retain(|(r, _)| *r != id);
+    s.work.raster_runs.retain(|(r, _)| *r != id);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1559,12 +1584,12 @@ pub fn raster_abandon(s: &mut Session, id: u64) {
 pub fn raster_land(s: &mut Session, id: u64, m: Made) -> Result<bool, String> {
     // A missing run was dropped; a present run with revoked authority or another map must
     // reach its owner/current check and report the refusal, not masquerade as missing.
-    if !s.raster_runs.iter().any(|(n, _)| *n == id) {
+    if !s.work.raster_runs.iter().any(|(n, _)| *n == id) {
         return Ok(false);
     }
     let c = m.continuation.as_ref().ok_or("the raster has no initiating authority")?;
     s.check_delivery(c)?;
-    let owner = s.raster_runs.iter().find(|(n, _)| *n == id).map(|(_, c)| c).ok_or("no pending raster with that id")?;
+    let owner = s.work.raster_runs.iter().find(|(n, _)| *n == id).map(|(_, c)| c).ok_or("no pending raster with that id")?;
     if !owner.same_run(c) {
         return Err("this raster result belongs to another run".into());
     }
@@ -1575,10 +1600,10 @@ pub fn raster_land(s: &mut Session, id: u64, m: Made) -> Result<bool, String> {
         return Err(format!("{name} wasn't added: another map was opened while it ran"));
     }
     // The last two are kept (each a full raster and its GeoTIFF).
-    if s.raster_results.len() >= 2 {
-        s.raster_results.remove(0);
+    if s.work.raster_results.len() >= 2 {
+        s.work.raster_results.remove(0);
     }
-    s.raster_results.push((id, m));
+    s.work.raster_results.push((id, m));
     Ok(true)
 }
 
@@ -2195,6 +2220,7 @@ pub(crate) fn ahead_on_copy_with_sql(
     let requests = s.diagnostics.capture();
     super::reads::ahead(name, command.into(), move || {
         let mut copy = Session::new(project);
+        copy.copied_rows = copy.project.maps.iter().flat_map(|m| &m.layers).map(|l| l.dataset.features.allocation_key()).collect();
         copy.requests_into = Some(requests);
         copy.trusted_models = trusted;
         copy.trusted_tasks = trusted_tasks;
@@ -2223,6 +2249,7 @@ pub(crate) fn ahead_on_copy_with_sql(
         copy.zones_ahead = Some(super::imagery::ZonesAhead::Recording(Vec::new()));
         copy.points_ahead = Some(super::imagery::PointsAhead::Recording(Vec::new()));
         copy.models_ahead = Some(ModelsAhead::Recording(Vec::new()));
+        copy.geocodes_ahead = Some(super::geocode::Ahead::Recording(Vec::new()));
         rustgis_data::source::duckdb::with_local_passwords(|| {
             let prefix = copy.run(command, &p);
             let mut ran = super::gp::ran_ahead(&mut copy);
@@ -3721,7 +3748,7 @@ fn made_hillshade(raster: Raster, defaults: &rustgis_map::RasterDefaults) -> Res
 /// A hillshade made, drawn as one: stretched in grey, as the raster defaults have it.
 fn hillshade_look(mut m: Made, defaults: &rustgis_map::RasterDefaults) -> Made {
     let style = &mut m.layer.style;
-    style.renderer = rustgis_map::RasterRenderer::Stretch { band: 0, ramp: defaults.ramp.clone(), invert: defaults.invert };
+    style.renderer = rustgis_map::RasterRenderer::Stretch { band: 0, ramp: defaults.ramp.clone(), invert: defaults.invert, stops: None };
     style.stretch = defaults.stretch;
     style.resampling = defaults.resampling;
     m
@@ -4571,7 +4598,7 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
     };
     // How the ground along each ray is read: the cell a point falls in, or between cells.
     let heights = match p.get("heights") {
-        None | Some(Value::Null) => rasterops::Heights::Nearest,
+        None | Some(Value::Null) => rasterops::Heights::default(),
         Some(Value::String(h)) => {
             rasterops::Heights::named(h).ok_or_else(|| format!("heights must be \"nearest\" or \"bilinear\", not \"{h}\""))?
         }
@@ -4625,8 +4652,10 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
             return Ok(m);
         }
         // Ground with no data hides nothing, and bilinear heights read the nearest cell beside
-        // it: said, with how many cells it touched. Rays that don't cross the raster's east–west
-        // edge, said too.
+        // it: said, with how many cells it touched (in bilinear mode the reference-plane sweep
+        // propagates these flags conservatively across predecessor dependencies). Rays that don't
+        // cross the raster's east–west edge, said too.
+        let bilinear = heights == rasterops::Heights::Bilinear;
         let then: Then = Box::new(move |s: &mut Session, _: &mut Value| {
             if seam {
                 s.notify(
@@ -4637,16 +4666,22 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
                 );
             }
             if through_gaps > 0 {
-                s.notify(
+                let msg = if bilinear {
+                    format!(
+                        "{dem_name}: up to {through_gaps} cell(s) of the viewshed may depend on ground with no data, taken as hiding nothing"
+                    )
+                } else {
                     format!(
                         "{dem_name}: {through_gaps} cell(s) of the viewshed were seen across ground with no data, taken as hiding nothing"
-                    ),
-                    false,
-                );
+                    )
+                };
+                s.notify(msg, false);
             }
             if read_nearest > 0 {
                 s.notify(
-                    format!("{dem_name}: {read_nearest} cell(s) were worked out with the nearest cell's height next to ground with no data, not between cells"),
+                    format!(
+                        "{dem_name}: up to {read_nearest} cell(s) may have used the nearest cell's height next to ground with no data, not between cells"
+                    ),
                     false,
                 );
             }

@@ -15,6 +15,7 @@ use std::sync::{Arc, mpsc};
 /// process's, shared with the interface thread's own cache (`rustgis_render`'s `picture::decoded`),
 /// so this thread's pictures don't add another budget beside it.
 struct Job {
+    preview: Option<Box<super::polygon_flow::Preview>>,
     layout: Arc<Layout>,
     copy: PageMaps,
     dpi: f64,
@@ -238,6 +239,7 @@ fn run(jobs: mpsc::Receiver<Option<Work>>) {
             None => None,
         };
         let Some(Job {
+            preview,
             layout,
             mut copy,
             dpi,
@@ -277,7 +279,9 @@ fn run(jobs: mpsc::Receiver<Option<Work>>) {
                 }
                 assert!(!panic, "a bug in drawing, said in {}", crate::i18n::current().code());
             }
-            draw_view_page(&layout, copy.maps_mut(), dpi, &info, pictures)
+            let (mut page, maps) = copy.for_page(&layout);
+            super::polygon_flow::apply(&mut page, preview);
+            draw_view_page(&page, maps, dpi, &info, pictures)
         }));
         // After the page, which keeps what they read; one that can't be drawn still has them. Apart
         // from it, so that a bug in one is no reason to lose the other.
@@ -285,7 +289,8 @@ fn run(jobs: mpsc::Receiver<Option<Work>>) {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 #[cfg(test)]
                 assert!(!panic_checks, "a bug in a check");
-                check_elements(&layout, copy.maps_mut(), &checks)
+                let (page, maps) = copy.for_page(&layout);
+                check_elements(&page, maps, &checks)
             }))
             .map_err(|payload| crate::bug_raw(crate::tl_raw!("Layout view"), payload.as_ref()))
         });
@@ -344,7 +349,8 @@ fn pan(job: PanJob) {
             }
             assert!(!panic, "a bug in drawing a pan, said in {}", crate::i18n::current().code());
         }
-        pan_pixmap(&layout, copy.maps_mut(), id, size)
+        let (page, maps) = copy.for_page(&layout);
+        pan_pixmap(&page, maps, id, size)
     }));
     let crs_used = rustgis_engine::data::raster::crs::take_used();
     let _ = rustgis_engine::data::raster::crs::take_converted();
@@ -493,6 +499,7 @@ pub(super) fn start(
     let (reply, done) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let job = Job {
+        preview: super::polygon_flow::preview(&app.layout, key.1, layout),
         layout: layout.clone(),
         copy,
         dpi,
@@ -657,7 +664,7 @@ pub(crate) fn checks_with(app: &RustGisApp) -> Option<u64> {
 pub(super) fn say_checks_here(app: &mut RustGisApp, layout: &Layout) {
     let checks = app.session.take_element_checks(layout.instance_id());
     if !checks.is_empty() {
-        let said = check_elements(layout, &mut app.session.project.maps, &checks);
+        let said = app.session.on_page(layout, |page, maps| check_elements(page, maps, &checks));
         app.session.say_element_checks(said);
     }
 }

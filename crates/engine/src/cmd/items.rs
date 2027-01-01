@@ -6,6 +6,8 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use rustgis_data::error::ErrorCode;
+use rustgis_data::loss::Note;
+use rustgis_data::raster::grads;
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType};
 use rustgis_map::color::RampKind;
 use rustgis_map::palette::{RampFormat, read_ramps};
@@ -112,7 +114,7 @@ pub fn commands() -> Vec<C> {
             let name = given.map(String::from).unwrap_or_else(|| l.name.clone());
             let (renderer, left_out) = super::layer::renderer_with_fills(l);
             let layer = l.name.clone();
-            let item = StyleItem { name, geometry: l.geometry_type(), renderer, labels: l.labels.clone(), transparency: l.transparency, stroke_repairs: Default::default(), levels_unread: 0 };
+            let item = StyleItem { name, geometry: l.geometry_type(), renderer, labels: l.labels.clone(), transparency: l.transparency, stroke_repairs: Default::default(), levels_unread: Default::default() };
             let (name, cut) = add_style(s, item);
             if cut {
                 s.notify(format!("New Style: the style takes the first {MAX_STYLE_NAME} characters of the layer's name"), false);
@@ -200,6 +202,9 @@ pub fn commands() -> Vec<C> {
                 None => None,
             };
             let file = ps(p, "path").or(ps(p, "file"));
+            if format.unwrap_or_else(|| RampFormat::detect(file, &text)) == RampFormat::Json {
+                crate::project::check_format(text.trim_start_matches('\u{feff}'), "colour ramp file")?;
+            }
             let ramps = read_ramps(&text, file, format, ps(p, "name"), kind)?;
             if let Some(r) = ramps.iter().find(|r| Ramp::from_name(r.name()).is_some()) {
                 return Err(format!("'{}' is the name of a built-in colour scheme; rename the ramp", r.name()));
@@ -551,11 +556,13 @@ pub(crate) const MAX_EMBED: u64 = rustgis_data::zip::MAX_TOTAL as u64 / 2;
 
 /// A raster layer with its file embedded (so the copy stands alone), within what's left of
 /// `budget`. A file that doesn't fit stays linked by its path, as does one the open guard the
-/// layer kept refuses (#4005).
+/// layer kept refuses (#4005). So does a GrADS descriptor, which alone wouldn't open: it names a
+/// data file beside it (#6434).
 pub(crate) fn embed_layer(mut l: Layer, budget: &mut u64) -> Layer {
     if let Some(rl) = &mut l.raster
         && rl.embedded.is_none()
         && let Some(path) = rl.path.clone()
+        && !grads::is_descriptor_name(&path)
         && let Ok(bytes) = rl.open_guard.with(|| crate::project::read_file(Path::new(&path), *budget))
     {
         *budget -= bytes.len() as u64;
@@ -570,6 +577,13 @@ fn embedded_map(m: &Map, budget: &mut u64) -> Map {
     let mut m = m.clone();
     m.layers = m.layers.into_iter().map(|l| embed_layer(l, budget)).collect();
     m
+}
+
+/// What a map or layer file says of the GrADS layers among `layers`, once embedded, which
+/// [`embed_layer`] leaves linked; `None` when there are none.
+fn grads_linked<'a>(what: &str, holder: &str, layers: impl Iterator<Item = &'a Layer>) -> Option<String> {
+    let names: Vec<&str> = layers.filter(|l| l.linked_file().is_some_and(grads::is_descriptor_name)).map(|l| l.name.as_str()).collect();
+    linked_said(what, holder, &names, &[])
 }
 
 /// Most names a package's notice of what it left linked lists; the rest are counted.
@@ -592,12 +606,37 @@ fn left_linked<'a>(what: &str, maps: impl IntoIterator<Item = &'a Map>) -> Optio
 }
 
 /// `names`, at most [`MAX_LINKED_NAMED`] of them listed and the rest counted.
-fn listed(names: &[&str]) -> String {
+pub(super) fn listed(names: &[&str]) -> String {
     let mut listed = names[..names.len().min(MAX_LINKED_NAMED)].join(", ");
     if names.len() > MAX_LINKED_NAMED {
         listed.push_str(&format!(" and {} more", names.len() - MAX_LINKED_NAMED));
     }
     listed
+}
+
+/// Says the joins of `layers` whose table or layer the file doesn't hold, as `saved` tells
+/// (#4161): the file keeps such a join, not its values.
+pub(super) fn unsaved_joins<'a>(
+    layers: impl Iterator<Item = &'a rustgis_map::Layer>,
+    saved: impl Fn(&rustgis_map::Layer, &rustgis_map::join::Join) -> bool,
+) -> Option<rustgis_data::loss::Note> {
+    said_unsaved(&unsaved(layers, saved))
+}
+
+/// The joins of `layers` that `saved` says the file doesn't hold, as `layer (source)`.
+fn unsaved<'a>(
+    layers: impl Iterator<Item = &'a rustgis_map::Layer>,
+    saved: impl Fn(&rustgis_map::Layer, &rustgis_map::join::Join) -> bool,
+) -> Vec<String> {
+    layers.flat_map(|l| l.joins.iter().filter(|j| !saved(l, j)).map(move |j| format!("{} ({})", l.name, j.from))).collect()
+}
+
+/// One notice for the joins `lost`, with how many.
+fn said_unsaved(lost: &[String]) -> Option<rustgis_data::loss::Note> {
+    let names: Vec<&str> = lost.iter().map(String::as_str).collect();
+    let said =
+        || format!("{} join(s) saved without their values, as what they read isn't saved with them: {}", names.len(), listed(&names));
+    (!names.is_empty()).then(|| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedJoin, said()))
 }
 
 /// What [`left_linked`] says of the layers `names` left linked to files outside `holder` (the
@@ -642,6 +681,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // project's do (`connections::resolve_project`).
     let defer_databases = super::project::defer_point_clouds(s);
     let map = crate::project::parsed::<Map>(&text, "map file").inspect_err(|_| super::connections::restore_active(s))?;
+    let mut converted = crate::project::Tally::default();
     let (maps, named): (Vec<Map>, _) = match map {
         Ok(mut m) => {
             if crate::project::ensure_map_imports_complete(&m).is_err() {
@@ -658,6 +698,8 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             // into raster layers, matching project loading so trimmed tile names still match and
             // ambiguity across COG and non-COG tiles is preserved.
             let mut theme_repairs = m.repair_themes();
+            // While its ids are the file's own, before tile layers become layers below (#6383).
+            super::join::bind_saved_layers(&mut m);
             let mut tile_names_cut = 0usize;
             for t in &mut m.tiles {
                 let trimmed = t.name.trim();
@@ -670,6 +712,11 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
                     [("n", tile_names_cut.to_string().into()), ("map", m.name.clone().into())],
                 );
                 s.notify_loss(rustgis_data::loss::LossCode::ChangedTruncated, text);
+            }
+            // The settings that didn't read of the tile layers about to become raster layers, said with
+            // those of the ones that stay tile layers.
+            for t in m.tiles.iter().filter(|t| super::tiles::cog_tile_is_raster(t)) {
+                converted.add(usize::try_from(t.unread).unwrap_or(usize::MAX), &t.name);
             }
             // An older map file's plain COG tile layers open as raster layers read in place, as a
             // project's do (a project imported had them opened as it was read).
@@ -777,6 +824,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // Repair what was read (rasters reopen, cameras clamp); the sources that read S3 wait for
     // the saved connection that is to read them.
     let when = if s.project.maps.len().saturating_sub(first_map) == 1 { "while importing the map" } else { "while importing the maps" };
+    s.project.converted_tile_settings = converted;
     for notice in s.project.normalize_after(when, defer_databases) {
         s.say_read(notice);
     }
@@ -1235,6 +1283,14 @@ fn package_project(s: &mut Session, notes: &mut rustgis_data::loss::Notes, out: 
     // Offline areas are maps too, and their copies keep a streamed layer's source and the tiles.
     let linked = left_linked("Package Project", p.maps.iter().chain(p.offline_areas.iter().map(|a| &a.data)));
     let name = p.name.clone();
+    let mut lost = Vec::new();
+    for m in p.maps.iter().chain(p.offline_areas.iter().map(|a| &a.data)) {
+        // The package holds the tables, and every layer of the map.
+        let held =
+            |l: &rustgis_map::Layer, join: &rustgis_map::join::Join| super::join::reads_from(&m.layers, &p.tables, l, join).is_some();
+        lost.extend(unsaved(m.layers.iter(), held));
+    }
+    notes.extend(said_unsaved(&lost));
     let readme = format!("{} — a RustGIS project package.\nOpen it with RustGIS (Project › Open), or unzip it for {}.rgis.\n", name, name);
     // The package as unzipped, the README with it, within what a zip and a project may hold.
     let limit = crate::project::max_bytes().min(rustgis_data::zip::MAX_TOTAL as u64);
@@ -1331,6 +1387,29 @@ fn mobile_map(mut m: Map) -> Map {
     m
 }
 
+/// Every row of `features` simplified within `tol` degrees, in longitude/latitude, for a mobile map
+/// package; what Simplify said of them added to `notes`. A piece of storage's rows at a time,
+/// written together (`set_shapes`), so the layer's vertices after each simplified row aren't moved
+/// along for every row, and no more than a piece's simplified shapes are held.
+fn simplify_rows(features: &mut rustgis_data::Features, tol: f64, notes: &mut rustgis_analysis::SimplifyNotes) -> Result<(), String> {
+    let mut row = 0;
+    while row < features.len() {
+        let end = features.rows_stored_with(row).end.max(row + 1);
+        let mut simple = Vec::new();
+        for r in row..end {
+            let Some(g) = features.geometry(r) else { continue };
+            let zm = features.zm(r);
+            let (shape, said) = rustgis_analysis::simplify_shape(&g, zm.as_deref(), tol * 111_320.0, "Mobile map package")?;
+            notes.add(&said);
+            simple.push((r, shape));
+        }
+        // It has its heights and measures, so there are none to drop.
+        features.set_shapes(simple, &mut rustgis_data::ZmDrops::default());
+        row = end;
+    }
+    Ok(())
+}
+
 /// A package of the active map; `mobile` drops hidden layers that nothing drawn needs and
 /// simplifies geometry.
 fn package_map(
@@ -1342,9 +1421,29 @@ fn package_map(
 ) -> Result<Vec<u8>, String> {
     let mut m = embedded_map(s.map(), &mut MAX_EMBED.clone());
     let themes = m.themes.len();
+    // Before the joins are said: a mobile package leaves hidden layers out, joins and all.
     if mobile {
         m = mobile_map(m);
     }
+    // A map package holds no standalone tables, so what was joined goes as fields (#4161).
+    let baked: Vec<&str> =
+        m.layers.iter().filter(|l| l.joins.iter().any(|j| !j.applied.fields.is_empty())).map(|l| l.name.as_str()).collect();
+    let baked = (!baked.is_empty()).then(|| {
+        let said = format!("{}: joined fields are packaged as fields of their own, without the join", listed(&baked));
+        rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedJoin, said)
+    });
+    // A join with no fields now has nothing to bake: said, as its definition goes too.
+    let gone: Vec<String> = m
+        .layers
+        .iter()
+        .flat_map(|l| l.joins.iter().filter(|j| j.applied.fields.is_empty()).map(move |j| format!("{} ({})", l.name, j.from)))
+        .collect();
+    let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
+    let gone = (!gone.is_empty()).then(|| {
+        let said = format!("Joins with no fields now are left out of the package: {}", listed(&gone));
+        rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedJoin, said)
+    });
+    m.layers.iter_mut().for_each(|l| l.joins.clear());
     // What Simplify left alone or changed beyond simplifying (a latitude past a pole taken as the
     // pole, a one-vertex line part left out, a feature left as it was or too intricate, a valid
     // polygon made invalid, #4520), over all the layers: said once the package is made, one notice
@@ -1371,15 +1470,7 @@ fn package_map(
                 unplaced.0 += lost;
                 unplaced.1.push(l.name.clone());
             }
-            for row in 0..l.dataset.features.len() {
-                let features = &l.dataset.features;
-                let Some(g) = features.geometry(row) else { continue };
-                let zm = features.zm(row);
-                let (simple, said) = rustgis_analysis::simplify_shape(&g, zm.as_deref(), tol * 111_320.0, "Mobile map package")?;
-                notes.add(&said);
-                // It has its heights and measures, so there are none to drop.
-                l.dataset.features.set_shape(row, simple, &mut rustgis_data::ZmDrops::default());
-            }
+            simplify_rows(&mut l.dataset.features, tol, &mut notes)?;
             l.touch_geometry();
         }
     }
@@ -1396,6 +1487,9 @@ fn package_map(
     parts.push(format!("{}.rgismap", safe(&name)), bytes)?;
     parts.push("README.txt".into(), readme.into_bytes())?;
     let archive = parts.zip()?;
+    for said in baked.into_iter().chain(gone) {
+        s.say(said);
+    }
     for said in notes.without_polar().notes("Mobile map package, simplifying") {
         s.say(said);
     }
@@ -2764,6 +2858,12 @@ fn item_output_within(
             let map = saved_map(s, p)?;
             crate::project::ensure_map_imports_complete(map)?;
             let map = embedded_map(map, &mut MAX_EMBED.clone());
+            let held = |l: &rustgis_map::Layer, join: &rustgis_map::join::Join| {
+                let read = super::join::reads_from(&map.layers, &s.project.tables, l, join).flatten();
+                read.is_some_and(|id| map.layers.iter().any(|x| x.id == id))
+            };
+            construction_notes.extend(unsaved_joins(map.layers.iter(), held));
+            construction_notes.extend(grads_linked("Save Map File", "the map file", map.layers.iter()).map(Note::plain));
             let name = map.name.clone();
             (name, durable_bytes_with(s, map, |map| crate::project::map_file_within(map, out))?)
         }
@@ -2779,6 +2879,8 @@ fn item_output_within(
                 return Err("this layer is still downloading; wait for it to finish before saving".into());
             }
             let layer = embed_layer(l, &mut MAX_EMBED.clone());
+            construction_notes.extend(unsaved_joins(std::iter::once(&layer), |_, _| false));
+            construction_notes.extend(grads_linked("Save Layer File", "the layer file", std::iter::once(&layer)).map(Note::plain));
             let name = layer.name.clone();
             (name, durable_bytes_with(s, layer, |layer| crate::project::layer_file_within(layer, out))?)
         }
@@ -2802,6 +2904,8 @@ fn item_output_within(
         }
         "template" => {
             s.project.ensure_imports_complete()?;
+            // A template keeps no rows, of layers or of tables.
+            construction_notes.extend(unsaved_joins(s.project.maps.iter().flat_map(|m| &m.layers), |_, _| false));
             let (mut t, TemplateLosses { label_moves, offline_areas, archived_edits, source_references }) = template(&s.project);
             if let Some(n) = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
                 t.name = super::within("name", "a template's name", n, 200)?;
@@ -3045,5 +3149,51 @@ mod local_style_tests {
         assert_eq!(paths[0].0, "/data/maps/style.json");
         map.tiles[0].url = "https://example.test/style.json".into();
         assert!(left_linked("Package Project", [&map]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod simplify_rows_tests {
+    use super::*;
+    use rustgis_data::{Coord, Feature, Features, Geometry, Shape, Zm, ZmDrops};
+
+    /// A mobile package's rows, simplified a piece of storage at a time, are what simplifying and
+    /// writing each in turn gave, with the same notes: over a layer of several pieces, with heights
+    /// on some lines, rows without a geometry, and lines Simplify leaves as they are.
+    #[test]
+    fn rows_simplified_together_are_those_simplified_one_at_a_time() {
+        let line = |i: usize| {
+            Geometry::Line(vec![
+                (0..50).map(|v| Coord::new(10.0 + v as f64 * 1e-4, 45.0 + (i % 97) as f64 * 1e-3 + ((v * 7) % 5) as f64 * 1e-6)).collect(),
+            ])
+        };
+        let rows: Vec<Feature> = (0..9_000usize)
+            .map(|i| {
+                let shape = match i % 5 {
+                    0 => None,
+                    1 => Some(Shape::with_zm(line(i), Zm::new(Some((0..50).map(|v| v as f64).collect()), None).unwrap()).unwrap()),
+                    // Two vertices: nothing to simplify.
+                    2 => Some(Shape::flat(Geometry::Line(vec![vec![Coord::new(10.0, 45.0), Coord::new(10.1, 45.0)]]))),
+                    _ => Some(Shape::flat(line(i))),
+                };
+                Feature::with_shape(i as u64 + 1, shape, vec![rustgis_data::Value::Int(i as i64)])
+            })
+            .collect();
+        let tol = 1e-5;
+        let mut want = Features::from(rows.clone());
+        let mut want_notes = rustgis_analysis::SimplifyNotes::default();
+        for row in 0..want.len() {
+            let Some(g) = want.geometry(row) else { continue };
+            let zm = want.zm(row);
+            let (simple, said) = rustgis_analysis::simplify_shape(&g, zm.as_deref(), tol * 111_320.0, "Mobile map package").unwrap();
+            want_notes.add(&said);
+            want.set_shape(row, simple, &mut ZmDrops::default());
+        }
+        let mut got = Features::from(rows.clone());
+        let mut notes = rustgis_analysis::SimplifyNotes::default();
+        simplify_rows(&mut got, tol, &mut notes).unwrap();
+        assert_eq!(notes, want_notes);
+        assert_eq!(got.to_rows(), want.to_rows());
+        assert_ne!(got.to_rows(), rows, "simplified");
     }
 }

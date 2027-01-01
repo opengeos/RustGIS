@@ -471,7 +471,9 @@ impl Func {
                 ("to_int", 1, 1, "to_int(x)", "x as a whole number (cut toward zero); null if it isn't a number", "to_int('12.7')")
             }
             Func::ToReal => ("to_real", 1, 1, "to_real(x)", "x as a decimal number; null if it isn't a number", "to_real('3.5')"),
-            Func::Length => ("length", 1, 1, "length(s)", "Number of characters", "length('Paris')"),
+            Func::Length => {
+                ("length", 1, 1, "length(s)", "Number of characters in a text; for a line's length, line_length", "length('Paris')")
+            }
             Func::Upper => ("upper", 1, 1, "upper(s)", "Upper case", "upper('paris')"),
             Func::Lower => ("lower", 1, 1, "lower(s)", "Lower case", "lower('PARIS')"),
             Func::Trim => ("trim", 1, 1, "trim(s)", "Without surrounding spaces", "trim('  Paris  ')"),
@@ -1043,6 +1045,9 @@ struct Parser<'a> {
     /// there, and what is wrong in what was typed before (a field no layer has, a date against
     /// a number) doesn't stop it. `None` everywhere else, which changes nothing.
     probe: Option<RefCell<Probe>>,
+    /// Set by [`missing_fields`]: the names read that the data has no field of, each then read as
+    /// no value. `None` everywhere else.
+    missing: Option<RefCell<Vec<String>>>,
     /// The calls being read, innermost last: the function (`None` for a name no function has),
     /// which argument, and the token of its `(`.
     calls: Vec<(Option<Func>, usize, usize)>,
@@ -1501,7 +1506,13 @@ impl Parser<'_> {
         match self.ds.field_index(name) {
             Some(i) => Ok(Expr::Field(i)),
             None if self.probing() => Ok(Expr::Lit(Value::Null)),
-            None => Err(ParseFailure::NoField(format!("no field named '{name}'"))),
+            None => match &self.missing {
+                Some(missing) => {
+                    missing.borrow_mut().push(name.into());
+                    Ok(Expr::Lit(Value::Null))
+                }
+                None => Err(ParseFailure::NoField(format!("no field named '{name}'"))),
+            },
         }
     }
     /// `m` in units of `size`, on a layer of the kind it measures.
@@ -1828,6 +1839,26 @@ pub fn parse_fields_with_diagnostics(text: &str, ds: &Dataset) -> Result<Expr, S
     parse_expression(text, ds, false).map_err(ParseFailure::diagnostic)
 }
 
+/// The names `text` reads that `ds` has no field of, as when some are still to be added (a
+/// join's, #4161): `None` when it doesn't parse even so.
+pub fn missing_fields(text: &str, ds: &Dataset) -> Option<Vec<String>> {
+    let toks = lex_first_detailed(text, false, usize::MAX).ok()?.toks;
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        ds,
+        depth: 0,
+        area_check: OnceCell::new(),
+        validate_areas: false,
+        check_cancel: false,
+        probe: None,
+        missing: Some(RefCell::default()),
+        calls: Vec::new(),
+    };
+    let read = !p.toks.is_empty() && p.or().is_ok() && p.pos == p.toks.len();
+    read.then(|| p.missing.take().unwrap_or_default().into_inner())
+}
+
 fn parse_expression(text: &str, ds: &Dataset, validate_areas: bool) -> Result<Expr, ParseFailure> {
     parse_expression_inner(text, ds, validate_areas, false)
 }
@@ -1837,8 +1868,9 @@ fn parse_expression_inner(text: &str, ds: &Dataset, validate_areas: bool, check_
     if toks.is_empty() {
         return Err(ParseFailure::Syntax { detail: "the expression is empty".into(), summary: "The expression is empty." });
     }
+    let area_check = OnceCell::new();
     let mut p =
-        Parser { toks, pos: 0, ds, depth: 0, area_check: OnceCell::new(), validate_areas, check_cancel, probe: None, calls: Vec::new() };
+        Parser { toks, pos: 0, ds, depth: 0, area_check, validate_areas, check_cancel, probe: None, missing: None, calls: Vec::new() };
     let e = p.or()?;
     if p.pos < p.toks.len() {
         return Err(ParseFailure::Syntax {
@@ -2062,6 +2094,31 @@ fn like_steps_chars<P: Copy + Into<char>>(t: &[char], p: &[P], left: &mut usize)
         }
     }
     Some(p.get(pi..).is_some_and(|rest| rest.iter().all(|&c| c.into() == '%')))
+}
+
+/// The unit a `length` call was given as its text: `length('km')` counts the two letters of
+/// "km", where [`Func::LineLength`] was likely meant (#6318). `None` for every other call.
+pub fn counted_unit(e: &Expr) -> Option<&'static str> {
+    let any = |es: &[Expr]| es.iter().find_map(counted_unit);
+    match e {
+        // In any letter case, as `line_length` takes its unit.
+        Expr::Call(Func::Length, args) => match args.as_slice() {
+            [Expr::Lit(Value::Text(text))] => Measure::Length.units().iter().find(|u| u.0.eq_ignore_ascii_case(text)).map(|u| u.0),
+            _ => any(args),
+        },
+        Expr::And(es) | Expr::Or(es) | Expr::Concat(es) | Expr::Call(_, es) => any(es),
+        Expr::Not(e) | Expr::IsNullExpr { e, .. } => counted_unit(e),
+        Expr::Compare(_, a, b) | Expr::LikeExpr { e: a, pattern: b, .. } => counted_unit(a).or_else(|| counted_unit(b)),
+        Expr::InExpr { e, list, .. } => counted_unit(e).or_else(|| any(list)),
+        Expr::Between { e, lo, hi, .. } => counted_unit(e).or_else(|| counted_unit(lo)).or_else(|| counted_unit(hi)),
+        Expr::Chain(first, rest) => counted_unit(first).or_else(|| rest.iter().find_map(|(_, e)| counted_unit(e))),
+        Expr::Case { subject, arms, otherwise } => subject
+            .as_deref()
+            .and_then(counted_unit)
+            .or_else(|| arms.iter().find_map(|(when, then)| counted_unit(when).or_else(|| counted_unit(then))))
+            .or_else(|| otherwise.as_deref().and_then(counted_unit)),
+        Expr::Cmp { .. } | Expr::Like { .. } | Expr::IsNull { .. } | Expr::In { .. } | Expr::Lit(_) | Expr::Field(_) | Expr::Var(_) => None,
+    }
 }
 
 /// Whether any branch can read polygon area, including unit-converted area functions.

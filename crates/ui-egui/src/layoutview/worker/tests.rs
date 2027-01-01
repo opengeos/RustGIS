@@ -68,6 +68,24 @@ fn the_first_page_is_drawn_on_the_thread_and_then_shown() {
     assert_eq!(super::super::tests::busy_marks(&h), 0);
 }
 
+/// A frame that follows a map theme (#4887) is drawn on the thread from a copy of its map, kept
+/// for the next drawing with the page's: the project's own maps get none.
+#[test]
+fn a_themed_frame_s_map_is_copied_on_the_thread_and_kept() {
+    let mut app = app();
+    app.run("map.theme.add", json!({"name": "Dry"})).unwrap();
+    app.run("layout.update", json!({"element": 1, "theme": "Dry"})).unwrap();
+    let mut h = view(app);
+    for _ in 0..2 {
+        settle(&mut h);
+        assert!(current(&h));
+        let kept = h.state_mut().layout.worker.copy.as_mut().map(|copy| copy.maps_mut().len());
+        let own = h.state().session.project.maps.len();
+        assert_eq!((kept, own), (Some(2), 1));
+        h.state_mut().layout.zoom = 2.0;
+    }
+}
+
 #[test]
 fn an_edit_during_a_drawing_is_drawn_after_it() {
     let mut h = view(app());
@@ -1026,4 +1044,26 @@ fn checks_made_before_a_drawing_was_let_go_are_not_lost() {
         h.state_mut().layout.redraw();
     });
     assert_eq!((said(&h, "failed unexpectedly"), said(&h, UNSHAPED)), (1, 0));
+}
+
+#[test]
+fn polygon_preview_on_the_worker_leaves_the_saved_text_alone() {
+    let mut app = app();
+    let id = app
+        .run(
+            "layout.addElement",
+            json!({"kind":"text","text":"M","w":40,"h":10,
+        "flowPolygon":[[0,0],[1,0],[1,1],[0,1]]}),
+        )
+        .unwrap()["element"]
+        .as_u64()
+        .unwrap() as u32;
+    let li = app.session.active_layout.unwrap();
+    let saved = app.session.project.layouts[li].clone();
+    app.layout.selected = Some(id);
+    app.layout.typing.insert((li, id, super::super::format::Field::Own("text")), "paragraph ".repeat(40));
+    let mut h = view(app);
+    settle(&mut h);
+    assert!(h.state().layout.text_losses.as_ref().is_some_and(|(_, losses)| losses.iter().any(|l| l.id == id && l.flow.is_some())));
+    assert_eq!(h.state().session.project.layouts[li], saved);
 }

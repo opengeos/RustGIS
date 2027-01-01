@@ -26,6 +26,7 @@ pub mod geotiff;
 pub mod gpkg;
 pub mod grads;
 pub mod grib;
+pub mod hdf4;
 pub mod heights;
 pub mod hgt;
 mod image_grid;
@@ -1117,6 +1118,11 @@ pub fn alpha_max(data_type: &str) -> f32 {
     }
 }
 
+/// Whether a pixel type ([`Raster::data_type`]) holds whole numbers only.
+pub fn whole_number_type(data_type: &str) -> bool {
+    matches!(data_type, "Int8" | "UInt8" | "Int16" | "UInt16" | "Int32" | "UInt32" | "Int64" | "UInt64")
+}
+
 /// Whether an alpha value draws its cell fully see-through, as the map draws it: an alpha of no
 /// value (`valid` false: NaN, or the raster's no-data), or one under half a 256th of `opaque` (the
 /// pixel type's [`alpha_max`]), which is nothing in 8 bits.
@@ -1346,6 +1352,9 @@ pub struct Raster {
     /// when this raster is exported; a raster made from it (clipped, reprojected) starts
     /// without.
     pub copyright: Option<String>,
+    /// The credits `copyright` joins, each as it was given, when it was made from several. Not in the
+    /// file: a layer keeps them (`Layer::credit_sources`).
+    pub credits: Vec<String>,
     /// The file says 0 is white (a TIFF's MinIsWhite): the values are as stored, and a stretch of
     /// them is drawn the other way round. A raster with other values made from it starts without.
     pub white_is_zero: bool,
@@ -1572,6 +1581,7 @@ impl Raster {
             rounded: Vec::new(),
             rounded_some: Vec::new(),
             copyright: None,
+            credits: Vec::new(),
             white_is_zero: false,
             sample_bits: None,
             in_physical_units: false,
@@ -2594,12 +2604,13 @@ pub fn read_tiff_with_sidecar(file_name: &str, bytes: &[u8], pam: Option<&pam::P
 
 /// [`read_path`], applying a picture's world file when `world` is true.
 fn read_path_placing(path: &Path, world: bool, crs: Option<&str>) -> Result<Raster> {
-    read_path_placing_in(path, world, crs, true)
+    read_path_placing_in(path, world, crs, true, &grads::Pick::default())
 }
 
 /// [`read_path_placing`], with or without the Arc/Info grid route (`grids`): a caller that can't check a grid's files
 /// before they are opened asks for none, so a folder is then what it was before that route, whatever it holds.
-fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool) -> Result<Raster> {
+/// `pick` is the grid read of a GrADS descriptor, and nothing to any other file.
+fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool, pick: &grads::Pick) -> Result<Raster> {
     // An Arc/Info binary grid: its folder, or its `hdr.adf` (#4633). Before any reader chosen by a name's
     // suffix: a folder called `rain.json`, `x.gpkg` or `elevation.parquet` is still a folder holding a grid.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2656,6 +2667,8 @@ fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool
     #[cfg(target_arch = "wasm32")]
     let pam = sidecar.as_ref();
     let sidecar_nodata = pam.and_then(pam::Pam::nodata);
+    // Whether the grid read of a GrADS file isn't its first, the one a sidecar's band 1 describes.
+    let mut another_grid = false;
     let mut r = match ext.as_str() {
         "tif" | "tiff" => {
             // A scan is its pixels whatever its tags say; otherwise a `"crs"` given places a file
@@ -2709,7 +2722,13 @@ fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool
             }
         }
         // A GrADS descriptor and the data file it names beside it, read a row at a time.
-        "ctl" => grads::read_file(path)?,
+        "ctl" => {
+            let (r, first) = grads::read_file(path, pick)?;
+            another_grid = !first;
+            r
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        "hdf" if hdf4::is_hdf4_file(path) => return read_hdf4(path, None, crs).map(|(r, _)| r),
         #[cfg(not(target_arch = "wasm32"))]
         _ if gdal::is_gdal_raster_name(&path.to_string_lossy()) => {
             // Converted once to a GeoTIFF in the cache; the layer still names this file.
@@ -2738,7 +2757,12 @@ fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool
         };
     }
     if let Some(p) = pam {
-        if matches!(ext.as_str(), "tif" | "tiff") {
+        if another_grid {
+            r.lost.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedScale,
+                format!("{} wasn't applied: it describes the file's first grid", pam::SIDECAR),
+            ));
+        } else if matches!(ext.as_str(), "tif" | "tiff") {
             r.apply_tiff_pam(p);
         } else {
             r.apply_pam(p, pam::SIDECAR);
@@ -3077,7 +3101,7 @@ pub fn read_path_with(path: &Path, subdataset: Option<&str>, crs: Option<&str>) 
 /// [`read_path`] for a caller that can't check an Arc/Info grid's files before they are opened (Mosaic Rasters): the
 /// grid route is not taken, in this very dispatch, so a folder is "not a regular file" whatever it holds or gains meanwhile.
 pub fn read_file_path(path: &Path) -> Result<Raster> {
-    read_path_placing_in(path, true, None, false)
+    read_path_placing_in(path, true, None, false, &grads::Pick::default())
 }
 
 /// [`read_path_with`] without the Arc/Info grid route, as [`read_file_path`] (a STAC mosaic's list).
@@ -3099,7 +3123,7 @@ fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<
     #[cfg(not(target_arch = "wasm32"))]
     if grids && aig::is_grid_path(&path.to_string_lossy()) {
         let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset, crs);
-        let mut r = read_path_placing_in(path, world, crs, grids)?;
+        let mut r = read_path_placing_in(path, world, crs, grids, &grads::Pick::default())?;
         r.lost.extend(ignored);
         return Ok(r);
     }
@@ -3158,11 +3182,20 @@ fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
+    if hdf4::is_hdf4_file(path) {
+        return read_hdf4(path, subdataset, crs).map(|(r, _)| r);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     if (subdataset.is_some() || crs.is_some()) && gdal::is_gdal_raster_name(&path.to_string_lossy()) {
         return read_converted(path, &gdal::convert(path, subdataset, crs)?);
     }
-    let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset, crs);
-    let mut r = read_path_placing_in(path, world, crs, grids)?;
+    // A GrADS descriptor's variable, level and time (`grads:rr[level=2,time=3]`).
+    let picked = subdataset
+        .map(str::trim)
+        .filter(|s| grads::is_kept_pick(s) && grads::is_descriptor_name(&path.to_string_lossy()) && !path.is_dir());
+    let pick = picked.map(grads::Pick::of_text).transpose()?.unwrap_or_default();
+    let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset.filter(|_| picked.is_none()), crs);
+    let mut r = read_path_placing_in(path, world, crs, grids, &pick)?;
     r.lost.extend(ignored);
     Ok(r)
 }
@@ -3208,7 +3241,8 @@ const MOSAIC_DESKTOP_ONLY: &str = "a raster mosaic names tile files on this comp
 /// and the file is read without them. A command may give them, and so may a project saved when
 /// these files went through GDAL. `None` for other files, or when neither is given.
 ///
-/// A GrADS descriptor says the same of them: its first variable is read, as WGS 84.
+/// A GrADS descriptor says the same of them: its grid is chosen by other parameters, and is read as
+/// WGS 84.
 /// Name-only (never inspects the local filesystem, so uploads and byte imports stay independent of
 /// folders in the working directory); local path readers use [`elevation_ignores_path`].
 pub fn elevation_ignores(name: &str, subdataset: Option<&str>, crs: Option<&str>) -> Option<String> {
@@ -3234,7 +3268,7 @@ pub fn elevation_ignores(name: &str, subdataset: Option<&str>, crs: Option<&str>
 /// a `.ctl` (by [`elevation_ignores`]) or a data file read with a descriptor given as text alike.
 pub fn grads_ignores(subdataset: Option<&str>, crs: Option<&str>) -> Option<String> {
     let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
-    const FIRST: &str = "a GrADS descriptor is read at its first variable, level and time";
+    const FIRST: &str = "a GrADS descriptor's grid is chosen with \"variable\" and \"index\"";
     const PLACE: &str = "a GrADS grid is read as WGS 84 longitude/latitude";
     match (given(subdataset), given(crs)) {
         (true, true) => Some(format!("the \"layer\" and \"crs\" given are ignored: {FIRST}, and {PLACE}")),
@@ -3259,6 +3293,25 @@ pub fn elevation_ignores_path(path: &str, subdataset: Option<&str>, crs: Option<
         };
     }
     elevation_ignores(path, subdataset, crs)
+}
+
+/// Reads an HDF4 file and the short name of the raster read ([`hdf4::read_path`]). One that reader
+/// refuses goes through GDAL, as every `.hdf` file did: one GDAL converted before opens from that
+/// copy, even where GDAL isn't installed any more.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_hdf4(path: &Path, subdataset: Option<&str>, crs: Option<&str>) -> Result<(Raster, Option<String>)> {
+    match hdf4::read_path(path, subdataset, crs) {
+        Ok(read) => Ok((read.raster, read.subdataset)),
+        Err(DataError::Cancelled) => Err(DataError::Cancelled),
+        // A file the run's guard refuses isn't read through GDAL either.
+        Err(DataError::Io(e)) if crate::open_guard::refusal(&e) => Err(DataError::Io(e)),
+        // GDAL's own refusal says less of the file than the first.
+        Err(e) => match gdal::convert(path, subdataset, crs) {
+            Ok(c) => read_converted(path, &c).map(|r| (r, c.subdataset)),
+            Err(DataError::Cancelled) => Err(DataError::Cancelled),
+            Err(_) => Err(e),
+        },
+    }
 }
 
 /// Reads the GeoTIFF GDAL converted `path` to, named and sourced as `path` (and its subdataset).
@@ -3302,6 +3355,22 @@ pub fn read_converted(path: &Path, c: &gdal::Converted) -> Result<Raster> {
 /// what the file lacks or gets wrong. One line a raster, whatever its size.
 pub(crate) fn assumed_wgs84_note(why: &str) -> String {
     format!("{why}; its coordinates look like longitude/latitude, so it's read as WGS 84")
+}
+
+/// Whether a longitude/latitude grid runs from 0 to 360 round the world, so it is moved to
+/// -180–180 (or half wouldn't draw). Its west edge is half a cell before 0 when its cell centres
+/// start there (a 2.5° grid's at -1.25). A regional grid past 180° isn't: it would become a
+/// mostly empty global raster at its own cell size.
+pub(crate) fn wraps(extent: [f64; 4], cell: Option<f64>) -> bool {
+    let slack = cell.unwrap_or(0.0).clamp(1.0, 10.0);
+    extent[2] > 180.5 && extent[0] >= -slack && extent[2] - extent[0] >= 300.0
+}
+
+/// Whether corner coordinates look like longitude/latitude (0–360 longitudes included), with half
+/// a cell of slack at the poles.
+pub(crate) fn looks_geographic(e: [f64; 4]) -> bool {
+    let [w, s, east, n] = e;
+    w >= -181.0 && east <= 361.0 && s >= -92.0 && n <= 92.0 && w < east && s < n
 }
 
 /// The stand-in transform of a scan of `w` × `h` pixels: square pixels, the longer side one degree,
@@ -3773,6 +3842,9 @@ pub fn read_bytes_page(file_name: &str, bytes: &[u8], page: Option<&str>, place:
             return Err(DataError::Unsupported(GPKG_RASTER_DESKTOP_ONLY.into()));
         }
     }
+    if hdf4::is_hdf_name(file_name) {
+        return hdf4::read_bytes(file_name, bytes, page, None).map(|read| read.raster);
+    }
     if !is_pdf_name(file_name) {
         return read_bytes(file_name, bytes);
     }
@@ -3883,6 +3955,9 @@ pub fn read_shared_page_with_crs(
     if is_ascii_name(file_name) {
         return read_ascii_bytes(file_name, &bytes, crs);
     }
+    if hdf4::is_hdf_name(file_name) {
+        return hdf4::read_bytes(file_name, &bytes, page, crs).map(|read| read.raster);
+    }
     // A TIFF opened as a scan, or given a system (#4500), as a file on disk is.
     let given = crs.map(str::trim).filter(|c| !c.is_empty() && place);
     let sparse = cog::Sparse::is_container(&bytes);
@@ -3970,7 +4045,7 @@ fn ascii_crs(text: &str) -> Result<(Crs, Vec<crate::loss::Note>)> {
 /// Reads a raster from a file's name and bytes (a browser upload); a PDF's first page.
 pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
     // A GeoPackage's first raster table; `read_bytes_page` reads it without coming back here.
-    if is_pdf_name(file_name) || is_gpkg_name(file_name) {
+    if is_pdf_name(file_name) || is_gpkg_name(file_name) || hdf4::is_hdf_name(file_name) {
         return read_bytes_page(file_name, bytes, None, true);
     }
     let p = Path::new(file_name);

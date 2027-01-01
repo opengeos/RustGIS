@@ -431,6 +431,12 @@ impl Element {
     /// on the background, padding included.
     pub fn contains(&self, x: f64, y: f64) -> bool {
         let (x, y) = self.unturned(x, y);
+        // A map in a paragraph's notch stays selectable.
+        if self.background.is_none()
+            && let Some(ring) = self.kind.flow_polygon()
+        {
+            return ring.contains(((x - self.x) / self.w, (y - self.y) / self.h));
+        }
         let (bx, by, bw, bh) = self.background_box();
         x >= bx && x <= bx + bw && y >= by && y <= by + bh
     }
@@ -830,7 +836,7 @@ impl Layout {
         let find = || {
             let series = self.series.as_ref()?;
             let ElementKind::MapFrame { map, .. } = &self.element(series.frame)?.kind else { return None };
-            let layer = maps.iter().find(|m| m.name.eq_ignore_ascii_case(map))?.layer_by_name(&series.layer)?;
+            let layer = maps.iter().find(|m| m.is_called(map))?.layer_by_name(&series.layer)?;
             Some((layer, layer.dataset.field_index(&series.name_field)))
         };
         let Some((layer, field)) = find() else { return Ok(None) };
@@ -1132,6 +1138,13 @@ impl Layout {
                 e.x = finite_or(e.x, 0.0).clamp(-5000.0, 5000.0);
                 e.y = finite_or(e.y, 0.0).clamp(-5000.0, 5000.0);
             }
+            // (Titles are cut below, and said as cut: not adjusted elements too.)
+            match &mut before.kind {
+                ElementKind::Legend { title, .. } | ElementKind::Colorbar { title, .. } | ElementKind::Chart { title: Some(title), .. } => {
+                    cut_to(title, MAX_TITLE_CHARS);
+                }
+                _ => {}
+            }
             // Counted by `styles_unread` and said as a loss: not an adjusted element too.
             if let ElementKind::Legend { styles, .. } = &mut before.kind {
                 styles.damaged = false;
@@ -1218,6 +1231,11 @@ impl Layout {
                                 // (Counted and said on its own: not an adjusted element too.)
                                 b.label_position = LabelPosition::Inside;
                             }
+                            // A system's text past what a command takes means nothing cut: dropped, so
+                            // the grid is drawn in the map's.
+                            if g.crs.as_deref().is_some_and(|c| c.trim().chars().count() > MAX_GRID_CRS) {
+                                g.crs = None;
+                            }
                             // MGRS labels name a WGS 84 UTM zone's squares, on a measured grid: on a
                             // graticule, or with another system named (only a hand-edited file has
                             // either), they are left off, and counted on their own.
@@ -1255,11 +1273,14 @@ impl Layout {
                     class_details,
                     patches,
                     show_counts,
+                    title,
                     subtitle,
                     sizes,
                     patch_width,
                     patch_height,
                     patch_shape,
+                    line_patch,
+                    scaling,
                     wrap_width,
                     styles,
                     ..
@@ -1270,12 +1291,13 @@ impl Layout {
                         .clamp(*LEGEND_PATCH_WIDTH_RANGE.start(), *LEGEND_PATCH_WIDTH_RANGE.end());
                     *patch_height = finite_or(*patch_height, LEGEND_PATCH_HEIGHT_PT)
                         .clamp(*LEGEND_PATCH_HEIGHT_RANGE.start(), *LEGEND_PATCH_HEIGHT_RANGE.end());
-                    let end = subtitle.char_indices().nth(MAX_LEGEND_SUBTITLE_CHARS).map_or(subtitle.len(), |(i, _)| i);
-                    cut |= end < subtitle.len();
-                    subtitle.truncate(end);
+                    cut |= cut_to(title, MAX_TITLE_CHARS);
+                    cut |= cut_to(subtitle, MAX_LEGEND_SUBTITLE_CHARS);
                     *show_counts = show_counts.kept();
                     *sizes = sizes.kept();
                     *patch_shape = patch_shape.kept();
+                    *line_patch = line_patch.kept();
+                    *scaling = scaling.kept();
                     *wrap_width = wrap_width
                         .filter(|w| w.is_finite() && *w > 0.0)
                         .map(|w| w.clamp(*LEGEND_WRAP_RANGE.start(), *LEGEND_WRAP_RANGE.end()));
@@ -1366,7 +1388,8 @@ impl Layout {
                     cut |= end < text.len();
                     text.truncate(end);
                 }
-                ElementKind::Colorbar { text_size, decimals, .. } => {
+                ElementKind::Colorbar { title, text_size, decimals, .. } => {
+                    cut |= cut_to(title, MAX_TITLE_CHARS);
                     *text_size = layout_text_in_range(*text_size, COLORBAR_TEXT_PT);
                     // A file's invalid count is read as a marker: back to automatic.
                     *decimals = match *decimals {
@@ -1384,7 +1407,8 @@ impl Layout {
                 // range's scale (#5314) ends at any number, kept too for bars with a second field,
                 // which may be a range again; the names of its ends are cut at the most characters a
                 // command gives them.
-                ElementKind::Chart { max, bar_outline, field2, end_names, .. } => {
+                ElementKind::Chart { title, max, bar_outline, field2, end_names, .. } => {
+                    cut |= title.as_mut().is_some_and(|title| cut_to(title, MAX_TITLE_CHARS));
                     if !range && field2.is_none() {
                         *max = chart_max(*max);
                     }
@@ -1593,10 +1617,10 @@ impl Layout {
 /// What [`Layout::clamp`] changed in a layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LayoutRepairs {
-    /// Elements kept with a value brought into range, a new id, a reference cleared, or a unit
-    /// label's line breaks replaced.
+    /// Elements kept with a value brought into range, a new id, a reference or a grid's coordinate
+    /// system cleared, or a unit label's line breaks replaced.
     pub elements_adjusted: usize,
-    /// Elements with a name, text, polygon or curve points, section lines, extent indicators,
+    /// Elements with a name, title, text, polygon or curve points, section lines, extent indicators,
     /// legend exclusions, scale bar unit labels or legend labels cut to their limits, or map frame grids
     /// past the fourth left undrawn (the same element may count as adjusted too).
     pub elements_cut: usize,

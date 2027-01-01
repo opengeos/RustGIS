@@ -253,6 +253,11 @@ fn surfaces() -> Vec<Surface> {
             None => Surface::new(format!("dialog {name}"), commands, move |a, _| a.dialogs.open == Some(*name)),
         });
     }
+    // Export Features' rows for a PostGIS table, with no database connected.
+    let postgis = vec![cities.clone(), ("ui.dialog", json!({"name": "pgExportLayer"}))];
+    all.push(Surface::new("dialog exportLayer, PostGIS", postgis, |a, _| {
+        a.dialogs.open == Some("exportLayer") && a.dialogs.mode == "postgis"
+    }));
     // The STAC Index menu's Custom formula dialog, a window of its own, open for a listed item with bands.
     all.push(
         Surface::new("stac custom formula", vec![], |_, ctx| {
@@ -310,6 +315,9 @@ fn surfaces() -> Vec<Surface> {
     all.push(Surface::new("pane Script, long script", vec![("ui.pane.script", Value::Null)], |a, _| a.ui.right == Some(RightPane::Script)));
     all.push(Surface::new("Script window", vec![("ui.script.window", json!({"detached": true}))], |a, _| a.workflow.script_window.out));
     all.push(Surface::new("table window", vec![table.clone(), ("ui.table.window", json!({"detached": true}))], |a, _| a.table.window.out));
+    all.push(Surface::new("Save Setup window", vec![("ui.setup.save", Value::Null)], |_, ctx| {
+        ctx.memory(|m| m.area_rect(Id::unique("save_setup_window")).is_some())
+    }));
     all.push(Surface::new("Label Weights window", vec![("ui.labelWeights", Value::Null)], |a, _| a.ui.label_weights));
     // A right pane in a window of its own: the Symbology pane, one of the fullest.
     let symbology_out = ("ui.pane.window", json!({"pane": "Symbology", "detached": true}));
@@ -432,6 +440,21 @@ fn surfaces() -> Vec<Surface> {
     all.push(Surface::new("recovery result", vec![], |app, _| app.autosave.replay_summary.is_some()).then(|app, _| {
         app.autosave.replay_summary = Some("Changes before “Add Feature” are back. Do that step and any after it again.".into());
     }));
+    // The control points in the dock under the map, a tab beside an attribute table that is open (#6340).
+    all.push(
+        Surface::new("georeference points in the dock", vec![("table.open", json!({"layer": "Cities"}))], |app, _| app.table.points_seen)
+            .then(|app, _| {
+                use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+                let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+                let Ok(r) = Raster::new("scan", 2, 2, vec![vec![0.0; 4]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32") else {
+                    return;
+                };
+                let id = app.session.map_mut().add_raster("scan", rustgis_engine::map::RasterLayer::from_path(r, "x.tif"));
+                let _ = app.run_ui("ui.georeference", &json!({"layer": id}));
+                app.workflow.georef.push((true, ["1".into(), "2".into(), "3".into(), "4".into()]));
+                app.workflow.georef.push((true, ["5".into(), "6".into(), "7".into(), "8".into()]));
+            }),
+    );
     all.push(Surface::new("confirm georeference", vec![], |app, _| app.workflow.georef_asking()).then(|app, _| {
         use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
         let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
@@ -525,6 +548,14 @@ fn surfaces() -> Vec<Surface> {
                 vec!["/home/user/maps/city.rgis".into(), format!("/home/user/{}/survey.rgis", "a-long-folder-name/".repeat(8))];
         }));
     }
+    all.push(Surface::new(
+        "dialog extractTiles",
+        vec![
+            ("map.addTiles", json!({"url":"https://tiles.invalid/world.pmtiles","id":"atlas","name":"Atlas","visible":false})),
+            ("ui.dialog", json!({"name":"extractTiles"})),
+        ],
+        |a, _| a.dialogs.open == Some("extractTiles"),
+    ));
     all
 }
 

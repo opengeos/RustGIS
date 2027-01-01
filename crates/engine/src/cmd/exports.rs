@@ -115,6 +115,17 @@ pub fn runs_in_background(command: &str) -> Option<(&'static str, &'static str)>
     background_export(command).map(|(id, name, _)| (id, name))
 }
 
+/// Whether the export `command` an agent asks for with `p` is written off the window, as the
+/// window's own is: not where it answers with its text for want of a path (a mesh is capped at a
+/// million vertices), nor a map whose style's own view is still to load, which moves it first.
+pub(crate) fn writes_off_the_window(s: &Session, command: &str, p: &Value) -> bool {
+    match command {
+        "data.convert" | "imagery.mesh" => p.get("path").and_then(Value::as_str).is_some(),
+        "share.exportMap" => s.style_view.is_none(),
+        _ => true,
+    }
+}
+
 /// Why the background export `command` can't start with `p` (whose `path` may be the name a file
 /// is suggested by), as far as it is known without its work: asked before a person is asked where
 /// to save it.
@@ -123,64 +134,66 @@ pub fn refusal(s: &Session, command: &str, p: &Value) -> Option<String> {
     start(s, p).err()
 }
 
+/// The commands that write their file at `path`.
+pub(crate) const AT_PATH: &[&str] = &[
+    "share.exportRaster",
+    "share.exportMap",
+    "share.exportLayer",
+    "share.exportTable",
+    "share.export3d",
+    "layout.export",
+    "report.export",
+    "presentation.export",
+    "project.saveTemplate",
+    "project.package",
+    "map.save",
+    "map.package",
+    "gp.package",
+    "layer.save",
+    "offline.package",
+    "data.convert",
+    "map.exportOrbit",
+    "map.exportBlock",
+    "map.extractTiles",
+    "time.export",
+    "layout.save",
+    "report.save",
+    "report.saveTemplate",
+    "presentation.save",
+    "notebook.save",
+    "style.save",
+    "style.exportQgis",
+    "ramp.save",
+    "task.save",
+    "bookmark.save",
+    "raster.saveCurve",
+    "project.newTemplate",
+    "dl.package",
+    "imagery.hostedImagery",
+    "imagery.mesh",
+    "model.export",
+    "animation.export",
+    "share.webMap",
+    "share.webLayer",
+    "share.webStyle",
+    "share.locator",
+    "share.geodataService",
+    "share.webTool",
+    "share.webScene",
+    "share.linkChart",
+    "project.exportLog",
+    "raster.georeference",
+    "raster.project",
+    "raster.rasterize",
+    "raster.mosaic",
+];
+
 /// The parameter naming the file a command or tool writes, and that file as given (#4005): its
 /// admission binds it, so the writers check it again as they write it ([`rustgis_data::open_guard`]),
 /// whether or not the command can list every other file it reads. A tool that makes a file writes
 /// it at its `output` ([`super::gp::writes_files`]). `None` for anything else, and for a tool that
 /// writes its file under its own name.
 pub(crate) fn destination<'a>(id: &str, params: &'a Value, tool: Option<&rustgis_analysis::ToolSpec>) -> Option<(&'static str, &'a str)> {
-    /// The commands that write their file at `path`.
-    const AT_PATH: &[&str] = &[
-        "share.exportRaster",
-        "share.exportMap",
-        "share.exportLayer",
-        "share.exportTable",
-        "share.export3d",
-        "layout.export",
-        "report.export",
-        "presentation.export",
-        "project.saveTemplate",
-        "project.package",
-        "map.save",
-        "map.package",
-        "gp.package",
-        "layer.save",
-        "offline.package",
-        "data.convert",
-        "map.exportOrbit",
-        "map.exportBlock",
-        "time.export",
-        "layout.save",
-        "report.save",
-        "report.saveTemplate",
-        "presentation.save",
-        "notebook.save",
-        "style.save",
-        "style.exportQgis",
-        "ramp.save",
-        "task.save",
-        "bookmark.save",
-        "raster.saveCurve",
-        "project.newTemplate",
-        "dl.package",
-        "imagery.hostedImagery",
-        "imagery.mesh",
-        "model.export",
-        "animation.export",
-        "share.webMap",
-        "share.webLayer",
-        "share.webStyle",
-        "share.locator",
-        "share.geodataService",
-        "share.webTool",
-        "share.webScene",
-        "share.linkChart",
-        "project.exportLog",
-        "raster.georeference",
-        "raster.project",
-        "raster.rasterize",
-        "raster.mosaic",
-    ];
     let key = match tool {
         Some(spec) if super::gp::writes_files(spec) => "output",
         Some(_) => return None,
@@ -194,6 +207,23 @@ pub(crate) fn destination<'a>(id: &str, params: &'a Value, tool: Option<&rustgis
     let given = params.get(key)?.as_str()?;
     let path = if key == "path" && id != "raster.mosaic" { given } else { given.trim() };
     (!given.trim().is_empty()).then_some((key, path))
+}
+
+/// Refuses a `file:` URL as the file a command or tool writes, before it does any work (#6330): the
+/// writers take a path as given, so they would look for a folder named `file:`.
+pub(crate) fn refuse_url_output(id: &str, params: &Value, tool: Option<&rustgis_analysis::ToolSpec>) -> Result<(), String> {
+    let path = match id {
+        // They write at `path` too, but aren't bound by [`destination`].
+        "project.save" | "project.saveAs" | "project.sessionScript" | "gp.historyCode" | "gp.historyScript" | "stac.exportScript" => {
+            params.get("path").and_then(Value::as_str)
+        }
+        "snapshot" => crate::policy::snapshot_save_path(params),
+        _ => destination(id, params, tool).map(|(_, path)| path),
+    };
+    if path.is_some_and(|path| path.trim().get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))) {
+        return Err("give a plain filesystem path for the output, not a file: URL".into());
+    }
+    Ok(())
 }
 
 /// Puts an export's finished file where it goes: written at `path`, or, when it is downloaded
@@ -863,6 +893,19 @@ pub(crate) fn no_layer_file(s: &Session, p: &Value) -> Result<(), String> {
     }
 }
 
+/// Refuses a `path` a raster would be written at when the session reads what is there: a layer's or
+/// a table's source, a local tile archive, the open project ([`super::gp::refuse_own_source`]). Said
+/// before anything is read or made. A download goes to no file here.
+pub(crate) fn not_own_source(s: &Session, path: Option<&str>) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = path.filter(|_| !s.downloads_files()) {
+        super::gp::refuse_own_source(s, std::path::Path::new(path)).map_err(|why| format!("{path}: {why}"))?;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (s, path);
+    Ok(())
+}
+
 /// Keeps a completed file visible when its result cannot be delivered to the session.
 pub(crate) fn completion_refused(written_path: Option<&str>, why: String) -> String {
     match written_path {
@@ -1279,7 +1322,7 @@ pub fn export_start(s: &mut Session, command: &str, p: &Value) -> Result<ExportR
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Prepares only a registered, admitted export and seals its initiating authority.
-pub(crate) fn export_start_raw(s: &mut Session, op: crate::policy::Authorized<crate::policy::CommandOp>) -> Result<ExportRun, String> {
+pub(crate) fn export_start_raw(s: &mut Session, op: &crate::policy::Authorized<crate::policy::CommandOp>) -> Result<ExportRun, String> {
     let crate::policy::CommandOp::Registered { spec, params } = op.op() else { return Err("not a registered export".into()) };
     let inputs = s.capture_project_inputs().then(rustgis_data::provenance::Capture::start);
     let (command, p) = (spec.id, params);
@@ -1360,10 +1403,18 @@ fn export_land_floored(s: &mut Session, started: Started, done: Result<Wrote, St
                 Err(why)
             }
         };
+        // The last resort a command run here has too: a bug says so, with what was written.
+        let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if sent { s.finish_sent(&owner, land) } else { s.finish_export(&owner, land) }
+        }))
+        .unwrap_or_else(|panic| {
+            let label = super::spec(command).map_or(command, |spec| spec.label);
+            Err(rustgis_data::incident::bug(label, panic.as_ref()))
+        });
         if sent {
-            return s.finish_sent(&owner, land).map_err(super::geolens::unconfirmed)?;
+            return finished.map_err(super::geolens::unconfirmed)?;
         }
-        s.finish_export(&owner, land).unwrap_or_else(|why| {
+        finished.unwrap_or_else(|why| {
             say_refused_losses(s, written_path.as_deref(), &losses);
             Err(completion_with_notes(command, written_path.as_deref(), &notes, why))
         })

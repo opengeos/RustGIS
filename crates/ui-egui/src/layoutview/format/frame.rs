@@ -440,6 +440,7 @@ pub(super) fn frame_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize, e: &Eleme
         .response
         .labelled_by(input_label.id);
     ui.end_row();
+    frame_theme_row(app, ui, id, (map, e.kind.theme()), update);
     frame_shape_rows(app, ui, (li, id), map, shape, update);
     let input_label = ui.label(tl!("Scale 1:"));
     let mut sc = *scale;
@@ -479,6 +480,38 @@ pub(super) fn frame_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize, e: &Eleme
     if r.changed() {
         update(app, json!({"mapGraticule": drawn}));
     }
+    ui.end_row();
+}
+
+/// The map theme a map frame follows (#4887), where its map has one to pick or it follows one.
+fn frame_theme_row(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    id: u32,
+    (map, theme): (&str, Option<&str>),
+    update: &dyn Fn(&mut RustGisApp, Value),
+) {
+    let map = app.session.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map));
+    let themes: Vec<String> = map.map(|m| m.themes.iter().map(|t| t.name.clone()).collect()).unwrap_or_default();
+    if themes.is_empty() && theme.is_none() {
+        return;
+    }
+    let input_label = ui.label(tl!("Map theme"));
+    egui::ComboBox::from_id_salt(("frame_theme", id))
+        .selected_text(theme.map_or_else(|| tl!("None (as the map)").into(), crate::i18n::shaped))
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(theme.is_none(), tl!("None (as the map)")).clicked() {
+                update(app, json!({"theme": null}));
+            }
+            for t in &themes {
+                if ui.selectable_label(theme == Some(t), crate::i18n::shaped(t)).clicked() {
+                    update(app, json!({"theme": t}));
+                }
+            }
+        })
+        .response
+        .labelled_by(input_label.id)
+        .on_hover_text(tl!("The frame shows the layers this theme records as shown, whatever the map view shows."));
     ui.end_row();
 }
 
@@ -544,12 +577,29 @@ fn frame_shape_rows(
         .on_hover_text(tl!("A polygon layer of the frame's map gives the frame its outline, following the map."));
     ui.end_row();
     // Which of its polygons, in the language of queries; empty: all of them.
-    if let FrameShape::Layer { layer, filter, buffer } = shape {
+    if let FrameShape::Layer { layer, filter, buffer, selected_only } = shape {
+        // With the shape as it is now: a filter sent earlier in this same frame is kept.
+        let now = |app: &RustGisApp| match app.session.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
+            Some(ElementKind::MapFrame { shape: FrameShape::Layer { layer, filter, buffer, selected_only }, .. }) => {
+                Some(json!({"layer": layer, "where": filter, "buffer": buffer, "selectedOnly": selected_only}))
+            }
+            _ => None,
+        };
         let input_label = ui.label(tl!("Filter"));
         let current = filter.clone().unwrap_or_default();
         let hint = tl!("All its polygons");
         if let Some(typed) = hinted_text_field(app, ui, (li, id, super::SHAPE_FILTER), &current, false, Some(hint), input_label.id) {
-            update(app, json!({"shape": {"layer": layer, "where": typed, "buffer": buffer}}));
+            update(app, json!({"shape": {"layer": layer, "where": typed, "buffer": buffer, "selectedOnly": selected_only}}));
+        }
+        ui.end_row();
+        let input_label = ui.label(tl!("Selected only"));
+        let mut only = *selected_only;
+        let hover = tl!("Only the layer's selected features");
+        if ui.checkbox(&mut only, "").labelled_by(input_label.id).on_hover_text(hover).changed()
+            && let Some(mut shape) = now(app)
+        {
+            shape["selectedOnly"] = json!(only);
+            update(app, json!({"shape": shape}));
         }
         ui.end_row();
         // How far the outline is widened on the page, or narrowed when negative.
@@ -561,13 +611,12 @@ fn frame_shape_rows(
             .add(egui::DragValue::new(&mut b).update_while_editing(false).range(-most..=most).speed(0.1).max_decimals(1).suffix(" mm"))
             .labelled_by(input_label.id)
             .on_hover_text(tl!("Widens the outline by this much on the page, or narrows it when negative."));
-        if drag.settled(ui, &r, &mut b) && (b - buffer).abs() > 1e-6 {
-            // With the shape as it is now: a filter sent above in this same frame is kept.
-            let now = app.session.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
-            if let Some(ElementKind::MapFrame { shape: FrameShape::Layer { layer, filter, .. }, .. }) = now {
-                let p = json!({"shape": {"layer": layer, "where": filter, "buffer": b}});
-                update(app, p);
-            }
+        if drag.settled(ui, &r, &mut b)
+            && (b - buffer).abs() > 1e-6
+            && let Some(mut shape) = now(app)
+        {
+            shape["buffer"] = json!(b);
+            update(app, json!({"shape": shape}));
         }
         ui.end_row();
     }

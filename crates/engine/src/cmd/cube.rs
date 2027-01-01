@@ -27,10 +27,14 @@ use crate::{CmdResult, CommandSpec as C, Session};
 pub fn commands() -> Vec<C> {
     vec![C::new("cube.trend", "Trend Analysis", "Analyze › Workflows", trend_cmd).inputs(cube_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files)).params(
         r#"{"cube"?: an entry of cube.catalog (its STAC API, collection, band, cell size and cloud cap, or its Zarr store and variable) | "layers"?: [raster layers, a date each; one on another grid is resampled (nearest) onto the first's] | "layer"?: a Zarr layer (or "path" | "url", "variable", "index", "crs" as for zarr.reduce) or a raster of several bands, a date each (default: the active layer) | "collection": a STAC collection (read in place over an area, in pieces when large; with url, asset, bbox, maxCloud, cellSize and resampling below, and "start", "end"; in the web app the call answers {"pending": true, "summary": n} and the layers are added once read, with progress and Cancel in the status bar; there, items whose files need signed addresses are refused and a public bucket's region is the one its address names, never probed), "url"?: the collection's STAC API (as for stac.addCube), "asset"?: the collection's band, such as NDVI ("assets", several bands, is cube.reduce's: a trend refuses it), "mask"?: a collection's quality band (as for cube.reduce), "bbox"?: [w, s, e, n] | "view" (the collection's area), "maxCloud"?: a collection's cloud cover cap, "cellSize"?: a collection's cell size in the files' units (the overview level nearest it is read; a GeoTIFF in strips without one near it takes it with "resampling": "average"), "resampling"?: "nearest" (default: that overview's pixels as stored) | "average" (each cell the mean of the full images' pixels in it, which reads them), "band"?: 1-based (a stack's band), "dates"?: [dates] (a stack's or the bands' dates, in their order; default: read from the layers' names or files, or the bands' names), "start"?, "end"?: dates (a whole number from 1000 to 9999 is a year; an end given as a year or a month takes all of it), "months"?: [1–12] (one season across years), "test"?: "hamedRao" (default) | "yueWang" | "seasonal" | "original", "seasons"?: parts of a year for the seasonal test (default 12), "alpha"?: 0.05 (above 0, below 0.5), "minValid"?: dates a cell needs (default: half of them, at least 4; the seasonal test also needs 4 in seasons of two or more), "per"?: "year" (default) | "decade", "name"?: text, "ran"?: (internal: a trend the app has worked out), "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)} → four raster layers: Sen's slope, the test's Z and p-value, and the slope where p < alpha"#,
-    ),
+    )
+    .read_ahead(TRENDING, true, trend_ahead)
+    .opens(open_login),
     C::new("cube.reduce", "Summarise a Data Cube over Time", "Analyze › Workflows", reduce_cmd).inputs(cube_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files)).params(
         r#"{"cube"?: an entry of cube.catalog (as for cube.trend) | "layers"?: [raster layers, a date each; one on another grid is resampled (nearest) onto the first's] | "layer"?: a Zarr layer or a raster of several bands, a date each (default: the active layer) | "path"?: a Zarr store's folder | "url"?: a Zarr store's address, or a STAC collection's API (as for stac.addCube) | "collection": a STAC collection (read in place over an area, in pieces when large; with url, asset, bbox, maxCloud, cellSize and resampling below, and "start", "end"; in the web app the call answers {"pending": true, "summary": n} and the layers are added once read, with progress and Cancel in the status bar; there, items whose files need signed addresses are refused and a public bucket's region is the one its address names, never probed), "variable"?, "index"?, "crs"?: a Zarr variable's (as for zarr.reduce), "asset"?: the collection's band, such as NDVI, "assets"?: [2–16 of the collection's bands, such as ["B04", "B03", "B02"]] (instead of asset, for mean, median, first or firstDate: one layer a group with a band for each, drawn as RGB when three (firstDate: one band, the date all of them were taken at); a cell goes in at a date only with a value in every band, and median takes each cell's bands from one date, the one whose bands' sum is the middle (the lower of two); items without all of them are left out), "mask"?: {"asset": the items' quality band, such as SCL, Fmask, qa_pixel or CMASK, and one of "keep": [classes] | "drop": [classes] | "bits": {"set"?: [bits on], "unset"?: [bits off]} (bits 0–63)} (a collection's: a cell is taken at a date only where the same item's quality band lets it through, read onto the band's grid by nearest neighbour; items without it are left out), "bbox"?: [w, s, e, n] | "view" (the collection's area), "maxCloud"?: a collection's cloud cover cap, "cellSize"?: a collection's cell size in the files' units (the overview level nearest it is read; a GeoTIFF in strips without one near it takes it with "resampling": "average"), "resampling"?: "nearest" (default) | "average" (as for cube.trend), "band"?: 1-based (a stack's band), "dates"?: [dates] (a stack's or the bands' dates, in their order; default: read from the layers' names or files, or the bands' names), "stat": "mean"|"median"|"min"|"max"|"sum"|"std" (the population standard deviation, n)|"count"|"countAbove"|"first" (the value at the cell's first date with one, in "order": the best pixel)|"firstDate" (the date of the value first takes, as days since 1970-01-01, its legend the dates)|"mode" or "majority" (a categorical cube's most frequent class; the least of those tied)|"modeCount" (how many dates had the mode)|"variety" (how many classes)|"changes" (how many times the class changed from one valued date to the next)|"longestRun" (the class of the longest run of dates in one class; the least of those tied)|"longestRunLength" (how many dates that run lasted)|"frequency" (a layer for each class met: its count of dates)|"countIn" (how many dates in the classes given), "order"?: first's and firstDate's order of the dates: "clear" (the default with a mask: by the share of the area the mask lets through, the clearest first) | "date" (the default without one: the earliest first) | "-date" (the latest first), "above"?: number (countAbove's threshold), "classes"?: [whole numbers 0–255, at most 256] (countIn's classes), "by"?: "all" (default: one layer) | "year" (a layer for each calendar year) | "month" (a layer for each month of the year, across years), "start"?, "end"?: dates (as for cube.trend), "months"?: [1–12] (a season across years), "minValid"?: 0–1 (a cell with a smaller share of its group's dates is left empty; default 0), "name"?: text, "ran"?: (internal: a summary the app has worked out), "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)} → raster layers of the statistic, one for each group (frequency: one for each class of each group)"#,
-    )]
+    )
+    .read_ahead(SUMMARISING, true, reduce_ahead)
+    .opens(open_login)]
 }
 
 /// The most cell values a cube is read into at once (cells × dates): 64 million, 256 MB, on the
@@ -46,7 +50,7 @@ const WEB_MAX_VALUES: u64 = 16_000_000;
 /// The most pairs of dates a trend compares in all (cells × dates² ⁄ 2), which bounds the time
 /// Sen's slope takes: far fewer in the browser, which works them out on one thread. At the cap a
 /// run can take minutes on the desktop, which the app runs on threads with progress and Cancel;
-/// `cube.trend` called directly (a script, the assistant, an MCP client) takes
+/// `cube.trend` worked out where it's called (a script, the assistant, an MCP client) takes
 /// [`MAX_WAITED_PAIRS`], but where only a shell waits on it (`rustgis-cli run`:
 /// [`Session::long_runs`](crate::Session::long_runs)) it takes this.
 pub const MAX_PAIRS: u64 = if cfg!(target_arch = "wasm32") { WEB_MAX_PAIRS } else { 20_000_000_000 };
@@ -68,6 +72,11 @@ pub trait TimeCube: Send + Sync {
     fn slice(&self, i: usize) -> Result<Option<(Arc<Raster>, usize)>, String>;
     /// What the cube holds, for the outputs' names.
     fn label(&self) -> String;
+    /// The credits of the map's layers the slices `steps` are read from, each once, which a summary
+    /// of those keeps (#5081); none for a cube read from an address.
+    fn credits(&self, _steps: &[usize]) -> Vec<String> {
+        Vec::new()
+    }
     /// The steps taken when no period is asked for (a following Zarr layer's), as a range.
     fn period(&self) -> (usize, usize) {
         (0, self.dates().len())
@@ -320,6 +329,8 @@ pub fn cube_with_callbacks(
 /// is, so it can be built later without the session. A stack's or a Zarr store's is had at once.
 pub(crate) enum CubeAsked {
     Had(Arc<dyn TimeCube>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Zarr(Box<super::zarr::CubeAsked>, Needs, Vec<String>),
     Collection(Box<super::stac::CubePlan>),
 }
 
@@ -327,8 +338,14 @@ pub(crate) enum CubeAsked {
 /// ([`CubeAsked::build`]).
 pub(crate) fn cube_asked(s: &mut Session, p: &Value, needs: Needs) -> Result<CubeAsked, String> {
     date_list(p)?;
-    if !matches!(cube_choice(s, p)?, CubeChoice::Collection) {
-        return Ok(CubeAsked::Had(cube_from(s, p, needs)?.into()));
+    match cube_choice(s, p)? {
+        CubeChoice::Collection => {}
+        #[cfg(not(target_arch = "wasm32"))]
+        CubeChoice::Zarr { layer } => {
+            of_collections_only(p, false, needs)?;
+            return Ok(CubeAsked::Zarr(Box::new(super::zarr::cube_asked(s, p)?), needs, layer_credits(s, layer)));
+        }
+        _ => return Ok(CubeAsked::Had(cube_from(s, p, needs)?.into())),
     }
     many_bands(p, needs)?;
     Ok(CubeAsked::Collection(Box::new(super::stac::stac_cube_asked(s, p)?)))
@@ -340,9 +357,24 @@ impl CubeAsked {
     pub(crate) fn build(self, stop: Arc<Stop>, said: Said, done: Then<Arc<dyn TimeCube>>) {
         match self {
             CubeAsked::Had(cube) => done(Ok(cube)),
+            #[cfg(not(target_arch = "wasm32"))]
+            CubeAsked::Zarr(asked, needs, credits) => done(zarr_cube(*asked, needs, credits).map(Into::into)),
             CubeAsked::Collection(plan) => {
                 plan.build_with_callbacks(stop, said, Box::new(move |r| done(r.map(|cube| Arc::new(cube) as Arc<dyn TimeCube>))))
             }
+        }
+    }
+
+    /// The cube, its store's metadata, or its collection's search and headers, waited for here: on
+    /// a thread of its own, whose Cancel it looks at between them. What building it says is put in
+    /// `said`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait(self, said: &mut Vec<(String, bool)>) -> Result<Arc<dyn TimeCube>, String> {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        match self {
+            CubeAsked::Had(cube) => Ok(cube),
+            CubeAsked::Zarr(asked, needs, credits) => Ok(zarr_cube(*asked, needs, credits)?.into()),
+            CubeAsked::Collection(plan) => Ok(Arc::new(plan.build_waiting(&mut |text, warning| said.push((text, warning)))?)),
         }
     }
 }
@@ -428,6 +460,8 @@ pub struct Stack {
     /// Each slice on another is resampled onto it (nearest neighbour, as Raster Functions ›
     /// Resample does) as it is read, so only one is held at a time.
     grid: Option<Arc<Raster>>,
+    /// Each slice's layer's credits, in the slices' order.
+    credits: Vec<Vec<String>>,
 }
 
 impl Stack {
@@ -435,7 +469,14 @@ impl Stack {
     fn new(mut items: Vec<(f64, Arc<Raster>, usize)>, label: String) -> Stack {
         items.sort_by(|a, b| a.0.total_cmp(&b.0));
         let dates = items.iter().map(|i| i.0).collect();
-        Stack { items, dates, label, grid: None }
+        Stack { items, dates, label, grid: None, credits: Vec::new() }
+    }
+
+    /// With each slice's date and its layer's credits, put in the slices' order.
+    fn credited(mut self, mut credits: Vec<(f64, Vec<String>)>) -> Stack {
+        credits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.credits = credits.into_iter().map(|c| c.1).collect();
+        self
     }
 }
 
@@ -456,6 +497,9 @@ impl TimeCube for Stack {
     fn label(&self) -> String {
         self.label.clone()
     }
+    fn credits(&self, steps: &[usize]) -> Vec<String> {
+        rustgis_map::distinct_credits(steps.iter().filter_map(|&i| self.credits.get(i)).flatten().map(String::as_str))
+    }
     /// The grid the slices are put on, known before any is read (or resampled).
     fn size(&self) -> Option<(usize, usize)> {
         let g = self.grid.as_ref().or_else(|| self.items.first().map(|(_, r, _)| r))?;
@@ -463,9 +507,10 @@ impl TimeCube for Stack {
     }
 }
 
-/// A Zarr variable along its time dimension, and what reading its slices said, once each.
+/// A Zarr variable along its time dimension, what reading its slices said, once each, and the credits
+/// of the layer it is read for.
 #[cfg(not(target_arch = "wasm32"))]
-struct ZarrCube(super::zarr::ZarrCube, std::sync::Mutex<Vec<rustgis_data::loss::Note>>);
+struct ZarrCube(super::zarr::ZarrCube, std::sync::Mutex<Vec<rustgis_data::loss::Note>>, Vec<String>);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl TimeCube for ZarrCube {
@@ -498,6 +543,9 @@ impl TimeCube for ZarrCube {
     }
     fn label(&self) -> String {
         self.0.zt.variable.clone()
+    }
+    fn credits(&self, _steps: &[usize]) -> Vec<String> {
+        self.2.clone()
     }
     fn period(&self) -> (usize, usize) {
         self.0.period
@@ -600,24 +648,47 @@ pub const TREND: Needs = Needs { what: "trend", min_dates: trend::MIN_VALUES, or
 /// What `cube.reduce` asks of its cube.
 pub const SUMMARY: Needs = Needs { what: "summary", min_dates: 2, ordered: false };
 
+/// Refuses what only a STAC collection's cube takes, when `p` asks for another's.
+fn of_collections_only(p: &Value, collection: bool, needs: Needs) -> Result<(), String> {
+    // A mask is the same item's quality asset: only a STAC collection's items have one.
+    if p.get("mask").is_some_and(|m| !m.is_null()) && !collection {
+        return Err("mask is read from a STAC collection's items (\"collection\"), each date's from its own item".into());
+    }
+    // Several bands are a STAC collection's items' assets, summarised together; a trend is of one.
+    many_bands(p, needs)?;
+    if p.get("assets").is_some_and(|a| !a.is_null()) && !collection {
+        return Err("assets are a STAC collection's bands (\"collection\"), read from the same items".into());
+    }
+    Ok(())
+}
+
+/// The cube of a Zarr variable asked for, its store's metadata and dates read.
+#[cfg(not(target_arch = "wasm32"))]
+fn zarr_cube(asked: super::zarr::CubeAsked, needs: Needs, credits: Vec<String>) -> Result<Box<dyn TimeCube>, String> {
+    let cube = asked.read()?;
+    // A trend takes the steps in time order: an axis out of order (descending) or with a
+    // date twice would turn the test's sign or count a date twice. A summary doesn't mind.
+    if needs.ordered && !cube.zt.dates.windows(2).all(|w| w[0] < w[1]) {
+        return Err(format!(
+            "{}'s time axis isn't in increasing order without repeats, so a trend can't be read from it",
+            cube.zt.variable
+        ));
+    }
+    Ok(Box::new(ZarrCube(cube, std::sync::Mutex::default(), credits)))
+}
+
+/// The credits of the map's layer `id`, for what is made from it.
+fn layer_credits(s: &Session, id: Option<u32>) -> Vec<String> {
+    let layer = id.and_then(|id| s.map().layer(id));
+    layer.map(|l| l.credits_shown().into_iter().map(str::to_string).collect()).unwrap_or_default()
+}
+
 /// The cube a command's parameters name: a stack of layers, a Zarr variable, or a raster's bands.
 pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn TimeCube>, String> {
     let dates = date_list(p)?;
     let what = needs.what;
     let choice = cube_choice(s, p)?;
-    // A mask is the same item's quality asset: only a STAC collection's items have one.
-    if p.get("mask").is_some_and(|m| !m.is_null()) && !matches!(choice, CubeChoice::Collection) {
-        return Err("mask is read from a STAC collection's items (\"collection\"), each date's from its own item".into());
-    }
-    // Several bands are a STAC collection's items' assets, summarised together; a trend is of one.
-    if p.get("assets").is_some_and(|a| !a.is_null()) {
-        if needs.ordered {
-            return Err(format!("a {what} is of one band: give \"asset\", not \"assets\""));
-        }
-        if !matches!(choice, CubeChoice::Collection) {
-            return Err("assets are a STAC collection's bands (\"collection\"), read from the same items".into());
-        }
-    }
+    of_collections_only(p, matches!(choice, CubeChoice::Collection), needs)?;
     if let CubeChoice::Layers(list) = choice {
         let list = list.as_array().ok_or("layers is a list of raster layers")?;
         if list.len() < needs.min_dates {
@@ -683,6 +754,7 @@ pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn Tim
         // In a stack with mixed grids, the first layer supplies the output grid even when
         // its date is excluded. Otherwise only the selected dates contribute pixels.
         let input_dates: Vec<_> = items.iter().map(|(date, _, _)| *date).collect();
+        let credits = input_dates.iter().zip(&sources).map(|(date, &(id, _))| (*date, layer_credits(s, Some(id)))).collect();
         if let Ok(selected) = steps(&input_dates, (0, input_dates.len()), p) {
             let used = grids.then_some(0).into_iter().chain(selected).filter_map(|i| {
                 let &(id, name) = sources.get(i)?;
@@ -693,7 +765,7 @@ pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn Tim
                 s.notify_loss(rustgis_data::loss::LossCode::ApproximatedOverview, message);
             }
         }
-        let mut stack = Stack::new(items, common_label(&label));
+        let mut stack = Stack::new(items, common_label(&label)).credited(credits);
         stack.grid = first.filter(|_| grids);
         return Ok(Box::new(stack));
     }
@@ -704,23 +776,15 @@ pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn Tim
         #[cfg(not(target_arch = "wasm32"))]
         return Ok(Box::new(super::stac::stac_cube(s, p)?));
     }
-    if matches!(choice, CubeChoice::Zarr { .. }) {
+    if let CubeChoice::Zarr { layer } = choice {
         // The web app reads no Zarr store along its time axis yet: said, not taken for bands.
         #[cfg(target_arch = "wasm32")]
-        return Err(format!("in the web app, a Zarr variable's {what} can't be worked out yet (the desktop app can)"));
-        #[cfg(not(target_arch = "wasm32"))]
         {
-            let cube = super::zarr::zarr_cube(s, p)?;
-            // A trend takes the steps in time order: an axis out of order (descending) or with a
-            // date twice would turn the test's sign or count a date twice. A summary doesn't mind.
-            if needs.ordered && !cube.zt.dates.windows(2).all(|w| w[0] < w[1]) {
-                return Err(format!(
-                    "{}'s time axis isn't in increasing order without repeats, so a trend can't be read from it",
-                    cube.zt.variable
-                ));
-            }
-            return Ok(Box::new(ZarrCube(cube, std::sync::Mutex::default())));
+            let _ = layer;
+            return Err(format!("in the web app, a Zarr variable's {what} can't be worked out yet (the desktop app can)"));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        return zarr_cube(super::zarr::cube_asked(s, p)?, needs, layer_credits(s, layer));
     }
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
@@ -756,7 +820,8 @@ pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn Tim
         }
         items.push((date, r.clone(), b));
     }
-    let stack = Stack::new(items, l.name.clone());
+    let credits = items.iter().map(|(date, ..)| (*date, layer_credits(s, Some(id)))).collect();
+    let stack = Stack::new(items, l.name.clone()).credited(credits);
     if let Some(message) = super::raster::overview_inputs([((), l.name.as_str(), r.as_ref())]) {
         s.notify_loss(rustgis_data::loss::LossCode::ApproximatedOverview, message);
     }
@@ -1069,7 +1134,7 @@ impl TrendRun {
         let n = self.steps.len();
         let i = self.steps.get(k).copied().unwrap_or(0);
         let Some((r, b)) = slice else {
-            done.fetch_add(1, Ordering::Relaxed);
+            count(done);
             return Ok(());
         };
         let vals = &r.bands.get(b).ok_or("the slice has no such band")?.data;
@@ -1097,7 +1162,7 @@ impl TrendRun {
                 *slot = *v;
             }
         }
-        done.fetch_add(1, Ordering::Relaxed);
+        count(done);
         Ok(())
     }
 
@@ -1182,9 +1247,9 @@ impl TrendRun {
             let mut slopes: Vec<f64> = Vec::new();
             for (c, (vals, o)) in block.chunks(n).zip(out.chunks_mut(OUTPUTS)).enumerate() {
                 if first + c > 0 && (first + c).is_multiple_of(tick) {
-                    done.fetch_add(1, Ordering::Relaxed);
+                    count(done);
                 }
-                if c % every == 0 && (cancel.load(Ordering::Relaxed) || stopped.load(Ordering::Relaxed)) {
+                if c % every == 0 && (is_cancelled(cancel) || stopped.load(Ordering::Relaxed)) {
                     stopped.store(true, Ordering::Relaxed);
                     return;
                 }
@@ -1233,7 +1298,12 @@ impl TrendRun {
             };
             std::thread::scope(|scope| {
                 for _ in 1..threads {
-                    let _ = std::thread::Builder::new().spawn_scoped(scope, take);
+                    let probe = rustgis_data::progress::current();
+                    let take = &take;
+                    let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let _progress = rustgis_data::progress::install(probe);
+                        take()
+                    });
                 }
                 take();
             });
@@ -1292,6 +1362,18 @@ fn read_slices(
     read_each(cube, steps.len(), cancel, in_order, &|k| cube.slice_of(steps.get(k).copied().unwrap_or(0), piece), place)
 }
 
+/// Whether a run is to stop: its own `cancel`, or the Cancel of the background read it is.
+fn is_cancelled(cancel: &AtomicBool) -> bool {
+    cancel.load(Ordering::Relaxed) || rustgis_data::progress::check().is_err()
+}
+
+/// Counts one more of a run's steps, for its pane and for the background read it is (whose Cancel
+/// [`is_cancelled`] sees).
+fn count(done: &AtomicUsize) {
+    done.fetch_add(1, Ordering::Relaxed);
+    let _ = rustgis_data::progress::step(1);
+}
+
 /// Reads something of each of `count` steps with `read`, given the step's place (a slice, a clear
 /// share), and hands it to `place` with that place, as [`read_slices`] says: asked for in their
 /// places' order.
@@ -1309,10 +1391,10 @@ fn read_each<T: Send>(
     let readers = if cfg!(target_arch = "wasm32") || in_order { 1 } else { cube.readers().clamp(1, 16).min(count.max(1)) };
     let in_turn = |place: &mut dyn FnMut(usize, T) -> Result<(), String>| -> Result<(), String> {
         for k in 0..count {
-            if cancel.load(Ordering::Relaxed) {
+            if is_cancelled(cancel) {
                 return Err("cancelled".into());
             }
-            place(k, read(k)?)?;
+            place(k, rustgis_data::progress::without_counting(|| read(k))?)?;
         }
         Ok(())
     };
@@ -1336,12 +1418,17 @@ fn read_each<T: Send>(
                     let (tx, next) = (tx.clone(), &next);
                     let capture = &capture;
                     let still = still.clone();
+                    let probe = rustgis_data::progress::current();
                     let reader = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let _progress = rustgis_data::progress::install(probe);
                         crate::render::rustgis_tiles::cache::with_optional_still(still, || {
                             let _diagnostic_scope = capture.enter();
                             loop {
                                 let k = next.fetch_add(1, Ordering::Relaxed);
-                                if k >= count || cancel.load(Ordering::Relaxed) || tx.send((k, read(k))).is_err() {
+                                if k >= count || is_cancelled(cancel) {
+                                    break;
+                                }
+                                if tx.send((k, rustgis_data::progress::without_counting(|| read(k)))).is_err() {
                                     break;
                                 }
                             }
@@ -1355,7 +1442,7 @@ fn read_each<T: Send>(
                     return in_turn(&mut *place);
                 }
                 for (k, read) in rx {
-                    if cancel.load(Ordering::Relaxed) {
+                    if is_cancelled(cancel) {
                         return Err("cancelled".into());
                     }
                     place(k, read?)?;
@@ -1366,7 +1453,7 @@ fn read_each<T: Send>(
     }
     // Cancel stops the readers, which ends their dates early without an error: the slices are
     // only partly read, so the run stops here rather than work out what it has.
-    if cancel.load(Ordering::Relaxed) {
+    if is_cancelled(cancel) {
         return Err("cancelled".into());
     }
     Ok(())
@@ -1584,13 +1671,13 @@ pub fn land(s: &mut Session, rasters: Vec<Raster>, dates: usize) -> u64 {
 /// doesn't see them. Summaries the web app read ([`keep_made`]) aren't counted among them.
 pub fn land_for(s: &mut Session, command: &'static str, rasters: Vec<Raster>, dates: usize) -> u64 {
     s.next_pending = s.next_pending.wrapping_add(1);
-    let rasters_kept = s.trend_results.iter().filter(|(.., k)| matches!(k, Kept::Rasters(..))).count();
+    let rasters_kept = s.work.trend_results.iter().filter(|(.., k)| matches!(k, Kept::Rasters(..))).count();
     if rasters_kept >= 2
-        && let Some(at) = s.trend_results.iter().position(|(.., k)| matches!(k, Kept::Rasters(..)))
+        && let Some(at) = s.work.trend_results.iter().position(|(.., k)| matches!(k, Kept::Rasters(..)))
     {
-        s.trend_results.remove(at);
+        s.work.trend_results.remove(at);
     }
-    s.trend_results.push((s.next_pending, command, Kept::Rasters(rasters, dates)));
+    s.work.trend_results.push((s.next_pending, command, Kept::Rasters(rasters, dates)));
     s.next_pending
 }
 
@@ -1613,7 +1700,7 @@ pub(crate) fn keep_made(
     owner: super::plugins::summary::DirectOwner,
 ) -> u64 {
     s.next_pending = s.next_pending.wrapping_add(1);
-    s.trend_results.push((s.next_pending, command, Kept::Made(made, Box::new(owner))));
+    s.work.trend_results.push((s.next_pending, command, Kept::Made(made, Box::new(owner))));
     s.next_pending
 }
 
@@ -1628,11 +1715,12 @@ fn ran_added(s: &mut Session, command: &str, p: &Value) -> Option<CmdResult> {
         }
         let id = ran.as_u64().ok_or("ran is the number of a run the app worked out")?;
         let at = s
+            .work
             .trend_results
             .iter()
             .position(|(k, c, ..)| *k == id && *c == command)
             .ok_or_else(|| format!("that {what} is no longer kept: run it again"))?;
-        match s.trend_results.remove(at).2 {
+        match s.work.trend_results.remove(at).2 {
             Kept::Rasters(rasters, dates) => add_outputs(s, rasters, dates),
             // Its caller's authority and its map checked again as it is added (#4510).
             Kept::Made(made, owner) => {
@@ -1643,12 +1731,118 @@ fn ran_added(s: &mut Session, command: &str, p: &Value) -> Option<CmdResult> {
     })())
 }
 
-/// `cube.trend`: the trend computed here (blocking), or the one the app worked out (`ran`), and
-/// its four layers added, kept in the project as GeoTIFFs.
+/// What a trend or a summary is called while it runs on the thread of a read.
+const TRENDING: &str = "Trend Analysis";
+const SUMMARISING: &str = "Summarise a Data Cube over Time";
+
+/// A trend or summary worked out on a read's thread: its layers, their GeoTIFFs written, with the
+/// number of dates, or why there are none; and what building its cube said.
+#[cfg(not(target_arch = "wasm32"))]
+struct Worked {
+    made: Result<(Vec<(String, rustgis_map::raster::RasterLayer)>, usize), String>,
+    said: Vec<(String, bool)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Worked {
+    /// Builds the cube, then runs `run` of it: the outputs, and how many dates.
+    fn of(cube: CubeAsked, run: impl FnOnce(Arc<dyn TimeCube>) -> Result<(Vec<Raster>, usize), String>) -> Worked {
+        let mut said = Vec::new();
+        let made = cube.wait(&mut said).and_then(run).and_then(|(rasters, dates)| {
+            let mut layers = Vec::with_capacity(rasters.len());
+            for r in rasters {
+                // Writing one GeoTIFF is one step.
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                layers.push(output_layer(r)?);
+            }
+            Ok((layers, dates))
+        });
+        Worked { made, said }
+    }
+
+    /// The layers added, when `command`'s read (called `name`) made them.
+    fn land(s: &mut Session, name: &str) -> Option<CmdResult> {
+        let Worked { made, said } = super::reads::take(s, name)?;
+        for (text, warning) in said {
+            if warning { s.warn(text) } else { s.notify(text, false) }
+        }
+        Some(made.and_then(|(layers, dates)| add_output_layers(s, &layers, dates)))
+    }
+}
+
+/// Whether a trend or summary asked for with `p` is worked out on a read's thread: not one the app
+/// already worked out (`ran`).
+#[cfg(not(target_arch = "wasm32"))]
+fn works_ahead(p: &Value) -> bool {
+    p.get("ran").is_none_or(Value::is_null)
+}
+
+/// Opens the login a STAC collection's cube sends, as its preparation would, before the accounts
+/// it is bound to are recorded. The other cubes' preparations send no web login.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_login(s: &mut Session, p: &Value) -> Result<(), String> {
+    // This runs again as a read lands, with what was read placed: nothing is left to open, and an
+    // entry gone from the hosted list by then mustn't turn that away.
+    let landing = [TRENDING, SUMMARISING].iter().any(|name| super::reads::peek::<Worked>(s, name).is_some());
+    if landing || !works_ahead(p) {
+        return Ok(());
+    }
+    let p = super::cube_catalog::with_entry(p)?;
+    // The preparation's own choice (`layers` comes first); one it can't make is its to refuse.
+    if matches!(cube_choice(s, &p), Ok(CubeChoice::Collection)) {
+        super::stac::open_login(s, &p)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+use super::reads::no_open as open_login;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn trend_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    if !works_ahead(p) {
+        return Ok(Default::default());
+    }
+    let TrendAsked { ask, cube } = trend_asked(s, p)?;
+    Ok(Some(super::reads::ahead(TRENDING, TRENDING.into(), move || {
+        Worked::of(cube, |cube| {
+            let run = ask.run_of(cube)?;
+            rustgis_data::progress::begin(run.total());
+            Ok((run.run(&AtomicBool::new(false), &AtomicUsize::new(0))?, run.dates()))
+        })
+    }))
+    .into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reduce_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    if !works_ahead(p) {
+        return Ok(Default::default());
+    }
+    let ReduceAsked { ask, cube } = reduce_asked(s, p)?;
+    Ok(Some(super::reads::ahead(SUMMARISING, SUMMARISING.into(), move || {
+        Worked::of(cube, |cube| {
+            let run = ask.run_of(cube)?;
+            rustgis_data::progress::begin(run.total());
+            Ok((run.run(&AtomicBool::new(false), &AtomicUsize::new(0))?, run.dates()))
+        })
+    }))
+    .into())
+}
+
+#[cfg(target_arch = "wasm32")]
+use super::reads::{no_read as trend_ahead, no_read as reduce_ahead};
+
+/// `cube.trend`: the trend worked out on a read's thread, the one the app worked out (`ran`), or
+/// one computed here (blocking); its four layers added, kept in the project as GeoTIFFs.
 fn trend_cmd(s: &mut Session, p: &Value) -> CmdResult {
     // A run the app worked out: added if it is still kept (the last few are), never worked out
     // again here, which would block.
     if let Some(added) = ran_added(s, "cube.trend", p) {
+        return added;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(added) = Worked::land(s, TRENDING) {
         return added;
     }
     // A plugin's command the app runs reads a STAC collection off the frame (#3183), with the
@@ -1787,20 +1981,17 @@ fn output_bytes(values: u64) -> u64 {
 
 /// Adds a trend's (or a summary's) layers, each as a GeoTIFF the project keeps.
 pub fn add_outputs(s: &mut Session, rasters: Vec<Raster>, dates: usize) -> CmdResult {
-    let mut layers = Vec::new();
-    for r in rasters {
-        let (name, layer) = output_layer(r)?;
-        let out = super::raster::add_raster(s, &name, layer)?;
-        layers.push(out["layer"].clone());
-    }
-    Ok(json!({ "layers": layers, "dates": dates }))
+    add_each(s, rasters.into_iter().map(output_layer), dates)
 }
 
 /// A trend's (or a summary's) output as the layer it adds, with its name: its GeoTIFF written, so
 /// it is made on any thread.
-pub(crate) fn output_layer(r: Raster) -> Result<(String, rustgis_map::raster::RasterLayer), String> {
+pub(crate) fn output_layer(mut r: Raster) -> Result<(String, rustgis_map::raster::RasterLayer), String> {
     let name = r.name.clone();
     let tif = raster::geotiff::write_all(&r).map_err(|e| e.to_string())?;
+    // The file's credit is what its tag holds, as when the project is opened again: the text it
+    // can't hold is the layer's ([`add_output`]).
+    r.copyright = r.copyright.as_deref().map(raster::tag_text).filter(|c| !c.is_empty());
     let file: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
     let named = class_values(&r);
     let mut layer = rustgis_map::raster::RasterLayer::from_written(r, format!("{file}.tif"), tif);
@@ -1820,12 +2011,58 @@ pub(crate) fn output_layer(r: Raster) -> Result<(String, rustgis_map::raster::Ra
 /// Adds layers [`output_layer`] made (a summary read off the frame, #3183), sharing their pixels
 /// and GeoTIFFs with whatever holds them.
 pub(crate) fn add_output_layers(s: &mut Session, made: &[(String, rustgis_map::raster::RasterLayer)], dates: usize) -> CmdResult {
+    add_each(s, made.iter().cloned().map(Ok), dates)
+}
+
+/// Adds each output in turn. What changed in the credits of those added is said also when a later
+/// one can't be made or added.
+pub(crate) fn add_each(
+    s: &mut Session,
+    outputs: impl Iterator<Item = Result<(String, rustgis_map::raster::RasterLayer), String>>,
+    dates: usize,
+) -> CmdResult {
     let mut layers = Vec::new();
-    for (name, layer) in made {
-        let out = super::raster::add_raster(s, name, layer.clone())?;
-        layers.push(out["layer"].clone());
+    let mut each = outputs.map(|made| made.and_then(|(name, layer)| add_output(s, &name, layer)));
+    let added = each.try_for_each(|id| id.map(|id| layers.push(id)));
+    drop(each);
+    say_credits_changed(s, &layers);
+    added.map(|()| json!({ "layers": layers, "dates": dates }))
+}
+
+/// A summary with the credits of the layers it is made from, written in its GeoTIFF.
+fn with_credits(mut r: Raster, credits: Vec<String>) -> Raster {
+    r.copyright = rustgis_map::join_credits(&credits);
+    r.credits = credits;
+    r
+}
+
+/// Adds one of them and gives its id. Of a summary's credits the layer keeps which several there
+/// are, and the text its GeoTIFF can't hold as it is (a TIFF tag is ASCII), so the project opened
+/// again shows them whole.
+fn add_output(s: &mut Session, name: &str, layer: rustgis_map::raster::RasterLayer) -> Result<Value, String> {
+    let credits = layer.preview_ok("the credits it was made with").map(|r| r.credits.clone()).unwrap_or_default();
+    let id = super::raster::add_raster(s, name, layer)?["layer"].clone();
+    if let Some(l) = id.as_u64().and_then(|id| u32::try_from(id).ok()).and_then(|id| s.map_mut().layer_mut(id)) {
+        l.credit = rustgis_map::join_credits(&credits).filter(|c| raster::tag_text(c) != *c);
+        if credits.len() > 1 {
+            l.credit_sources = credits;
+        }
     }
-    Ok(json!({ "layers": layers, "dates": dates }))
+    Ok(id)
+}
+
+/// Says what the GeoTIFFs of the outputs `ids` changed of their credits, as Export Raster does: once
+/// a run, with the first one's changes and how many more there are. The layers show them whole.
+fn say_credits_changed(s: &mut Session, ids: &[Value]) {
+    let layers = ids.iter().filter_map(|id| s.map().layer(u32::try_from(id.as_u64()?).ok()?));
+    // One of them has a credit on the layer only where its tag can't hold it as it is.
+    let mut changed = layers.filter_map(|l| Some((l.name.clone(), raster::tag_text_loss(l.credit.as_deref()?)?)));
+    let Some((name, note)) = changed.next() else { return };
+    let named = match changed.count() {
+        0 => name,
+        more => format!("{name} and {more} more"),
+    };
+    s.say(note.map_text(|text| format!("{named}: in the GeoTIFF kept with the project, {text}; the layer's credit is whole")));
 }
 
 /// The values held by a raster's first band when it names its classes (firstDate's dates), in
@@ -2431,7 +2668,7 @@ impl ReduceRun {
             if let Some(s) = share.get_mut(k) {
                 *s = got.unwrap_or(0.0);
             }
-            done.fetch_add(1, Ordering::Relaxed);
+            count(done);
             Ok(())
         })?;
         Ok(self.rank_by(&share))
@@ -2798,7 +3035,7 @@ impl ReduceRun {
                 return Err(e);
             }
         }
-        done.fetch_add(1, Ordering::Relaxed);
+        count(done);
         Ok(())
     }
 
@@ -2896,7 +3133,8 @@ impl ReduceRun {
             let outputs = self
                 .groups
                 .iter()
-                .map(|(name, _)| {
+                .enumerate()
+                .map(|(g, (name, _))| {
                     let columns: Vec<Vec<f32>> = slots
                         .by_ref()
                         .take(per)
@@ -2908,7 +3146,7 @@ impl ReduceRun {
                     for (band, asset) in r.bands.iter_mut().zip(self.cube.assets()) {
                         band.name.clone_from(asset);
                     }
-                    Ok(r)
+                    Ok(with_credits(r, self.credits_of(g)))
                 })
                 .collect();
             return with_lost(outputs, self.cube.as_ref());
@@ -2917,13 +3155,16 @@ impl ReduceRun {
             .groups
             .iter()
             .zip(bands)
-            .flat_map(|((name, _), columns)| {
+            .enumerate()
+            .flat_map(|(g, ((name, _), columns))| {
+                let credits = self.credits_of(g);
                 columns.into_iter().map(move |(class, band)| {
                     let name = match class {
                         Some(class) => format!("{name} class {class}"),
                         None => name.clone(),
                     };
                     Raster::new(name, grid.width, height, vec![band], grid.transform, grid.crs, None, raster::ColorHint::Gray, "Float32")
+                        .map(|r| with_credits(r, credits.clone()))
                         .map_err(|e| e.to_string())
                 })
             })
@@ -2933,6 +3174,12 @@ impl ReduceRun {
             name_days(&mut outputs);
         }
         Ok(outputs)
+    }
+
+    /// The credits of the layers of group `g`'s dates.
+    fn credits_of(&self, g: usize) -> Vec<String> {
+        let steps: Vec<usize> = self.steps.iter().zip(&self.group_of).filter(|(_, of)| **of == g).map(|(step, _)| *step).collect();
+        self.cube.credits(&steps)
     }
 
     /// Whether first (or firstDate) leaves out what can't change a cell: a date's piece where each
@@ -3406,12 +3653,17 @@ impl ReduceAsk {
     }
 }
 
-/// `cube.reduce`: the summary computed here (blocking), its progress told where only a shell waits
-/// on it (`rustgis-cli run`), its layers added, each kept in the project as a GeoTIFF.
+/// `cube.reduce`: the summary worked out on a read's thread, or computed here (blocking), its
+/// progress told where only a shell waits on it (`rustgis-cli run`); its layers added, each kept in
+/// the project as a GeoTIFF.
 fn reduce_cmd(s: &mut Session, p: &Value) -> CmdResult {
     // A summary the app worked out off the frame (the web app's, #3883): added if it is still
     // kept, never worked out again here.
     if let Some(added) = ran_added(s, "cube.reduce", p) {
+        return added;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(added) = Worked::land(s, SUMMARISING) {
         return added;
     }
     // A plugin's command the app runs reads a STAC collection off the frame (#3183).
@@ -3467,11 +3719,7 @@ fn cube_choice<'a>(input: &impl super::InputSource, p: &'a Value) -> Result<Cube
         return Ok(CubeChoice::Zarr { layer: None });
     }
     let id = s.layer_id(p)?;
-    let zarr = s
-        .map()
-        .layer(id)
-        .and_then(|l| l.raster.as_ref())
-        .is_some_and(|r| r.time_zarr.is_some() || r.subdataset.as_deref().is_some_and(|d| d.contains('[')));
+    let zarr = s.map().layer(id).and_then(|l| l.raster.as_ref()).is_some_and(rustgis_map::RasterLayer::is_zarr);
     Ok(if zarr { CubeChoice::Zarr { layer: Some(id) } } else { CubeChoice::Bands(id) })
 }
 /// Binds the chosen in-project cube inputs and leaves explicit external locations in frozen parameters.
@@ -3492,6 +3740,21 @@ fn cube_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inpu
 
 #[cfg(test)]
 mod tests {
+    /// A trend or summary read for a catalog entry gone from the list by the time it lands is
+    /// still the one landed; a fresh request looks the entry up.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_landing_trend_does_not_look_its_entry_up_again() {
+        let mut s = crate::Session::new(crate::Project::default());
+        let p = serde_json::json!({"cube": "no-such-entry", "stat": "mean"});
+        for (command, name) in [("cube.trend", super::TRENDING), ("cube.reduce", super::SUMMARISING)] {
+            assert!(super::open_login(&mut s, &p).is_err(), "{command}");
+            let read = super::Worked { made: Err("what was read".into()), said: Vec::new() };
+            let why = super::super::reads::taking(&mut s, name, read, |s| s.run(command, &p)).unwrap_err();
+            assert_eq!(why, "what was read", "{command}");
+        }
+    }
+
     /// Things read one after another with callbacks (#3883): each placed in turn whether answered
     /// at once or later on another thread, 100,000 answered at once without the stack growing, and
     /// none asked for once cancelled, the run ending as cancelled.

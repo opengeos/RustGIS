@@ -20,8 +20,8 @@ use crate::effects::Blend;
 use crate::fills::{FillLayer, FillPattern, GradientPoint, GradientShape, Spread, Stops};
 use crate::symbol_by::{SizeBy, SizeScaling};
 use crate::symbology::{
-    ArrowHalf, ArrowHeads, LineArrow, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MAX_LINE_MARKER_SIZE, MAX_MARKER_INTERVAL,
-    MAX_STROKE_OFFSET, MIN_MARKER_SIZE, Marker, OTHER_VALUES, Placements, range_label,
+    ArrowHalf, ArrowHeads, LineArrow, LineCap, LineGradient, LineJoin, LineMark, LineMarkers, LineStroke, MAX_LINE_MARKER_SIZE,
+    MAX_MARKER_INTERVAL, MAX_STROKE_OFFSET, MIN_MARKER_SIZE, Marker, OTHER_VALUES, Placements, range_label,
 };
 use crate::{Layer, Renderer, Rgba, Symbol};
 
@@ -42,6 +42,8 @@ pub struct Written {
 #[derive(Default)]
 struct Said {
     notes: Notes,
+    /// Whether any symbol layer in the current renderer was written as an `InterpolatedLine`.
+    wrote_interpolated: bool,
 }
 
 impl Said {
@@ -116,8 +118,15 @@ pub fn write_style_within(layer: &Layer, most: usize) -> Result<Option<Written>,
     if !labels::labeling(&mut out, layer, g, &mut said, most) {
         return Ok(None);
     }
-    let _ = writeln!(out, "  <blendMode>{}</blendMode>", blend_mode(layer.blend));
-    out.push_str("  <featureBlendMode>0</featureBlendMode>\n");
+    for (tag, blend, what) in
+        [("blendMode", layer.blend, "the layer's blend"), ("featureBlendMode", layer.feature_blend, "its features' blend")]
+    {
+        let mode = blend_mode(blend).unwrap_or_else(|| {
+            said.approximated(format!("{what}, {}, which QGIS doesn't have, written as Normal", blend.label()));
+            0
+        });
+        let _ = writeln!(out, "  <{tag}>{mode}</{tag}>");
+    }
     // (A transparency that isn't a number, which no command sets, is written opaque, and said.)
     let opacity = layer.opacity();
     if opacity.is_nan() {
@@ -226,6 +235,9 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
             keep_order,
             ..
         } => {
+            if layer.renderer.heading().is_some() {
+                said.dropped("the heading over its classes in the Layers pane, which a QGIS style doesn't hold");
+            }
             let attr = match expression {
                 Some(e) => {
                     if super::to_sql(e).as_deref() != Some(e.trim()) {
@@ -462,6 +474,8 @@ struct SymbolLayer {
     by: Vec<(&'static str, Setting)>,
     /// Whether a point's mark turns with the layer's [`Layer::marker_rotation`].
     turns: bool,
+    /// The colours an interpolated line's ramp runs between, from the value 0 to 1.
+    ramp: Option<LineGradient>,
 }
 
 /// A symbol of `g`'s kind: `s` drawn with the stacked `strokes` (a line's) or `fills` (a
@@ -539,6 +553,9 @@ fn data_defined(
             "its {} from fields or expressions, kept but not drawn (RustGIS doesn't draw them on {on}), which a QGIS style can't keep undrawn",
             joined(&undrawn)
         ));
+    }
+    if g == GeometryType::Polyline && by.sets_gradient() {
+        said.dropped("the colours of its gradients from expressions, which a QGIS style written by RustGIS doesn't hold yet");
     }
     // A field's angle: QGIS's clockwise, minus for one counterclockwise.
     let turn = layer.marker_rotation.as_ref().filter(|_| points).map(|r| {
@@ -801,6 +818,9 @@ fn symbol_xml(kind: &str, layers: &[SymbolLayer], indent: usize) -> String {
         for (k, v) in &l.props {
             let _ = writeln!(out, "{pad}      <Option name=\"{k}\" type=\"QString\" value=\"{}\"/>", esc(v));
         }
+        if let Some(g) = l.ramp {
+            color_ramp(&mut out, &format!("{pad}      "), g);
+        }
         let _ = writeln!(out, "{pad}    </Option>");
         if !l.by.is_empty() {
             outer::settings(&mut out, &format!("{pad}    "), "data_defined_properties", &l.by);
@@ -814,6 +834,38 @@ fn symbol_xml(kind: &str, layers: &[SymbolLayer], indent: usize) -> String {
     out
 }
 
+/// An interpolated line's colour ramp between two colours, as QGIS keeps one: its colours by value,
+/// and the ramp they were made from, which its dialog shows.
+fn color_ramp(out: &mut String, pad: &str, g: LineGradient) {
+    let (from, to) = (color(g.from), color(g.to));
+    let _ = writeln!(out, "{pad}<Option name=\"color_ramp_shader\" type=\"Map\">");
+    for (k, v) in [("classification_mode", 1), ("label_precision", 6), ("type", 0), ("value_out_of_range", 0)] {
+        let _ = writeln!(out, "{pad}  <Option name=\"color_ramp_shader_{k}\" type=\"int\" value=\"{v}\"/>");
+    }
+    for (k, v) in [("minimum", 0), ("maximum", 1)] {
+        let _ = writeln!(out, "{pad}  <Option name=\"color_ramp_shader_{k}_value\" type=\"double\" value=\"{v}\"/>");
+    }
+    let _ = writeln!(out, "{pad}  <Option name=\"color_ramp_shader_items_list\" type=\"List\">");
+    for (v, c) in [(0, &from), (1, &to)] {
+        let _ = writeln!(out, "{pad}    <Option type=\"Map\">");
+        let _ = writeln!(out, "{pad}      <Option name=\"color\" type=\"QString\" value=\"{c}\"/>");
+        let _ = writeln!(out, "{pad}      <Option name=\"label\" type=\"QString\" value=\"{v}\"/>");
+        let _ = writeln!(out, "{pad}      <Option name=\"value\" type=\"double\" value=\"{v}\"/>");
+        let _ = writeln!(out, "{pad}    </Option>");
+    }
+    let _ = writeln!(out, "{pad}  </Option>");
+    let _ = writeln!(out, "{pad}  <Option name=\"color_ramp_source\" type=\"Map\">");
+    let _ = writeln!(out, "{pad}    <Option name=\"name\" type=\"QString\" value=\"\"/>");
+    let _ = writeln!(out, "{pad}    <Option name=\"properties\" type=\"Map\">");
+    for (k, v) in [("color1", from.as_str()), ("color2", &to), ("discrete", "0"), ("rampType", "gradient")] {
+        let _ = writeln!(out, "{pad}      <Option name=\"{k}\" type=\"QString\" value=\"{v}\"/>");
+    }
+    let _ = writeln!(out, "{pad}    </Option>");
+    let _ = writeln!(out, "{pad}    <Option name=\"type\" type=\"QString\" value=\"gradient\"/>");
+    let _ = writeln!(out, "{pad}  </Option>");
+    let _ = writeln!(out, "{pad}</Option>");
+}
+
 /// Whether Unique Values' classes, sorted as RustGIS sorts them, are in another order than listed.
 fn sorted_differently(r: &Renderer) -> bool {
     let mut sorted = r.clone();
@@ -825,6 +877,13 @@ fn sorted_differently(r: &Renderer) -> bool {
 
 /// Said of a marker smaller than RustGIS draws one.
 const SMALLEST: &str = "markers smaller than a point, written at a point, as RustGIS draws them";
+
+/// Says a gradient that a stroke of markers or an arrow keeps, which isn't drawn.
+fn undrawn_gradient(st: &LineStroke, said: &mut Said) {
+    if st.gradient.is_some() {
+        said.dropped("its colour gradients on markers or arrows, kept but not drawn, which a QGIS style can't keep undrawn");
+    }
+}
 
 /// A point's marker, or its stacked marks (`marks`, a point layer's strokes of markers), bottom
 /// first, each a marker layer of its own as Import QGIS Style reads them back: drawn in place of
@@ -841,6 +900,7 @@ fn marker_layers(levels: bool, s: &Symbol, marks: &[LineStroke], said: &mut Said
     let mut out = Vec::new();
     for (i, st) in marks.iter().enumerate() {
         let Some(m) = st.markers else { continue };
+        undrawn_gradient(st, said);
         let width = st.width.unwrap_or(s.stroke_width).max(0.0);
         let fill = st.color.unwrap_or(s.fill);
         let size = mark_size(&m);
@@ -936,7 +996,7 @@ fn marker_layer(s: &Symbol, said: &mut Said) -> SymbolLayer {
             "SimpleMarker"
         }
     };
-    SymbolLayer { class, pass: 0, props, inner: None, by: Vec::new(), turns: true }
+    SymbolLayer { class, pass: 0, props, inner: None, by: Vec::new(), turns: true, ramp: None }
 }
 
 /// A line's strokes, bottom first: its stacked strokes, or its symbol's line.
@@ -947,9 +1007,27 @@ fn line_layers(levels: bool, s: &Symbol, strokes: &[LineStroke], said: &mut Said
     for (i, st) in strokes.iter().enumerate() {
         let pass = if levels { st.level.unwrap_or_else(|| u8::try_from(i).unwrap_or(u8::MAX)) } else { 0 };
         if st.markers.is_none() && st.arrow.is_none() {
-            out.push(SymbolLayer { class: "SimpleLine", pass, props: simple_line(st, s), inner: None, by: Vec::new(), turns: true });
+            if let Some(g) = st.fade().filter(|g| g.from != g.to) {
+                if st.dash.is_none() && st.offset == 0.0 {
+                    out.push(interpolated_line(st, g, s, pass, said));
+                    continue;
+                }
+                said.approximated(
+                    "its colour gradients along dashed or offset lines, written in the colour halfway along (QGIS's interpolated line has neither)",
+                );
+            }
+            out.push(SymbolLayer {
+                class: "SimpleLine",
+                pass,
+                props: simple_line(st, s),
+                inner: None,
+                by: Vec::new(),
+                turns: true,
+                ramp: None,
+            });
             continue;
         }
+        undrawn_gradient(st, said);
         // A stroke of an arrow and markers draws both, the arrow under them: two layers at its
         // level, read back as two strokes.
         if let Some(a) = st.arrow {
@@ -960,6 +1038,26 @@ fn line_layers(levels: bool, s: &Symbol, strokes: &[LineStroke], said: &mut Said
         }
     }
     out
+}
+
+/// A stroke that fades along its line (`g`) as QGIS's interpolated line: a value from 0 at its first
+/// vertex to 1 at its last, coloured by a ramp between the two colours.
+fn interpolated_line(st: &LineStroke, g: LineGradient, s: &Symbol, pass: u8, said: &mut Said) -> SymbolLayer {
+    said.wrote_interpolated = true;
+    if st.cap != LineCap::Round || st.join != LineJoin::Round {
+        said.approximated("the caps and joins of its lines that fade, which QGIS's interpolated line has no setting for");
+    }
+    let (halfway, w) = st.resolve(s);
+    let props = vec![
+        ("coloring_method", "1".into()),
+        // What QGIS shows with the ramp turned off: the stroke's own colour, where it keeps one.
+        ("single_color", color(st.color.unwrap_or(halfway))),
+        ("line_width", mm(w)),
+        ("line_width_unit", "MM".into()),
+        ("width_varying_is_variable_width", "0".into()),
+    ];
+    let by = [("lineStartColorValue", "0"), ("lineEndColorValue", "1")].map(|(k, v)| (k, Setting::Expression(v.into()))).into();
+    SymbolLayer { class: "InterpolatedLine", pass, props, inner: None, by, turns: true, ramp: Some(g) }
 }
 
 /// QGIS's names for where marks go along a line, as Import QGIS Style reads them.
@@ -1010,8 +1108,16 @@ fn marks_along(st: &LineStroke, m: LineMarkers, s: &Symbol, pass: u8, said: &mut
                     }
                 }
             }
-            let inner = SymbolLayer { class: "SimpleLine", pass: 0, props: line, inner: None, by: Vec::new(), turns: true };
-            SymbolLayer { class: "HashLine", pass, props, inner: Some(symbol_xml("line", &[inner], 8)), by: Vec::new(), turns: true }
+            let inner = SymbolLayer { class: "SimpleLine", pass: 0, props: line, inner: None, by: Vec::new(), turns: true, ramp: None };
+            SymbolLayer {
+                class: "HashLine",
+                pass,
+                props,
+                inner: Some(symbol_xml("line", &[inner], 8)),
+                by: Vec::new(),
+                turns: true,
+                ramp: None,
+            }
         }
         LineMark::Marker(shape) => {
             let outline = m.outline.filter(|o| o.a() > 0 && w > 0.0);
@@ -1033,7 +1139,15 @@ fn marks_along(st: &LineStroke, m: LineMarkers, s: &Symbol, pass: u8, said: &mut
                     *value = num(f64::from(m.angle));
                 }
             }
-            SymbolLayer { class: "MarkerLine", pass, props, inner: Some(symbol_xml("marker", &[inner], 8)), by: Vec::new(), turns: true }
+            SymbolLayer {
+                class: "MarkerLine",
+                pass,
+                props,
+                inner: Some(symbol_xml("marker", &[inner], 8)),
+                by: Vec::new(),
+                turns: true,
+                ramp: None,
+            }
         }
     }
 }
@@ -1087,16 +1201,17 @@ fn arrow_line(st: &LineStroke, a: LineArrow, s: &Symbol, pass: u8) -> SymbolLaye
         ("outline_width_unit", "MM".into()),
         ("joinstyle", "miter".into()),
     ];
-    let inner = SymbolLayer { class: "SimpleFill", pass: 0, props: fill, inner: None, by: Vec::new(), turns: true };
-    SymbolLayer { class: "ArrowLine", pass, props, inner: Some(symbol_xml("fill", &[inner], 8)), by: Vec::new(), turns: true }
+    let inner = SymbolLayer { class: "SimpleFill", pass: 0, props: fill, inner: None, by: Vec::new(), turns: true, ramp: None };
+    SymbolLayer { class: "ArrowLine", pass, props, inner: Some(symbol_xml("fill", &[inner], 8)), by: Vec::new(), turns: true, ramp: None }
 }
 
 /// A simple line's settings for the stroke `st` of a symbol `s` (whose colour and width it takes
 /// where it has none of its own).
 fn simple_line(st: &LineStroke, s: &Symbol) -> Vec<(&'static str, String)> {
+    let (c, w) = st.resolve(s);
     let mut props = vec![
-        ("line_color", color(st.color.unwrap_or(s.stroke))),
-        ("line_width", mm(st.width.unwrap_or(s.stroke_width))),
+        ("line_color", color(c)),
+        ("line_width", mm(w)),
         ("line_width_unit", "MM".into()),
         ("line_style", "solid".into()),
         ("offset", mm(st.offset)),
@@ -1149,7 +1264,7 @@ fn fill_layers(layer: &Layer, s: &Symbol, fills: &[FillLayer], said: &mut Said) 
         let mut props = vec![("color", color(s.fill)), ("style", if s.fill.a() == 0 { "no" } else { "solid" }.into())];
         outline(&mut props);
         let pass = if levels { layer.fill_outline_level.unwrap_or(0) } else { 0 };
-        return vec![SymbolLayer { class: "SimpleFill", pass, props, inner: None, by: Vec::new(), turns: true }];
+        return vec![SymbolLayer { class: "SimpleFill", pass, props, inner: None, by: Vec::new(), turns: true, ramp: None }];
     }
     let mut out = Vec::new();
     let mut top = 0;
@@ -1168,6 +1283,7 @@ fn fill_layers(layer: &Layer, s: &Symbol, fills: &[FillLayer], said: &mut Said) 
                     inner: None,
                     by: Vec::new(),
                     turns: true,
+                    ramp: None,
                 };
                 let props = vec![
                     ("angle", num(f64::from(angle))),
@@ -1251,13 +1367,13 @@ fn fill_layers(layer: &Layer, s: &Symbol, fills: &[FillLayer], said: &mut Said) 
                 ("ShapeburstFill", props, None)
             }
         };
-        out.push(SymbolLayer { class, pass, props, inner, by: Vec::new(), turns: true });
+        out.push(SymbolLayer { class, pass, props, inner, by: Vec::new(), turns: true, ramp: None });
     }
     // The outline over the fills: at its own level where the layer gives one, else with the top fill.
     let mut props = vec![("color", color(Rgba::TRANSPARENT)), ("style", "no".to_string())];
     outline(&mut props);
     let pass = if levels { layer.fill_outline_level.unwrap_or(top) } else { 0 };
-    out.push(SymbolLayer { class: "SimpleFill", pass, props, inner: None, by: Vec::new(), turns: true });
+    out.push(SymbolLayer { class: "SimpleFill", pass, props, inner: None, by: Vec::new(), turns: true, ramp: None });
     out
 }
 
@@ -1282,17 +1398,22 @@ fn ramp(first: Rgba, last: Rgba, stops: &Stops, discrete: bool) -> Vec<(&'static
     props
 }
 
-/// QGIS's number for a blending mode, as its style files hold it (and Import QGIS Style reads it).
-fn blend_mode(b: Blend) -> u8 {
-    match b {
+/// QGIS's number for a blending mode, as its style files hold it (and Import QGIS Style reads it);
+/// `None` for one QGIS doesn't have.
+fn blend_mode(b: Blend) -> Option<u8> {
+    Some(match b {
         Blend::Normal => 0,
         Blend::Lighten => 1,
         Blend::Screen => 2,
+        Blend::Add => 4,
         Blend::Darken => 5,
         Blend::Multiply => 6,
         Blend::Overlay => 8,
+        Blend::SoftLight => 9,
+        Blend::HardLight => 10,
         Blend::Difference => 11,
-    }
+        Blend::Color | Blend::Luminosity => return None,
+    })
 }
 
 /// QGIS's `layerGeometryType`: 0 points, 1 lines, 2 polygons.

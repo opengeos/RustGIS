@@ -24,10 +24,12 @@ mod legend_heat;
 mod legend_hidden;
 mod legend_left_out;
 mod legend_levels;
+mod legend_line_patch;
 mod legend_own_patch;
 mod legend_patch;
 mod legend_patch_shape;
 mod legend_row;
+mod legend_scaling;
 mod legend_wrap;
 mod line_curve;
 mod map_graticule;
@@ -1170,6 +1172,8 @@ fn layout_text_clipping_uses_ink_and_visibility() {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            line_patch: Default::default(),
+            scaling: Default::default(),
             wrap_width: None,
             font: Default::default(),
             font_name: None,
@@ -1242,6 +1246,8 @@ fn legend_page(url: &str) -> (Layout, Vec<Map>) {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            line_patch: Default::default(),
+            scaling: Default::default(),
             wrap_width: None,
             font: Default::default(),
             font_name: None,
@@ -1370,6 +1376,8 @@ fn an_svg_export_gives_up_on_held_legends_at_one_deadline() {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            line_patch: Default::default(),
+            scaling: Default::default(),
             wrap_width: None,
             font: Default::default(),
             font_name: None,
@@ -1479,6 +1487,30 @@ fn only_an_on_page_legend_is_waited_for_by_the_redraw() {
     assert!(fetch.try_recv().is_err(), "nor is its picture asked for");
     page.element_mut(legend).unwrap().x = 10.0;
     assert!(legends_pending(&page, &maps), "on the page, its picture is on its way");
+    fetch.recv_timeout(std::time::Duration::from_secs(5)).unwrap()(Ok(red_picture()));
+}
+
+/// The redraw waits for the pictures of the web tile layers the legend's frame shows by its theme
+/// (#4887), not of those the map shows.
+#[test]
+fn the_redraw_waits_for_the_pictures_of_the_frame_s_theme() {
+    let url = "https://tiles.test/waits/theme-legend.png";
+    let fetch = crate::tiles::tests::hold_fetch(url);
+    let (mut page, mut maps) = legend_page(url);
+    let shown = maps[0].record_theme("Shown".into()).unwrap();
+    maps[0].tiles.iter_mut().for_each(|t| t.visible = false);
+    let hidden = maps[0].record_theme("Hidden".into()).unwrap();
+    maps[0].themes = vec![shown, hidden];
+    let mut follow = |name: Option<&str>| {
+        let ElementKind::MapFrame { theme, .. } = &mut page.elements[0].kind else { panic!("the frame") };
+        *theme = name.map(Into::into);
+        page.clone()
+    };
+    assert!(!legends_pending(&follow(None), &maps), "the map hides it");
+    assert!(fetch.try_recv().is_err(), "nor is its picture asked for");
+    assert!(legends_pending(&follow(Some("Shown")), &maps), "the theme shows it");
+    maps[0].tiles.iter_mut().for_each(|t| t.visible = true);
+    assert!(!legends_pending(&follow(Some("Hidden")), &maps), "the theme hides it");
     fetch.recv_timeout(std::time::Duration::from_secs(5)).unwrap()(Ok(red_picture()));
 }
 
@@ -2069,6 +2101,7 @@ fn frame_coverage_leaves_out_layers_that_only_outline() {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
     assert!(!only_outlines(l), "No Fill's symbols leave a class's stacked fill drawn");
     l.no_fill = Some(rustgis_map::NoFill::Override);
@@ -2136,6 +2169,7 @@ fn frame_coverage_leaves_out_one_colour_fills_beside_classes() {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
     }
     let beside_classes = count(&mut map);
@@ -2170,6 +2204,7 @@ fn frame_coverage_leaves_out_one_colour_fills_beside_classes() {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
     }
     let drawn = |map: &mut Map, judged: (f64, f64)| {
@@ -2210,6 +2245,7 @@ fn a_legends_rows_go_into_columns() {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
     }
     let opts = || LegendOptions {
@@ -2318,6 +2354,7 @@ fn classed_point_map(classes: Vec<(String, rustgis_map::Symbol)>, small: rustgis
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
     })
 }
@@ -2458,6 +2495,7 @@ fn point_rows_map(n: usize, symbol_size: Option<f64>) -> Map {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
     }
     map
@@ -2673,6 +2711,7 @@ fn layer_names_can_be_left_off_a_legend() {
             show_counts: false,
             sizes: Default::default(),
             patch: (16.0, 9.0),
+            scaling: Default::default(),
             font: Default::default(),
             styles: Default::default(),
             wrap: None,
@@ -2792,6 +2831,8 @@ fn fit_page(map: Map, (w, h): (f64, f64), (columns, fit): (usize, LegendFit), (t
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            line_patch: Default::default(),
+            scaling: Default::default(),
             wrap_width: None,
             font: Default::default(),
             font_name: None,
@@ -2828,6 +2869,7 @@ fn a_legends_fit_is_the_same_at_every_resolution() {
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
+        scaling: Default::default(),
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
@@ -2880,6 +2922,7 @@ fn a_fitted_legend_exports_as_a_manual_legend_of_its_fitted_size() {
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
+        scaling: Default::default(),
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
@@ -3262,6 +3305,7 @@ fn a_legend_measured_in_its_own_columns_lays_out_only_those() {
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
+        scaling: Default::default(),
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
@@ -3304,6 +3348,7 @@ fn a_legend_shows_a_layers_label() {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
     }
     let labels =
@@ -3419,6 +3464,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
     }
     // How far down the legend draws, in pixels.
@@ -3612,6 +3658,7 @@ fn colorbar_layout(map: &Map, orientation: Orientation, reverse: bool, title: &s
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3664,6 +3711,7 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
         z_adjust: None,
         tones: None,
         rock_hachures: None,
+        stops: None,
     };
     for shadow in [0.0, 1.0] {
         let map = ramp_map(relief(shadow), rustgis_map::raster::Stretch::MinMax);
@@ -3859,6 +3907,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             z_adjust: None,
             tones: None,
             rock_hachures: None,
+            stops: None,
         };
         let mut m = Map::new(name.clone());
         assert_eq!(m.add_raster("dem", copy), 1);
@@ -3878,6 +3927,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3947,6 +3997,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             z_adjust: None,
             tones: None,
             rock_hachures: None,
+            stops: None,
         };
         let mut m = Map::new("m");
         assert_eq!(m.add_raster("dem", rl), 1);
@@ -3966,6 +4017,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -4017,6 +4069,7 @@ fn a_reliefs_aerial_perspective_lightens_its_page() {
             z_adjust: None,
             tones: None,
             rock_hachures: None,
+            stops: None,
         };
         let map = ramp_map(relief, rustgis_map::raster::Stretch::MinMax);
         colorbar_page(&map, Orientation::Horizontal, false, "").data().iter().map(|c| u64::from(*c)).sum::<u64>()
@@ -4063,6 +4116,7 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             z_adjust: None,
             tones: None,
             rock_hachures: None,
+            stops: None,
         };
         let mut m = Map::new("m");
         assert_eq!(m.add_raster("dem", rl), 1);
@@ -4082,6 +4136,7 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -4171,6 +4226,7 @@ fn a_reliefs_adjusted_z_factor_grows_with_layout_frame_scale_while_cast_shadows_
             z_adjust,
             tones: None,
             rock_hachures: None,
+            stops: None,
         };
         let shadows = rl.cast_shadows(true, (0, 0), || {});
         let mut m = Map::new("m");
@@ -4191,6 +4247,7 @@ fn a_reliefs_adjusted_z_factor_grows_with_layout_frame_scale_while_cast_shadows_
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -4349,7 +4406,7 @@ fn a_legend_lists_a_classified_rasters_classes() {
     assert!(legend_rows(&map, None, &opts).is_empty());
     // A raster on a ramp: a colorbar keys it, the legend doesn't list it.
     let ramp = ramp_map(
-        rustgis_map::raster::RasterRenderer::Stretch { band: 0, ramp: rustgis_map::Ramp::Harbour, invert: false },
+        rustgis_map::raster::RasterRenderer::Stretch { band: 0, ramp: rustgis_map::Ramp::Harbour, invert: false, stops: None },
         rustgis_map::raster::Stretch::MinMax,
     );
     assert!(legend_rows(&ramp, None, &opts).is_empty() && shown_legends(&ramp, 1e6, false, &Env::default(), None).is_empty());
@@ -4385,6 +4442,7 @@ fn indicator_page(color: Rgba, width: f64) -> Pixmap {
         more_extents: Vec::new(),
         extent_numbers: false,
         hide_graticule: false,
+        theme: None,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -4724,6 +4782,7 @@ fn a_wrapped_text_past_its_last_drawn_line_is_reported_cut() {
     assert_eq!(
         loss,
         vec![TextLoss {
+            flow: None,
             id,
             name: "Note".into(),
             left_out: 1,
@@ -4753,6 +4812,7 @@ fn a_text_counts_the_lines_left_out_of_its_box() {
     assert_eq!(
         loss,
         vec![TextLoss {
+            flow: None,
             id,
             name: "Note".into(),
             left_out: 3,
@@ -4816,6 +4876,7 @@ fn a_text_past_the_pages_edge_is_told_with_its_advice() {
     }
     // A text that doesn't cross says nothing, whatever else is lost.
     let inside = TextLoss {
+        flow: None,
         id,
         name: "Note".into(),
         left_out: 1,
@@ -4886,6 +4947,7 @@ fn a_long_text_counts_every_line_left_out() {
     assert_eq!(
         loss,
         vec![TextLoss {
+            flow: None,
             id,
             name: "Note".into(),
             left_out: 2999,
@@ -4906,6 +4968,7 @@ fn a_long_text_counts_every_line_left_out() {
     assert_eq!(
         loss,
         vec![TextLoss {
+            flow: None,
             id,
             name: "Note".into(),
             left_out: 50,
@@ -4927,6 +4990,7 @@ fn a_long_text_counts_every_line_left_out() {
     assert_eq!(
         text_losses(&l, &[], 96.0, &info),
         vec![TextLoss {
+            flow: None,
             id,
             name: "Note".into(),
             left_out: 1,
@@ -5327,9 +5391,10 @@ fn a_text_cut_at_the_most_lines_it_draws_starts_at_the_top() {
 ",
         )
     };
-    assert_eq!(text_shift(TextVAlign::Bottom, 5000.0, 10.0, &text(201), 1.0), 0.0);
-    assert_eq!(text_shift(TextVAlign::Bottom, 5000.0, 10.0, &text(200), 1.0), block_shift(TextVAlign::Bottom, 5000.0, 10.0, 200, 1.0));
-    assert!(text_shift(TextVAlign::Bottom, 5000.0, 10.0, &text(200), 1.0) > 0.0);
+    let shift = |n| text_shift(TextVAlign::Bottom, 5000.0, 10.0, Words::plain(&text(n)), 1.0);
+    assert_eq!(shift(201), 0.0);
+    assert_eq!(shift(200), block_shift(TextVAlign::Bottom, 5000.0, 10.0, 200.0));
+    assert!(shift(200) > 0.0);
 }
 
 /// The cut-off check steps by the spaced pitch, as the page draws: a wider spacing leaves lines
@@ -5458,9 +5523,9 @@ fn hostile_text_block_settings_draw_clamped() {
         (TextVAlign::Bottom, f64::INFINITY, 10.0, 1.0),
         (TextVAlign::Invalid, 100.0, 10.0, 1.0),
     ] {
-        assert_eq!(block_shift(v, box_h, px, 3, ls), 0.0, "{v:?} {box_h} {px} {ls}");
+        assert_eq!(block_shift(v, box_h, px, 1.0 + 2.0 * ls), 0.0, "{v:?} {box_h} {px} {ls}");
     }
-    assert_eq!(block_shift(TextVAlign::Bottom, 100.0, 10.0, 0, 1.0), 0.0, "no line");
+    assert_eq!(block_shift(TextVAlign::Bottom, 100.0, 10.0, 0.0), 0.0, "no line");
     let info = PageInfo::default();
     let draw = |v, ls| render(&block_page("one\ntwo", 60.0, &|k| set_block(k, v, ls, TextCase::Invalid)), &mut [], 96.0, &info).unwrap();
     assert_eq!(draw(TextVAlign::Invalid, f64::NAN).data(), draw(TextVAlign::Top, 1.0).data());
@@ -5511,6 +5576,7 @@ fn a_map_frame_border_takes_its_colour_and_width_or_none() {
                 more_extents: Vec::new(),
                 extent_numbers: false,
                 hide_graticule: false,
+                theme: None,
                 border_color,
                 border_width,
                 bearing: 0.0,
@@ -5579,6 +5645,7 @@ fn an_extent_indicator_on_a_globe_lands_on_the_area() {
         more_extents: Vec::new(),
         extent_numbers: false,
         hide_graticule: false,
+        theme: None,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5634,6 +5701,7 @@ fn a_frame_on_the_globe_is_outlined_by_what_it_shows() {
         more_extents: Vec::new(),
         extent_numbers: false,
         hide_graticule: false,
+        theme: None,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5694,6 +5762,7 @@ fn a_frame_partly_off_the_globe_is_outlined_without_a_chord() {
         more_extents: Vec::new(),
         extent_numbers: false,
         hide_graticule: false,
+        theme: None,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5775,6 +5844,7 @@ fn a_globe_frame_across_the_antimeridian_is_outlined_in_one_piece() {
         more_extents: Vec::new(),
         extent_numbers: false,
         hide_graticule: false,
+        theme: None,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5825,6 +5895,7 @@ fn outline_on(map: Map, source: (Coord, f64, f64, f64), locator: Map, view: (Coo
         more_extents: Vec::new(),
         extent_numbers: false,
         hide_graticule: false,
+        theme: None,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -6081,6 +6152,7 @@ fn a_flat_frame_wider_than_the_world_is_outlined_where_it_is() {
         more_extents: Vec::new(),
         extent_numbers: false,
         hide_graticule: false,
+        theme: None,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -6209,6 +6281,8 @@ fn a_legends_title_lines_past_its_box_are_left_out_and_said() {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            line_patch: Default::default(),
+            scaling: Default::default(),
             wrap_width: None,
             one_row: false,
             column_breaks: Default::default(),
@@ -6287,6 +6361,8 @@ fn a_legends_subtitle_is_checked_under_its_wrapped_title() {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            line_patch: Default::default(),
+            scaling: Default::default(),
             wrap_width: None,
             one_row: false,
             column_breaks: Default::default(),
@@ -6347,6 +6423,8 @@ fn a_legends_wrapped_title_leaves_its_subtitle_room_in_the_box() {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            line_patch: Default::default(),
+            scaling: Default::default(),
             wrap_width: None,
             one_row: false,
             column_breaks: Default::default(),
@@ -6423,6 +6501,8 @@ fn a_transparent_legends_title_is_not_lost_text() {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            line_patch: Default::default(),
+            scaling: Default::default(),
             wrap_width: None,
             one_row: false,
             column_breaks: Default::default(),
@@ -6529,7 +6609,7 @@ fn a_colorbars_long_title_leaves_its_bar_room_for_labels() {
 #[test]
 fn a_colorbars_labels_left_out_are_said() {
     let map = ramp_map(
-        rustgis_map::raster::RasterRenderer::Stretch { band: 0, ramp: rustgis_map::Ramp::Thermal, invert: false },
+        rustgis_map::raster::RasterRenderer::Stretch { band: 0, ramp: rustgis_map::Ramp::Thermal, invert: false, stops: None },
         rustgis_map::raster::Stretch::MinMax,
     );
     let info = PageInfo::default();
@@ -6706,7 +6786,7 @@ fn a_colorbars_title_lines_past_its_bottom_are_left_out_and_said() {
     assert!(lowest.is_some_and(|y| y <= 30), "ink down to {lowest:?}, past the colorbar's bottom at 30");
     // On a page, in a frame whose map has a raster on a ramp.
     let map = ramp_map(
-        rustgis_map::raster::RasterRenderer::Stretch { band: 0, ramp: rustgis_map::Ramp::Thermal, invert: false },
+        rustgis_map::raster::RasterRenderer::Stretch { band: 0, ramp: rustgis_map::Ramp::Thermal, invert: false, stops: None },
         rustgis_map::raster::Stretch::MinMax,
     );
     let mut l = Layout::new("Page", 120.0, 90.0);
@@ -6743,7 +6823,7 @@ fn a_colorbars_title_lines_past_its_bottom_are_left_out_and_said() {
 fn colorbars_draw_the_raster_colour_scale() {
     use rustgis_map::raster::{RasterRenderer, Stretch};
     let ramp = rustgis_map::Ramp::Thermal;
-    let map = ramp_map(RasterRenderer::Stretch { band: 0, ramp: ramp.clone(), invert: false }, Stretch::MinMax);
+    let map = ramp_map(RasterRenderer::Stretch { band: 0, ramp: ramp.clone(), invert: false, stops: None }, Stretch::MinMax);
     let k = PT_PER_MM;
     // A row through the bar, near its top edge (the labels are below it).
     let y = (12.0 * k) as u32;
@@ -6819,6 +6899,7 @@ fn colorbars_draw_the_raster_colour_scale() {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -6956,6 +7037,7 @@ fn grid_page(grid: rustgis_map::layout::Grid) -> Pixmap {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -7003,6 +7085,7 @@ fn winterthur_page(grid: rustgis_map::layout::Grid, projection: rustgis_map::Pro
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -7311,6 +7394,7 @@ fn a_measured_grid_on_the_globe_seen_whole_is_drawn() {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -7351,6 +7435,7 @@ fn a_grid_on_the_globe_is_drawn_on_it() {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -7663,8 +7748,15 @@ fn a_text_graphic_in_a_tilted_frame_is_drawn_over_a_grid_label() {
                 );
             }
         }
-        let over =
-            FrameOver { grids: std::slice::from_ref(&grid), comma: false, sections: &[], fills: &[], shape: None, hide_graticule: false };
+        let over = FrameOver {
+            grids: std::slice::from_ref(&grid),
+            comma: false,
+            sections: &[],
+            fills: &[],
+            shape: None,
+            hide_graticule: false,
+            shaped_by_selection: None,
+        };
         let canvas =
             frame_canvas(&mut m, &view, false, (&mut false, &mut false), over, &mut None, &mut false, &Env::default()).unwrap().unwrap();
         canvas.pixmap().clone()
@@ -8989,6 +9081,7 @@ fn colour_test_page() -> (Vec<Map>, Layout, u32) {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -9244,6 +9337,7 @@ fn a_shortened_or_left_out_unit_label_is_said() {
     // Not even a letter of it fits after the bar's last label in a box this narrow.
     assert_eq!(cut(20.0, Some(&long), UnitLabelPosition::AfterLabels), Some(UnitLabelCut::LeftOut));
     let loss = |name: &str, unit_label| TextLoss {
+        flow: None,
         id: 1,
         name: name.into(),
         left_out: 0,
@@ -9757,6 +9851,7 @@ fn a_legend_draws_a_point_as_the_map_does() {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
     });
     let got = point_legend(&map);
@@ -10278,6 +10373,7 @@ fn a_legend_draws_a_polygons_stacked_fills() {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
     });
     let pm = point_legend(&map);
@@ -10473,6 +10569,7 @@ fn a_legend_draws_a_class_with_its_own_marks() {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
     });
     let got = point_legend(&map);
@@ -10644,6 +10741,7 @@ fn a_class_row_takes_the_wide_column_in_a_legends_size() {
             keep_order: false,
             off: Default::default(),
             other_off: false,
+            heading: None,
         };
     });
     // The layer's name over the class: a row of 15 and one of 48, 6 + 48 + 6 before its label.
@@ -11038,6 +11136,7 @@ fn frame_kind_with(center: Coord, scale: f64, shape: FrameShape, sections: Vec<S
         more_extents: Vec::new(),
         extent_numbers: false,
         hide_graticule: false,
+        theme: None,
         border_color: FRAME_BORDER_COLOR,
         border_width: FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -11180,6 +11279,7 @@ fn section_lines_are_drawn_over_their_frame() {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -11358,6 +11458,7 @@ fn a_legend_labels_a_layers_classes_itself() {
             show_counts: false,
             sizes: Default::default(),
             patch: (16.0, 9.0),
+            scaling: Default::default(),
             font: Default::default(),
             styles: Default::default(),
             wrap: None,
@@ -12713,6 +12814,7 @@ fn a_page_takes_a_scaled_profiles_width_from_the_frames_scale_as_it_is() {
     let ground = line.ground_length_m().unwrap();
     let kind = ElementKind::MapFrame {
         map: "Map".into(),
+        theme: None,
         center: Coord::new(0.0, 0.0),
         scale: 1e6,
         shape: FrameShape::Rectangle,

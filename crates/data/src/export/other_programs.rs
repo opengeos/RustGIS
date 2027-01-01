@@ -460,6 +460,43 @@ fn duckdb_reads_every_shape_of_our_exports_in_place() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// GDAL takes a table's whole-number `fid` field as its key, with each row's value; one that can't be
+/// the key is a field beside the new one (#6293).
+#[test]
+fn gdal_reads_the_key_of_our_geopackage_tables() {
+    if !crate::source::gdal::test_runs().unwrap() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (keys, key, fields) in [([9, -2], "fid", vec!["name"]), ([7, 7], "fid_1", vec!["name", "fid"])] {
+        let mut ds =
+            Dataset::new("owners", GeometryType::None, vec![Field::new("name", FieldType::Text), Field::new("fid", FieldType::Integer)]);
+        for (name, fid) in ["Ann", "Bo"].into_iter().zip(keys) {
+            ds.push_next(None, vec![Value::Text(name.into()), Value::Int(fid)]);
+        }
+        let path = dir.path().join(format!("{key}.gpkg"));
+        crate::io::write_path(&ds, &path).unwrap();
+        let out =
+            Command::new(crate::source::gdal::program("ogrinfo").unwrap()).args(["-json", "-features", "-ro"]).arg(&path).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let read: Json = serde_json::from_slice(&out.stdout).unwrap();
+        let layer = &read["layers"][0];
+        assert_eq!(layer["fidColumnName"], key);
+        assert_eq!(layer["fields"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect::<Vec<_>>(), fields);
+        let mut rows: Vec<_> = layer["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let fid = if key == "fid" { &f["fid"] } else { &f["properties"]["fid"] };
+                (f["properties"]["name"].as_str().unwrap().to_string(), fid.as_i64().unwrap())
+            })
+            .collect();
+        rows.sort();
+        assert_eq!(rows, [("Ann".to_string(), keys[0]), ("Bo".to_string(), keys[1])]);
+    }
+}
+
 /// GDAL finds each height of a GeoJSON at its own vertex: of several parts, of a hole, of 0 and of
 /// vertices at one place. A vertex without a height is written with two numbers and keeps its
 /// place; GDAL has no way to say one of a line's heights is missing, and reads 0 there.
@@ -918,5 +955,40 @@ fn a_compound_system_is_added_to_a_geopackage_with_wkt2_definitions() {
         let conn = rusqlite::Connection::open(&path).unwrap();
         let count = "SELECT count(*) FROM gpkg_spatial_ref_sys WHERE definition LIKE 'COMPD_CS%'";
         assert_eq!(conn.query_row(count, [], |r| r.get::<_, i64>(0)).unwrap(), entries, "{name}");
+    }
+}
+
+#[test]
+fn xml_export_heights_read_by_gdal() {
+    use crate::{Shape, Zm, ZmDrops};
+    if !crate::source::gdal::test_runs().unwrap() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut ds = Dataset::new("elevation", GeometryType::Polyline, vec![]);
+    let line = Geometry::Line(vec![vec![Coord::new(10.0, 48.0), Coord::new(11.0, 49.0), Coord::new(12.0, 50.0)]]);
+    ds.push(Some(line.clone()), vec![]);
+    let shape = Shape::with_zm(line, Zm::new(Some(vec![-5.0, f64::NAN, 2.0]), None).unwrap()).unwrap();
+    ds.features.set_shape(0, Some(shape), &mut ZmDrops::default());
+
+    for path in export(&ds, "kml", Crs::LonLat, dir.path()) {
+        let (_, rows) = read(Gdal, &path, Crs::LonLat);
+        let coords = &rows[0].1["coordinates"];
+        assert_eq!(coords[0], json!([10.0, 48.0, -5.0]));
+        assert_eq!(coords[2], json!([12.0, 50.0, 2.0]));
+    }
+    for path in export(&ds, "gpx", Crs::LonLat, dir.path()) {
+        let ext = Command::new(crate::source::gdal::program("ogrinfo").unwrap())
+            .args(["-json", "-features", "-ro"])
+            .arg(&path)
+            .arg("track_points")
+            .output()
+            .unwrap();
+        assert!(ext.status.success(), "{}", String::from_utf8_lossy(&ext.stderr));
+        let report: Json = serde_json::from_slice(&ext.stdout).unwrap();
+        let points = report["layers"][0]["features"].as_array().unwrap();
+        let elevations: Vec<_> = points.iter().map(|point| point["properties"]["ele"].clone()).collect();
+        assert_eq!(elevations, [json!(-5.0), Json::Null, json!(2.0)]);
     }
 }

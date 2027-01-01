@@ -1239,6 +1239,7 @@ fn switched_off() -> Converted {
         fills: Vec::new(),
         outline_level: None,
         effects: Vec::new(),
+        levels: false,
     }
 }
 
@@ -1376,6 +1377,7 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
         keep_order: false,
         off,
         other_off,
+        heading: None,
     };
     style.renderer = Some(unique);
     // Its boolean categories, matched to the layer's field or the expression's value where the
@@ -1405,9 +1407,7 @@ fn graduated(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: 
     }
     let Some(field) = field_of(r.attribute("attr").unwrap_or_default(), layer, report) else {
         if let Some((_, _, c, ..)) = ranges.first() {
-            style.fill_layers = Some(c.fills.clone());
-            style.renderer = Some(Renderer::Single(c.symbol));
-            style.outlines.extend(c.outline_level);
+            single(style, c);
             style.kept_effects = Some(c.effects.iter().map(|f| (f.shadow, f.glow)).collect());
         }
         return;
@@ -1700,6 +1700,7 @@ fn unique(
         off: Default::default(),
         // With no rule for the rest, QGIS draws it not.
         other_off: other.is_none(),
+        heading: None,
     });
 }
 

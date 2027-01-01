@@ -61,6 +61,19 @@ impl rustgis_engine::data::progress::Probe for Stop {
     fn advance(&self, _: u64) {}
 }
 
+/// [`Stop`], and once the permission a download was started with no longer holds.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct StopUnless(pub(crate) Arc<AtomicBool>, pub(crate) Option<rustgis_engine::render::rustgis_tiles::cache::Still>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl rustgis_engine::data::progress::Probe for StopUnless {
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed) || self.1.as_ref().is_some_and(|still| !still())
+    }
+    fn begin(&self, _: u64) {}
+    fn advance(&self, _: u64) {}
+}
+
 impl Entry {
     /// Takes in its hash if it has landed: the answer, when it hashed the layer as the entry has
     /// it. Whether a hash landed, freeing its turn.
@@ -156,7 +169,7 @@ pub(crate) fn edited(app: &mut crate::RustGisApp, l: &Layer, ctx: &egui::Context
         } else {
             let (slot, stop) = (crate::Slot::default(), Arc::new(AtomicBool::new(false)));
             let (out, probe) = (slot.clone(), Stop(stop.clone()));
-            let (dataset, synced) = (l.dataset.clone(), entry.synced.clone());
+            let (dataset, synced) = (l.own_dataset().into_owned(), entry.synced.clone());
             let spawned = std::thread::Builder::new().name("Edits not published".into()).spawn(move || {
                 let _probe = rustgis_engine::data::progress::install(Some(Arc::new(probe)));
                 // A panic lands as an answer too, so it never holds the turn. Neither this nor a

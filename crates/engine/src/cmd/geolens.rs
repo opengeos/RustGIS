@@ -56,12 +56,14 @@ pub fn commands() -> Vec<C> {
             .roles(&[])
             .effects(effects)
             .export("Analyze for GeoLens", analyze_work)
+            .opens(open_login)
             .view()
             .params(ANALYZE),
         C::new("share.publishGeoLens", "Publish to GeoLens", "Publish › Share As", |s, p| run(s, p, PUBLISH_COMMAND))
             .roles(&[])
             .effects(effects)
             .export("Publish to GeoLens", publish_work)
+            .opens(open_login)
             .view()
             .params(PUBLISH),
     ]
@@ -684,7 +686,8 @@ mod desktop {
         let path = dir.0.join(&name);
         let full = path.display().to_string();
         let gpkg = crate::cmd::share::gpkg_table(&Value::Null, ext)?;
-        let wrote = crate::cmd::share::write_layer(layer, &full, &name, None, project_crs, (gpkg, Default::default(), false), None)?;
+        let wrote =
+            crate::cmd::share::write_layer((layer, None), &full, &name, None, project_crs, (gpkg, Default::default(), false), None)?;
         if let Some(error) = wrote.answer.get("queryError").and_then(Value::as_str) {
             return Err(format!(
                 "{}: its definition query can't be read ({error}), so every feature would be published: correct or clear the query first (publish.query)",

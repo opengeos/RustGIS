@@ -114,11 +114,14 @@ pub const CAPABILITIES: &[&str] = &[
     "ascii-grid-crs",
     "geotiff-crs",
     "grads-undef-kept",
+    "grads-grid",
     "layout-element-ink",
     "layout-element-wrap",
     "layout-text-block",
     "layout-text-justify",
+    "layout-text-polygon",
     "layout-text-markup",
+    "layout-text-markup-size",
     "layout-text-literal",
     "layout-curved-lines",
     "layout-chart-data",
@@ -165,6 +168,8 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-section-line",
     "layout-profile-fills",
     "layout-section-scale",
+    "layout-section-points",
+    "layout-profile-highlight",
     "layout-bivariate",
     "layout-bivariate-shares",
     NATIVE_COORDINATES,
@@ -184,6 +189,8 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-subtitle",
     "layout-legend-patch-size",
     "layout-legend-patch-shape",
+    "layout-legend-line-patch",
+    "layout-legend-scaling",
     "layout-legend-wrap",
     "layout-legend-font",
     "layout-legend-level-style",
@@ -192,9 +199,11 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-extent-indicators",
     "layout-extent-numbers",
     "layout-map-graticule",
+    "layout-frame-theme",
     "layout-extent-fill",
     "layout-frame-layer-shape",
     "layout-frame-shape-buffer",
+    "layout-frame-shape-selected",
     "layout-legend-order",
     "layout-legend-column-breaks",
     "layout-legend-one-row",
@@ -228,14 +237,22 @@ pub const CAPABILITIES: &[&str] = &[
     "layer-glow",
     "layer-tone",
     "layer-tone-mask",
+    "layer-joins",
     "layer-credit",
+    "layer-credit-sources",
+    "add-data-credit",
     ATTENTION_EXCLUSIONS,
     "unique-keep-order",
+    UNIQUE_HEADING,
     CLASSES_OFF,
     FILL_LEVELS,
     LINE_ARROWS,
+    LINE_GRADIENTS,
+    LINE_GRADIENT_EXPRESSIONS,
     "tile-resampling",
     "tile-source-style",
+    "pmtiles-flavour",
+    "raster-mosaic-operator",
     "tile-mask",
     "earth-engine-source",
     "earth-engine-composite",
@@ -288,10 +305,33 @@ pub const CAPABILITIES: &[&str] = &[
     TABLE_DEFINITION_QUERY,
     "shaded-relief-tones",
     "layout-picture-clip",
+    BLEND_ADD,
+    FEATURE_BLEND,
+    BLEND_TONES,
+    SELECT_TABLE,
+    DELETE_TABLE_ROWS,
+    RASTER_COLOR_STOPS,
 ];
+/// A layer or tile layer blended with Soft Light, Hard Light, Color or Luminosity
+/// (`Blend::is_tones`, #3998): an older reader doesn't know the mode, so it can't read the layer.
+pub(crate) const BLEND_TONES: &str = "blend-tones";
+/// A raster coloured at fixed values (#4002).
+pub(crate) const RASTER_COLOR_STOPS: &str = "raster-color-stops";
+/// A layer whose features blend with each other (`Layer::feature_blend`, #2521): an older reader
+/// would draw them over one another and save the project again without it.
+pub(crate) const FEATURE_BLEND: &str = "feature-blend";
+/// A layer or tile layer of additive blend (`Blend::Add`, #2521): an older reader doesn't know the
+/// mode, so it can't read the layer.
+pub(crate) const BLEND_ADD: &str = "blend-add";
 /// A standalone table with a definition query (`Table::definition_query`, #4075): an older reader
 /// would open the table without it and save the project again without the query.
 pub(crate) const TABLE_DEFINITION_QUERY: &str = "table-definition-query";
+/// A saved `select.byAttributes` given a standalone table (`"table"`, #4602): an older reader would
+/// ignore it and select in a layer.
+pub(crate) const SELECT_TABLE: &str = "select-table";
+/// A saved `edit.delete` given a standalone table (`"table"`, #6501): an older reader would ignore
+/// it and delete the selected features.
+pub(crate) const DELETE_TABLE_ROWS: &str = "delete-table-rows";
 /// A soft shadow on a layout map frame, picture or text with a background (`Element::shadow`,
 /// #3458): an older reader whose rectangles and ellipses alone cast one would drop it on load and
 /// save the layout without it.
@@ -350,6 +390,8 @@ pub(crate) const POLYGONS_INVERTED: &str = "polygons-inverted";
 /// displacement renderer, #882 piece 8c), left out of the layer's groups: an older reader would
 /// group them, and save the project without them.
 pub(crate) const CLASSES_OFF: &str = "classes-switched-off";
+/// A heading set by hand over Unique Values' classes (#2549).
+pub(crate) const UNIQUE_HEADING: &str = "unique-heading";
 /// A layer keeps exclusions from Needs attention (`layers[].exclusions`): an older reader would
 /// drop them on saving, and the features they covered would need attention again.
 pub(crate) const ATTENTION_EXCLUSIONS: &str = "attention-exclusions";
@@ -359,6 +401,13 @@ pub(crate) const FILL_LEVELS: &str = "fill-levels";
 /// A line drawn with an arrow along it (`LineStroke::arrow`, #882 piece 9b): an older reader
 /// would draw the stroke as a plain line and save the project without the arrow.
 pub(crate) const LINE_ARROWS: &str = "line-arrows";
+/// A line stroke that keeps a gradient along its line (`LineStroke::gradient`, #2524): an older
+/// reader would draw the stroke in one colour and save the project without the gradient.
+pub(crate) const LINE_GRADIENTS: &str = "line-gradients";
+/// A line layer whose gradients take a colour from an expression (`SymbolBy::gradient_from`,
+/// `gradient_to`, #2524): an older reader would draw every feature in the stroke's own two colours
+/// and save the project without the expressions.
+pub(crate) const LINE_GRADIENT_EXPRESSIONS: &str = "line-gradient-expressions";
 /// A point layer drawn displaced (`Aggregation::displacement`, #882 piece 8c): an older reader
 /// would draw it as bins and save it so.
 pub(crate) const POINT_DISPLACEMENT: &str = "point-displacement";
@@ -733,6 +782,10 @@ pub struct Project {
     /// unless the open takes them first to count them with its own reads; never saved.
     #[serde(skip)]
     pub(crate) unread_rasters: Tally,
+    /// The settings that didn't read of tile layers an import made raster layers, counted by the
+    /// next repair with the other tile layers'; never saved.
+    #[serde(skip)]
+    pub(crate) converted_tile_settings: Tally,
     /// The layouts a read couldn't take halos in as given, each with how many of its elements
     /// ([`halos_unread_notice`]), consumed likewise.
     #[serde(skip)]
@@ -1452,11 +1505,10 @@ pub struct StyleItem {
     pub labels: rustgis_map::Labeling,
     #[serde(default)]
     pub transparency: f32,
-    /// How many of its fill levels it was read with other than saved, to be said where it was
-    /// read ([`rustgis_map::fills::de_level`]); 0 for a style not read from a file. Not part of
-    /// the style: two styles alike but for it are equal.
+    /// What it was read with other than saved, to be said where it was read; none for a style not
+    /// read from a file. Not part of the style: two styles alike but for it are equal.
     #[serde(skip)]
-    pub levels_unread: u32,
+    pub levels_unread: rustgis_map::fills::Unread,
     /// Runtime counts of repaired renderer strokes; excluded from saved styles and equality.
     #[serde(skip)]
     pub stroke_repairs: rustgis_map::symbology::StrokeRepairs,
@@ -1465,7 +1517,7 @@ pub struct StyleItem {
 impl StyleItem {
     /// Clears transient renderer repairs once an imported style has reported them.
     pub(crate) fn clear_read_counts(&mut self) {
-        self.levels_unread = 0;
+        self.levels_unread = Default::default();
         self.stroke_repairs = Default::default();
     }
 }
@@ -1493,7 +1545,7 @@ impl<'de> Deserialize<'de> for StyleItem {
         let ((read, strokes), n) =
             rustgis_map::fills::counted(|| rustgis_map::symbology::counted_stroke_repairs(|| StyleItem::deserialize(d)));
         let mut item = read?;
-        item.levels_unread = u32::try_from(n).unwrap_or(u32::MAX);
+        item.levels_unread = n;
         item.stroke_repairs = strokes;
         Ok(item)
     }
@@ -1880,6 +1932,7 @@ impl Project {
             read_notices: Vec::new(),
             styles_unread: 0,
             unread_rasters: Tally::default(),
+            converted_tile_settings: Tally::default(),
             halos_unread: Vec::new(),
             turns_dropped: Vec::new(),
             format: FORMAT,
@@ -2225,7 +2278,7 @@ impl Project {
             .into_iter()
             .map(|(code, text)| (ReadPart::Layouts, ReadNotice::loss(code, text)))
             .collect();
-        let mut done = Repaired::default();
+        let mut done = Repaired { tile_settings: std::mem::take(&mut self.converted_tile_settings), ..Repaired::default() };
         let (mut unread_rasters, mut unread_vectors, mut unread_tiles) = (Tally::default(), Tally::default(), Tally::default());
         // Files skip the commands' limits, and notebooks and presentations are found (and
         // notebooks trusted) by name, so names are made unique.
@@ -2535,6 +2588,10 @@ impl Project {
                 done.group_parents.add(tidy.parents, &area.data.name);
                 done.group_anchors.add(tidy.anchors, &area.data.name);
                 done.themes(area.data.repair_themes(), &area.data.name);
+                for t in &mut area.data.tiles {
+                    let settings = usize::try_from(std::mem::take(&mut t.unread)).unwrap_or(usize::MAX);
+                    done.tile_settings.add(settings, &t.name);
+                }
             }
         }
         self.unread_rasters.absorb(unread_rasters);
@@ -2554,6 +2611,9 @@ impl Project {
             notices.push((ReadPart::Maps, format!("{}{more}", added_fields.join("; ")).into()));
         }
         notices.extend(done.notices(&self.name, when));
+        // After the themes are repaired: a frame follows one its map has, or none (#4887).
+        let settled = crate::cmd::themes::settle_frame_themes(self);
+        notices.extend(settled.map(|text| (ReadPart::Layouts, ReadNotice::loss(LossCode::ChangedRepaired, text))));
         notices
     }
 
@@ -2837,6 +2897,8 @@ impl Project {
             has_parquet_geometry_column = doc.check_format("project")?.has(PARQUET_GEOMETRY_COLUMN);
         }
         let mut p = parsed.map_err(refused)?;
+        // While its ids are the file's own (#4161).
+        crate::cmd::join::bind_saved_sources(&mut p);
         // Projects saved before `parquet-geometry-column` could store an unused `"layer"` value in
         // `source.table` on a GeoParquet layer while always reading its main column. Clear that
         // legacy value when normalizing an opened project so upgrading preserves the main column
@@ -4099,8 +4161,13 @@ impl Tally {
         }
     }
 
+    /// How many repairs there were.
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
     /// Literal project names and a translatable count of places beyond the first three.
-    fn places(&self) -> NoticeText {
+    pub(crate) fn places(&self) -> NoticeText {
         let names: NoticeText = self.names.iter().map(|name| format!("\"{}\"", short_name(name))).collect::<Vec<_>>().join(", ").into();
         if self.places > 3 {
             NoticeText::format("{names} and {n} more", [("names", names), ("n", (self.places - 3).to_string().into())])
@@ -4127,10 +4194,10 @@ pub(crate) fn content_notices(repairs: rustgis_map::content::ContentRepairs, nam
 }
 
 /// Successful tile additions use the same counted, redacted notices as project reads.
-pub(crate) fn tile_notices(repairs: rustgis_map::tiles::TileRepairs, name: &str) -> Vec<NoticeText> {
+pub(crate) fn tile_notices(repairs: rustgis_map::tiles::TileRepairs, name: &str) -> Vec<ReadNotice> {
     let mut done = Repaired::default();
     done.tile(repairs, name);
-    done.notices(name, "while checking the tile layer").into_iter().map(|(_, n)| n.text).collect()
+    done.notices(name, "while checking the tile layer").into_iter().map(|(_, n)| n).collect()
 }
 
 /// What [`Project::repair`] removed, cut or renamed outside the layouts, for its notices.
@@ -4379,7 +4446,11 @@ impl Repaired {
         }
         let t = &self.tile_settings;
         if t.count > 0 {
-            let text = message("{n} tile coverage or numeric setting(s) removed or brought into range {when} ({places})", t, vec![]);
+            let text = message(
+                "{n} tile coverage, legend, hidden layer or numeric setting(s) left out or brought into range {when} ({places})",
+                t,
+                vec![],
+            );
             let full = NoticeText::format("{name}: {message}", [("name", name.into()), ("message", text)]);
             notices.push((ReadPart::Maps, ReadNotice::loss(LossCode::ChangedRepaired, full)));
         }
@@ -4484,12 +4555,12 @@ pub(crate) fn layout_notices(
     };
     say(
         LossCode::ChangedRepaired,
-        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a shadow on an element that casts none, a text outline or fill that couldn't be read, letters with neither a fill nor an outline (filled again) or columns beside a legend's one row repaired {when} (in {places})",
+        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a map frame grid's coordinate system too long to keep, a shadow on an element that casts none, a text outline or fill that couldn't be read, letters with neither a fill nor an outline (filled again) or columns beside a legend's one row repaired {when} (in {places})",
         |r| r.elements_adjusted,
     );
     say(
         LossCode::ChangedCut,
-        "{name}: {n} layout element(s) with a name, text, polygon or curve points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits, or with map frame grids past the fourth left undrawn, {when} (in {places})",
+        "{name}: {n} layout element(s) with a name, title, text, polygon or curve points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits, or with map frame grids past the fourth left undrawn, {when} (in {places})",
         |r| r.elements_cut,
     );
     say(LossCode::DroppedOverLimit, "{name}: {n} layout element(s) beyond the 500 a layout holds removed {when} (in {places})", |r| {
@@ -4567,6 +4638,7 @@ impl Durable for Project {
             read_notices: _,
             styles_unread: _,
             unread_rasters: _,
+            converted_tile_settings: _,
             halos_unread: _,
             turns_dropped: _,
             format: _,

@@ -81,6 +81,7 @@ fn unique_values_on_points_read_back_as_written() {
         keep_order: false,
         off: ["c".to_string(), "d".to_string()].into(),
         other_off: false,
+        heading: None,
     };
     l.transparency = 25.0;
     l.blend = crate::effects::Blend::Multiply;
@@ -107,6 +108,34 @@ fn unique_values_on_points_read_back_as_written() {
     assert_eq!((back.transparency, back.blend), (25.0, crate::effects::Blend::Multiply));
     let near = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-6 * b);
     assert!(near(back.min_scale, 250_000.0) && near(back.max_scale, 5_000.0), "{:?} {:?}", back.min_scale, back.max_scale);
+}
+
+/// Every blend QGIS has is written as the number that reads back as it, with nothing to say (#2521);
+/// one it hasn't is written as Normal, saying so (#3998).
+#[test]
+fn every_blend_reads_back_as_written() {
+    use crate::effects::Blend;
+    for (blend, label) in [(Blend::Color, "Color"), (Blend::Luminosity, "Luminosity")] {
+        let mut l = layer(GeometryType::Point);
+        (l.blend, l.feature_blend) = (blend, blend);
+        let said: Vec<_> = write_style(&l).unwrap().notes.iter().map(|n| (n.loss, n.text.clone())).collect();
+        let wants =
+            ["the layer's blend", "its features' blend"].map(|what| format!("{what}, {label}, which QGIS doesn't have, written as Normal"));
+        let coded = |loss: Option<LossCode>| loss == Some(LossCode::ApproximatedQgisExport);
+        assert!(said.len() == 2 && said.iter().zip(&wants).all(|((loss, said), want)| coded(*loss) && said.contains(want)), "{said:?}");
+        let back = round_trip(&l).0;
+        assert_eq!((back.blend, back.feature_blend), (Blend::Normal, Blend::Normal));
+    }
+    for blend in Blend::ALL.into_iter().filter(|b| !matches!(b, Blend::Color | Blend::Luminosity)) {
+        let mut l = layer(GeometryType::Point);
+        l.blend = blend;
+        let (back, report) = round_trip(&l);
+        assert_eq!((back.blend, back.feature_blend, report.notes.len()), (blend, crate::effects::Blend::Normal, 0), "{:?}", report.notes);
+        // And how its features blend with each other, on its own.
+        (l.blend, l.feature_blend) = (crate::effects::Blend::Normal, blend);
+        let (back, report) = round_trip(&l);
+        assert_eq!((back.blend, back.feature_blend, report.notes.len()), (crate::effects::Blend::Normal, blend, 0), "{:?}", report.notes);
+    }
 }
 
 /// A line of stacked strokes in levels: a casing under a dashed, shifted core, each with its cap,
@@ -273,6 +302,7 @@ fn every_setting_left_out_or_approximated_is_said() {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
     let written = write_style(&l).unwrap();
     let said = codes(&written);
@@ -383,6 +413,7 @@ fn a_style_past_its_room_is_stopped() {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
     let whole = write_style(&l).unwrap().text.len();
     assert!(write_style_within(&l, whole - 1).unwrap().is_none());
@@ -461,6 +492,7 @@ fn points_stacked_marks_read_back_as_written() {
         keep_order: false,
         off: ["a".to_string()].into(),
         other_off: true,
+        heading: None,
     };
     let written = write_style(&l).unwrap();
     assert!(written.text.contains("<category value=\"a\" label=\"a\" symbol=\"0\" render=\"true\""), "{}", written.text);
@@ -487,6 +519,7 @@ fn the_class_order_reads_back_as_written() {
         keep_order,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
     let listed = |r: &Renderer| -> Vec<String> {
         let Renderer::Unique { classes, .. } = r else { panic!("{r:?}") };
@@ -510,6 +543,38 @@ fn the_class_order_reads_back_as_written() {
     // Set by hand but already sorted: nothing lost.
     l.renderer = unique(&["a", "b"], true);
     assert!(write_style(&l).unwrap().notes.is_empty());
+}
+
+/// A QGIS style has no heading over its classes: one set by hand (#2549) is said to be left out.
+#[test]
+fn a_heading_over_the_classes_is_said_to_be_left_out() {
+    let mut l = layer(GeometryType::Point);
+    let a = Symbol::default_for(GeometryType::Point, 0);
+    l.renderer = Renderer::Unique {
+        field: "k".into(),
+        classes: vec![("a".into(), a)],
+        other: a,
+        ramp: Default::default(),
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: vec![],
+        class_fills: Default::default(),
+        other_fills: vec![],
+        expression: None,
+        keep_order: false,
+        off: Default::default(),
+        other_off: false,
+        heading: None,
+    };
+    let plain = write_style(&l).unwrap();
+    assert!(plain.notes.is_empty(), "{:?}", codes(&plain));
+    let Renderer::Unique { heading, .. } = &mut l.renderer else { panic!() };
+    *heading = Some("Localities".into());
+    let written = write_style(&l).unwrap();
+    let said = "the heading over its classes in the Layers pane, which a QGIS style doesn't hold";
+    assert_eq!(codes(&written), [(Some(LossCode::DroppedQgisExport), said)]);
+    assert_eq!(written.text, plain.text);
 }
 
 /// Marks of no ink draw nothing, so a class switched off of such marks is written switched off;
@@ -547,6 +612,7 @@ fn marks_are_written_as_drawn() {
         keep_order: false,
         off: ["a".to_string()].into(),
         other_off: false,
+        heading: None,
     };
     let written = write_style(&l).unwrap();
     assert!(written.text.contains("render=\"false\""), "{}", written.text);
@@ -603,6 +669,7 @@ fn expressions_on_invisible_points_are_written_as_drawn() {
         keep_order: false,
         off: ["a".to_string()].into(),
         other_off: false,
+        heading: None,
     };
     l.symbol_by.size = Some("\"size\"".into());
 
@@ -747,6 +814,7 @@ fn fills_under_no_fill_and_small_dots_are_written_as_drawn() {
         keep_order: false,
         off: Default::default(),
         other_off: true,
+        heading: None,
     };
     let written = write_style(&l).unwrap();
     assert!(written.text.contains("PointPatternFill"), "class b's own dots: {}", written.text);
@@ -860,6 +928,7 @@ fn the_rest_switched_off_is_written_when_it_draws() {
         keep_order: false,
         off: Default::default(),
         other_off: true,
+        heading: None,
     };
     l.renderer = unique(other);
     let (back, _) = round_trip(&l);
@@ -903,6 +972,7 @@ fn a_point_class_off_with_unseen_marks_keeps_its_size_expression() {
         keep_order: false,
         off: ["a".to_string()].into(),
         other_off: false,
+        heading: None,
     };
     l.symbol_by.size = Some("\"v\"".into());
     let written = write_style(&l).unwrap();
@@ -947,6 +1017,7 @@ fn a_line_class_off_draws_by_its_strokes() {
         keep_order: false,
         off: ["a".to_string()].into(),
         other_off: false,
+        heading: None,
     };
     let render = |l: &crate::Layer| {
         let text = write_style(l).unwrap().text;
@@ -1094,6 +1165,7 @@ fn a_faded_cluster_symbol_in_its_points_colour_keeps_its_opacity() {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
     let (fill, notes) = read(&l, "0.5");
     assert!(fill.is_none() && opacity(&notes), "{fill:?} {notes:?}");
@@ -1457,6 +1529,7 @@ fn a_class_field_with_a_double_quote_reads_back() {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
     let written = write_style(&l).unwrap();
     assert!(written.notes.is_empty(), "{:?}", codes(&written));
@@ -1799,6 +1872,78 @@ fn label_settings_left_out_are_said() {
     );
 }
 
+/// A gradient along a line is written as QGIS's interpolated line, which reads back as it was, its
+/// level too. QGIS's has no dashes or offset: a stroke with either is written in its middle colour,
+/// said, as are a cap or join of another kind. A stroke in one colour, one whose gradient is of one
+/// colour, or one drawn as markers, which don't take a gradient, is no interpolated line.
+#[test]
+fn a_gradient_along_a_line_reads_back_as_written() {
+    let mut l = layer(GeometryType::Polyline);
+    l.stroke_levels = true;
+    let gradient = Some(crate::LineGradient { from: Rgba::new(255, 0, 0, 64), to: Rgba::rgb(0, 0, 255) });
+    let under = LineStroke { color: Some(Rgba::rgb(9, 9, 9)), width: Some(5.0), level: Some(2), ..LineStroke::default() };
+    let line = LineStroke { width: Some(2.0), level: Some(3), gradient, ..LineStroke::default() };
+    l.line_strokes = vec![under, line];
+    let written = write_style(&l).unwrap();
+    assert_eq!(codes(&written), []);
+    let (back, report) = round_trip(&l);
+    assert!(report.notes.is_empty(), "{:?}\n{}", report.notes, written.text);
+    assert_eq!(back.line_strokes.len(), 2);
+    assert!(same_stroke(&back.line_strokes[0], &under) && same_stroke(&back.line_strokes[1], &line), "{:?}", back.line_strokes);
+    assert_eq!((back.line_strokes[0].gradient, back.line_strokes[1].gradient), (None, gradient));
+
+    // A colour by expression (#2524) isn't written, and is said once.
+    l.symbol_by.gradient_to = Some("'red'".into());
+    let written = write_style(&l).unwrap();
+    let by = "the colours of its gradients from expressions, which a QGIS style written by RustGIS doesn't hold yet";
+    assert_eq!(codes(&written).iter().map(|(_, said)| *said).collect::<Vec<_>>(), [by]);
+    assert_eq!(round_trip(&l).0.line_strokes[1].gradient, gradient);
+    l.symbol_by.gradient_to = None;
+
+    let halfway =
+        "its colour gradients along dashed or offset lines, written in the colour halfway along (QGIS's interpolated line has neither)";
+    let dash = Dash::new(&[4.0, 2.0]);
+    for st in [LineStroke { dash, ..line }, LineStroke { offset: 3.0, ..line }] {
+        l.line_strokes = vec![st, st];
+        assert_eq!(codes(&write_style(&l).unwrap()), [(Some(LossCode::ApproximatedQgisExport), halfway)]);
+        let (back, _) = round_trip(&l);
+        assert_eq!((back.line_strokes[0].color, back.line_strokes[0].gradient), (Some(Rgba::new(128, 0, 128, 160)), None));
+        assert_eq!(back.line_strokes[0].dash.is_some(), st.dash.is_some());
+    }
+    l.line_strokes = vec![LineStroke { cap: LineCap::Butt, ..line }, LineStroke { join: LineJoin::Miter, ..line }];
+    let ends = "the caps and joins of its lines that fade, which QGIS's interpolated line has no setting for";
+    assert_eq!(codes(&write_style(&l).unwrap()), [(Some(LossCode::ApproximatedQgisExport), ends)]);
+
+    let one = crate::LineGradient { from: Rgba::rgb(255, 0, 0), to: Rgba::rgb(255, 0, 0) };
+    let plain = LineStroke { gradient: None, ..line };
+    let kept = "its colour gradients on markers or arrows, kept but not drawn, which a QGIS style can't keep undrawn";
+    let arrow = LineStroke { arrow: Some(Default::default()), ..line };
+    for (plain, said) in [
+        (plain, None),
+        (LineStroke { gradient: Some(one), ..line }, None),
+        (LineStroke { markers: Some(Default::default()), ..line }, Some(kept)),
+        (arrow, Some(kept)),
+    ] {
+        l.line_strokes = vec![plain];
+        let written = write_style(&l).unwrap();
+        let said: Vec<_> = said.into_iter().map(|t| (Some(LossCode::DroppedQgisExport), t)).collect();
+        assert_eq!((codes(&written), written.text.contains("InterpolatedLine")), (said, false), "{plain:?}");
+    }
+
+    // A colour kept under the gradient is the one QGIS shows with its ramp turned off.
+    l.line_strokes = vec![LineStroke { color: Some(Rgba::rgb(1, 2, 3)), ..line }];
+    let written = write_style(&l).unwrap();
+    assert!(written.text.contains("name=\"single_color\" type=\"QString\" value=\"1,2,3,255"), "{}", written.text);
+    l.merged = true;
+    let merged = "the gradients along its merged lines: RustGIS fades each merged line on its own, which QGIS may not do";
+    assert_eq!(codes(&write_style(&l).unwrap()), [(Some(LossCode::ApproximatedQgisExport), merged)]);
+    l.line_strokes = vec![LineStroke { dash, ..line }];
+    assert_eq!(codes(&write_style(&l).unwrap()), [(Some(LossCode::ApproximatedQgisExport), halfway)], "written in one colour");
+    let mut points = layer(GeometryType::Point);
+    points.line_strokes = vec![LineStroke { markers: Some(Default::default()), ..line }];
+    assert!(codes(&write_style(&points).unwrap()).contains(&(Some(LossCode::DroppedQgisExport), kept)));
+}
+
 /// Markers and hash marks along a line, and arrows, read back as written: their places, interval,
 /// offsets, turning, marks and colours.
 #[test]
@@ -1968,6 +2113,7 @@ fn data_defined_settings_read_back_as_written() {
         stroke: Some("'#123456'".into()),
         stroke_width: Some("\"w\" * 2".into()),
         angle: Some("\"dir\" + 90".into()),
+        ..SymbolBy::default()
     };
     for g in [GeometryType::Point, GeometryType::Polyline, GeometryType::Polygon] {
         let mut l = layer(g);
@@ -2045,6 +2191,7 @@ fn data_defined_settings_read_back_as_written() {
         keep_order: false,
         off: ["a".to_string()].into_iter().collect(),
         other_off: false,
+        heading: None,
     };
     l.symbol_by.fill = by.fill.clone();
     // The rest switched off and drawing nothing of its own too: written, switched on.
@@ -2114,6 +2261,7 @@ fn data_defined_settings_read_back_as_written() {
         keep_order: false,
         off: Default::default(),
         other_off: true,
+        heading: None,
     };
     l.symbol_by.fill = by.fill.clone();
     let said = codes(&write_style(&l).unwrap()).into_iter().map(|(c, t)| (c, t.to_string())).collect::<Vec<_>>();
@@ -2185,6 +2333,7 @@ fn sizes_by_a_fields_range_read_back_as_written() {
         keep_order: false,
         off: off.iter().map(|o| (*o).to_string()).collect(),
         other_off: false,
+        heading: None,
     };
     let proportional = Renderer::Proportional { field: "v".into(), base: a, min_size: 4.0, max_size: 28.0, min: 0.0, max: 1234.5 };
     for (g, renderer, scaling) in [
@@ -2358,6 +2507,7 @@ fn sizes_of_stacked_marks_read_back_as_written() {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
     let proportional = Renderer::Proportional { field: "v".into(), base: s(12.0), min_size: 4.0, max_size: 28.0, min: 0.0, max: 1234.5 };
     for (renderer, size, range) in [

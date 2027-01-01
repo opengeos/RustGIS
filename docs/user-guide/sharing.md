@@ -89,6 +89,11 @@ coordinate system by default, and the project's (see
 its own, which the export says (GeoParquet too); the `crs` parameter chooses another. Export Features writes the
 features the layer's definition query keeps and reports how many it leaves out. For a streamed
 layer, it applies the query to the whole source, including features outside the current view.
+**Selected Features Only** in the dialog (`"selectedOnly": true`) writes only the selected features
+that the query keeps. It is off by default, and an export that leaves a selection unused says so.
+With nothing selected, or when the query hides every selected feature, it writes no file and says why.
+The **Export Features** tool in the Tools pane copies the selected features of a layer that has a
+selection unless its own **Selected Features Only** is turned off.
 A feature with a place that can't be given in the system written (one far past where the
 layer's own system reaches, exported in WGS 84) is written without its geometry, and the export
 says how many; a format that holds only features with geometry leaves it out. Copy, Data
@@ -222,7 +227,9 @@ rustgis-cli run --data permits.geojson \
   --cmd 'share.exportLayer={"layer":"permits","path":"county.gpkg","mode":"addTable"}'
 ```
 
-To write a layer to a new table of a PostGIS database instead, use `pg.exportLayer`, described under [Exporting a layer to a new PostGIS table](data.md#exporting-a-layer-to-a-new-postgis-table).
+To write a layer to a new table of a PostGIS database instead, pick **PostGIS** as the format in
+**Export Features** on the desktop, or use `pg.exportLayer`: see
+[Exporting a layer to a new PostGIS table](data.md#exporting-a-layer-to-a-new-postgis-table).
 
 Packages and project item files are described under [Project items](data.md#project-items).
 
@@ -235,7 +242,8 @@ pane), or the one `store` names. The browser has no data stores: a Share As comm
 `path` there and is refused without one.
 
 - **Web Map** (`share.webMap`): an HTML page of visible layers (rasters as embedded images),
-  pan and zoom, a layer list and pop-ups. It uses a flat Mercator view, not the project's
+  pan and zoom (drag with the mouse or a finger; the wheel, two fingers or the **+** and **−**
+  buttons zoom), a layer list and pop-ups. It uses a flat Mercator view, not the project's
   projection, and does not include the basemap's web tiles.
 - **Web Layer** (`share.webLayer`): the selected layer as a static OGC API – Features collection,
   with its style and a viewer page, in a zip. **Geodata Service** (`share.geodataService`) writes

@@ -933,11 +933,7 @@ impl<'a> Builder<'a> {
         } else {
             crate::cmd::tiles::render_inputs(context.map())
         };
-        let render = inputs
-            .maps
-            .iter()
-            .filter_map(|id| context.project.maps.iter().find(|m| m.instance_id() == *id))
-            .fold(Effects::NONE, |reach, map| reach.union(crate::cmd::tiles::render_reach(map)));
+        let render = inputs.reach;
         n.effects = n.effects.union(render);
         if n.id() == "snapshot"
             && let Some(path) = super::snapshot_save_path(params)
@@ -1014,7 +1010,17 @@ impl<'a> Builder<'a> {
                 }
                 if matches!(p.kind, Layer | PolygonLayer | PointLayer | LineLayer | VectorLayer | RasterLayer | VectorLayers | RasterLayers)
                 {
+                    // A built-in tool's input of one layer reads its whole text as the name, so one
+                    // with a `;` in it is that layer, not the two its parts may name (#5081).
+                    let one =
+                        !matches!(p.kind, VectorLayers | RasterLayers) && rustgis_analysis::TOOLS.iter().any(|t| std::ptr::eq(t, spec));
+                    let is_whole = |name: &str| {
+                        let (map, tables) = (self.context().map(), &self.s.project.tables);
+                        self.symbol(name).is_some()
+                            || crate::cmd::gp::project_input(map, tables, name, matches!(p.kind, RasterLayer)).is_some()
+                    };
                     let names: Vec<&str> = match params.get(p.name) {
+                        Some(Value::String(v)) if one && v.contains(';') && is_whole(v) => vec![v.as_str()],
                         Some(Value::String(v)) => v.split(';').map(str::trim).filter(|s| !s.is_empty()).collect(),
                         Some(Value::Array(v)) => {
                             if self.strict && v.iter().any(|v| !v.is_string()) {
@@ -1200,6 +1206,25 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
+            // The source a join names (#4161): every table and layer of that name as approved, so
+            // a name that comes to mean another one is refused.
+            if n.id() == "layer.addJoin"
+                && let Some(name) = params.get("joinTable").and_then(Value::as_str)
+            {
+                if let Some(target) = self.symbol(name) {
+                    n.targets.push(self.bound_symbol(target, reads));
+                } else if self.table_outputs.contains(&name.to_ascii_lowercase()) {
+                    n.targets.push(Target::MadeTable(name.into()));
+                } else {
+                    for t in self.s.project.tables.iter().filter(|t| t.dataset.name.eq_ignore_ascii_case(name)) {
+                        n.targets.push(Target::Table { id: t.id, source: reads.then(|| json!(t.dataset.source)) });
+                    }
+                    let named = self.context().map().layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name));
+                    for id in named.map(|l| l.id).collect::<Vec<_>>() {
+                        n.targets.push(self.layer_target(id, reads));
+                    }
+                }
+            }
         }
         for target in &n.targets {
             match target {
@@ -1225,6 +1250,9 @@ impl<'a> Builder<'a> {
             if let Some(key) = key {
                 self.capture_source(key)?;
             }
+        }
+        if !self.s.downloads_files() {
+            crate::cmd::exports::refuse_url_output(n.id(), params, tool)?;
         }
         // The file an export writes is bound even where its other files can't all be listed
         // (#4005). A refusal keeps its reason: the file's place doesn't replace it.

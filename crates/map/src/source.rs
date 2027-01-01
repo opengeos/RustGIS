@@ -62,7 +62,8 @@ const READ_NOTE_KINDS: usize = 32;
 /// read of another sample) is the same kind. A count is a number that starts the note or a clause
 /// (after `: `, `, `, `; ` or `(`) and is followed by a space, as notes put their counts ("3 of the
 /// shapes read …", "so far, 2 values …"). Any other number (an EPSG code, a column's place, a
-/// count written mid-clause) is kept, so notes that differ in it are kinds of their own.
+/// count written mid-clause) is kept, so notes that differ in it are kinds of their own. The
+/// unreadable geometry notice changes the noun with the count, so both forms share a kind.
 fn note_kind(note: &str) -> String {
     let mut kind = String::with_capacity(note.len());
     let mut rest = note;
@@ -73,8 +74,13 @@ fn note_kind(note: &str) -> String {
         // A run of digits is whole, so only the note's first can have nothing before it.
         let opens = (kind.is_empty() && before.is_empty()) || [": ", ", ", "; ", "("].iter().any(|p| before.ends_with(p));
         kind.push_str(before);
-        kind.push_str(if opens && after.starts_with(' ') { "#" } else { digits });
-        rest = after;
+        if opens && let Some(tail) = after.strip_prefix(" features had unreadable geometry") {
+            kind.push_str("# feature had unreadable geometry");
+            rest = tail;
+        } else {
+            kind.push_str(if opens && after.starts_with(' ') { "#" } else { digits });
+            rest = after;
+        }
     }
     kind.push_str(rest);
     kind
@@ -227,13 +233,13 @@ pub struct SourceLayer {
     /// Kept for each window read ([`Tally`]): a window read again replaces its counts.
     #[serde(skip)]
     unread_dates: Tally,
-    /// Date-times a view read rounded to the microsecond ([`Batch::rounded_dates`]), likewise.
+    /// Date-times and numbers a view read rounded ([`Batch::rounded_dates`]), likewise.
     #[serde(skip)]
     rounded_dates: Tally,
     #[serde(skip)]
-    unread_kinds_said: UnreadKindsSaid,
+    unread_kinds_said: KindsSaid,
     #[serde(skip)]
-    rounded_dates_said: bool,
+    rounded_kinds_said: KindsSaid,
     /// Text values `<Null>` a view read read as null ([`Batch::null_text`]), likewise.
     #[serde(skip)]
     null_text: Tally,
@@ -1420,11 +1426,12 @@ pub(crate) fn another_frame() {
 /// How many windows a [`Tally`] keeps apart.
 const WINDOWS_COUNTED: usize = 64;
 
-/// Which kinds counted in `Batch::unread_dates` this opening has already said.
+/// Which kinds counted in `Batch::unread_dates`, or in `Batch::rounded_dates`, this opening has
+/// already said.
 #[derive(Clone, Copy, Default)]
-struct UnreadKindsSaid(u8);
+struct KindsSaid(u8);
 
-impl UnreadKindsSaid {
+impl KindsSaid {
     fn bit(kind: rustgis_data::source::UnreadKind) -> u8 {
         match kind {
             rustgis_data::source::UnreadKind::Dates => 1,
@@ -1451,6 +1458,30 @@ impl UnreadKindsSaid {
         for kind in rustgis_data::source::unread_dates_kinds(fields, counts) {
             self.0 |= Self::bit(kind);
         }
+    }
+
+    /// [`KindsSaid::mark`] for rounded values, as their note says them: numbers when a counted field
+    /// is one, and date-times for any other counted field or when none is counted.
+    fn mark_rounded(&mut self, fields: &[rustgis_data::Field], counts: &[usize]) {
+        use rustgis_data::source::UnreadKind::{Dates, Numbers, YesNo};
+        // The note leaves counts past the fields out of what it names.
+        let kinds = rustgis_data::source::unread_dates_kinds(fields, counts.get(..fields.len()).unwrap_or(counts));
+        if kinds.contains(&Numbers) {
+            self.0 |= Self::bit(Numbers);
+        }
+        if kinds != [Numbers] {
+            self.0 |= Self::bit(Dates) | Self::bit(YesNo);
+        }
+    }
+
+    /// `counts` without the kinds already said. Without the fields those can't be told apart:
+    /// `None`, to count nothing more.
+    fn unsaid(self, info: Option<&rustgis_data::source::SourceInfo>, counts: &[usize]) -> Option<Vec<usize>> {
+        let mut counts = counts.to_vec();
+        if self.any() {
+            self.clear_said(&info?.fields, &mut counts);
+        }
+        Some(counts)
     }
 
     fn clear_said(self, fields: &[rustgis_data::Field], counts: &mut [usize]) {
@@ -1521,7 +1552,7 @@ impl Tally {
     }
 
     /// Removes counts whose field kind this opening has already said.
-    fn clear_said(&mut self, fields: &[rustgis_data::Field], said: UnreadKindsSaid) {
+    fn clear_said(&mut self, fields: &[rustgis_data::Field], said: KindsSaid) {
         for (_, counts) in &mut self.windows {
             said.clear_said(fields, counts);
         }
@@ -1592,6 +1623,9 @@ fn unservable(src: &dyn FeatureSource) -> Option<&'static str> {
         return Some(
             "the file is a local engineering drawing, with no place on the globe, which is read whole, not in place: add it again with Add Data",
         );
+    }
+    if src.info().format == rustgis_data::source::GPKG_TABLE_FORMAT {
+        return Some("the table has no geometry column, so it is a standalone table: add it again with Add Data");
     }
     (src.info().format == rustgis_data::source::parquet::TABLE_FORMAT)
         .then_some("the file has no geometry column any more, so it is a table: add it again with Add Data")
@@ -1698,7 +1732,7 @@ impl SourceLayer {
             unread_dates: _,
             rounded_dates: _,
             unread_kinds_said: _,
-            rounded_dates_said: _,
+            rounded_kinds_said: _,
             null_text: _,
             null_text_said: _,
             not_utf8: _,
@@ -1764,33 +1798,25 @@ impl SourceLayer {
     /// [`SourceLayer::take_unread_dates`] says it. Once a field kind is said, later values of that
     /// kind aren't counted: they read the same features again, and the notice says Load All
     /// Features counts them all. A later read can still introduce another field kind.
-    /// Unread values and rounded date-times are counted until their own notices are said, so
-    /// saying one doesn't silence the other.
+    /// Unread values and rounded ones (date-times, numbers) are counted until their own notices
+    /// are said, so saying one doesn't silence the other.
     /// `window` is what the batch was read for ([`WindowKey`]: its extent, and its box in map
     /// units): reading it again replaces its counts, so the same rows aren't counted twice. Two different windows that overlap still count the rows
     /// they share twice; the notice says "so far" and Load All Features counts them all.
     pub fn saw_unread_dates(&mut self, window: impl Into<WindowKey>, unread: &[usize], rounded: &[usize]) {
         let window = window.into();
-        let mut unread = Some(unread.to_vec());
-        // Without the fields the kinds said can't be told apart: count nothing more, as before.
-        if self.unread_kinds_said.any() {
-            match (self.info(), unread.as_mut()) {
-                (Some(info), Some(unread)) => self.unread_kinds_said.clear_said(&info.fields, unread),
-                _ => unread = None,
-            }
-        }
-        if let Some(unread) = unread {
+        if let Some(unread) = self.unread_kinds_said.unsaid(self.info(), unread) {
             self.unread_dates.saw(window, &unread);
         }
-        if !self.rounded_dates_said {
-            self.rounded_dates.saw(window, rounded);
+        if let Some(rounded) = self.rounded_kinds_said.unsaid(self.info(), rounded) {
+            self.rounded_dates.saw(window, &rounded);
         }
     }
 
     /// What view reads found of values that couldn't be read as their date, yes/no or number
     /// field's type
-    /// ([`rustgis_data::source::unread_dates_note`]) and of date-times rounded to the microsecond
-    /// ([`rustgis_data::source::rounded_dates_note`]), once for the source.
+    /// ([`rustgis_data::source::unread_dates_note`]) and of date-times and numbers it rounded
+    /// ([`rustgis_data::source::rounded_dates_note`]), each kind once for the source.
     pub fn take_unread_dates(&mut self) -> (Option<(rustgis_data::loss::Note, &'static str)>, Option<rustgis_data::loss::Note>) {
         let Some(fields) = self.info().map(|i| i.fields.clone()) else { return (None, None) };
         let (unread, rounded) = (std::mem::take(&mut self.unread_dates).total(), std::mem::take(&mut self.rounded_dates).total());
@@ -1800,7 +1826,9 @@ impl SourceLayer {
         if let Some(counts) = &unread {
             self.unread_kinds_said.mark(&fields, counts);
         }
-        self.rounded_dates_said |= rounded.is_some();
+        if let Some(counts) = &rounded {
+            self.rounded_kinds_said.mark_rounded(&fields, counts);
+        }
         (
             unread.and_then(|c| {
                 let lead = rustgis_data::source::unread_dates_view_lead(&fields, &c)?;
@@ -1974,8 +2002,10 @@ impl SourceLayer {
             self.opening_notes.clone_from(&live.opening_notes);
             self.opening_notes_said.clone_from(&live.opening_notes_said);
             self.unread_kinds_said = live.unread_kinds_said;
+            self.rounded_kinds_said = live.rounded_kinds_said;
             if let Some(fields) = self.info().map(|info| info.fields.clone()) {
                 self.unread_dates.clear_said(&fields, self.unread_kinds_said);
+                self.rounded_dates.clear_said(&fields, self.rounded_kinds_said);
             }
         }
     }
@@ -2112,8 +2142,9 @@ impl SourceLayer {
             ..Default::default()
         };
         let mut conversion_notes = rustgis_data::loss::Notes::new();
+        #[cfg_attr(target_arch = "wasm32", expect(unused_mut, reason = "only the desktop converts files"))]
+        let mut conversion_zm_dropped = false;
         let declared_empty;
-        let conversion_zm_dropped;
         if let Some(g) = &self.gdal {
             #[cfg(target_arch = "wasm32")]
             {
@@ -2125,9 +2156,9 @@ impl SourceLayer {
                 let layer = table.unwrap_or(&g.layer);
                 let fresh = rustgis_data::source::gdal::convert_one_fresh(std::path::Path::new(path), layer, g.family, g.crs.as_deref())
                     .map_err(|e| format!("{path}: {e}"))?;
+                conversion_zm_dropped = fresh.notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedZm));
                 conversion_notes = fresh.notes;
                 declared_empty = fresh.empty;
-                conversion_zm_dropped = fresh.zm_dropped;
                 new.path = Some(fresh.path.display().to_string());
                 let handle = rustgis_data::source::fgb::FgbSource::open_converted_path(
                     &fresh.path,
@@ -2168,12 +2199,6 @@ impl SourceLayer {
                         .push(Note::tallied(None, Tally::new(Finder::Duckdb, Counted::OtherGeometryType, Some(out.other_family))));
                 }
                 let part = out.parts.first().ok_or_else(|| format!("{path}: the table returns no {}", d.family.label()))?;
-                if part.zm_dropped > 0 {
-                    conversion_notes.push(
-                        Note::loss(rustgis_data::loss::LossCode::DroppedZm, rustgis_data::zm_note(Some(part.zm_dropped)))
-                            .with_tally(Tally::new(Finder::Duckdb, Counted::ZmDropped, Some(part.zm_dropped))),
-                    );
-                }
                 declared_empty = part.count == 0;
                 new.path = Some(part.path.display().to_string());
                 let handle = rustgis_data::source::parquet::ParquetSource::open_converted_path(
@@ -2184,12 +2209,10 @@ impl SourceLayer {
                 )
                 .map_err(|e| format!("{path}: {e}"))?;
                 new.handle = Some(Arc::new(handle));
-                conversion_zm_dropped = part.zm_dropped > 0;
                 new.duckdb = Some(d);
             }
         } else {
             declared_empty = false;
-            conversion_zm_dropped = false;
             new.path = Some(path.into());
             new.table = table.map(String::from).or_else(|| self.table.clone());
             let lower = path.to_ascii_lowercase();
@@ -3595,8 +3618,8 @@ impl SourceLayer {
         // A new opening may hold other values: what was said of the last one doesn't hold.
         self.unread_dates = Tally::default();
         self.rounded_dates = Tally::default();
-        self.unread_kinds_said = UnreadKindsSaid::default();
-        self.rounded_dates_said = false;
+        self.unread_kinds_said = KindsSaid::default();
+        self.rounded_kinds_said = KindsSaid::default();
         self.null_text = Tally::default();
         self.null_text_said = false;
         self.not_utf8 = Tally::default();
@@ -3691,7 +3714,7 @@ impl SourceLayer {
             unread_dates: _,
             rounded_dates: _,
             unread_kinds_said: _,
-            rounded_dates_said: _,
+            rounded_kinds_said: _,
             null_text: _,
             null_text_said: _,
             not_utf8: _,
@@ -3833,18 +3856,18 @@ impl SourceLayer {
         if !self.same_opening(copy) {
             return false;
         }
-        let (mut unread, rounded) = (std::mem::take(&mut copy.unread_dates), std::mem::take(&mut copy.rounded_dates));
+        let (mut unread, mut rounded) = (std::mem::take(&mut copy.unread_dates), std::mem::take(&mut copy.rounded_dates));
         // Without the fields the kinds said can't be told apart: take in nothing more, as before.
-        if self.unread_kinds_said.any() {
-            match self.info() {
-                Some(info) => unread.clear_said(&info.fields, self.unread_kinds_said),
-                None => unread = Tally::default(),
+        for (tally, said) in [(&mut unread, self.unread_kinds_said), (&mut rounded, self.rounded_kinds_said)] {
+            if said.any() {
+                match self.info() {
+                    Some(info) => tally.clear_said(&info.fields, said),
+                    None => *tally = Tally::default(),
+                }
             }
         }
         self.unread_dates.take_in(unread);
-        if !self.rounded_dates_said {
-            self.rounded_dates.take_in(rounded);
-        }
+        self.rounded_dates.take_in(rounded);
         let null_text = std::mem::take(&mut copy.null_text);
         if !self.null_text_said {
             self.null_text.take_in(null_text);
@@ -3974,6 +3997,13 @@ impl SourceLayer {
             return renumbered;
         }
         false
+    }
+
+    /// True when the opened source has no stable key ([`FeatureSource::numbers_rows`]) or a
+    /// renumber is pending, so view feature ids (numbered after spatial or query filtering) do not
+    /// match an unnarrowed whole-source traversal.
+    pub(crate) fn has_unstable_row_ids(&self) -> bool {
+        self.renumber_pending || self.handle.as_ref().is_some_and(|h| h.numbers_rows())
     }
 
     /// Drops disposable view rows while retaining decisions about the unchanged full source.
@@ -4449,7 +4479,7 @@ impl SourceLayer {
             unread_dates: _,
             rounded_dates: _,
             unread_kinds_said: _,
-            rounded_dates_said: _,
+            rounded_kinds_said: _,
             null_text: _,
             null_text_said: _,
             not_utf8: _,
@@ -4785,9 +4815,8 @@ mod tests {
         assert_eq!(live.take_conversion_fallback().as_deref(), Some("saved copy"));
     }
 
-    /// Taking a copy's counts does not repeat a field kind the live layer already said.
-    #[test]
-    fn take_noted_keeps_only_the_copys_unsaid_unread_field_kinds() {
+    /// An open source with a date, a number and a yes/no field.
+    fn open_values() -> super::SourceLayer {
         use rustgis_data::{Field, FieldType, GeometryType, source::SourceInfo};
         use std::sync::{Arc, atomic::AtomicU8};
 
@@ -4796,7 +4825,11 @@ mod tests {
                 name: "values".into(),
                 format: "test",
                 geometry_type: GeometryType::Point,
-                fields: vec![Field::new("at", FieldType::Date), Field::new("amount", FieldType::Double)],
+                fields: vec![
+                    Field::new("at", FieldType::Date),
+                    Field::new("amount", FieldType::Double),
+                    Field::new("ok", FieldType::Boolean),
+                ],
                 extent: rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0),
                 count: None,
                 crs: "EPSG:4326".into(),
@@ -4807,22 +4840,62 @@ mod tests {
             },
             outcome: Arc::new(AtomicU8::new(3)),
         };
-        let mut live = super::SourceLayer { handle: Some(Arc::new(handle)), ..Default::default() };
+        super::SourceLayer { handle: Some(Arc::new(handle)), ..Default::default() }
+    }
+
+    const ROUNDED_DATE_TIME: &str = "1 date-time was rounded to the microsecond, as more digits than that aren't kept, in 'at'";
+    const ROUNDED_NUMBERS: &str = "2 numbers were rounded to the nearest decimal number, changing digits before the point, as a decimal field doesn't keep more than 15 or 16 digits, in 'amount'";
+
+    /// Taking a copy's counts does not repeat a field kind the live layer already said.
+    #[test]
+    fn take_noted_keeps_only_the_copys_unsaid_field_kinds() {
+        let mut live = open_values();
         let mut copy = live.clone();
         let window = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
 
-        live.saw_unread_dates(&window, &[1, 0], &[]);
+        live.saw_unread_dates(&window, &[1, 0], &[1, 0]);
         let (dates, rounded) = live.take_unread_dates();
         assert_eq!(dates.unwrap().0.text, "1 value isn't a date and was read as empty, in 'at'");
-        assert!(rounded.is_none());
+        assert_eq!(rounded.unwrap().text, ROUNDED_DATE_TIME);
 
-        copy.saw_unread_dates(&window, &[2, 3], &[]);
+        copy.saw_unread_dates(&window, &[2, 3], &[4, 2]);
         live.take_noted(&mut copy, true);
         let (numbers, rounded) = live.take_unread_dates();
         let (note, lead) = numbers.unwrap();
         assert_eq!(lead, "some values in its number fields aren't numbers and show as empty");
         assert_eq!(note.text, "3 values aren't numbers and were read as empty, in 'amount'");
-        assert!(rounded.is_none());
+        assert_eq!(rounded.map(|note| note.text).as_deref(), Some(ROUNDED_NUMBERS));
+    }
+
+    /// Rounded date-times and rounded numbers are each said once, whichever a view read finds first.
+    #[test]
+    fn rounded_field_kinds_are_said_independently() {
+        let window = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
+        let said = |reads: &[&[usize]]| {
+            let mut source = open_values();
+            let mut say = |rounded: &&[usize]| {
+                source.saw_unread_dates(&window, &[], rounded);
+                source.take_unread_dates().1.map(|note| note.text)
+            };
+            reads.iter().map(&mut say).collect::<Vec<_>>()
+        };
+        let (date_time, numbers) = (Some(ROUNDED_DATE_TIME.to_string()), Some(ROUNDED_NUMBERS.to_string()));
+        // The second read finds the said kind again beside the new one; the third finds only said kinds.
+        assert_eq!(
+            [said(&[&[1, 0], &[3, 2], &[3, 4]]), said(&[&[0, 2], &[1, 3], &[3, 4]])],
+            [[date_time.clone(), numbers.clone(), None], [numbers, date_time.clone(), None]]
+        );
+        // The note calls whatever isn't a number a date-time, so either covers the other.
+        assert_eq!(said(&[&[1, 0], &[0, 0, 5]]), [date_time.clone(), None]);
+        let yes_no = "5 date-times were rounded to the microsecond, as more digits than that aren't kept, in 'ok'";
+        assert_eq!(said(&[&[0, 0, 5], &[1, 0]]), [Some(yes_no.to_string()), None]);
+        // A count past the fields is added to the numbers the note names: date-times aren't said yet.
+        let past = ROUNDED_NUMBERS.replace("2 numbers", "3 numbers");
+        assert_eq!(said(&[&[0, 2, 0, 1], &[1, 0]]), [Some(past), date_time.clone()]);
+        // Alone, the note calls it a date-time.
+        let alone = said(&[&[0, 0, 0, 1], &[1, 0], &[0, 2]]);
+        assert!(alone[0].as_ref().is_some_and(|text| text.starts_with("1 date-time was rounded")), "{alone:?}");
+        assert_eq!(alone[1..], [None, Some(ROUNDED_NUMBERS.to_string())]);
     }
 
     /// A copy that holds no window for a moment doesn't make the one it read before news again.
@@ -5523,10 +5596,10 @@ mod tests {
         assert_eq!(source.take_unread_dates(), (None, None));
     }
 
-    /// A layer brought back by undo keeps the unread kinds its live opening said since.
+    /// A layer brought back by undo keeps the unread and rounded kinds its live opening said since.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_restored_layer_keeps_the_unread_kinds_said() {
+    fn a_restored_layer_keeps_the_kinds_said() {
         use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value};
         let fields = vec![Field::new("at", FieldType::DateTime), Field::new("amount", FieldType::Double)];
         let mut ds = Dataset::new("values", GeometryType::Point, fields);
@@ -5538,12 +5611,12 @@ mod tests {
         let window = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
         // The snapshot has both dates and numbers waiting. The live layer re-reads the same
         // window with only numbers before saying them, so dates remain unsaid for this opening.
-        live.saw_unread_dates(&window, &[1, 2], &[]);
+        live.saw_unread_dates(&window, &[1, 2], &[1, 2]);
         let snapshot = live.clone();
-        live.saw_unread_dates(&window, &[0, 2], &[]);
+        live.saw_unread_dates(&window, &[0, 2], &[0, 2]);
         let (numbers, rounded) = live.take_unread_dates();
         assert_eq!(numbers.unwrap().1, "some values in its number fields aren't numbers and show as empty");
-        assert!(rounded.is_none());
+        assert_eq!(rounded.unwrap().text, ROUNDED_NUMBERS);
 
         let mut restored = snapshot.clone();
         restored.keep_read_notes(&live);
@@ -5551,8 +5624,8 @@ mod tests {
         let (date_note, date_lead) = dates.unwrap();
         assert_eq!(date_lead, "some values in its date fields aren't dates and show as empty");
         assert_eq!(date_note.text, "1 value isn't a date and was read as empty, in 'at'");
-        assert!(rounded.is_none());
-        restored.saw_unread_dates(&window, &[0, 2], &[]);
+        assert_eq!(rounded.unwrap().text, ROUNDED_DATE_TIME);
+        restored.saw_unread_dates(&window, &[0, 2], &[0, 2]);
         assert_eq!(restored.take_unread_dates(), (None, None), "numbers were said by the live layer");
     }
 
@@ -5718,6 +5791,14 @@ mod tests {
         let expected = [&notes[0], &notes[2], &notes[4], &notes[5], &notes[6], &notes[7], &notes[8], &notes[9]];
         assert_eq!(said.iter().collect::<Vec<_>>(), expected);
         assert_eq!(super::note_kind("12 of 40 read; 3 left"), "# of 40 read; # left");
+
+        use rustgis_data::loss::{LossCode, Note};
+        let single = Note::loss(LossCode::DroppedFeature, "1 feature had unreadable geometry");
+        let multiple = Note::loss(LossCode::DroppedFeature, "2 features had unreadable geometry");
+        let older_single = Note::loss(LossCode::DroppedFeature, "1 features had unreadable geometry");
+        let mut source = super::SourceLayer::default();
+        source.saw_read_notes(&[single.clone(), multiple, older_single]);
+        assert_eq!(source.take_read_notes(), [single], "count and singular/plural grammar stay one note kind");
     }
 
     /// A layer brought back by undo keeps what its live opening said; another opening keeps its own.

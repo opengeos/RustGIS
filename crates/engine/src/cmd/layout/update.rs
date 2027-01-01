@@ -343,8 +343,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     res
 }
 
+/// A theme given to another element, even null.
+const ONLY_FRAMES_THEME: &str = "only map frames follow a theme";
+
 fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let id = element_id(s, p)?;
+    let flow = super::text::flow_change(
+        p,
+        index(s, p).ok().and_then(|i| s.project.layouts.get(i)?.element(id)).is_some_and(|e| matches!(e.kind, ElementKind::Text { .. })),
+    )?;
     // A profile reads its own keys (#2863 part 2), several of them other kinds' too.
     if let Ok(li) = index(s, p)
         && is_profile(s, li, id)
@@ -356,6 +363,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         // A scale bar's division (#3741), even null, is no profile's: refused, not ignored.
         if p.get("divisionValue").is_some() {
             return Err(ONLY_SCALE_BAR_DETAILS.into());
+        }
+        // Nor is a theme (#4887): a map frame's alone, even null.
+        if p.get("theme").is_some() {
+            return Err(ONLY_FRAMES_THEME.into());
         }
         return update_profile(s, p, li, id);
     }
@@ -382,7 +393,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let new_name = crate::cmd::name_given(p, "an element's name", 200)?;
     let new_text =
         ps(p, "text").map(|t| crate::cmd::within("text", "a text element's text", t, rustgis_map::layout::MAX_TEXT_CHARS)).transpose()?;
-    let new_title = ps(p, "title").map(|t| crate::cmd::within("title", "a legend's, colorbar's or chart's title", t, 200)).transpose()?;
+    let new_title = ps(p, "title")
+        .map(|t| crate::cmd::within("title", "a legend's, colorbar's or chart's title", t, rustgis_map::layout::MAX_TITLE_CHARS))
+        .transpose()?;
     let li = index(s, p)?;
     if let (Some(n), Some(l)) = (&new_name, s.project.layouts.get(li)) {
         name_free(l, id, n)?;
@@ -509,6 +522,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         if hidden.is_some() && !matches!(kind, ElementKind::MapFrame { .. }) {
             return Err("only map frames take mapGraticule".into());
         }
+        // The map theme it follows is read with its map, below (#4887).
+        if p.get("theme").is_some() && !matches!(kind, ElementKind::MapFrame { .. }) {
+            return Err(ONLY_FRAMES_THEME.into());
+        }
         // `"border": null` gives the frame the default border back; an object changes the colour
         // and width it names, a width of 0 drawing none (#2557).
         let border = match (kind, p.get("border")) {
@@ -544,7 +561,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                 let map = ps(p, "map").unwrap_or(map);
                 let scale =
                     f(p, "scale").map_or(*scale, |v| v.clamp(rustgis_map::layout::MIN_FRAME_SCALE, rustgis_map::layout::MAX_FRAME_SCALE));
-                let map = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map));
+                let map = s.project.maps.iter().find(|m| m.is_called(map));
                 Some(sections_updated(v, sections, map.map(|m| (m, scale)))?)
             }
             (_, Some(_)) => return Err("only map frames have section lines".into()),
@@ -677,6 +694,15 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         None => None,
     };
     let kind_now = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
+    // The theme the frame follows, one of the map it will show (#4887).
+    let new_theme = match kind_now {
+        Some(ElementKind::MapFrame { .. }) if gives(p, "theme") => {
+            let l = s.project.layouts.get(li).ok_or("no layout")?;
+            frame_theme(if map_name.is_some() { added_frame_map(s, p)? } else { frame_map(s, l, id)? }, p)?
+        }
+        // Null for none, though its map is gone.
+        _ => p.get("theme").map(|_| None),
+    };
     if gives(p, "color") && matches!(kind_now, Some(ElementKind::NorthArrow { .. })) {
         return Err(NORTH_ARROW_NO_COLOR.into());
     }
@@ -1013,11 +1039,18 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         return Err(ONLY_LEGEND_PATCH_SHAPE.into());
     }
     let new_patch_shape = legend_patch_shape_param(p)?;
+    if gives(p, "linePatch") && !is_legend {
+        return Err(ONLY_LEGEND_LINE_PATCH.into());
+    }
+    // `null` gives the zigzag back.
+    let new_line_patch = legend_line_patch_param(p)?.or_else(|| p.get("linePatch").map(|_| LegendLinePatch::default()));
     let new_patch = (legend_patch_width_param(p)?, legend_patch_height_param(p)?);
     if !is_legend {
+        only_legend_scaling(p)?;
         only_legend_levels(p)?;
     }
     // Checked before anything changes; read again over the legend's own below.
+    legend_scaling_param(p, Default::default())?;
     legend_styles_param(p, Default::default())?;
     if p.get("textSize").is_some_and(|v| !v.is_null()) && !sized && !is_table && !is_colorbar && new_key.is_none() {
         return Err(ONLY_LAYOUT_TEXT_SIZE.into());
@@ -1116,6 +1149,14 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     // A text's outline reaching further past its letters can take their ink off the page (#3459):
     // measured then, not on a colour alone, which the pane gives at each step of a pick.
     let reach = |o: Option<rustgis_map::layout::TextOutline>| o.filter(|o| o.color.a() > 0).map_or(0.0, |o| o.in_range().width);
+    // Polygon text reserves room for the halo and outline inside its boundary.
+    // A change in their reach can cost a whole line without resizing the box.
+    let polygon_effect = match &e.kind {
+        ElementKind::Text { flow_polygon: Some(_), halo, outline, .. } => {
+            new_halo.is_some_and(|h| h != *halo) || new_outline_fill.is_some_and(|(o, _)| reach(o) != reach(*outline))
+        }
+        _ => false,
+    };
     let outline_reaches = match (&e.kind, new_outline_fill) {
         (ElementKind::Text { outline, .. }, Some((o, _))) => reach(o) > reach(*outline),
         _ => false,
@@ -1228,8 +1269,12 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             fill,
             markup,
             literal,
+            flow_polygon,
             ..
         } => {
+            if let Some(shape) = flow {
+                *flow_polygon = shape;
+            }
             if let Some(m) = new_markup {
                 *markup = m;
             }
@@ -1289,6 +1334,8 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             patch_width,
             patch_height,
             patch_shape,
+            line_patch,
+            scaling,
             wrap_width,
             font,
             font_name,
@@ -1297,6 +1344,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             ..
         } => {
             *styles = legend_styles_param(p, *styles)?;
+            *scaling = legend_scaling_param(p, *scaling)?;
             if let Some(h) = new_halo {
                 *halo = h;
             }
@@ -1317,6 +1365,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             }
             if let Some(shape) = new_patch_shape {
                 *patch_shape = shape;
+            }
+            if let Some(line) = new_line_patch {
+                *line_patch = line;
             }
             if let Some(text) = new_subtitle {
                 *subtitle = text;
@@ -1412,9 +1463,12 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                 key.clone_from(new);
             }
         }
-        ElementKind::MapFrame { map, center, scale, bearing, pitch, border_color, border_width, sections, shape, .. } => {
+        ElementKind::MapFrame { map, theme, center, scale, bearing, pitch, border_color, border_width, sections, shape, .. } => {
             if let Some(v) = new_shape {
                 *shape = v;
+            }
+            if let Some(v) = new_theme {
+                *theme = v;
             }
             if let Some((new, _)) = &new_sections {
                 sections.clone_from(new);
@@ -1656,7 +1710,8 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     // or scale bar moved, whose ink can then run off the page, too.
     // A legend's title or subtitle too: its lines may not fit the box they are wrapped to (#3129).
     if shown
-        || TEXT_FIT_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+        || polygon_effect
+        || TEXT_FIT_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null() || *k == "flowPolygon"))
         || BAR_FIT_KEYS.iter().any(|k| p.get(*k).is_some())
         || given(&["title", "subtitle"])
         // `null` too, which gives the title its own weight or ink back (#3676).
@@ -1735,6 +1790,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     if gives(p, "shape") || gives(p, "map") {
         super::frame::say_frame_shape(s, li, id);
     }
+    if gives(p, "theme") {
+        crate::cmd::themes::say_frame_theme(s, li, id);
+    }
     say_text_fits(s, li, &anchored_ids, false);
     say_held(s, "Element Properties", held);
     say_svg_arrow_keys_ignored(s, li, id, p, "Element Properties");
@@ -1812,7 +1870,7 @@ pub(in crate::cmd::layout) fn checked_update(
                     Some(ElementKind::MapFrame { map, .. }) => map.clone(),
                     _ => return Err("the element's map frame is gone".into()),
                 };
-                let m = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(&map)).ok_or_else(|| format!("no map '{map}'"))?;
+                let m = s.project.maps.iter().find(|m| m.is_called(&map)).ok_or_else(|| format!("no map '{map}'"))?;
                 let nl = if nl { given_layer_in(m, p, "a feature layer's name")? } else { None };
                 let target = m
                     .layer_by_name(nl.unwrap_or(layer))

@@ -114,6 +114,26 @@ def test_geojson_round_trip(sample):
     assert "Megacities" not in [l["name"] for l in sample.layers()]
 
 
+def test_geojson_keeps_the_layers_field_order(tmp_path):
+    source = {
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "geometry": {"type": "Point", "coordinates": [-45, -20]}, "properties": {"b": 1, "C": "x", "a": 2}},
+            {"type": "Feature", "geometry": {"type": "Point", "coordinates": [-44, -20]}, "properties": {"b": 3, "C": "y", "a": 4}},
+        ],
+    }
+    path = tmp_path / "ordered.geojson"
+    path.write_text(json.dumps(source), encoding="utf-8")
+    session = rustgis.Session()
+    layer = session.add_data(path)
+    layer.select("a = 4")
+    whole, selected = layer.to_geojson(), layer.to_geojson(selected=True)
+    assert [len(c["features"]) for c in (whole, selected)] == [2, 1]
+    for feature in whole["features"] + selected["features"]:
+        assert list(feature["properties"]) == ["b", "C", "a"]
+    assert whole["features"][1]["properties"] == selected["features"][0]["properties"] == source["features"][1]["properties"]
+
+
 def test_png(sample, tmp_path):
     out = tmp_path / "map.png"
     png = sample.to_png(out, width=400, height=200)
@@ -389,7 +409,7 @@ def test_a_layer_is_the_same_after_a_rename(sample):
     assert "removed" in repr(cities)
 
 
-def test_styling_filtering_and_selection(sample):
+def test_styling_filtering_and_selection(sample, tmp_path):
     countries = sample["Countries"].style("graduated", field="pop_est", classes=5)
     assert "Graduated" in countries.info["renderer"]
     cities = sample["Cities"]
@@ -397,8 +417,12 @@ def test_styling_filtering_and_selection(sample):
     assert n == cities.selected > 0
     selected = cities.to_geojson(selected=True)["features"]
     assert len(selected) == n and all(f["properties"]["pop_max"] > 10_000_000 for f in selected)
+    out = tmp_path / "big.geojson"
+    assert cities.to_file(out, selected_only=True)["features"] == n
     cities.clear_selection()
     assert cities.selected == 0 and cities.to_geojson(selected=True)["features"] == []
+    with pytest.raises(rustgis.RustGISError, match="no features are selected"):
+        cities.to_file(out, selected_only=True)
     cities.filter("pop_max > 10000000")
     assert cities.info["definitionQuery"]
     cities.filter(None)

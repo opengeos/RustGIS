@@ -866,6 +866,16 @@ pub(crate) fn shadow_not_stood_up(name: &str, what: &str) {
     );
 }
 
+/// Layer `name` stands its polygons up, sorted from back to front as one picture, so its features
+/// don't blend with each other (#2521).
+pub(crate) fn extruded_unblended(name: &str) {
+    note_loss(
+        format!("{name} extruded blend"),
+        LossCode::DroppedEffect,
+        format!("{name}: its extruded features cover one another, without its feature blend"),
+    );
+}
+
 /// Layer `name`'s legend rows leave out its drop shadow or outer glow (#3734), `what`: the
 /// pictures they are cast with under a swatch couldn't be allocated. Said as a dropped effect
 /// (#4109), as the map's [`shadow_left_out`] is.
@@ -967,12 +977,21 @@ pub(crate) fn measured_step_widened(asked: f64, drawn: f64, most: usize, across:
     );
 }
 
+/// Begins the kind of [`frame_shape_unmet`]'s notice; the frame's name follows.
+const FRAME_SHAPE_UNMET: &str = "\0frame shape unmet ";
+
+/// Whether the kind `key` of a notice is [`frame_shape_unmet`]'s. What shapes a frame comes and goes
+/// with the selection (#5083), so the page forgets it was said once the frame has its shape again.
+pub fn is_frame_shape_unmet(key: &str) -> bool {
+    key.contains(FRAME_SHAPE_UNMET)
+}
+
 /// A map frame shaped by a layer's polygons (#3457) was drawn as its rectangle, for `why`. One
 /// notice for each layout frame, named as the element drawing it.
 pub(crate) fn frame_shape_unmet(why: &str) {
     let frame = ELEMENT.with_borrow(Clone::clone);
     note_loss(
-        format!("\0frame shape unmet {}", frame.as_deref().unwrap_or_default()),
+        format!("{FRAME_SHAPE_UNMET}{}", frame.as_deref().unwrap_or_default()),
         LossCode::ChangedFrameShape,
         format!(
             "{}the map frame is drawn as its rectangle, not shaped by the layer's polygons: {why}",
@@ -1116,6 +1135,32 @@ pub(crate) fn displaced_marks_unlevelled(name: &str) {
         format!("{name}\0displaced levels"),
         LossCode::ApproximatedLevels,
         format!("{name}: its displaced points draw their marks a point at a time, not in symbol levels as its other points do"),
+    );
+}
+
+/// Layer `name`, with strokes that fade along its lines, is drawn from its thinned copy, on which a
+/// winding stretch is shorter than it is: memory has no room for its full shapes.
+pub(crate) fn fade_thinned(name: &str) {
+    note_loss(
+        format!("{name}\0fade thinned"),
+        LossCode::ApproximatedLineGradient,
+        format!(
+            "{name}: the colours along its lines may shift a little as you zoom: its lines have more vertices than memory allows drawing at full detail; filter or clip the layer to fewer features to keep them still"
+        ),
+    );
+}
+
+/// A stroke of the layer being drawn ([`layer`]) that fades along its line is kept as pictures in a
+/// PDF or SVG. Outside any layer (a legend's swatch), under a key no layer's can be.
+pub(crate) fn fade_pictured() {
+    let layer = LAYER.with_borrow(Clone::clone);
+    let key = layer.as_ref().map_or("\0fade picture\0outside".into(), |name| format!("{name}\0fade picture"));
+    let name = layer.as_deref().unwrap_or("Lines outside any layer");
+    let its = if layer.is_some() { "its" } else { "their" };
+    note_loss(
+        key,
+        LossCode::ApproximatedLineGradient,
+        format!("{name}: {its} colour gradients along lines are pictures, not vectors, in the exported file"),
     );
 }
 

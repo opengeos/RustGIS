@@ -356,7 +356,9 @@ layer comes in empty with its fields, as QGIS opens it (QGIS doesn't save its fe
 virtual layer that selects every column of one file's layer (`SELECT * FROM t`, with or without
 a `WHERE` clause, its fields named with or without the table, or no query) comes in as that
 layer, the clause its filter; another query, or one on a layer that isn't a file's (a memory,
-CSV, database or web layer), is noted. Vector tiles are drawn in RustGIS's colours, noted: QGIS's own vector tile style (and a
+CSV, database or web layer), is noted. A file or CSV layer without geometry (such as a GeoPackage attribute table or a
+CSV without coordinates) comes in as a standalone table, noted; its filter and other layer
+settings aren't applied. Vector tiles are drawn in RustGIS's colours, noted: QGIS's own vector tile style (and a
 MapLibre style it was made from) isn't read. A PostGIS or SQL Server table isn't connected to on
 import. On the desktop, the notes name a saved connection to its database to log in to and add
 the table from: one already saved, else one made from the project's (without its password, at
@@ -489,7 +491,11 @@ Each layer keeps its look:
   rendering passes as their levels when the renderer draws in symbol levels; marker and hashed
   lines as strokes of markers or hash marks, at their places (intervals, vertices, the ends, the
   middle), turned with the line, their markers' offsets and angles kept; QGIS's line markers, on
-  points and along lines, as hash marks; arrow lines as strokes
+  points and along lines, as hash marks; interpolated lines as strokes that
+  [fade along the line](cartography.md#symbology) between the colours their ramp gives their two
+  ends (a ramp with other colours between, or in steps, noted; one whose ends take their values from
+  a field or an expression in the middle colour, and a width that changes along the line as the one
+  halfway, noted too); arrow lines as strokes
   drawing an [arrow](cartography.md#symbology) of their widths, heads, half, curve and placement,
   filled in their fill symbol's colour and outlined in its outline's (a fill of a pattern or of
   several layers in its one colour, a hairline outline 1 point wide, noted with the loss codes
@@ -534,7 +540,7 @@ Each layer keeps its look:
   and effects of other kinds are left out, noted. These notes carry the loss codes
   [`dropped.style-effect`](loss-codes.md#dropped.style-effect) and
   [`approximated.style-effect`](loss-codes.md#approximated.style-effect).
-- **Layer settings**: opacity, blending, visibility range, filter (subset string), and the
+- **Layer settings**: opacity, layer and feature blending, visibility range, filter (subset string), and the
   reference scale.
 - **Diagrams**: pie charts as pie [diagrams](cartography.md#diagrams), their slices in QGIS's order and
   direction from its start angle, with the categories' colours, the background, outline,
@@ -776,7 +782,9 @@ class's symbol and label, a point layer's Proportional Symbols and the sizes (a 
 field's range of values on a marker or a plain line (as QGIS's size assistant), its markers (shapes
 and font characters) and points' stacked marks (hash marks as QGIS's line markers), its
 lines' stacked strokes with their dashes, offsets, caps and joins, markers and hash marks along
-them (as QGIS's marker and hashed lines) and arrows (as its arrow lines), its polygons' fills
+them (as QGIS's marker and hashed lines), arrows (as its arrow lines) and gradients along them (as
+its interpolated lines, which QGIS has since 3.20; on a dashed or offset stroke, the colour halfway,
+noted), its polygons' fills
 (colours, hatch lines, dots, and gradient and shapeburst fills with their colour stops) and outline,
 sizes, colours and angles from fields or expressions (and a point's angle from a field) on a plain
 marker, line or fill, on stacked marks their size, which scales them and their offsets together as
@@ -1144,9 +1152,38 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   desktop, Fill and turning Auto Cache on run in the background: Cancel stops the fill after the
   layer it is on, and turns Auto Cache off. In the browser, and after a change of projection with
   Auto Cache on, the fill runs at once and can't be cancelled.
-- **Settings › Customize** chooses the ribbon's tabs and the Quick Access Toolbar's extra
-  buttons. Settings and Help always remain visible. **Help** opens the user guide and the
+- **Settings › Customize** chooses the ribbon's tabs and groups and the Quick Access Toolbar's
+  extra buttons. Settings and Help always remain visible. **Help** opens the user guide and the
   **Diagnostic Monitor** (frame rate, draw time, data size).
+- **Setup**: a setup file (`.rgissetup`) holds how RustGIS looks and starts, so that a class or an
+  office can start alike. **Settings › Setup › Save Setup…** lists what it can hold, a checkbox for
+  each part: the ribbon's tabs and groups, the Quick Access buttons, the open panes and the tab in
+  front; the basemap, projection and extent of new maps, and whether RustGIS starts with the sample
+  or a blank map; the theme, interface scale, language, worldview, measurement units and
+  [extensions](index.md#extensions). It never holds passwords, connections, plugins, recent files or
+  paths. **Open Setup…**, or dropping the file on the window, uses it until RustGIS closes; a
+  double-click on the file, `rustgis lesson1.rgissetup`, or the web app's
+  [`?setup=<address>`](../installation.md) starts RustGIS with it, on the map it asks for (on macOS,
+  a double-click opens it once RustGIS has started, so the map already there stays). Your own settings
+  aren't changed either way, and the open project is left as it is, but for the sample not yet edited,
+  whose borders follow the worldview. New Map and New Project take the setup's projection and extent
+  too, and a project's own coordinate system comes before them. While it is in use, a setting it
+  names that you change is changed in the setup only; any other is saved as yours. Its name at the
+  end of the tab row opens a menu, which is also **Settings › Setup › Setup in Use**: **Keep as My
+  Default** makes its settings your own (the panes and the tab in front last until RustGIS closes,
+  and the projection and extent are then those of Start-up, used as RustGIS starts), **Show
+  Everything** shows every tab and group until you clear it, which brings back the setup's own
+  choice, without what you hid meanwhile, and **Leave This Setup** goes back to your own settings
+  and panes. Opening another setup leaves the one in use first. What a setup names that this version
+  doesn't have, such as a theme file, is skipped with a notice; a setup made by a newer RustGIS
+  isn't opened, and saving never writes over a file with something this version can't use. Hiding is
+  for clarity, not security: every command still runs, and Command Search finds it, saying when the
+  setup hides its button. The command is `ui.setup={"open": "lesson1.rgissetup"}`, `{"save":
+  "lesson1.rgissetup", "name": "Lesson 1", "parts": ["ribbon", "basemap"]}`, `{"everything": true}`,
+  `{"keep": true}` or `{"leave": true}`; `ui.setup.open`, `ui.setup.save` and `ui.setup.leave` do
+  one of them each. The parts are `ribbon`, `quickAccess`, `panes`, `basemap`, `projection`,
+  `extent`, `start`, `theme`, `scale`, `language`, `worldview`, `units` and `extensions`; without
+  `parts`, all but `scale` (and `start`, while RustGIS starts with a project file).
 - **Plugins**: **Plugins › Plugin Manager** installs, updates and removes [plugins](../plugins.md)
   from the registry at [plugins.rustgis.app](https://plugins.rustgis.app) or from a file.
 - **Language**: **Settings › Language** switches the interface among
@@ -1190,12 +1227,18 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   preset or a supported projected EPSG or ESRI code, such as `3010` or `ESRI:102033`, found by
   name or code as in [Finding a coordinate system](maps.md#finding-a-coordinate-system)), and the
   **Extent** it opens on (the full extent, or **Use Current View** to keep the view you are looking
-  at). A project opened at start keeps its own projection and view; the Projection and Extent
-  settings apply to the sample and a blank map. If the project no longer opens (moved or deleted), RustGIS starts with the sample
+  at), and the **Basemap** (**Follow Theme**, or one of the built-in basemaps; **Blank** also takes a
+  **Paper color**, the map's background). The basemap is also that of every new map and project
+  (`ui.startup={"basemap": "blank", "color": "#F4EFE6"}`, or `{"basemap": "theme"}` to follow the
+  theme). A project opened at start keeps its own projection, view and basemap; these settings
+  apply to the sample and a blank map. If the project no longer opens (moved or deleted), RustGIS starts with the sample
   and says why. After a crash it starts with the sample too, in case the project is what crashed, and offers
   back the [recovery copy](#autosave-and-recovery) autosave kept of unsaved work, if any;
   starting `rustgis --sample` also skips the start-up project. The choices are remembered on this
-  computer, or in this browser for the web app. Opening files from the command line starts a blank
-  map.
+  computer, or in this browser for the web app. **Start With** supplies the default for the next
+  launch. A launch option such as `?blank` can override it.
+  In an embedded web view, **This Session Only** sets the basemap of new maps during that visit.
+  The host controls which project opens.
+  Opening files from the command line starts a blank map.
   The Project › Start page's **Recent Projects** list (the desktop app, [see Projects](index.md#projects)) is
   kept the same way and doesn't change what RustGIS opens with.

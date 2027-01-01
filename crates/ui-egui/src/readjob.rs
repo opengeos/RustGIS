@@ -85,9 +85,10 @@ impl Reads {
     pub(crate) fn cancel_fill(&mut self) {
         self.cancel_where(|a| matches!(a.command, "cache.fill" | "cache.auto") && a.relay.is_none());
     }
-    /// Auto Cache turned on, under way or waiting: it has been turned off since.
-    pub(crate) fn cancel_auto_cache(&mut self) {
-        self.cancel_where(|a| a.command == "cache.auto" && a.relay.is_none());
+    /// Auto Cache turned on, under way or waiting, that was asked before it was last turned off,
+    /// here or by an agent, a plugin or a script (`turned_off`: how often it has been by now).
+    fn cancel_stale_auto_cache(&mut self, turned_off: u64) {
+        self.cancel_where(|a| a.command == "cache.auto" && a.auto_cache_offs != turned_off);
     }
     pub(crate) fn cancel_annotation_grid(&mut self, request: u64) {
         self.cancel_where(|a| {
@@ -95,6 +96,16 @@ impl Reads {
                 && a.relay.is_none()
                 && matches!(a.then.as_ref(), Some(Completion::ImageGrid(id)) if *id == request)
         });
+    }
+    /// An automatic fit of the Georeference pane still waiting or running: its points changed, a newer one is to be asked.
+    pub(crate) fn cancel_georef_fits(&mut self) {
+        self.cancel_where(Asked::supersedable);
+    }
+    /// How many automatic fits of the Georeference pane are still to be made: under way or waiting, none of them cancelled.
+    #[cfg(test)]
+    pub(crate) fn georef_fits_live(&self) -> usize {
+        let running = self.job.iter().filter(|j| !j.control.is_cancelled() && j.asked.supersedable()).count();
+        running + self.waiting.iter().filter(|a| a.supersedable()).count()
     }
     pub(crate) fn cancel_info_chart(&mut self, request: u64) {
         self.cancel_where(|a| matches!(a.then, Some(Completion::InfoChart(id)) if id == request));
@@ -169,6 +180,13 @@ impl Reads {
     }
 }
 
+impl Asked {
+    /// The Georeference pane's automatic fit: a newer one takes its place at every edit, so its being cancelled is no news.
+    fn supersedable(&self) -> bool {
+        self.then.as_ref().is_some_and(Completion::is_georef_fit)
+    }
+}
+
 /// A command asked for, with where it was asked: the project, map and layer then open.
 /// A reload also retains its source and confirmed editable state until it lands.
 struct Asked {
@@ -190,6 +208,8 @@ struct Asked {
     origin: Option<String>,
     /// Given what the command answered when it runs, or why it didn't (cancelled, or left).
     then: Option<Completion>,
+    /// How often Auto Cache had been turned off when it was asked.
+    auto_cache_offs: u64,
     /// A direct relay archive call owns its real completion, rather than a Native callback.
     relay: Option<rustgis_assistant::relay::Relay>,
     /// The recording it was asked in, the only one its step goes to ([`RustGisApp::current_recording_gen`]).
@@ -218,6 +238,8 @@ enum Completion {
     Designer(Then, Vec<(String, u64)>),
     Arrived(crate::Slot<Landed>),
     ShapeConversion(Option<u64>),
+    #[cfg(not(target_arch = "wasm32"))]
+    StacCube(u64),
     WorkflowSimilar(u64),
     WorkflowRoute(u64),
     WorkflowSimulation(u64),
@@ -227,6 +249,8 @@ enum Completion {
     WorkflowMeasure(u64),
     Profile(u64),
     WorkflowGeoref(u64),
+    /// The Georeference pane's automatic fit of its points ([`crate::analysispane::georef_fit_ran`]).
+    WorkflowGeorefFit(u64),
     ImageGrid(u64),
     InfoChart(u64),
     DelimitedText(Box<crate::dialogs::CsvRetry>),
@@ -239,6 +263,11 @@ enum Completion {
     },
 }
 impl Completion {
+    /// The Georeference pane's own automatic fit: asked again at every pause in the points, so what it leaves is no news.
+    fn is_georef_fit(&self) -> bool {
+        matches!(self, Completion::WorkflowGeorefFit(_))
+    }
+
     fn deliver(self, app: &mut RustGisApp, result: Landed) {
         match self {
             Self::Command(then) | Self::Designer(then, _) => then(app, result),
@@ -246,6 +275,8 @@ impl Completion {
                 *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
             }
             Self::ShapeConversion(request) => crate::shapeconvert::landed(app, request, result),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::StacCube(setup) => crate::stacui::cube_landed(app, setup, result),
             Self::WorkflowSimilar(request) => crate::analysispane::similar_ran(app, request, result),
             Self::WorkflowRoute(request) => crate::analysispane::route_ran(app, request, result),
             Self::WorkflowSimulation(request) => crate::analysispane::simulation_ran(app, request, result),
@@ -254,6 +285,7 @@ impl Completion {
             Self::WorkflowMeasure(request) => crate::analysispane::measure_ran(app, request, result),
             Self::Profile(request) => crate::workspacepanes::profile_ran(app, request, result),
             Self::WorkflowGeoref(request) => crate::analysispane::georef_ran(app, request, result),
+            Self::WorkflowGeorefFit(request) => crate::analysispane::georef_fit_ran(app, request, result),
             Self::InfoChart(request) => crate::infocharts::landed(app, request, result),
             Self::ImageGrid(request) => crate::annotation::landed(app, request, result),
             Self::DelimitedText(retry) => crate::dialogs::csv_add_landed(app, *retry, result),
@@ -305,6 +337,19 @@ pub fn run(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Valu
     run_then(app, command, p, None)
 }
 
+/// Runs `command` as [`run_then`] when the app reads off the frame, else here and now, `then` told
+/// either way.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_and_tell(app: &mut RustGisApp, command: &'static str, p: Value, then: Then) {
+    if app.reads_off_frame {
+        // An error starting it is given to `then` too.
+        let _ = run_then(app, command, p, Some(then));
+    } else {
+        let result = app.run(command, p);
+        then(app, Landed::Ran(result));
+    }
+}
+
 /// [`run`], then `then` with what the command answered once it ran, here or as it lands, or why
 /// it never ran.
 pub fn run_then(app: &mut RustGisApp, command: &'static str, p: Value, then: Option<Then>) -> Result<Value, String> {
@@ -325,6 +370,12 @@ pub(crate) fn run_with_reply(app: &mut RustGisApp, command: &'static str, p: Val
 pub(crate) fn run_shape_conversion(app: &mut RustGisApp, p: Value) -> Result<Value, String> {
     let request = p.get("request").and_then(Value::as_u64);
     run_presented(app, "edit.previewShapeConversion", p, Some(Completion::ShapeConversion(request)), None, None)
+}
+
+/// Tells the STAC dialog as it was set up when it asked for a time series.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_stac_cube(app: &mut RustGisApp, p: Value, setup: u64) -> Result<Value, String> {
+    run_presented(app, "stac.addCube", p, Some(Completion::StacCube(setup)), None, None)
 }
 
 /// Gives the final ranking to the pane request that asked for it, rather than its queue receipt.
@@ -366,6 +417,11 @@ pub(crate) fn run_profile(app: &mut RustGisApp, command: &'static str, p: Value,
 /// Gives a fit or a warp to the Georeference pane attempt that asked for it, through every outcome.
 pub(crate) fn run_workflow_georef(app: &mut RustGisApp, command: &'static str, p: Value, request: u64) -> Result<Value, String> {
     run_presented(app, command, p, Some(Completion::WorkflowGeoref(request)), None, None)
+}
+
+/// Gives the Georeference pane's automatic fit (`raster.gcpFit`) to the attempt numbered `request`, through every outcome.
+pub(crate) fn run_georef_fit(app: &mut RustGisApp, p: Value, request: u64) -> Result<Value, String> {
+    run_presented(app, "raster.gcpFit", p, Some(Completion::WorkflowGeorefFit(request)), None, None)
 }
 
 pub(crate) fn run_info_chart(app: &mut RustGisApp, p: Value, request: Option<u64>) -> Result<Value, String> {
@@ -441,7 +497,9 @@ fn run_presented(
         if matches!(command, "layer.reloadData" | "map.reloadTiles") {
             crate::diskwatch::reading(app, command, &p);
         }
+        app.ui.quiet_failure = then.as_ref().is_some_and(Completion::is_georef_fit);
         let r = app.run(command, p);
+        app.ui.quiet_failure = false;
         return answered(app, then, r);
     }
     // Data asked for while a project opens is for that project: asked for there once it opens, as
@@ -449,6 +507,13 @@ fn run_presented(
     let holds_after_open = then.is_none() || matches!(then, Some(Completion::DelimitedText(_)));
     if command == "layer.addData" && holds_after_open && presentation.is_none() && opening(app) {
         return hold_for_open_with(app, command, p, then);
+    }
+    // Their buttons ask here rather than through `RustGisApp::run`, which refuses what would go
+    // into the project the open replaces.
+    if matches!(command, "layer.addZarr" | "stac.addCube" | "cube.open") && opening(app) {
+        let why = app.refused_while_opening(command);
+        not_run(app, then, why.clone());
+        return Err(why);
     }
     #[cfg(test)]
     if let Some(answer) = app.probed_background_start(command) {
@@ -518,7 +583,10 @@ fn run_presented(
         || (matches!(command, "edit.convertField" | "edit.addField" | "edit.fieldTimeZone" | "select.byAttributes")
             && p.get("table").is_none_or(Value::is_null))
         // A store given by its address or folder is summarised, whatever layer is active.
-        || (command == "zarr.reduce" && ["path", "url"].iter().all(|k| p.get(*k).is_none_or(Value::is_null))))
+        || (command == "zarr.reduce" && ["path", "url"].iter().all(|k| p.get(*k).is_none_or(Value::is_null)))
+        // Nor whatever a trend's or a summary's cube is of.
+        || (matches!(command, "cube.reduce" | "cube.trend")
+            && ["cube", "layers", "collection", "path", "url"].iter().all(|k| p.get(*k).is_none_or(Value::is_null))))
     .then(|| app.session.layer_id(&p).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))
     .flatten();
     let notice_mark = app.session.notice_mark();
@@ -542,7 +610,9 @@ fn run_presented(
         match reads::read_ahead(&mut app.session, command, &p) {
             Ok(ahead) => Some(ahead),
             Err(error) => {
-                app.command_failed(command, &error, notice_mark);
+                if !then.as_ref().is_some_and(Completion::is_georef_fit) {
+                    app.command_failed(command, &error, notice_mark);
+                }
                 not_run(app, then, error.clone());
                 return Err(error);
             }
@@ -616,6 +686,7 @@ fn run_presented(
         retried_overview: false,
         replaces: (command == "project.open").then(|| revision(app)),
         history: app.session.undo_height(),
+        auto_cache_offs: app.session.auto_cache_offs,
     };
     if command == "project.open" {
         // Text still being typed in the Format pane (a map text's, a layout element's) is saved
@@ -700,6 +771,7 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
         retried_overview: false,
         replaces: None,
         history: app.session.undo_height(),
+        auto_cache_offs: app.session.auto_cache_offs,
     };
     app.reads.leave_cancelled();
     if busy(app) {
@@ -716,7 +788,12 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
 
 /// Leaves every read still waiting, for the status bar's Cancel on the one that ran.
 fn leave_waiting(app: &mut RustGisApp) {
-    let waiting = std::mem::take(&mut app.reads.waiting);
+    let (fits, waiting): (Vec<Asked>, Vec<Asked>) = std::mem::take(&mut app.reads.waiting).into_iter().partition(Asked::supersedable);
+    // The pane's own fit is no news; it is told why it didn't run all the same.
+    for asked in fits {
+        let what = called(asked.command, &asked.what).to_string();
+        not_run_asked(app, &asked, crate::i18n::fmt("{what} was cancelled before starting", &[("what", &what)]));
+    }
     let n = waiting.len();
     let left_too = match n {
         1 => tl!("The one waiting after it was left too").to_string(),
@@ -783,7 +860,10 @@ fn not_run(app: &mut RustGisApp, then: Option<Completion>, why: String) {
 fn leave(app: &mut RustGisApp, left: &mut Vec<(String, Gone)>, asked: &Asked, why: Gone) {
     let what = called(asked.command, &asked.what).to_string();
     not_run_asked(app, asked, crate::i18n::fmt("{what} was left: {why}", &[("what", &what), ("why", &why.to_string())]));
-    left.push((what, why));
+    // The pane's own fit is no news (it is asked again of the points the pane holds).
+    if !asked.supersedable() {
+        left.push((what, why));
+    }
 }
 
 /// What a command asked for is called in a notice: a script, an unnamed model or anything else
@@ -810,6 +890,11 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "cache.fill" | "cache.auto") => tl_raw!("Fill Cache"),
         (true, "plugin.prepare") => tl_raw!("Prepare Plugin Environment"),
         (true, "zarr.reduce") => tl_raw!("Summarise Zarr Over Time"),
+        (true, "cube.reduce") => tl_raw!("Summarise a Data Cube over Time"),
+        (true, "cube.trend") => tl_raw!("Trend Analysis"),
+        (true, "layer.addZarr") => tl_raw!("Add Zarr Variable"),
+        (true, "stac.addCube") => tl_raw!("Add STAC Data Cube"),
+        (true, "cube.open") => tl_raw!("Open a Data Cube"),
         (true, "layer.zoomTo") => tl_raw!("Zoom To Layer"),
         (true, "map.zoomFull") => tl_raw!("Full Extent"),
         (true, "layout.frameZoom") => tl_raw!("Zoom Frame"),
@@ -933,7 +1018,7 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
         return Err(Gone::Map);
     }
     if let Some(Completion::Designer(_, inputs)) = &asked.then
-        && inputs.iter().any(|(name, id)| crate::modeldesigner::selected_layer(app, name) != Some((asked.map, *id)))
+        && inputs.iter().any(|(name, id)| crate::modeldesigner::selected_layer(&app.session, name) != Some((asked.map, *id)))
     {
         return Err(Gone::ModelInput);
     }
@@ -1016,8 +1101,15 @@ fn start(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, Stri
             reads::refuses_without_thread(asked.command)
         };
         if refuses_inline {
-            let why = crate::i18n::fmt("The background worker could not start ({error}). Retry the command.", &[("error", &e.to_string())]);
-            app.session.notify(why.clone(), true);
+            // The pane's own fit is no command to retry: it says itself how to go on.
+            let why = if asked.supersedable() {
+                crate::i18n::fmt("The background worker could not start ({error})", &[("error", &e.to_string())])
+            } else {
+                crate::i18n::fmt("The background worker could not start ({error}). Retry the command.", &[("error", &e.to_string())])
+            };
+            if !asked.supersedable() {
+                app.session.notify(why.clone(), true);
+            }
             not_run_asked(app, &asked, why.clone());
             return Err(why);
         }
@@ -1147,13 +1239,18 @@ fn complete_here(app: &mut RustGisApp, asked: Asked, p: Value, done: Result<read
         Ok(read) => read,
         Err(error) => {
             let notice_mark = app.session.notice_mark();
-            app.command_failed(asked.command, &error, notice_mark);
+            if !asked.supersedable() {
+                app.command_failed(asked.command, &error, notice_mark);
+            }
             // It never landed: what it was to add wasn't added. Anything else may have changed
             // meanwhile, so nothing more is said.
             let file = added(&asked);
             let outcome = crate::diagnosticlog::pre_land_outcome(asked.command);
             let on = app.session.started_on(asked.opened, asked.map, asked.layer);
             app.session.keep_failure_as(notice_mark, asked.command, &error, on, file, outcome);
+            if asked.supersedable() {
+                app.session.withdraw_error_notices_since(notice_mark, &error);
+            }
             not_run_asked(app, &asked, error.clone());
             return Err(error);
         }
@@ -1179,7 +1276,9 @@ fn complete_here(app: &mut RustGisApp, asked: Asked, p: Value, done: Result<read
     let was = app.session.opened;
     let file = added(&asked);
     let outer = app.ui.landing_read_recording.replace(asked.recording);
+    app.ui.quiet_failure = asked.supersedable();
     let r = app.run_read(asked.command, p, read, asked.frame_map, file, asked.layer);
+    app.ui.quiet_failure = false;
     app.ui.landing_read_recording = outer;
     // What was asked for after the open (data dropped with it, data named after it on the command
     // line, a file chosen from meanwhile) goes into the project it opened.
@@ -1230,11 +1329,17 @@ pub(crate) fn follow_stack(app: &mut RustGisApp, before: u64) {
 fn land_reads(app: &mut RustGisApp) -> bool {
     // History an ended edit set aside comes back now, not at the next command: Undo must see it.
     app.session.reclaim_rooms();
+    app.reads.cancel_stale_auto_cache(app.session.auto_cache_offs);
     // Each one's caller hears why; the notices say it once a kind, with a count.
     let mut cancelled: Vec<(String, usize)> = Vec::new();
     for asked in std::mem::take(&mut app.reads.cancelled) {
         let what = called(asked.command, &asked.what).to_string();
         let why = crate::i18n::fmt("{what} was cancelled before starting", &[("what", &what)]);
+        // The pane's own fit is taken over by a newer one at every edit of the points: nothing to say of it.
+        if asked.supersedable() {
+            not_run_asked(app, &asked, why);
+            continue;
+        }
         match cancelled.iter_mut().find(|(w, _)| *w == what) {
             Some((_, n)) => *n += 1,
             None => cancelled.push((what, 1)),
@@ -1275,7 +1380,17 @@ fn land_reads(app: &mut RustGisApp) -> bool {
             crate::graphicformat::commit_drafts(app);
         }
         let waiting_left = job.cancel_waiting && job.control.is_cancelled();
+        // An export that finished stays (its file, or the item it published), whatever was
+        // cancelled or changed since: the engine says what became of its delivery.
+        let wrote = done.as_ref().is_ok_and(reads::Read::exported);
         match (job.gone, placed(app, &job.asked)) {
+            _ if wrote => {
+                let p = job.asked.params.clone();
+                let _ = complete_here(app, job.asked, p, done);
+                if waiting_left {
+                    leave_waiting(app);
+                }
+            }
             (Some(why), _) | (None, Err(why)) => {
                 leave(app, &mut left, &job.asked, why);
                 if waiting_left {
@@ -1290,7 +1405,9 @@ fn land_reads(app: &mut RustGisApp) -> bool {
                     } else {
                         crate::i18n::fmt("{tool} of {what} was cancelled", &[("tool", tl_raw!(job.name)), ("what", &job.asked.what)])
                     };
-                    app.session.notify(said.clone(), false);
+                    if !job.asked.supersedable() {
+                        app.session.notify(said.clone(), false);
+                    }
                     not_run_asked(app, &job.asked, said);
                     if waiting_left {
                         leave_waiting(app);
@@ -1372,7 +1489,33 @@ pub fn stop(app: &mut RustGisApp, wait: std::time::Duration) {
         while job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() && !ended() && std::time::Instant::now() < end {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        abandon_asked(app, &job.asked, why.clone());
+        let done = job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        match done {
+            // An export that wrote its file: its agent hears so.
+            Some(Ok(read)) if read.exported() => {
+                // Begun before it lands, so the losses it says are in the agent's answer.
+                if let Some(relay) = &job.asked.relay {
+                    relay.begin_archive_landing(&mut app.session);
+                }
+                let said = match reads::read_land(&mut app.session, read) {
+                    Ok(answer) => crate::i18n::fmt("{why}: {answer}", &[("why", &why), ("answer", &answer.to_string())]),
+                    Err(refused) => crate::i18n::fmt("{why}: {refused}", &[("why", &why), ("refused", &refused)]),
+                };
+                abandon_begun(app, &job.asked, said);
+            }
+            // Still putting its file in place, or publishing, which nothing here will hear of.
+            None if rustgis_engine::cmd::exports::runs_in_background(job.asked.command).is_some() => {
+                // Its file or folder; a layer published names the layer, whose own source it writes.
+                let given = |key| job.asked.params.get(key).and_then(Value::as_str);
+                let what = given("path").or_else(|| given("folder")).unwrap_or(&job.asked.what);
+                let said = crate::i18n::fmt(
+                    "{why}: {tool} may still finish: {what}",
+                    &[("why", &why), ("tool", tl_raw!(job.name)), ("what", what)],
+                );
+                abandon_asked(app, &job.asked, said);
+            }
+            _ => abandon_asked(app, &job.asked, why.clone()),
+        }
     }
     for asked in &waiting {
         abandon_asked(app, asked, why.clone());
@@ -1382,9 +1525,16 @@ pub fn stop(app: &mut RustGisApp, wait: std::time::Duration) {
 /// `asked` will never run: its `then` is told, and a relay's agent is answered with `why` for the
 /// command and everything after it in its message, none of which runs.
 fn abandon_asked(app: &mut RustGisApp, asked: &Asked, why: String) {
-    not_run(app, asked.then.clone(), why.clone());
     if let Some(relay) = &asked.relay {
         relay.begin_archive_landing(&mut app.session);
+    }
+    abandon_begun(app, asked, why);
+}
+
+/// [`abandon_asked`], its relay's landing already begun.
+fn abandon_begun(app: &mut RustGisApp, asked: &Asked, why: String) {
+    not_run(app, asked.then.clone(), why.clone());
+    if let Some(relay) = &asked.relay {
         relay.abandon_archive_read(&mut app.session, why);
     }
 }
@@ -1800,6 +1950,23 @@ mod tests {
         // Other files' contents are added where the command runs, as before.
         app.run("layer.addDataBytes", json!({"fileName": "a.csv", "data": "bgoxCg=="})).unwrap();
         assert!(app.reads.job.is_none());
+    }
+
+    /// #6267: the Georeference pane's own fit, left with the reads waiting after a Cancel, makes no notice: it is asked again of
+    /// the points the pane holds. What else waited is still said.
+    #[test]
+    fn the_panes_own_fit_left_with_the_waiting_reads_makes_no_notice() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        let points = json!([[0, 0, 10.0, 50.0], [40, 0, 10.4, 50.0], [0, 20, 10.0, 49.8], [40, 20, 10.4, 49.8]]);
+        let fit = json!({"points": points, "transform": "affine"});
+        // The first runs on a thread of its own and the second waits behind it.
+        run_georef_fit(&mut app, fit.clone(), 1).unwrap();
+        run_georef_fit(&mut app, fit, 2).unwrap();
+        assert_eq!(app.reads.georef_fits_live(), 2);
+        leave_waiting(&mut app);
+        assert_eq!(app.reads.waiting.len(), 0, "the waiting fit is left");
+        assert!(app.session.notices.iter().all(|n| !n.text.contains("waiting after")), "{:?}", app.session.notices);
     }
 
     /// Adding a database on a server in the app connects and probes its tables on the read thread,
@@ -3808,6 +3975,53 @@ mod tests {
         let steps = app.ws.recording.clone().unwrap();
         let named: Vec<_> = steps.iter().filter(|s| s.command == "zarr.reduce").map(|s| s.params.get("layer").cloned()).collect();
         assert_eq!(named, [Some(json!("rain")), None]);
+        // A variable added, a slice or one that follows the slider, is read there too; the slider
+        // moved meanwhile, the layer comes to its step. One that isn't there says why.
+        for time in [false, true] {
+            let name = if time { "followed" } else { "slice" };
+            app.run("time.set", json!({"dates": ["2001-01-01", "2001-02-01"], "date": "2001-01-01"})).unwrap();
+            app.run("layer.addZarr", json!({"path": store, "variable": "t", "name": name, "time": time})).unwrap();
+            assert!(app.reads.job.is_some() && app.session.map().layer_by_name(name).is_none(), "{name}: on its thread");
+            app.session.run("time.set", &json!({"date": "2001-02-01"})).unwrap();
+            landed(&mut app, 60);
+            assert!(app.session.map().layer_by_name(name).is_some(), "{:?}", app.session.notices.last().map(|n| &n.text));
+        }
+        let shown = |app: &RustGisApp| {
+            let layer = app.session.map().layer_by_name("followed").and_then(|l| l.raster.as_ref())?;
+            layer.time_zarr.as_ref()?.shown
+        };
+        let until = web_time::Instant::now() + std::time::Duration::from_secs(60);
+        while shown(&app) != Some(1) {
+            assert!(web_time::Instant::now() < until, "the slider's step, not the one read: {:?}", shown(&app));
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the step is read on a thread of its own
+            app.session.follow_time_landed();
+        }
+        let before = app.session.map().layers.len();
+        app.run("layer.addZarr", json!({"path": store, "variable": "gone"})).unwrap();
+        landed(&mut app, 60);
+        assert!(app.session.notices.last().is_some_and(|n| n.error) && app.session.map().layers.len() == before);
+        // A data cube's summary too, of the layer active when it was asked, and one that fails says
+        // why there; a run a pane worked out is added here and now.
+        app.session.active_layer = layer.as_u64().map(|id| id as u32);
+        app.run("cube.reduce", json!({"stat": "max"})).unwrap();
+        assert!(app.reads.job.is_some(), "on its thread");
+        app.session.active_layer = app.session.map().layer_by_name("Cities").map(|l| l.id);
+        let before = app.session.map().layers.len();
+        landed(&mut app, 60);
+        assert_eq!(app.session.map().layers.len(), before + 1, "{:?}", app.session.notices.last().map(|n| &n.text));
+        let steps = app.ws.recording.clone().unwrap();
+        assert_eq!(steps.last().map(|s| (s.command.as_str(), s.params["layer"].clone())), Some(("cube.reduce", json!("rain"))));
+        app.run("cube.trend", json!({"path": store, "variable": "t"})).unwrap();
+        assert!(app.reads.job.is_some(), "its store is opened on its thread");
+        landed(&mut app, 60);
+        assert!(app.session.notices.last().is_some_and(|n| n.error), "two dates are too few for a trend");
+        assert_eq!(app.session.map().layers.len(), before + 1);
+        let run =
+            rustgis_engine::cmd::cube::reduce_start(&mut app.session, &json!({"path": store, "variable": "t", "stat": "min"})).unwrap();
+        let made = run.run(&Default::default(), &Default::default()).unwrap();
+        let ran = rustgis_engine::cmd::cube::land_for(&mut app.session, "cube.reduce", made, run.dates());
+        app.run("cube.reduce", json!({"ran": ran})).unwrap();
+        assert!(app.reads.job.is_none() && app.session.map().layers.len() == before + 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3835,6 +4049,26 @@ mod tests {
         landed(&mut app, 60);
         assert!(!app.session.auto_cache, "the earlier turn-on landed");
         assert!(app.session.project.maps[0].layers.iter().any(|l| !l.projected_cache().is_empty()), "the fill was left");
+        // Nor when an agent turned it off, which reaches the engine alone; one asked for since lands.
+        for (last, again) in [("cache.auto", false), ("cache.cancel", false), ("cache.auto", true)] {
+            app.run("cache.empty", Value::Null).unwrap();
+            app.run("cache.fill", Value::Null).unwrap();
+            app.run("cache.auto", json!({"on": true})).unwrap();
+            app.session.run(last, &json!({"on": false})).unwrap();
+            if again {
+                app.run("cache.auto", json!({"on": true})).unwrap();
+            }
+            landed(&mut app, 60);
+            assert_eq!(app.session.auto_cache, again, "{last}");
+        }
+        // Nor one under way, not waiting behind a fill.
+        app.session.run("cache.auto", &json!({"on": false})).unwrap();
+        app.run("cache.empty", Value::Null).unwrap();
+        app.run("cache.auto", json!({"on": true})).unwrap();
+        assert!(app.reads.job.is_some(), "on its thread");
+        app.session.run("cache.auto", &json!({"on": false})).unwrap();
+        landed(&mut app, 60);
+        assert!(!app.session.auto_cache, "the turn-on under way landed");
         app.run("map.activate", json!({"name": app.session.project.maps[0].name.clone()})).unwrap();
         // Turned off, by name or by the button's toggle, while another read runs: at once.
         for off in [json!({"on": false}), Value::Null] {
@@ -3845,6 +4079,27 @@ mod tests {
             app.run("cache.auto", off).unwrap();
             assert!(!app.session.auto_cache);
             landed(&mut app, 60);
+        }
+    }
+
+    /// A file that doesn't open is said once in the window, read on its thread as the desktop
+    /// reads one given on the command line or by the system, or here (#2008); one that does says
+    /// nothing.
+    #[test]
+    fn a_file_that_does_not_open_is_said_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name).display().to_string();
+        std::fs::write(file("sites.csv"), "name,lon,lat\nA,8.5,47.4\n").unwrap();
+        std::fs::write(file("bad.geojson"), "{").unwrap();
+        for off_frame in [true, false] {
+            for (name, said) in [("sites.csv", 0), ("missing.geojson", 1), ("bad.geojson", 1)] {
+                let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+                app.reads_off_frame = off_frame;
+                let mark = app.session.notice_mark();
+                let _ = app.run("layer.addData", json!({"path": file(name)}));
+                landed(&mut app, 60);
+                assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), said, "{name}, {off_frame}");
+            }
         }
     }
 
@@ -3958,6 +4213,8 @@ mod tests {
                 "raster.moveScan" => json!({"turn": 30}),
                 "raster.spectral" => json!({"layer": dem_id}),
                 "select.all" | "select.switch" => json!({"layer": 1}),
+                "stac.area" => json!({"path": "area.geojson"}),
+                "stac.search" | "stac.exportScript" => json!({"intersects": "selection", "buffer": 5}),
                 "select.byAttributes" => json!({"layer": 1, "where": "site = 1"}),
                 "select.layerFromSelection" => json!({"layer": many_id}),
                 "style.apply" => json!({"layer": polygon_id, "name": "Areas"}),
@@ -4211,6 +4468,27 @@ mod tests {
         assert!(!app.session.dirty());
     }
 
+    /// A cube or Zarr slice its pane asks for while a project opens is refused, as from anywhere
+    /// else, and the pane is told: it would land in the project that replaces this one (#2008).
+    #[test]
+    fn a_cube_asked_for_while_a_project_opens_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = saved_project(dir.path(), "Towns");
+        for command in ["layer.addZarr", "stac.addCube", "cube.open"] {
+            let mut app = RustGisApp::with_sample();
+            app.reads_off_frame = true;
+            app.run("project.open", params.clone()).unwrap();
+            run_and_tell(&mut app, command, json!({}), |app, landed| {
+                assert!(matches!(&landed, Landed::NotRun(why) if why.starts_with("A project is opening")));
+                app.session.notify("told", false);
+            });
+            assert!(app.session.notices.iter().any(|n| n.text == "told"), "{command}");
+            assert!(!app.reads.waiting.iter().any(|asked| asked.command == command), "{command}");
+            landed(&mut app, 60);
+            assert_eq!(app.session.project.name, "Towns");
+        }
+    }
+
     /// A project changed while another is read to replace it isn't replaced: what was changed
     /// would be lost without the question to save it. The open is left, and says why.
     #[test]
@@ -4320,6 +4598,30 @@ mod tests {
         landed(&mut app, 60);
         assert!(app.session.path.is_none());
         assert!(app.session.notices.iter().any(|n| n.text.contains("didn't open")), "{:?}", app.session.notices);
+    }
+
+    /// The sample left by a start-up project that isn't one is on the Start-up basemap, as when it
+    /// is read on the window; a project that opens keeps its own.
+    #[test]
+    fn a_start_up_project_that_fails_leaves_the_sample_on_the_chosen_basemap() {
+        use rustgis_engine::map::Basemap;
+        let dir = tempfile::tempdir().unwrap();
+        let good = saved_project(dir.path(), "Towns")["path"].as_str().unwrap().to_string();
+        let broken = dir.path().join("broken.rgis");
+        std::fs::write(&broken, "not a project").unwrap();
+        for off_frame in [true, false] {
+            for (path, expected) in [(broken.display().to_string(), Basemap::Midnight), (good.clone(), Basemap::Paper)] {
+                let mut app = RustGisApp::with_sample();
+                app.reads_off_frame = off_frame;
+                app.ui.start_with = crate::StartWith::File(path.clone());
+                app.ui.start_basemap = Some((Basemap::Midnight, None));
+                app.start(&crate::Start::default()).unwrap();
+                landed(&mut app, 60);
+                assert_eq!(app.session.path.is_some(), path == good, "{:?}", app.session.notices);
+                assert_eq!(app.session.map().basemap, expected, "{path}, off the frame: {off_frame}");
+                assert!(!app.session.dirty() && !app.session.can_undo());
+            }
+        }
     }
 
     /// Data asked for while a project is read to open goes into it once it opens; when the open
@@ -6068,6 +6370,79 @@ mod tests {
         BufReader::new(client).read_line(&mut text).unwrap();
         assert!(text.contains("sign in to Earth Engine first"), "{text}");
         relay.stop();
+    }
+
+    /// Waits for the read under way to leave its result, not landed yet.
+    fn written(app: &RustGisApp) {
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while app.reads.job.as_ref().is_some_and(|j| j.slot.lock().unwrap().is_none()) {
+            assert!(std::time::Instant::now() < end, "the export never ended");
+            std::thread::sleep(Duration::from_millis(5)); // test-wait: polls the export's worker
+        }
+    }
+
+    /// RustGIS closing tells an MCP client what became of the export it waits for (#2008): the file
+    /// written, with the code of what it lost and none when it lost nothing, or the file one still
+    /// under way may yet write.
+    #[test]
+    fn a_client_hears_of_its_export_as_rustgis_closes() {
+        use std::io::{BufRead, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        // The map is small enough to leave some of the view out.
+        let map = json!({"width": 64, "height": 48});
+        let layer = json!({"layer": "Countries"});
+        for (command, given, name, ended, lost) in [
+            ("share.exportMap", map, "map.png", true, true),
+            ("share.exportLayer", layer.clone(), "clean.geojson", true, false),
+            ("share.exportLayer", layer, "late.geojson", false, false),
+        ] {
+            let file = dir.path().join(name);
+            let mut app = RustGisApp::with_sample();
+            app.reads_off_frame = true;
+            let mut p = given;
+            p["path"] = json!(file);
+            let (relay, _grant, client, ahead) = paused_relay(&mut app, relay_command(1, command, p));
+            admitted(&mut app, ahead, relay.clone());
+            written(&app);
+            if !ended {
+                app.reads.job.as_mut().unwrap().slot = Default::default();
+            }
+            stop(&mut app, Duration::ZERO);
+            let mut text = String::new();
+            BufReader::new(client).read_line(&mut text).unwrap();
+            assert!(text.contains("RustGIS is closing") && text.contains(name), "{text}");
+            assert_eq!(text.contains("may still finish"), !ended, "{text}");
+            assert_eq!(text.contains("dropped.view-extent"), lost, "{text}");
+            relay.stop();
+        }
+    }
+
+    /// An MCP client's export is written on the queue's thread, and its reply waits for the file
+    /// (#2008). One written before a Cancel reached it is said to be there, not cancelled.
+    #[test]
+    fn a_relay_export_is_written_off_the_window() {
+        use std::io::{BufRead, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        for cancelled in [false, true] {
+            let file = dir.path().join(format!("countries-{cancelled}.geojson"));
+            let mut app = RustGisApp::with_sample();
+            app.reads_off_frame = true;
+            let p = json!({"layer": "Countries", "path": file});
+            let (relay, _grant, client, ahead) = paused_relay(&mut app, relay_command(1, "share.exportLayer", p));
+            assert!(!file.exists(), "nothing is written on the window's thread");
+            admitted(&mut app, ahead, relay.clone());
+            assert!(busy(&app));
+            if cancelled {
+                written(&app);
+                app.reads.cancel_for_tests();
+            }
+            landed(&mut app, 60);
+            assert!(file.exists());
+            let mut text = String::new();
+            BufReader::new(client).read_line(&mut text).unwrap();
+            assert!(text.contains(&format!("countries-{cancelled}.geojson")) && text.contains("\"isError\":false"), "{text}");
+            relay.stop();
+        }
     }
 
     /// Stopping Record Task (`ui.taskRecord`) is blocked while a recorded mutating readjob is

@@ -9,21 +9,60 @@ use serde_json::{Value, json};
 
 mod arc_grid;
 mod city_model_group;
+mod elevation_tiles;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_own_source;
+#[cfg(not(target_arch = "wasm32"))]
+mod export_selected;
 mod formats_out;
+mod frame_export_limits;
 mod grads;
 mod graphics_delete;
 #[cfg(not(target_arch = "wasm32"))]
+mod hdf4;
+#[cfg(not(target_arch = "wasm32"))]
 mod held_databases;
 mod label_keys;
+mod mercator_terrain;
+mod mosaic_operator;
+#[path = "../../../../tests/support/ogc_server.rs"]
+mod ogc_server;
 mod own_grid_edits;
 mod own_segments;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../common/process_fixture.rs"]
+mod process_fixture;
 mod qgis_atlas;
+mod qgis_services;
+#[path = "../common/range_server_fixture.rs"]
+mod range_server_fixture;
+mod raster_io;
+mod raster_mask;
+mod raster_relief;
 #[cfg(not(target_arch = "wasm32"))]
 mod remembered_database_packets;
+mod reverse_geocode;
+mod scaled_tiles;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../common/scene_export_fixture.rs"]
+mod scene_export_fixture;
+#[cfg(not(target_arch = "wasm32"))]
+mod scene_losses;
+mod service_discovery;
+mod service_feature_reads;
 #[cfg(not(target_arch = "wasm32"))]
 mod sources_own;
+#[path = "../common/symbology_dem.rs"]
+mod symbology_dem;
+mod terrain_edges;
+mod tile_fetch_error;
+mod tile_json_zoom;
+mod transparent_export;
+mod unplaced_read_coded;
+#[cfg(not(target_arch = "wasm32"))]
+mod wfs_cut_answers;
+mod zip_geotiff;
+mod zm_exports;
 
 #[test]
 fn area_rules_refuse_ambiguous_geometry_during_edits() {
@@ -286,6 +325,9 @@ fn a_layer_exports_as_geoparquet_2() {
     s.project.add_table(totals);
     let e = s.run("share.exportTable", &json!({"table": "totals", "path": dir.join("totals.parquet"), "geoparquet": "2.0"})).unwrap_err();
     assert!(e.to_string().contains("a table is written as plain Parquet"), "{e}");
+    // Nor has it a selection to write alone: refused, not written whole.
+    let e = s.run("share.exportTable", &json!({"table": "totals", "path": dir.join("totals.csv"), "selectedOnly": true})).unwrap_err();
+    assert!(e.to_string().contains("selectedOnly is for a layer's export"), "{e}");
     let mut refused = |p: Value| s.run("share.exportLayer", &p).unwrap_err().to_string();
     let geojson = dir.join("cities.geojson");
     assert!(refused(json!({"layer": "Cities", "path": geojson, "geoparquet": "2.0"})).contains("for a GeoParquet"));
@@ -657,7 +699,7 @@ fn rasters_made_from_rounded_ones_keep_the_rounded_note() {
             [clip.as_str(), half.as_str(), joined.as_str(), warped.as_str(), projected.as_str(), projected_file.as_str(), name.as_str()]
         {
             let mark = s.notice_mark();
-            s.run("share.exportRaster", &json!({"layer": layer, "path": dir.join(format!("{layer}.tif"))})).unwrap();
+            s.run("share.exportRaster", &json!({"layer": layer, "path": dir.join(format!("{layer}_export.tif"))})).unwrap();
             let notes = s.notices_since(mark);
             assert_eq!(notes.iter().any(|n| n.text.contains(SOME)), rounded, "{layer}: {notes:?}");
             // No count is given: the whole file's would be wrong for a part of it.
@@ -2554,6 +2596,8 @@ fn needs_input_reads_descriptions() {
     let s = new_session(Project::default());
     assert!(s.registry.get("raster.georeference").is_some_and(rustgis_engine::CommandSpec::needs_input));
     assert!(s.registry.get("map.zoomIn").is_some_and(|c| !c.needs_input()));
+    // One of the two it takes, so a shortcut alone can't run it.
+    assert!(s.registry.get("layer.blend").is_some_and(rustgis_engine::CommandSpec::needs_input));
 }
 
 /// A description splits into one entry per parameter, for help that lists them (#662): commas
@@ -2683,6 +2727,8 @@ fn expression_keys_are_marked_by_their_type() {
         "layer.definitionQuery where",
         "layer.symbolBy angle",
         "layer.symbolBy fill",
+        "layer.symbolBy gradientFrom",
+        "layer.symbolBy gradientTo",
         "layer.symbolBy size",
         "layer.symbolBy stroke",
         "layer.symbolBy strokeWidth",
@@ -2923,7 +2969,7 @@ fn geojson_collection_import_reports_loss_even_without_surviving_geometry() {
     let mut s = new_session(Project::default());
     s.run("layer.addDataText", &json!({"fileName":"collection.geojson", "text":collection.to_string()})).unwrap();
     let dropped = rustgis_data::loss::LossCode::DroppedFeature;
-    assert_eq!(s.notices.iter().filter(|n| n.loss() == Some(dropped) && n.text.contains("1 features had unreadable geometry")).count(), 1);
+    assert_eq!(s.notices.iter().filter(|n| n.loss() == Some(dropped) && n.text.contains("1 feature had unreadable geometry")).count(), 1);
     assert!(s.map().layers.is_empty(), "a partial geometry must never become a layer");
 
     let mut clean = new_session(Project::default());
@@ -9363,7 +9409,7 @@ fn a_pdf_is_added_back_as_a_raster() {
             place,
             layers,
             None,
-            true,
+            &Default::default(),
         )
         .unwrap();
         let id = s.download_started();
@@ -9473,7 +9519,7 @@ fn an_uploaded_or_downloaded_pdf_with_layers_is_added_as_a_group_of_them() {
         place,
         layers_wanted,
         None,
-        true,
+        &Default::default(),
     )
     .unwrap();
     let mut d = new_session(Project::default());
@@ -15487,7 +15533,7 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
         [expected.clone(), expected.clone(), expected],
         "clip, projection and resample must preserve RGB interpretations"
     );
-    let grey = |band| RasterRenderer::Stretch { band, ramp: rustgis_map::Ramp::gray(), invert: false };
+    let grey = |band| RasterRenderer::Stretch { band, ramp: rustgis_map::Ramp::gray(), invert: false, stops: None };
     s.run("layer.addDataBytes", &json!({"fileName": "Single.tif", "data": tiff(1, ColorHint::Gray, &[], &[], &[])})).unwrap();
     assert_eq!(s.map().layer_by_name("Single").unwrap().raster.as_ref().unwrap().style.renderer, grey(0));
     let palette = rustgis_data::raster::cog::example_with(&rustgis_data::raster::cog::Example {

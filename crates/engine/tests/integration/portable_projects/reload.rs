@@ -920,20 +920,17 @@ fn reload_reconverts_original_gdal_folder_and_accepts_its_declared_empty_table()
         publish("survey", Some(x), z);
         let mark = s.notice_mark();
         s.run("layer.reloadData", &json!({"layer": id})).unwrap();
-        assert_eq!(s.notices_since(mark).iter().any(|n| n.text.contains("Z or M coordinates")), z);
+        assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("Z or M")));
         s.run("layer.loadAll", &json!({"layer": id})).unwrap();
         assert!(s.map().layer(id).unwrap().source.is_none());
-        assert_eq!(s.map().layer(id).unwrap().dataset.zm_dropped, z);
+        assert!(!s.map().layer(id).unwrap().dataset.zm_dropped);
         let output = f.file(if z { "xyz-export.geojson" } else { "xy-export.geojson" });
         let mark = s.notice_mark();
         s.run("share.exportLayer", &json!({"layer": id, "path": output})).unwrap();
-        assert_eq!(
-            s.notices_since(mark).iter().filter(|n| n.text.contains("its geometry lacks the Z or M values")).count(),
-            usize::from(z),
-            "{:?}",
-            s.notices_since(mark)
-        );
-        assert_eq!(first_point(&io::read_path(&output).unwrap().0), Coord::new(x, 48.0));
+        assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("Z or M")), "{:?}", s.notices_since(mark));
+        let exported = io::read_path(&output).unwrap().0;
+        assert_eq!(first_point(&exported), Coord::new(x, 48.0));
+        assert_eq!(exported.features[0].zm().is_some_and(|zm| zm.z().is_some()), z, "the height is kept through the export");
         s.run("edit.undo", &json!({})).unwrap();
         assert!(s.map().layer(id).unwrap().source.is_some());
     }
@@ -1151,15 +1148,13 @@ fn saved_gdal_conversion_restores_fresh_data_and_loss_notes_despite_an_unchanged
     let mut reopened = session();
     reopened.run("project.open", &json!({"path": project})).unwrap();
     assert!(reopened.notices_since(0).iter().all(|n| !n.text.contains("showing the saved conversion")));
-    let losses = reopened.notices_since(0).iter().filter(|n| n.text.contains("Z or M coordinates")).collect::<Vec<_>>();
-    assert_eq!(losses.len(), 1, "{losses:?}");
-    assert!(losses[0].text.starts_with("Survey: "), "{}", losses[0].text);
+    assert!(!reopened.notices_since(0).iter().any(|n| n.text.contains("Z or M")));
     assert_eq!(reopened.map().layers.len(), 1);
     assert_eq!(first_point(&loaded(&reopened, id)), Coord::new(8.0, 48.0));
     let restored = reopened.map().layer(id).unwrap().source.as_ref().unwrap();
     assert_eq!(restored.gdal, Some(origin.clone()));
-    assert!(restored.info().unwrap().zm_dropped);
-    assert!(restored.info().unwrap().notes.iter().any(|note| note.contains("Z or M coordinates")));
+    assert!(!restored.info().unwrap().zm_dropped);
+    assert!(loaded(&reopened, id).features[0].zm().is_some_and(|zm| zm.z().is_some()), "the height is kept");
     drop(reopened);
 
     // Explicit open retains runtime settings and the read generation. A disposable converted
@@ -1581,7 +1576,7 @@ fn project_open_says_saved_source_opening_notes_and_clean_sources_say_nothing() 
     .unwrap();
     let handle = rustgis_engine::data::source::open_path(&path, None).unwrap();
     let source = SourceLayer::from_path(path.to_str().unwrap(), None, handle);
-    assert!(source.info().unwrap().notes.iter().any(|note| note.contains("1 features had unreadable geometry")));
+    assert!(source.info().unwrap().notes.iter().any(|note| note.contains("1 feature had unreadable geometry")));
     let clean_path = f.file("clean.geojson");
     std::fs::write(
         &clean_path,
@@ -1608,13 +1603,9 @@ fn project_open_says_saved_source_opening_notes_and_clean_sources_say_nothing() 
     let mark = reopened.notice_mark();
     reopened.run("project.open", &json!({"path": project})).unwrap();
     let notes = &reopened.map().layer(id).unwrap().source.as_ref().unwrap().info().unwrap().notes;
-    assert!(notes.iter().any(|note| note.contains("1 features had unreadable geometry")));
+    assert!(notes.iter().any(|note| note.contains("1 feature had unreadable geometry")));
     let notices = reopened.notices_since(mark);
-    assert_eq!(
-        notices.iter().filter(|notice| notice.text.contains("Survey: 1 features had unreadable geometry")).count(),
-        1,
-        "{notices:?}"
-    );
+    assert_eq!(notices.iter().filter(|notice| notice.text.contains("Survey: 1 feature had unreadable geometry")).count(), 1, "{notices:?}");
     assert!(!notices.iter().any(|notice| notice.text.contains("Clean:")), "{notices:?}");
     assert_eq!(first_point(&loaded(&reopened, id)), Coord::new(8.0, 48.0));
     assert_eq!(first_point(&loaded(&reopened, clean_id)), Coord::new(9.0, 49.0));
@@ -1624,7 +1615,7 @@ fn project_open_says_saved_source_opening_notes_and_clean_sources_say_nothing() 
     reopened.run("layer.reloadData", &json!({"layer": id})).unwrap();
     let reload_notices = reopened.notices_since(reload_mark);
     assert_eq!(
-        reload_notices.iter().filter(|notice| notice.text.contains("Survey: 1 features had unreadable geometry")).count(),
+        reload_notices.iter().filter(|notice| notice.text.contains("Survey: 1 feature had unreadable geometry")).count(),
         1,
         "reload: {reload_notices:?}"
     );
@@ -1635,7 +1626,7 @@ fn project_open_says_saved_source_opening_notes_and_clean_sources_say_nothing() 
         imported.run(cmd, &json!({"path": file})).unwrap();
         let notices = imported.notices_since(mark);
         assert_eq!(
-            notices.iter().filter(|notice| notice.text.contains("Survey: 1 features had unreadable geometry")).count(),
+            notices.iter().filter(|notice| notice.text.contains("Survey: 1 feature had unreadable geometry")).count(),
             1,
             "{cmd}: {notices:?}"
         );
@@ -1946,15 +1937,19 @@ fn project_open_reports_fresh_conversion_losses_once_per_kind_but_not_clean_conv
             let mut originals = Vec::new();
             let mut workspaces = Vec::new();
             for index in 0..layer_count {
-                let path = f.file(&format!("survey{index}.geojsonl"));
-                let publish = |coordinates: &str| {
-                    std::fs::write(
-                        &path,
-                        format!(r#"{{"type":"Feature","properties":{{}},"geometry":{{"type":"Point","coordinates":{coordinates}}}}}"#),
-                    )
-                    .unwrap();
+                let name = format!("survey{index}");
+                let path = f.file(&format!("{name}.gdb"));
+                // GDAL loses measures along an arc as it makes it straight.
+                let publish = |wkt: &str| {
+                    let csv = f.file(&format!("{name}.csv"));
+                    std::fs::write(&csv, format!("WKT,name\n\"{wkt}\",a\n")).unwrap();
+                    let _ = std::fs::remove_dir_all(&path);
+                    let args = ["-f", "OpenFileGDB", "-nlt", "MULTICURVEM", "-a_srs", "EPSG:4326", "-nln", &name];
+                    let done =
+                        std::process::Command::new(gdal::program("ogr2ogr").unwrap()).args(args).arg(&path).arg(&csv).output().unwrap();
+                    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
                 };
-                publish("[2,48]");
+                publish("LINESTRING M (2 48 1,3 48 2)");
                 let seed = f.file(&format!("seed{index}.fgb"));
                 io::write_path(&points(&[], Some(2.0)), &seed).unwrap();
                 let handle = rustgis_engine::data::source::open_path(&seed, None).unwrap();
@@ -1962,14 +1957,16 @@ fn project_open_reports_fresh_conversion_losses_once_per_kind_but_not_clean_conv
                 source.gdal = Some(GdalOrigin {
                     path: path.to_str().unwrap().into(),
                     layer: format!("survey{index}"),
-                    family: Some(Family::Points),
+                    family: Some(Family::Lines),
                     crs: None,
                 });
                 let source = source.relinked(path.to_str().unwrap(), None).unwrap();
-                assert!(source.info().unwrap().notes.is_empty(), "the saved conversion itself was clean");
+                let notes = &source.info().unwrap().notes;
+                // GDAL also warns of a driver name for geodatabases that not every build has.
+                assert!(notes.iter().all(|n| n.loss.is_none()), "the saved conversion itself was clean: {notes:?}");
                 workspaces.push(std::path::PathBuf::from(source.path.as_ref().unwrap()).parent().unwrap().to_path_buf());
                 saved.map_mut().add_streamed(format!("Survey {index}"), source);
-                publish(if lossy { "[8,48,100]" } else { "[8,48]" });
+                publish(if lossy { "CIRCULARSTRING M (8 48 5,9 49 6,10 48 7)" } else { "LINESTRING M (8 48 5,10 48 7)" });
                 originals.push(path);
             }
             let project = f.file("survey.rgis");
@@ -1981,8 +1978,9 @@ fn project_open_reports_fresh_conversion_losses_once_per_kind_but_not_clean_conv
             let mut reopened = session();
             let mark = reopened.notice_mark();
             reopened.run("project.open", &json!({"path": project})).unwrap();
-            let notices = reopened.notices_since(mark);
-            let losses = notices.iter().filter(|notice| notice.text.contains("Z or M coordinates")).collect::<Vec<_>>();
+            let mut notices = reopened.notices_since(mark).to_vec();
+            notices.retain(|n| !n.text.contains("not a recognized driver"));
+            let losses = notices.iter().filter(|notice| notice.text.contains("Z or M values")).collect::<Vec<_>>();
             if lossy {
                 assert_eq!(losses.len(), 1, "{notices:?}");
                 let first = format!("Survey {}", layer_count - 1);
@@ -1992,8 +1990,6 @@ fn project_open_reports_fresh_conversion_losses_once_per_kind_but_not_clean_conv
                     assert!(losses[0].text.starts_with("2 layers: "), "{}", losses[0].text);
                     assert!(losses[0].text.ends_with(&format!("first: {first}")), "{}", losses[0].text);
                 }
-                // One feature each: several layers' notice gives their total.
-                assert!(losses[0].text.contains(&format!("{layer_count} source feature(s)")), "{}", losses[0].text);
                 assert!(!losses[0].error);
             } else {
                 assert!(losses.is_empty(), "{notices:?}");
@@ -2003,7 +1999,10 @@ fn project_open_reports_fresh_conversion_losses_once_per_kind_but_not_clean_conv
                 let source = layer.source.as_mut().unwrap();
                 assert_eq!(source.info().unwrap().zm_dropped, lossy);
                 assert!(source.take_conversion_notes().is_empty(), "opening consumed conversion diagnostics exactly once");
-                assert_eq!(first_point(&layer.load_all().unwrap()), Coord::new(8.0, 48.0));
+                let row = &layer.load_all().unwrap().features[0];
+                assert_eq!(row.geometry.as_ref().unwrap().extent().min_x, 8.0);
+                let measures = row.zm().and_then(|zm| zm.m());
+                assert_eq!(measures, (!lossy).then_some(&[5.0, 7.0][..]), "none made up");
             }
         }
     }
@@ -2077,7 +2076,7 @@ fn project_open_sums_counted_conversion_losses_across_layers_and_keeps_single_la
 }
 
 #[test]
-fn reload_generic_gdal_layer_reports_selected_zm_loss_but_not_xy_or_other_families() {
+fn reload_generic_gdal_layer_keeps_the_heights_of_its_own_family() {
     use rustgis_engine::{
         data::source::{Family, gdal},
         map::source::{GdalOrigin, SourceLayer},
@@ -2105,25 +2104,19 @@ fn reload_generic_gdal_layer_reports_selected_zm_loss_but_not_xy_or_other_famili
     source.gdal = Some(GdalOrigin { path: path.to_str().unwrap().into(), layer: "survey".into(), family: Some(Family::Points), crs: None });
     let mut s = session();
     let id = s.map_mut().add_streamed("Generic survey", source);
-    for (point_coordinates, line_coordinates, lossy) in
+    for (point_coordinates, line_coordinates, tall) in
         [("[8,48,100]", "[[2,48],[3,48]]", true), ("[8,48]", "[[2,48],[3,48]]", false), ("[8,48]", "[[2,48,100],[3,48,100]]", false)]
     {
         publish(point_coordinates, line_coordinates);
         let mark = s.notice_mark();
         s.run("layer.reloadData", &json!({"layer": id})).unwrap();
         let notices = s.notices_since(mark);
-        let losses = notices.iter().filter(|notice| notice.text.contains("Z or M coordinates")).collect::<Vec<_>>();
-        if lossy {
-            assert_eq!(losses.len(), 1, "{notices:?}");
-            assert!(losses[0].text.contains("Z or M coordinates on 1 source feature(s)"), "{}", losses[0].text);
-            assert!(!losses[0].error);
-        } else {
-            assert!(losses.is_empty(), "{notices:?}");
-        }
+        assert!(!notices.iter().any(|notice| notice.text.contains("Z or M")), "{notices:?}");
         let source = s.map().layer(id).unwrap().source.as_ref().unwrap();
-        assert_eq!(source.info().unwrap().zm_dropped, lossy);
-        assert_eq!(source.info().unwrap().notes.iter().any(|note| note.contains("Z or M coordinates")), lossy);
+        assert!(!source.info().unwrap().zm_dropped);
         let dataset = loaded(&s, id);
+        let heights: Vec<_> = dataset.features.iter().filter_map(|f| f.zm()?.z().map(<[f64]>::to_vec)).collect();
+        assert_eq!(heights, if tall { vec![vec![100.0]] } else { vec![] });
         assert_eq!(dataset.features.len(), 2);
         assert_eq!(dataset.geometry_type, GeometryType::Point);
         let mut xs = dataset.features.iter().map(|feature| feature.geometry.as_ref().unwrap().extent().center().x).collect::<Vec<_>>();

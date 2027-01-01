@@ -88,9 +88,11 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"model"?: name (default: the last trained), "path": "*.rgisdlpk"}"#),
         C::new("dl.import", "Import Deep Learning Package", "Imagery › Image Classification", |s, p| {
             let bytes = read_bytes(p)?;
-            // Only the model is inflated, whatever else the package holds.
-            let entries = rustgis_data::zip::read_matching(&bytes, |n| n == "model.json")?;
-            let json = entries.first().map(|e| &e.1).ok_or("not a deep learning package (no model.json)")?;
+            // Only the model and what says its version are inflated, whatever else the package holds.
+            let entries = rustgis_data::zip::read_matching(&bytes, |n| n == "model.json" || n == "package.json")?;
+            let part = |name: &str| entries.iter().find(|e| e.0 == name).map(|e| &e.1);
+            check_package_version(part("package.json"))?;
+            let json = part("model.json").ok_or("not a deep learning package (no model.json)")?;
             let text = std::str::from_utf8(json).map_err(|e| format!("not a deep learning package: {e}"))?;
             crate::project::check_format(text, "deep learning package")?;
             let mut m: DlModel = serde_json::from_str(text).map_err(|e| format!("not a deep learning package: {e}"))?;
@@ -400,6 +402,22 @@ pub(crate) fn classify_work(s: &Session, p: &Value) -> Result<super::workflows::
     }))
 }
 
+/// The version [`package_within`] writes, and the newest read.
+const PACKAGE_VERSION: u64 = 1;
+
+/// Refuses a package whose `about` (its `package.json`) says a newer RustGIS wrote it. One without
+/// it, or that says no version, is read as the first.
+fn check_package_version(about: Option<&Vec<u8>>) -> Result<(), String> {
+    let Some(about) = about else { return Ok(()) };
+    let about: Value = serde_json::from_slice(about).map_err(|e| format!("not a deep learning package (package.json: {e})"))?;
+    match about.get("version") {
+        None => Ok(()),
+        Some(v) if v.as_u64().is_some_and(|v| (1..=PACKAGE_VERSION).contains(&v)) => Ok(()),
+        Some(v) => Err(rustgis_data::error::ErrorCode::UnsupportedDocumentVersion
+            .message(format!("this deep learning package has version {v}, which this RustGIS doesn't read. Update RustGIS to import it."))),
+    }
+}
+
 /// A deep learning package: the model and a description of its inputs and classes.
 pub fn package(s: &Session, p: &Value) -> Result<Vec<u8>, String> {
     package_within(s, p, super::exports::Output::UNLIMITED)
@@ -412,7 +430,7 @@ pub(super) fn package_within(s: &Session, p: &Value, out: super::exports::Output
     let model = out.json_pretty(m)?;
     let about = json!({
         "format": "RustGIS deep learning package",
-        "version": 1,
+        "version": PACKAGE_VERSION,
         "modelType": "pixel classification (multilayer perceptron)",
         "name": m.name,
         "bands": m.model.bands.iter().map(|b| b + 1).collect::<Vec<_>>(),
@@ -458,8 +476,11 @@ pub(super) fn hosted_within(s: &mut Session, p: &Value, out: super::exports::Out
     let mut layer = s.map().layer_by_name(&lname).cloned().ok_or("no such layer")?;
     super::effects::whole_for_tiles(s.map(), &layer)?;
     rustgis_render::raster_export::whole_tone(layer.tone.as_ref())?;
-    // Tiled even when hidden on the map.
+    // Tiled even when hidden on the map, and of its own colours: a blend would mix them with the
+    // blank map's white.
     layer.visible = true;
+    super::sharing::say_unblended(s, "the web tiles", [&layer]);
+    layer.blend = rustgis_map::effects::Blend::Normal;
     // The raster's extent in longitude/latitude, from its corners and edges.
     let mut e = rustgis_geom::Extent::EMPTY;
     let tr = r.transformer();

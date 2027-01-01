@@ -58,6 +58,7 @@ fn bare(layer: &Layer) -> Layer {
         selectable,
         graphics,
         blend,
+        feature_blend,
         mask,
         raster_mask,
         shadow,
@@ -91,6 +92,7 @@ fn bare(layer: &Layer) -> Layer {
         connection,
         anonymous,
         credit,
+        credit_sources,
         exclusions: _,
         instance_id,
         replacement_rev,
@@ -126,10 +128,12 @@ fn bare(layer: &Layer) -> Layer {
         levels_unread: _,
         stroke_reads: _,
         postgis_server_id: _,
+        joins: _,
     } = layer;
     let crate::design::Design { domains, subtypes, rules, contingent, archive, templates } = design;
     let mut kept = Layer {
         id: *id,
+        joins: Vec::new(),
         name: name.clone(),
         visible: *visible,
         // Its rows are shared, so the copy costs a pointer; dropped below.
@@ -151,6 +155,7 @@ fn bare(layer: &Layer) -> Layer {
         selectable: *selectable,
         graphics: *graphics,
         blend: *blend,
+        feature_blend: *feature_blend,
         mask: mask.clone(),
         raster_mask: raster_mask.clone(),
         shadow: *shadow,
@@ -190,6 +195,7 @@ fn bare(layer: &Layer) -> Layer {
         connection: connection.clone(),
         anonymous: *anonymous,
         credit: credit.clone(),
+        credit_sources: credit_sources.clone(),
         // Not drawn, so not compared.
         exclusions: Default::default(),
         instance_id: *instance_id,
@@ -276,6 +282,7 @@ impl LayerLook {
             selectable,
             graphics,
             blend,
+            feature_blend,
             mask,
             raster_mask,
             shadow,
@@ -310,6 +317,7 @@ impl LayerLook {
             anonymous: _,
             // Shown in the map's credit line, drawn over the layers, not in the layer's picture.
             credit: _,
+            credit_sources: _,
             // Which features need attention: not drawn.
             exclusions: _,
             instance_id,
@@ -347,6 +355,8 @@ impl LayerLook {
             levels_unread: _,
             stroke_reads: _,
             postgis_server_id: _,
+            // Their columns are in the dataset, compared above.
+            joins: _,
         } = &self.layer;
         let drawn = *id == layer.id
             && *name == layer.name
@@ -362,6 +372,7 @@ impl LayerLook {
             && *selectable == layer.selectable
             && *graphics == layer.graphics
             && *blend == layer.blend
+            && *feature_blend == layer.feature_blend
             && *mask == layer.mask
             && *raster_mask == layer.raster_mask
             && *shadow == layer.shadow
@@ -511,6 +522,7 @@ impl MapLook {
             // What a dialog tells groups apart by; nothing drawn.
             group_instances: _,
             reads_left: _,
+            drawn_as: _,
         } = map;
         MapLook {
             map: Map {
@@ -546,6 +558,7 @@ impl MapLook {
                 instance_id: *instance_id,
                 group_instances: Default::default(),
                 reads_left: false,
+                drawn_as: None,
             },
         }
     }
@@ -590,6 +603,7 @@ impl MapLook {
             instance_id,
             group_instances: _,
             reads_left: _,
+            drawn_as: _,
         } = &self.map;
         *name == map.name
             && groups.len() == map.groups.len()

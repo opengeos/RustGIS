@@ -28,13 +28,14 @@
 //! ([`crate::convert::own_length`]), as distances are in a projected system.
 
 use geo::{
-    Buffer, Contains, Coord as GC, CoordsIter, LineString, MultiLineString, MultiPolygon, Orient, Point, Polygon,
+    BoundingRect, Buffer, Contains, Coord as GC, CoordsIter, LineString, MultiLineString, MultiPolygon, Orient, Point, Polygon,
     algorithm::buffer::{BufferStyle, LineCap, LineJoin},
     orient::Direction,
 };
 use rustgis_data::overlay::Overlay as _;
 use rustgis_data::{Coord, Geometry};
 use rustgis_geom::{Aeqd, geodesic_interpolate, haversine_m, lonlat_to_plane, plane_to_lonlat, spherical_centre};
+use std::borrow::Cow;
 
 /// A feature within this distance of its centre is buffered in one projection (the error is
 /// under 0.01%).
@@ -99,6 +100,60 @@ pub fn geodesic_buffer_noted(g: &Geometry, metres: f64) -> Option<(Geometry, boo
     let b = geodesic_buffer_with_limit(g, metres, usize::MAX).ok()?;
     let coarse = b.coarse;
     b.geometry.map(|geometry| (geometry, coarse))
+}
+
+/// The most edges of a line buffered at once by [`geodesic_buffer_in_pieces`].
+const PIECE_EDGES: usize = 16;
+/// The most outlines [`geodesic_buffer_in_pieces`] joins at once.
+const JOINED_AT_ONCE: usize = 32;
+
+/// [`geodesic_buffer_noted`] of a feature made piece by piece, so that Cancel stops it: each point,
+/// and each run of [`PIECE_EDGES`] edges of a line, is buffered alone, and the outlines are joined
+/// [`JOINED_AT_ONCE`] at a time, looking at Cancel between them. A buffer distributes over a union,
+/// so the area is the same, though its vertices can differ where pieces meet. A line crossing itself
+/// often takes far less time so than buffered whole. A polygon is buffered whole.
+pub fn geodesic_buffer_in_pieces(g: &Geometry, metres: f64) -> Result<Option<(Geometry, bool)>, crate::control::Cancelled> {
+    let pieces: Vec<Geometry> = match g {
+        Geometry::MultiPoint(points) => points.iter().map(|c| Geometry::Point(*c)).collect(),
+        Geometry::Line(parts) => parts.iter().flat_map(|part| runs(part)).map(|run| Geometry::Line(vec![run.to_vec()])).collect(),
+        Geometry::Point(_) | Geometry::Polygon(_) => vec![g.clone()],
+    };
+    crate::control::begin(pieces.len());
+    let (mut outlines, mut coarse) = (Vec::with_capacity(pieces.len()), false);
+    for piece in &pieces {
+        crate::control::check()?;
+        if let Some((Geometry::Polygon(polygons), rough)) = geodesic_buffer_noted(piece, metres) {
+            coarse |= rough;
+            let ring = |r: &Vec<Coord>| LineString::new(r.iter().map(|c| GC { x: c.x, y: c.y }).collect());
+            outlines.push(MultiPolygon::new(
+                polygons
+                    .iter()
+                    .filter_map(|rings| {
+                        rings.split_first().map(|(outer, holes)| Polygon::new(ring(outer), holes.iter().map(ring).collect()))
+                    })
+                    .collect(),
+            ));
+        }
+        crate::control::advance(1);
+    }
+    while outlines.len() > 1 {
+        let mut joined = Vec::with_capacity(outlines.len().div_ceil(JOINED_AT_ONCE));
+        for group in outlines.chunks(JOINED_AT_ONCE) {
+            crate::control::check()?;
+            joined.push(rustgis_data::overlay::union_all(group.iter().flat_map(|m| m.0.iter())));
+        }
+        outlines = joined;
+    }
+    Ok(outlines.first().and_then(to_geometry).map(|geometry| (geometry, coarse)))
+}
+
+/// A line in runs of at most [`PIECE_EDGES`] edges, each starting where the one before ends; a line
+/// of one position is one run.
+fn runs(part: &[Coord]) -> impl Iterator<Item = &[Coord]> {
+    let edges = part.len().saturating_sub(1);
+    (0..edges.div_ceil(PIECE_EDGES).max(1))
+        .filter_map(move |i| part.get(i * PIECE_EDGES..((i + 1) * PIECE_EDGES + 1).min(part.len())))
+        .filter(|run| !run.is_empty())
 }
 
 /// A buffered outline and its budget charge: at least the retained coordinate count, or the
@@ -171,21 +226,59 @@ pub(crate) fn geodesic_buffers_with_limit(
     metres: f64,
     limit: usize,
 ) -> Result<(Vec<Option<Geometry>>, usize), &'static str> {
-    buffers_on(geoms, metres, crate::parallel::threads_for(geoms.len(), PARALLEL_FEATURES), limit)
+    let threads = buffer_workers(geoms.len(), geoms.iter().map(|g| (matches!(g, Geometry::MultiPoint(_)), g.coord_count())));
+    buffers_on(geoms, |g| Some(Cow::Borrowed(*g)), metres, threads, limit)
 }
 
-/// [`geodesic_buffers_with_limit`] on `threads` threads, through [`crate::parallel::try_map_on`]:
-/// a buffer past the budget stops the others.
-fn buffers_on(geoms: &[&Geometry], metres: f64, threads: usize, limit: usize) -> Result<(Vec<Option<Geometry>>, usize), &'static str> {
+// A multipoint keeps a disc per point and their union paths. Input vertices alone
+// cannot size that work, so retain the count threshold for any batch containing one.
+fn buffer_workers(len: usize, features: impl Iterator<Item = (bool, usize)>) -> usize {
+    crate::parallel::threads_for_features_held(len, PARALLEL_FEATURES, || {
+        let mut vertices = crate::parallel::Vertices::default();
+        for (multipoint, count) in features {
+            if multipoint {
+                return crate::parallel::Vertices::default();
+            }
+            vertices.total = vertices.total.saturating_add(count);
+            vertices.largest = vertices.largest.max(count);
+        }
+        vertices
+    })
+}
+
+pub(crate) fn buffer_threads(rows: &[rustgis_data::RowRef<'_>]) -> usize {
+    buffer_workers(rows.len(), rows.iter().map(|r| (r.is_multi_point(), r.coord_count())))
+}
+
+/// [`geodesic_buffers_with_limit`] of rows, each built on the thread that buffers it rather than
+/// all held built at once: `None` for a row without a geometry.
+pub(crate) fn geodesic_buffers_of_rows(
+    rows: &[rustgis_data::RowRef<'_>],
+    metres: f64,
+    limit: usize,
+) -> Result<(Vec<Option<Geometry>>, usize), &'static str> {
+    buffers_on(rows, |r| r.geometry(), metres, buffer_threads(rows), limit)
+}
+
+/// [`geodesic_buffers_with_limit`] of `items`, `shape` giving each one's geometry, on `threads`
+/// threads, through [`crate::parallel::try_map_on`]: a buffer past the budget stops the others.
+fn buffers_on<T: Sync>(
+    items: &[T],
+    shape: impl Fn(&T) -> Option<Cow<'_, Geometry>> + Sync,
+    metres: f64,
+    threads: usize,
+    limit: usize,
+) -> Result<(Vec<Option<Geometry>>, usize), &'static str> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let (remaining, coarse) = (AtomicUsize::new(limit), AtomicUsize::new(0));
-    crate::control::begin(geoms.len());
-    let buffers = crate::parallel::try_map_on(
-        geoms,
+    crate::control::begin(items.len());
+    let buffers = crate::parallel::try_map_shared_on(
+        items,
         threads,
         || (),
-        |_, _, g| -> Result<Option<Geometry>, &'static str> {
-            let buffered = geodesic_buffer_with_limit(g, metres, remaining.load(Ordering::Relaxed))?;
+        |_, _, item| -> Result<Option<Geometry>, &'static str> {
+            let Some(g) = shape(item) else { return Ok(None) };
+            let buffered = geodesic_buffer_with_limit(&g, metres, remaining.load(Ordering::Relaxed))?;
             charge(&remaining, limit, buffered.charged_vertices)?;
             coarse.fetch_add(usize::from(buffered.coarse), Ordering::Relaxed);
             Ok(buffered.geometry)
@@ -453,8 +546,9 @@ fn lines(parts: &[Vec<Coord>], metres: f64) -> MultiPolygon<f64> {
         return MultiLineString::new(parts.iter().map(|p| crate::convert::ring(p)).collect()).buffer_with_style(buffer_style(d));
     }
     let all: Vec<Coord> = parts.iter().flatten().copied().collect();
-    let Some(centre) = spherical_centre(&all) else { return MultiPolygon::new(vec![]) };
-    if fits(&all, centre) {
+    if let Some(centre) = spherical_centre(&all)
+        && fits(&all, centre)
+    {
         let plane = Plane::new(centre, all.first().map_or(centre.x, |c| c.x));
         return plane
             .back(&MultiLineString::new(parts.iter().map(|p| plane.line(p)).collect()).buffer_with_style(buffer_style(metres)), metres);
@@ -466,33 +560,48 @@ fn lines(parts: &[Vec<Coord>], metres: f64) -> MultiPolygon<f64> {
 /// outline's buffer (in stretches) added or, inward, taken away.
 fn polygons(polys: &[Vec<Vec<Coord>>], metres: f64) -> MultiPolygon<f64> {
     let all: Vec<Coord> = polys.iter().flatten().flatten().copied().collect();
-    let shape = |ring: &dyn Fn(&[Coord]) -> LineString<f64>| {
+    // `d`, when the shape is about to be buffered: rings that buffer closes are left out.
+    let shape = |ring: &dyn Fn(&[Coord]) -> LineString<f64>, d: Option<f64>| {
+        let closed = |r: &LineString<f64>, by: fn(f64) -> f64| d.is_some_and(|d| closes(r, by(d)));
         MultiPolygon::new(
             polys
                 .iter()
                 .filter_map(|rings| {
                     let mut it = rings.iter();
                     let outer = ring(it.next()?);
-                    Some(Polygon::new(outer, it.map(|r| ring(r)).collect()).orient(Direction::Default))
+                    if closed(&outer, |d| -d) {
+                        return None;
+                    }
+                    let holes = it.map(|r| ring(r)).filter(|r| !closed(r, |d| d)).collect();
+                    Some(Polygon::new(outer, holes).orient(Direction::Default))
                 })
                 .collect(),
         )
     };
     if let Some(d) = crate::convert::own_length(metres) {
-        return shape(&|r| crate::convert::ring(r)).buffer_with_style(buffer_style(d));
+        return shape(&|r| crate::convert::ring(r), Some(d)).buffer_with_style(buffer_style(d));
     }
     let Some(centre) = spherical_centre(&all) else { return MultiPolygon::new(vec![]) };
     if fits(&all, centre) {
         let plane = Plane::new(centre, all.first().map_or(centre.x, |c| c.x));
-        return plane.back(&shape(&|r| plane.line(r)).buffer_with_style(buffer_style(metres)), metres);
+        return plane.back(&shape(&|r| plane.line(r), Some(metres)).buffer_with_style(buffer_style(metres)), metres);
     }
     // A buffer distributes over a union: the polygon's buffer is the polygon with its outline's
     // buffer added (or, inward, taken away). The polygon stays in lon/lat, along the same densified
     // edges as the outline's pieces.
-    let lonlat = shape(&|r| LineString::new(densify(r).iter().map(|c| GC { x: c.x, y: c.y }).collect()));
+    let lonlat = shape(&|r| LineString::new(densify(r).iter().map(|c| GC { x: c.x, y: c.y }).collect()), None);
     let rings: Vec<Vec<Coord>> = polys.iter().flatten().cloned().collect();
     let outline = union(stretched(&rings, metres.abs()));
     if metres >= 0.0 { lonlat.union(&outline) } else { lonlat.difference(&outline) }
+}
+
+/// Whether everything inside `ring` is within `d` of it, so that a hole of that outline is gone from
+/// a buffer at `d`, and a polygon of it from one at `-d`: no point inside is farther from the outline
+/// than half its narrower side. Moving such a ring by `d` takes every edge past its middle, where
+/// nearly all of them cross, and the overlay's time grows fast with their number: 29 s for a round
+/// hole of 500 vertices (#6388).
+fn closes(ring: &LineString<f64>, d: f64) -> bool {
+    ring.bounding_rect().is_some_and(|b| b.width().min(b.height()) / 2.0 < d)
 }
 
 /// Lines and rings without their non-finite coordinates.
@@ -607,6 +716,58 @@ mod tests {
                 assert!(probes > 0, "no corner samples at {degrees}°");
             }
         }
+    }
+
+    /// A ring of `n` vertices, `rx` by `ry` metres in half-width about (12, 41).
+    fn oval(n: usize, rx: f64, ry: f64) -> Vec<Coord> {
+        let (east, north) = (EARTH_R_M.to_radians() * 41f64.to_radians().cos(), EARTH_R_M.to_radians());
+        let at = |i: usize| (i % n) as f64 / n as f64 * std::f64::consts::TAU;
+        (0..=n).map(|i| Coord::new(12.0 + rx * at(i).cos() / east, 41.0 + ry * at(i).sin() / north)).collect()
+    }
+
+    #[test]
+    fn a_hole_the_buffer_closes_is_as_if_it_was_not_there() {
+        // Left to the overlay, this hole of 2,000 vertices takes minutes (#6388).
+        let outer = oval(4, 200.0, 200.0);
+        let holed = Geometry::Polygon(vec![vec![outer.clone(), oval(2_000, 50.0, 50.0)]]);
+        let whole = Geometry::Polygon(vec![vec![outer]]);
+        for d in [51.0, 60.0, 100.0] {
+            // The hole moves the plane's centre by a rounding error, so places agree to 1e-9 degrees.
+            let ring = |g: &Geometry| match geodesic_buffer(g, d) {
+                Some(Geometry::Polygon(p)) if p.len() == 1 && p[0].len() == 1 => p[0][0].clone(),
+                other => panic!("one outline and no hole at {d} m, not {other:?}"),
+            };
+            let (a, b) = (ring(&holed), ring(&whole));
+            assert_eq!(a.len(), b.len(), "{d} m");
+            assert!(a.iter().zip(&b).all(|(a, b)| (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9), "{d} m");
+        }
+    }
+
+    #[test]
+    fn a_hole_stays_until_the_buffer_closes_it() {
+        // A flat hole and a round one of 50 vertices, small enough for the overlay to close.
+        let holes = |rx: f64, ry: f64, d: f64| {
+            let g = Geometry::Polygon(vec![vec![oval(4, 300.0, 300.0), oval(50, rx, ry)]]);
+            let Some(Geometry::Polygon(polys)) = geodesic_buffer(&g, d) else { panic!("no buffer at {d} m") };
+            polys.iter().map(|p| p.len() - 1).sum::<usize>()
+        };
+        assert_eq!(holes(50.0, 50.0, 48.0), 1);
+        assert_eq!(holes(50.0, 50.0, 51.0), 0);
+        assert_eq!(holes(80.0, 20.0, 18.0), 1);
+        assert_eq!(holes(80.0, 20.0, 21.0), 0);
+        assert_eq!(holes(50.0, 50.0, -10.0), 1, "shrinking the polygon opens the hole");
+    }
+
+    #[test]
+    fn a_polygon_shrunk_past_its_middle_is_gone() {
+        let round = Geometry::Polygon(vec![vec![oval(2_000, 50.0, 50.0)]]);
+        assert_eq!(geodesic_buffer(&round, -51.0), None);
+        assert!(geodesic_buffer(&round, -45.0).is_some());
+        // Only the polygon that closes goes.
+        let far: Vec<Coord> = oval(8, 200.0, 200.0).iter().map(|c| Coord::new(c.x + 0.01, c.y)).collect();
+        let both = Geometry::Polygon(vec![vec![oval(2_000, 50.0, 50.0)], vec![far.clone()]]);
+        let Some(Geometry::Polygon(left)) = geodesic_buffer(&both, -51.0) else { panic!("nothing left") };
+        assert_eq!(left.len(), 1);
     }
 
     #[test]
@@ -752,12 +913,23 @@ mod tests {
         let vertices: usize = alone.iter().flatten().map(Geometry::coord_count).sum();
         // The exact shared limit succeeds; one vertex less fails on every thread count.
         for threads in [1, 3, 16] {
-            assert_eq!(buffers_on(&refs, 5_000.0, threads, vertices).unwrap(), (alone.clone(), 0));
-            assert_eq!(buffers_on(&refs, 5_000.0, threads, vertices - 1).unwrap_err(), VERTEX_BUDGET_ERROR);
-            assert_eq!(buffers_on(&refs, 5_000.0, threads, usize::MAX).unwrap(), (alone.clone(), 0), "{threads} threads");
-            assert_eq!(buffers_on(&refs[..3], 5_000.0, threads, usize::MAX).unwrap().0, alone[..3], "{threads} threads, 3 features");
+            assert_eq!(buffers_on(&refs, |g: &&Geometry| Some(Cow::Borrowed(*g)), 5_000.0, threads, vertices).unwrap(), (alone.clone(), 0));
+            assert_eq!(
+                buffers_on(&refs, |g: &&Geometry| Some(Cow::Borrowed(*g)), 5_000.0, threads, vertices - 1).unwrap_err(),
+                VERTEX_BUDGET_ERROR
+            );
+            assert_eq!(
+                buffers_on(&refs, |g: &&Geometry| Some(Cow::Borrowed(*g)), 5_000.0, threads, usize::MAX).unwrap(),
+                (alone.clone(), 0),
+                "{threads} threads"
+            );
+            assert_eq!(
+                buffers_on(&refs[..3], |g: &&Geometry| Some(Cow::Borrowed(*g)), 5_000.0, threads, usize::MAX).unwrap().0,
+                alone[..3],
+                "{threads} threads, 3 features"
+            );
         }
-        assert!(buffers_on(&[], 5_000.0, 3, 0).unwrap().0.is_empty());
+        assert!(buffers_on(&[], |g: &&Geometry| Some(Cow::Borrowed(*g)), 5_000.0, 3, 0).unwrap().0.is_empty());
         // A ring 5,000 km out from its plane's center, where straight edges stray most, of 2,000
         // edges, needs far more than MAX_ADDED points: its edges are left so, and the buffer says
         // so. A ring of 10 km round the center needs none.
@@ -789,8 +961,52 @@ mod tests {
         let disc_vertices = geodesic_buffer(&Geometry::Point(Coord::new(0.0, 0.0)), 5_000.0).unwrap().coord_count();
         let charge = refs.len() * 2 * disc_vertices;
         for threads in [1, 3, 16] {
-            assert!(buffers_on(&refs, 5_000.0, threads, charge).is_ok());
-            assert_eq!(buffers_on(&refs, 5_000.0, threads, charge - 1).unwrap_err(), VERTEX_BUDGET_ERROR);
+            assert!(buffers_on(&refs, |g: &&Geometry| Some(Cow::Borrowed(*g)), 5_000.0, threads, charge).is_ok());
+            assert_eq!(
+                buffers_on(&refs, |g: &&Geometry| Some(Cow::Borrowed(*g)), 5_000.0, threads, charge - 1).unwrap_err(),
+                VERTEX_BUDGET_ERROR
+            );
         }
+    }
+
+    /// #5956: a buffer made in pieces covers what the whole one does, and Cancel stops it.
+    #[test]
+    fn a_buffer_made_in_pieces_is_the_whole_one_and_stops() {
+        use geo::Area;
+        let area = |g: &Geometry| -> f64 {
+            let Geometry::Polygon(polygons) = g else { panic!("a polygon") };
+            let ring =
+                |r: &Vec<Coord>| Polygon::new(LineString::new(r.iter().map(|c| GC { x: c.x, y: c.y }).collect()), vec![]).unsigned_area();
+            polygons.iter().flat_map(|rings| rings.iter().enumerate()).map(|(k, r)| if k == 0 { ring(r) } else { -ring(r) }).sum()
+        };
+        let zigzag = |n: usize| (0..n).map(|i| Coord::new(10.0 + i as f64 * 1e-3, 45.0 + (i % 2) as f64 * 0.01)).collect::<Vec<_>>();
+        let crossing = (0..40).map(|i| Coord::new((i as f64 * 0.618).fract(), (i as f64 * 0.414).fract())).collect::<Vec<_>>();
+        for g in [
+            Geometry::Point(Coord::new(10.0, 45.0)),
+            Geometry::MultiPoint((0..70).map(|i| Coord::new(10.0 + f64::from(i) * 0.005, 45.0)).collect()),
+            Geometry::Line(vec![zigzag(2), zigzag(PIECE_EDGES + 1), zigzag(PIECE_EDGES + 2)]),
+            Geometry::Line(vec![zigzag(100)]),
+            Geometry::Line(vec![crossing]),
+            Geometry::Line(vec![
+                vec![Coord::new(-120.0, 0.0), Coord::new(0.0, 0.0), Coord::new(120.0, 0.0)],
+                vec![Coord::new(10.0, 10.0), Coord::new(10.01, 10.0)],
+            ]),
+        ] {
+            let (pieces, _) = geodesic_buffer_in_pieces(&g, 1_000.0).unwrap().unwrap();
+            let whole = geodesic_buffer(&g, 1_000.0).unwrap();
+            let ratio = area(&pieces) / area(&whole);
+            assert!((ratio - 1.0).abs() < 1e-4, "{ratio}");
+        }
+        assert_eq!(geodesic_buffer_in_pieces(&Geometry::MultiPoint(vec![]), 1_000.0), Ok(None));
+        // Every edge is in one run, and runs share their ends.
+        let line = zigzag(3 * PIECE_EDGES + 5);
+        let runs: Vec<&[Coord]> = runs(&line).collect();
+        assert_eq!(runs.iter().map(|r| r.len() - 1).sum::<usize>(), line.len() - 1);
+        assert!(runs.windows(2).all(|w| w[0].last() == w[1].first()));
+
+        let control = crate::control::Control::new();
+        let _current = crate::control::install(Some(control.clone()));
+        control.cancel();
+        assert_eq!(geodesic_buffer_in_pieces(&Geometry::Line(vec![line]), 1_000.0), Err(crate::control::Cancelled));
     }
 }

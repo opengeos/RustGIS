@@ -756,6 +756,24 @@ pub(crate) fn styled_base(px: f32, face: Face) -> f32 {
     })
 }
 
+/// How far apart, in pixels, two lines of text at `px` in `face` are for the descenders of one to
+/// clear the accented capitals of the next: from the foot of its lowest letters to the top of its
+/// highest, and a little room between them. An em without a font. The ink is measured once a
+/// face, as its widths are, so a long legend can ask it for every row at every size it tries.
+pub(crate) fn styled_clearance(px: f32, face: Face) -> f32 {
+    /// Large, as bounds are whole pixels.
+    const MEASURED: f32 = 1000.0;
+    /// A pixel at 300 dpi for a legend's usual text: in many faces a cedilla or an accent reaches
+    /// as far as any letter, and would meet the next line's.
+    const CLEAR: f32 = 0.03;
+    static INK: OnceLock<widths::Cache<(bool, bool, bool, Option<u16>, u32)>> = OnceLock::new();
+    let key = (face.bold, face.italic, face.serif, face.family, crate::fonts::font_generation());
+    let em = INK.get_or_init(widths::Cache::default).measure("ÂÅÉÇgjpqy", MEASURED, key, || {
+        styled_bounds("ÂÅÉÇgjpqy", MEASURED, face, 0.0).map_or(1.0, |ink| ink.height() / MEASURED + CLEAR)
+    });
+    em * px
+}
+
 /// Ink bounds relative to the pen's start and the line's centre, measured as [`styled_at`]
 /// draws it. Whitespace has no bounds; fallback glyphs, spacing and synthetic italics count.
 pub(crate) fn styled_bounds(text: &str, px: f32, face: Face, spacing: f32) -> Option<Rect> {
@@ -1798,28 +1816,23 @@ fn spread_halo(pm: &mut Canvas, bounds: [f32; 4], px: f32, r: f32, color: Rgba, 
 /// text on a recording, as a label's is.
 #[expect(clippy::too_many_arguments, reason = "the text's place, size, face and spacing, and its halo")]
 pub fn styled_halo_at(pm: &mut Canvas, text: &str, left: f32, cy: f32, px: f32, face: Face, spacing: f32, halo: (Rgba, f64), ppp: f32) {
-    line_halo_at(pm, &[(text, left, cy, face)], px, spacing, halo, ppp);
+    line_halo_at(pm, &[(text, left, cy, px, face)], spacing, halo, ppp);
 }
 
-/// [`styled_halo_at`] for the parts of a text, each its text, left edge, middle and face: one coat
+/// [`styled_halo_at`] for the parts of a text, each its text, left edge, middle, size and face: one coat
 /// together, so a see-through one doesn't double where they meet.
-pub(crate) fn line_halo_at(
-    pm: &mut Canvas,
-    parts: &[(&str, f32, f32, Face)],
-    px: f32,
-    spacing: f32,
-    (color, width): (Rgba, f64),
-    ppp: f32,
-) {
+pub(crate) fn line_halo_at(pm: &mut Canvas, parts: &[(&str, f32, f32, f32, Face)], spacing: f32, (color, width): (Rgba, f64), ppp: f32) {
     let r = halo_reach_px(width as f32, ppp);
-    let placed = parts.iter().all(|(_, left, cy, _)| left.is_finite() && cy.is_finite());
-    if parts.is_empty() || !(placed && px.is_finite() && r > 0.0) || px <= 0.0 {
+    let placed = parts.iter().all(|(_, left, cy, px, _)| left.is_finite() && cy.is_finite() && px.is_finite() && *px > 0.0);
+    // The largest of their sizes.
+    let Some(tall) = parts.iter().map(|p| p.3).reduce(f32::max) else { return };
+    if !(placed && r > 0.0) {
         return;
     }
     if pm.is_recording() {
         if !pm.overflowed() {
             keep_halo(pm, r, color, |c, color| {
-                for &(text, left, cy, face) in parts {
+                for &(text, left, cy, px, face) in parts {
                     styled_at(c, text, left, cy, px, color, face, spacing);
                 }
             });
@@ -1828,14 +1841,14 @@ pub(crate) fn line_halo_at(
     }
     // Where their letters ink, which spacing and an italic's lean take past their advance.
     let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-    for &(text, left, cy, face) in parts {
+    for &(text, left, cy, px, face) in parts {
         let (lo, hi) = styled_extent(text, px, face, spacing);
         let [x0, y0, x1, y1] = bounds;
         let right = left + hi.max(measure_in(text, px / 1.33, face));
         bounds = [x0.min(left + lo.min(0.0)), y0.min(cy - px), x1.max(right), y1.max(cy + px)];
     }
-    spread_halo(pm, bounds, px, r, color, |mask, (dx, dy)| {
-        for &(text, left, cy, face) in parts {
+    spread_halo(pm, bounds, tall, r, color, |mask, (dx, dy)| {
+        for &(text, left, cy, px, face) in parts {
             styled_at(mask, text, left + dx, cy + dy, px, Rgba::rgb(0, 0, 0), face, spacing);
         }
     });

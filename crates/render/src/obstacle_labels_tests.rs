@@ -719,7 +719,7 @@ fn rows_far_from_the_view_are_skipped_before_they_are_projected() {
     assert_eq!(OBSTACLE_ROWS.with(std::cell::Cell::get), 1);
 }
 
-/// In a GPU frame, a layer the GPU doesn't draw (a blended one) is drawn on the CPU, so its plain
+/// In a GPU frame, a layer the GPU doesn't draw (a see-through one) is drawn on the CPU, so its plain
 /// markers count where the CPU's cull has their point, not the wider one of the GPU's meshes.
 #[test]
 fn a_gpu_frames_cpu_layer_is_culled_as_the_cpu_does() {
@@ -733,7 +733,7 @@ fn a_gpu_frames_cpu_layer_is_culled_as_the_cpu_does() {
     let id = obstacle(&mut m, at(&v, (-42.0, 300.0)), 10);
     let l = m.layer_mut(id).unwrap();
     l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { size: 60.0, ..l.symbol(0) });
-    l.blend = rustgis_map::effects::Blend::Multiply;
+    l.transparency = 50.0;
     let Some(RenderOutput::Gpu(scene)) = render_backend(&mut m, &v, Backend::Gpu) else { panic!("a gpu scene") };
     assert!(scene.labels.iter().any(|l| l.text == "Town"), "{:?}", scene.labels);
 }
@@ -1068,6 +1068,15 @@ fn a_line_nobody_sees_is_no_obstacle() {
         set(m.layer_mut(id).unwrap());
         assert!(placed(&mut m, &v).is_some_and(|p| near(p, here)), "{case}");
     }
+    // A gradient clear at both ends, until an expression gives one a colour (#2524).
+    let mut m = base.clone();
+    let id = road_through(&mut m, &v, here, 10);
+    let clear = Rgba::new(0, 0, 0, 0);
+    let gradient = Some(rustgis_map::LineGradient { from: clear, to: clear });
+    m.layer_mut(id).unwrap().line_strokes = vec![LineStroke { gradient, ..LineStroke::default() }];
+    assert!(placed(&mut m, &v).is_some_and(|p| near(p, here)), "a clear gradient");
+    m.layer_mut(id).unwrap().symbol_by.gradient_to = Some("'red'".into());
+    assert!(!placed(&mut m, &v).is_some_and(|p| near(p, here)), "coloured by expression");
 }
 
 #[test]

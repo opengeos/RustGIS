@@ -4,8 +4,10 @@
 //! bounded reads; geometry and geography arrive as linearized WKB, longitude first. Sampling
 //! and keyless ids use server-side row numbers, so only the kept rows cross the network.
 
+use super::db_rows::{self, Decoded, EXACT_COUNT_BELOW, Probe, TableName, geometry_type};
 use super::pg_where::{self, Dialect, Kind};
-use super::{Batch, Family, FeatureSource, Narrowed, Reproject, Request, SourceInfo, clamp_limit, stride};
+use super::server_table::ServerTable;
+use super::{Batch, Family, FeatureSource, Narrowed, Reproject, Request, SourceInfo, stride};
 use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Value, wkb};
 use rustgis_geom::Extent;
 use std::collections::{HashMap, HashSet};
@@ -24,7 +26,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// [`open_client`]), so a longer wait here would never be reached.
 const WALK_IDLE: Duration = Duration::from_secs(STATEMENT_TIMEOUT);
 const MAX_CONNECT_TIMEOUT_SECS: u64 = 300;
-const EXACT_COUNT_BELOW: u64 = 2_000_000;
 const EXTENT_SAMPLE: usize = 20_000;
 const LIST_LIMIT: usize = 10_000;
 const DEFAULT_PORT: u16 = 1433;
@@ -429,16 +430,14 @@ fn check_ca(config: &Config) -> Result<()> {
 }
 
 /// The deadline includes TCP, TLS, authentication and session setup, also after a dropped client.
+/// Cancel is looked at every 100 ms meanwhile.
 fn open_on(rt: &tokio::runtime::Runtime, config: &Config, password: Option<&str>) -> Result<(Client, u32, String, u32)> {
     check_ca(config)?;
-    rt.block_on(async {
-        tokio::time::timeout(config.connect_timeout, async {
-            let mut client = open_client(config, password).await?;
-            let (major, schema, compatibility) = session(&mut client).await?;
-            Ok((client, major, schema, compatibility))
-        })
-        .await
-    })
+    rt.block_on(within(config.connect_timeout, async {
+        let mut client = open_client(config, password).await?;
+        let (major, schema, compatibility) = session(&mut client).await?;
+        Ok((client, major, schema, compatibility))
+    }))?
     .map_err(|_| DataError::Format(format!("couldn't connect within {} s", config.connect_timeout.as_secs())))?
     .map_err(|e| err(e).redact_secret(password.unwrap_or("")))
 }
@@ -448,11 +447,27 @@ fn connect_blocking(config: &Config, password: Option<&str>) -> Result<(tokio::r
     super::tls_provider();
     let rt =
         tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().map_err(|e| DataError::Format(e.to_string()))?;
-    let (client, major, schema, compatibility) = open_on(&rt, config, password)?;
+    let opened = open_on(&rt, config, password);
+    let (rt, (client, major, schema, compatibility)) = or_let_go(rt, opened)?;
     Ok((rt, client, major, schema, compatibility))
 }
 
+/// `rt` with what it opened. After a failure it is let go without waiting: a name lookup runs on a
+/// thread of its own that nothing can stop, and dropping the runtime would wait for its answer.
+fn or_let_go<T>(rt: tokio::runtime::Runtime, opened: Result<T>) -> Result<(tokio::runtime::Runtime, T)> {
+    match opened {
+        Ok(opened) => Ok((rt, opened)),
+        Err(e) => {
+            rt.shutdown_background();
+            Err(e)
+        }
+    }
+}
+
 impl Conn {
+    /// `sql`'s rows, or `None` when they take longer than `secs`. Cancel is looked at every 100 ms
+    /// of the wait. A statement given up either way closes its connection, as a walk's does
+    /// ([`Conn::walk`]), and the next one opens another.
     fn query_within(&self, sql: &str, params: &[&str], secs: u64) -> Result<Option<Vec<Row>>> {
         let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
         for attempt in 0..2 {
@@ -460,16 +475,20 @@ impl Conn {
                 *guard = Some(open_on(&self.rt, &self.config, self.password.as_deref())?.0);
             }
             let client = guard.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
-            let result = self.rt.block_on(async {
-                tokio::time::timeout(Duration::from_secs(secs), async {
-                    let mut q = tiberius::Query::new(sql);
-                    for p in params {
-                        q.bind(*p);
-                    }
-                    q.query(client).await?.into_first_result().await
-                })
-                .await
-            });
+            let result = self.rt.block_on(within(Duration::from_secs(secs), async {
+                let mut q = tiberius::Query::new(sql);
+                for p in params {
+                    q.bind(*p);
+                }
+                q.query(client).await?.into_first_result().await
+            }));
+            let result = match result {
+                Ok(result) => result,
+                Err(cancelled) => {
+                    *guard = None;
+                    return Err(cancelled);
+                }
+            };
             match result {
                 Err(_) => {
                     *guard = None;
@@ -505,9 +524,8 @@ impl Conn {
     fn walk(&self, sql: &str, params: &[&str], idle: Duration, mut row: impl FnMut(Row) -> Result<()>) -> Result<()> {
         let secret = self.password.as_deref().unwrap_or("");
         // Tokio lets threads `block_on` one current-thread runtime at once, so a shared client's
-        // statements run beside this one. `open_on` doesn't check Cancel during sign-in (bounded
-        // by `connect_timeout`); `progress::check()` runs right after so no statement is sent if
-        // Cancel was pressed meanwhile.
+        // statements run beside this one. `progress::check()` runs right after the sign-in, so no
+        // statement is sent if Cancel was pressed as it ended.
         if let Ok((mut own, ..)) = open_on(&self.rt, &self.config, self.password.as_deref()) {
             crate::progress::check()?;
             return self.walk_on(&mut own, sql, params, idle, &mut row).map_err(|failed| {
@@ -581,8 +599,18 @@ enum Walked {
     Failed(DataError),
 }
 
+/// Awaits `work` for at most `limit` (an elapsed error past it), looking at Cancel every 100 ms
+/// meanwhile, which fails it.
+async fn within<T>(
+    limit: Duration,
+    work: impl std::future::Future<Output = T>,
+) -> Result<std::result::Result<T, tokio::time::error::Elapsed>> {
+    awaited(tokio::time::timeout(limit, work), Duration::MAX).await
+}
+
 /// Awaits `work`, looking at Cancel every 100 ms meanwhile, and fails once it has waited `idle`.
 async fn awaited<T>(work: impl std::future::Future<Output = T>, idle: Duration) -> Result<T> {
+    crate::progress::check()?;
     let mut work = std::pin::pin!(work);
     let started = tokio::time::Instant::now();
     loop {
@@ -676,7 +704,8 @@ fn connect_with(address: &str, ask: bool, given: Option<&str>) -> Result<Arc<Con
 /// The geodatabase the connection's database holds, read once per connection; None when it holds
 /// none or the catalog isn't readable (the reason is kept for [`geodatabase_problem`], not
 /// returned: the database then browses as plain SQL Server). A failure to tell whether there is
-/// one at all is kept as the problem but not cached, so the next call asks again.
+/// one at all is kept as the problem but not cached, so the next call asks again; Cancel is
+/// neither kept nor cached.
 pub fn geodatabase(conn: &Conn) -> Option<Arc<super::geodatabase::Catalog>> {
     if let Some(cached) = conn.geodatabase.get() {
         return cached.clone();
@@ -689,6 +718,7 @@ pub fn geodatabase(conn: &Conn) -> Option<Arc<super::geodatabase::Catalog>> {
     }
     // The error texts come from `Conn::query`, which redacts the password.
     let (catalog, problem) = match gdb::detect_owner(conn) {
+        Err(DataError::Cancelled) => return None,
         Err(e) => {
             *held = Some(e.to_string());
             return None;
@@ -696,6 +726,7 @@ pub fn geodatabase(conn: &Conn) -> Option<Arc<super::geodatabase::Catalog>> {
         Ok(None) => (None, None),
         Ok(Some(owner)) => match gdb::read_catalog(conn, &owner) {
             Ok(c) => (Some(Arc::new(c)), None),
+            Err(DataError::Cancelled) => return None,
             Err(e) => (None, Some(e.to_string())),
         },
     };
@@ -741,19 +772,16 @@ pub struct Table {
 }
 
 impl Table {
+    fn parts(&self) -> TableName<'_> {
+        TableName { schema: &self.schema, table: &self.name, column: &self.column, current: self.current, several: self.several }
+    }
+
     pub fn label(&self) -> String {
-        let base = if self.current { self.name.clone() } else { format!("{}.{}", self.schema, self.name) };
-        if self.several { format!("{base}:{}", self.column) } else { base }
+        self.parts().label()
     }
 
     pub fn is_named(&self, name: &str) -> bool {
-        let (table, column) = match name.rsplit_once(':') {
-            Some((t, c)) => (t, Some(c)),
-            None => (name, None),
-        };
-        let full = format!("{}.{}", self.schema, self.name);
-        (table.eq_ignore_ascii_case(&self.name) || table.eq_ignore_ascii_case(&full))
-            && column.is_none_or(|c| c.eq_ignore_ascii_case(&self.column))
+        self.parts().is_named(name)
     }
 
     fn sql_from(&self) -> String {
@@ -761,15 +789,6 @@ impl Table {
     }
     fn geography(&self) -> bool {
         self.kind == "geography"
-    }
-}
-
-fn geometry_type(f: Option<Family>) -> GeometryType {
-    match f {
-        Some(Family::Points) => GeometryType::Point,
-        Some(Family::Lines) => GeometryType::Polyline,
-        Some(Family::Polygons) => GeometryType::Polygon,
-        None => GeometryType::None,
     }
 }
 
@@ -892,12 +911,7 @@ pub fn tables(conn: &Conn) -> Result<Vec<Table>> {
 }
 
 pub fn find_table(conn: &Conn, name: &str) -> Result<Table> {
-    let all = tables(conn)?;
-    all.iter()
-        .find(|t| t.label().eq_ignore_ascii_case(name))
-        .or_else(|| all.iter().find(|t| t.is_named(name)))
-        .cloned()
-        .ok_or_else(|| DataError::Format(format!("no table '{name}' with a geometry column")))
+    db_rows::find(&tables(conn)?, name, Table::parts)
 }
 
 /// The kinds of geometry a spatial column holds. A registered geodatabase class is the kind its
@@ -914,18 +928,7 @@ pub fn families(conn: &Conn, table: &Table) -> Result<Vec<Family>> {
     let Some(rows) = conn.query_within(&sql, &[], PROBE_TIMEOUT)? else {
         return Ok(Family::ALL.to_vec());
     };
-    let mut out: Vec<Family> = rows
-        .iter()
-        .filter_map(|r| match int_of(at(r, 0))? {
-            0 => Some(Family::Points),
-            1 => Some(Family::Lines),
-            2 => Some(Family::Polygons),
-            _ => None,
-        })
-        .collect();
-    out.sort_by_key(|f| *f as u8);
-    out.dedup();
-    Ok(out)
+    Ok(db_rows::families(rows.iter().filter_map(|r| int_of(at(r, 0)))))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -987,6 +990,14 @@ struct Projection {
     left_out: Vec<(String, String)>,
 }
 
+/// The WKB a row's shape is read from: curves made straight, any other shape as it is, since
+/// `STCurveToLine` drops the heights and measures even of a shape without curves (seen on SQL
+/// Server 2022). `MinDbCompatibilityLevel` is 100 for what SQL Server 2008 could hold, so with no
+/// curve in it; it is higher for a curve, and for a geography larger than a hemisphere.
+fn shape_sql(g: &str) -> String {
+    format!("CASE WHEN {g}.MinDbCompatibilityLevel() = 100 THEN {g}.AsBinaryZM() ELSE {g}.STCurveToLine().AsBinaryZM() END")
+}
+
 /// Gives every source column a positional name before adding row-number and count columns.
 /// Original names remain only in the table projection and field metadata.
 fn projection(geometry: &str, columns: impl IntoIterator<Item = (String, String)>, key: Option<&str>) -> (Vec<Field>, Projection) {
@@ -1024,7 +1035,7 @@ fn projection(geometry: &str, columns: impl IntoIterator<Item = (String, String)
     let numbered = pk.is_none();
     let order = pk.as_ref().map(|(name, _)| format!("ORDER BY t.{name}")).unwrap_or_else(|| "ORDER BY (SELECT NULL)".into());
     let id = pk.map(|(_, alias)| format!("CAST({alias} AS BIGINT)")).unwrap_or_else(|| "[rustgis rn]".into());
-    let mut select = vec![id, "i0.STCurveToLine().STAsBinary()".into()];
+    let mut select = vec![id, shape_sql("i0")];
     select.extend(casts);
     (fields, Projection { select, numbered, order, raw: raw.join(", "), columns: compared, left_out })
 }
@@ -1204,11 +1215,11 @@ impl SqlServerSource {
         if projection.numbered {
             notes.push("no single-column integer key: features are numbered as read, so their ids can change from one read to the next");
         }
-        let mut src = SqlServerSource {
+        let src = SqlServerSource {
             info: SourceInfo {
                 name,
                 format: "SQL Server",
-                geometry_type: geometry_type(family),
+                geometry_type: family.map_or(GeometryType::None, geometry_type),
                 fields,
                 extent: Extent::EMPTY,
                 count: None,
@@ -1216,7 +1227,8 @@ impl SqlServerSource {
                 indexed: false,
                 notes,
                 zm_dropped: false,
-                crs_block: None,
+                // A table says what its heights are in by its SRID alone, as in PostGIS.
+                crs_block: crate::raster::heights::said_by_code(reproject.crs),
             },
             conn,
             table,
@@ -1228,22 +1240,34 @@ impl SqlServerSource {
             reproject,
             pushed: None,
         };
-        src.info.indexed = src.has_index();
-        let estimate = src.row_estimate();
-        src.info.count = src.count_rows(estimate);
-        src.check_other_srid(estimate);
-        if src.info.count != Some(0) {
-            src.info.extent = src.measure();
-            if src.info.extent.is_empty() {
-                src.info.notes.push("the table's extent couldn't be measured in time: zooming to the layer does nothing");
-            }
-            src.check_zm();
-        }
-        Ok(src)
+        src.finish_open()
+    }
+}
+
+impl ServerTable for SqlServerSource {
+    const PROBE_SECONDS: u64 = PROBE_TIMEOUT;
+    const SAMPLE_ROWS: usize = EXTENT_SAMPLE;
+
+    fn metadata(&mut self) -> &mut SourceInfo {
+        &mut self.info
     }
 
-    /// Notes the Z and M values reading drops: `STAsBinary` writes x and y only. Counts the rows
-    /// with them within the probe timeout, and says so when that count fails or runs out of time.
+    fn projection(&self) -> &Reproject {
+        &self.reproject
+    }
+
+    fn window(&self, req: &Request) -> Result<Option<String>> {
+        native_window(req, self.info.extent, &self.reproject, self.geography, self.conn.compatibility)
+    }
+
+    fn inspect_rows(&mut self, estimate: Option<u64>) {
+        self.info.count = self.count_rows(estimate);
+        self.check_other_srid(estimate);
+    }
+
+    /// Notes the Z and M values reading drops: those of curves, which the server makes straight
+    /// without them. Counts the rows within the probe timeout, and says so when that count fails or
+    /// runs out of time.
     fn check_zm(&mut self) {
         // Through what the rows are read from: a versioned class's edits aren't in its own table.
         let sql = zm_probe(&self.from, &ident(&self.table.column), &self.filter(None));
@@ -1274,39 +1298,30 @@ impl SqlServerSource {
         .flatten()
     }
 
+    fn sample(&self, req: &Request, limit: usize, window: Option<&str>, timeout: Option<u64>) -> Result<Batch> {
+        self.fetch_sample(req, limit, window, timeout)
+    }
+}
+
+impl SqlServerSource {
     /// Counts rows omitted only because their row-level SRID differs from the first geometry's
     /// (including when the inferred SRID is 0, since [`Self::filter`] still enforces `STSrid = 0`),
     /// within the same bound as the other opening probes. Large tables and tables whose row count
     /// already timed out skip the scan; a completed zero is silent.
     fn check_other_srid(&mut self, estimate: Option<u64>) {
-        let srid = i64::from(self.raw_srid);
-        if estimate.is_some_and(|n| n >= EXACT_COUNT_BELOW) {
-            self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::LargeTable));
-            return;
+        if let Some(note) = db_rows::other_srid(i64::from(self.raw_srid), estimate, self.info.count, PROBE_TIMEOUT, || self.probe_srid()) {
+            self.info.notes.push(note);
         }
-        if self.info.count.is_none() {
-            self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::NoCount));
-            return;
-        }
+    }
+
+    fn probe_srid(&self) -> Result<Probe> {
         let g = ident(&self.table.column);
         let filter = format!("{g} IS NOT NULL AND {g}.STSrid <> {}{}", self.raw_srid, family_clause(&g, self.family));
         let sql = format!("SELECT COUNT_BIG(*) FROM {} t WHERE {filter}", self.from);
-        match self.conn.query_within(&sql, &[], PROBE_TIMEOUT) {
-            Ok(Some(rows)) => match first_count(&rows) {
-                Some(rows) => {
-                    if let Some(note) = super::other_srid_note(srid, rows) {
-                        self.info.notes.push(note);
-                    }
-                }
-                None => self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::NoCount)),
-            },
-            Ok(None) => {
-                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::TimedOut(PROBE_TIMEOUT)));
-            }
-            Err(e) => {
-                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::Error(&e.to_string())));
-            }
-        }
+        Ok(match self.conn.query_within(&sql, &[], PROBE_TIMEOUT)? {
+            Some(rows) => first_count(&rows).map_or(Probe::NoCount, Probe::Count),
+            None => Probe::TimedOut,
+        })
     }
 
     fn count_rows(&self, estimate: Option<u64>) -> Option<u64> {
@@ -1323,19 +1338,6 @@ impl SqlServerSource {
                     .and_then(|r| first_count(&r))
             }
         }
-    }
-
-    fn measure(&self) -> Extent {
-        let Ok(b) = self.read_within(&Request { extent: None, limit: EXTENT_SAMPLE, own: None }, Some(PROBE_TIMEOUT)) else {
-            return Extent::EMPTY;
-        };
-        // Read in the table's own system: each placed in longitude/latitude, vertex by vertex.
-        b.features
-            .into_iter()
-            .filter_map(|f| f.geometry)
-            .filter_map(|g| self.reproject.read(g))
-            .filter_map(|p| p.lonlat)
-            .fold(Extent::EMPTY, |e, l| e.union(&l))
     }
 
     /// The `WHERE` condition of `t`: a geometry in the SRID read, of the family read, in `window` when
@@ -1371,37 +1373,30 @@ impl SqlServerSource {
     /// A row read as a feature: the id, the geometry (as the table holds it, in its own system)
     /// and the fields, in the order of the select, with the geometry's box in longitude/latitude
     /// (`None` for one with no place there, [`Reproject::read`]). `None` without an id or a
-    /// geometry RustGIS reads. A value of a date field that isn't a date RustGIS holds is null, counted in `unread` ([`Batch::unread_dates`]).
-    /// Last, whether the geometry kept only some of its parts ([`wkb::decode_parts`]).
-    fn row_feature(&self, r: &Row, unread: &mut Vec<usize>) -> Option<(Feature, Option<Extent>, bool)> {
-        let id = id_of(at(r, 0))?;
-        let (geometry, part) = wkb::decode_parts(bytes_of(at(r, 1))?)?;
-        let super::Placed { geometry, lonlat } = self.reproject.read(geometry)?;
-        let attrs = self.info.fields.iter().enumerate().map(|(k, f)| attr_of(f.ty, at(r, k + 2), unread, k)).collect();
-        Some((Feature::new(id, Some(geometry), attrs), lonlat, part))
+    /// geometry RustGIS reads; no memory for its heights is an error, not a row to skip. A value of
+    /// a date field that isn't a date RustGIS holds is null, counted in `unread`
+    /// ([`Batch::unread_dates`]).
+    fn row_feature(&self, r: &Row, unread: &mut Vec<usize>) -> Result<Option<Decoded>> {
+        let (Some(id), Some(body)) = (id_of(at(r, 0)), bytes_of(at(r, 1))) else { return Ok(None) };
+        let Some((geometry, part)) = wkb::decode_parts(body) else { return Ok(None) };
+        let (shape, infinite) = wkb::shape(geometry, body)?;
+        let mut feature = Feature::with_shape(id, Some(shape), Vec::new());
+        // Its vertices stay as they are, so its heights and measures do.
+        let Some(super::Placed { geometry, lonlat }) = feature.geometry.take().and_then(|g| self.reproject.read(g)) else {
+            return Ok(None);
+        };
+        feature.geometry = Some(geometry);
+        feature.attrs = self.info.fields.iter().enumerate().map(|(k, f)| attr_of(f.ty, at(r, k + 2), unread, k)).collect();
+        Ok(Some(Decoded { feature, lonlat, part, infinite }))
     }
 
-    /// Reads what a request asks for, each statement timing out after `timeout` seconds (else the
-    /// statement timeout); values that aren't dates are counted in the rows kept.
-    /// A bounded server sample; an unplaceable view errors before any whole-table shortcut.
-    fn read_within(&self, req: &Request, timeout: Option<u64>) -> Result<Batch> {
-        let limit = clamp_limit(req.limit);
+    fn fetch_sample(&self, req: &Request, limit: usize, window: Option<&str>, timeout: Option<u64>) -> Result<Batch> {
         let mut out = Batch::default();
-        if self.reproject.is_lonlat()
-            && let Some(e) = req.extent
-            && !e.intersects(&Extent::new(-180.0, -90.0, 180.0, 90.0))
-        {
-            return Ok(out);
-        }
         let secs = timeout.unwrap_or(STATEMENT_TIMEOUT);
         let bound = self.bound();
         let bound: Vec<&str> = bound.iter().map(String::as_str).collect();
         let query = |sql: &str| self.conn.query_within(sql, &bound, secs)?.ok_or_else(|| timed_out(secs));
-        let window = native_window(req, self.info.extent, &self.reproject, self.geography, self.conn.compatibility)?;
-        if limit == 0 {
-            return Ok(out);
-        }
-        let filter = self.filter(window.as_deref());
+        let filter = self.filter(window);
         let from = &self.from;
         let cols = self.projection.select.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect::<Vec<_>>().join(", ");
         let numbered = |every: &str| {
@@ -1433,15 +1428,9 @@ impl SqlServerSource {
         for r in &rows {
             // Dates that aren't ones are counted in the rows kept.
             let mut unread = Vec::new();
-            let Some((f, lonlat, part)) = self.row_feature(r, &mut unread) else {
-                out.skipped += 1;
-                continue;
-            };
-            // Kept as the table holds it, placed in longitude/latitude to compare with the view.
-            if Reproject::within(lonlat.as_ref(), req.extent.as_ref()) {
-                super::add_unread_dates(&mut out.unread_dates, &unread);
+            if let Some((feature, part)) = db_rows::kept(self.row_feature(r, &mut unread)?, &unread, req, &mut out) {
                 part_kept += usize::from(part);
-                out.features.push(f);
+                out.features.push(feature);
             }
         }
         out.complete = stride(matched, limit) <= 1 && rows.len() as u64 >= matched;
@@ -1482,15 +1471,8 @@ impl SqlServerSource {
             let body = bytes_of(at(&r, 1));
             let held = super::split::check_server_wkb(&sink, body)?;
             let mut unread = Vec::new();
-            match self.row_feature(&r, &mut unread) {
-                None => out.skipped += 1,
-                // Kept as the table holds it, placed in longitude/latitude to compare with the box.
-                Some((f, lonlat, part)) => {
-                    if Reproject::within(lonlat.as_ref(), req.extent.as_ref()) {
-                        super::add_unread_dates(&mut out.unread_dates, &unread);
-                        part_kept += usize::from(super::split::push(&mut sink, f, part, body, held, false)?);
-                    }
-                }
+            if let Some((feature, part)) = db_rows::kept(self.row_feature(&r, &mut unread)?, &unread, &req, &mut out) {
+                part_kept += usize::from(super::split::push(&mut sink, feature, part, body, held, true)?);
             }
             crate::progress::step(1)
         })?;
@@ -1501,12 +1483,12 @@ impl SqlServerSource {
 }
 
 /// The query that counts the rows of `from` matching `filter` whose geometry column `g` has Z or M
-/// values.
+/// values that reading leaves out: those `STCurveToLine` is asked for ([`shape_sql`]).
 fn zm_probe(from: &str, g: &str, filter: &str) -> String {
-    format!("SELECT COUNT_BIG(*) FROM {from} t WHERE {filter} AND ({g}.HasZ = 1 OR {g}.HasM = 1)")
+    format!("SELECT COUNT_BIG(*) FROM {from} t WHERE {filter} AND {g}.MinDbCompatibilityLevel() > 100 AND ({g}.HasZ = 1 OR {g}.HasM = 1)")
 }
 
-/// Records what the Z/M count found: rows with Z or M values mark the source (with the count when
+/// Records what the Z/M count found: rows losing Z or M values mark the source (with the count when
 /// the server gave one), none says nothing, and a count that failed (`Err`) or ran out of time
 /// (`Ok(None)`) gets a note saying the table wasn't checked and why.
 fn note_zm(info: &mut SourceInfo, probe: Result<Option<Option<u64>>>) {
@@ -1514,10 +1496,10 @@ fn note_zm(info: &mut SourceInfo, probe: Result<Option<Option<u64>>>) {
         Ok(Some(Some(0))) => {}
         Ok(Some(n)) => info.drop_zm(n),
         Ok(None) => info.notes.push(format!(
-            "the table couldn't be checked for Z or M values (heights or measures) within {PROBE_TIMEOUT} s: any it has are dropped, as RustGIS keeps x and y only"
+            "the table couldn't be checked for curves with Z or M values (heights or measures) within {PROBE_TIMEOUT} s: any theirs are dropped as the server makes them straight"
         )),
         Err(e) => info.notes.push(format!(
-            "the table couldn't be checked for Z or M values (heights or measures): {e}; any it has are dropped, as RustGIS keeps x and y only"
+            "the table couldn't be checked for curves with Z or M values (heights or measures): {e}; any theirs are dropped as the server makes them straight"
         )),
     }
 }
@@ -1529,45 +1511,17 @@ fn first_count(rows: &[Row]) -> Option<u64> {
 /// A server predicate for a boundable view, or an intentional whole-table read. Projection
 /// refusal is an error before compatibility and whole-table shortcuts can discard the predicate.
 fn native_window(req: &Request, all: Extent, reproject: &Reproject, geography: bool, compatibility: u32) -> Result<Option<String>> {
-    let Some(e) = req.extent else { return Ok(None) };
-    let native = reproject.database_extent(&e)?;
-    // At level 100 geography polygons cannot exceed a hemisphere; use local filtering instead.
+    let Some(native) = super::spatial_window::native_extent(req, all, reproject)? else { return Ok(None) };
+    // At level 100 geography polygons cannot exceed a hemisphere. Filter locally.
     if geography && compatibility <= 100 {
-        return Ok(None);
-    }
-    if !all.is_empty() && e.min_x <= all.min_x && e.min_y <= all.min_y && e.max_x >= all.max_x && e.max_y >= all.max_y {
         return Ok(None);
     }
     Ok(box_text(&native, geography))
 }
 
-/// A finite polygon literal. Geography needs a counter-clockwise ring, clear of poles and the
-/// antimeridian, with subdivided geodesic edges and latitude padding as in the MySQL provider.
 fn box_text(n: &Extent, geographic: bool) -> Option<String> {
-    if n.is_empty() || ![n.min_x, n.min_y, n.max_x, n.max_y].iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let steps = if geographic { ((n.width() / 10.0).ceil() as usize).clamp(1, 36) } else { 1 };
-    let pad = if geographic { (n.width() / steps as f64).to_radians().powi(2).to_degrees() / 16.0 } else { 0.0 };
-    let (a, b, c, d) = if geographic {
-        (n.min_x.max(-179.9999), (n.min_y - pad).max(-89.9999), n.max_x.min(179.9999), (n.max_y + pad).min(89.9999))
-    } else {
-        (n.min_x, n.min_y, n.max_x, n.max_y)
-    };
-    if a > c || b > d {
-        return None;
-    }
-    let (a, b, c, d) = (
-        if geographic && a == c { a - 1e-9 } else { a },
-        if geographic && b == d { b - 1e-9 } else { b },
-        if c > a || geographic { c } else { a + 1e-9 },
-        if d > b || geographic { d } else { b + 1e-9 },
-    );
-    let x = |i: usize| a + (c - a) * i as f64 / steps as f64;
-    let mut ring: Vec<String> = (0..=steps).map(|i| format!("{} {b}", x(i))).collect();
-    ring.extend((0..=steps).map(|i| format!("{} {d}", x(steps - i))));
-    ring.push(format!("{a} {b}"));
-    Some(format!("POLYGON(({}))", ring.join(", ")))
+    use super::spatial_window::{Bounds, polygon};
+    polygon(n, if geographic { Bounds::SqlGeography } else { Bounds::Planar })
 }
 
 impl FeatureSource for SqlServerSource {
@@ -1761,6 +1715,160 @@ mod tests {
             assert!(shared_res.is_err());
             assert!(walked.is_err());
         });
+    }
+
+    /// The next message sent, a packet of at most a few KB, whatever it holds.
+    fn read_message(stream: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let mut header = [0u8; 8];
+        stream.read_exact(&mut header).unwrap();
+        let mut rest = vec![0; usize::from(u16::from_be_bytes([header[2], header[3]])) - header.len()];
+        stream.read_exact(&mut rest).unwrap();
+    }
+
+    /// Sends `payload` as a whole TDS response.
+    fn send_response(stream: &mut std::net::TcpStream, payload: &[u8]) {
+        use std::io::Write;
+        let len = u16::try_from(payload.len() + 8).unwrap().to_be_bytes();
+        stream.write_all(&[&[4, 1, len[0], len[1], 0, 0, 1, 0], payload].concat()).unwrap();
+    }
+
+    /// Cancel ends a wait for the server within a moment, while it signs in and while it runs a
+    /// statement, and the connection it was waiting on is let go (#6214).
+    #[test]
+    fn cancel_ends_a_wait_for_the_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conn = Conn {
+            config: config(&format!("mssql://sa@127.0.0.1:{port}/gis?encrypt=false&connect-timeout=30")).unwrap(),
+            password: Some("secret".into()),
+            major: 16,
+            schema: "dbo".into(),
+            compatibility: 160,
+            rt: tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().unwrap(),
+            client: Mutex::new(None),
+            geodatabase: OnceLock::new(),
+            geodatabase_problem: Mutex::new(None),
+        };
+        for signed_in in [false, true] {
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            std::thread::scope(|s| {
+                let (conn, stop) = (&conn, cancel.clone());
+                let asked = std::thread::Builder::new()
+                    .spawn_scoped(s, move || {
+                        if signed_in {
+                            // Without the encryption a sign-in of the app's asks for at least once.
+                            let mut cfg = tiberius::Config::new();
+                            cfg.encryption(tiberius::EncryptionLevel::NotSupported);
+                            cfg.authentication(tiberius::AuthMethod::sql_server("sa", "secret"));
+                            let client = conn.rt.block_on(async {
+                                let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                                Client::connect(cfg, tcp.compat_write()).await
+                            });
+                            *conn.client.lock().unwrap() = Some(client.unwrap());
+                        }
+                        let _run = crate::progress::also_stop_when(stop);
+                        let started = std::time::Instant::now();
+                        (conn.query_within("SELECT 1", &[], 60), started.elapsed())
+                    })
+                    .unwrap();
+                let mut server = super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).unwrap();
+                server.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                read_message(&mut server);
+                if signed_in {
+                    // The version, and no encryption offered.
+                    send_response(&mut server, &[0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xff, 16, 0, 0, 0, 0, 0, 2]);
+                    read_message(&mut server);
+                    // The login taken (TDS 7.4), and the response done.
+                    send_response(&mut server, &[0xad, 10, 0, 1, 0x74, 0, 0, 4, 0, 16, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                    // The statement, never answered.
+                    read_message(&mut server);
+                }
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                let (answer, took) = asked.join().unwrap();
+                let why = answer.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(why.contains("cancelled"), "signed in: {signed_in}: {why}");
+                assert!(took < Duration::from_secs(20), "{took:?}");
+                assert!(conn.client.lock().unwrap().is_none(), "the client is let go");
+            });
+        }
+    }
+
+    /// A sign-in given up doesn't wait for a name lookup still running (#6214).
+    #[test]
+    fn a_failed_sign_in_does_not_wait_for_a_name_lookup() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().unwrap();
+        let (running, started) = std::sync::mpsc::channel();
+        let (answer, lookup) = std::sync::mpsc::channel::<()>();
+        // What a lookup is to the runtime: a blocking task, already on its thread.
+        let _looking = rt.spawn_blocking(move || {
+            running.send(()).unwrap();
+            let _ = lookup.recv_timeout(Duration::from_secs(20));
+        });
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let began = std::time::Instant::now();
+        assert!(matches!(or_let_go::<()>(rt, Err(DataError::Cancelled)), Err(DataError::Cancelled)));
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        drop(answer);
+    }
+
+    /// Cancelling while the enterprise geodatabase catalog is being read does not permanently cache
+    /// `None` or record `"cancelled"` as the geodatabase problem (#6214).
+    #[test]
+    fn cancel_during_geodatabase_catalog_is_not_cached() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conn = Conn {
+            config: config(&format!("mssql://sa@127.0.0.1:{port}/gis?encrypt=false&connect-timeout=30")).unwrap(),
+            password: Some("secret".into()),
+            major: 16,
+            schema: "dbo".into(),
+            compatibility: 160,
+            rt: tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().unwrap(),
+            client: Mutex::new(None),
+            geodatabase: OnceLock::new(),
+            geodatabase_problem: Mutex::new(None),
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let (conn, stop) = (&conn, cancel.clone());
+            let asked = std::thread::Builder::new()
+                .spawn_scoped(s, move || {
+                    let mut cfg = tiberius::Config::new();
+                    cfg.encryption(tiberius::EncryptionLevel::NotSupported);
+                    cfg.authentication(tiberius::AuthMethod::sql_server("sa", "secret"));
+                    let client = conn.rt.block_on(async {
+                        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                        Client::connect(cfg, tcp.compat_write()).await
+                    });
+                    *conn.client.lock().unwrap() = Some(client.unwrap());
+                    let _run = crate::progress::also_stop_when(stop);
+                    geodatabase_tables(conn).map(|_| ())
+                })
+                .unwrap();
+            let mut server = super::super::client_pool::accepted_within(&listener, Duration::from_secs(10)).unwrap();
+            server.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            read_message(&mut server);
+            send_response(&mut server, &[0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xff, 16, 0, 0, 0, 0, 0, 2]);
+            read_message(&mut server);
+            send_response(&mut server, &[0xad, 10, 0, 1, 0x74, 0, 0, 4, 0, 16, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            // Answer `detect_owner` with one NVARCHAR row: "sde".
+            read_message(&mut server);
+            send_response(
+                &mut server,
+                &[
+                    0x81, 1, 0, 0, 0, 0, 0, 1, 0, 0xe7, 6, 0, 0x09, 0x04, 0xd0, 0, 0x34, 0, // COLMETADATA
+                    0xd1, 6, 0, b's', 0, b'd', 0, b'e', 0, // ROW "sde"
+                    0xfd, 0, 0, 0xc1, 0, 1, 0, 0, 0, 0, 0, 0, 0, // DONE
+                ],
+            );
+            // `read_catalog`'s first query arrives, never answered; Cancel fires.
+            read_message(&mut server);
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(matches!(asked.join().unwrap(), Err(DataError::Cancelled)), "not a database without a geodatabase");
+        });
+        assert!(conn.geodatabase.get().is_none(), "cancelled catalog read must not poison the OnceLock");
+        assert!(current_problem(&conn).is_none(), "cancelled catalog read must not record a problem");
     }
 
     /// Only an address that signs in as the Windows user is kept as one projects may sign in to,
@@ -1985,11 +2093,21 @@ mod tests {
         assert_eq!(box_text(&Extent::new(0.0, 0.0, f64::INFINITY, 1.0), false), None);
     }
 
+    /// The geometry is asked for with its heights and measures, and only a curve is made straight.
     #[test]
-    fn zm_probe_counts_heights_and_measures() {
+    fn rows_are_read_with_heights_and_measures() {
+        let (_, p) = projection("g", [("id".to_string(), "int".to_string()), ("g".to_string(), "geometry".to_string())], Some("id"));
+        assert_eq!(
+            p.select[1],
+            "CASE WHEN i0.MinDbCompatibilityLevel() = 100 THEN i0.AsBinaryZM() ELSE i0.STCurveToLine().AsBinaryZM() END"
+        );
+    }
+
+    #[test]
+    fn zm_probe_counts_curves_with_heights_or_measures() {
         assert_eq!(
             zm_probe("[dbo].[t]", "[g]", "[g] IS NOT NULL AND [g].STSrid = 4326"),
-            "SELECT COUNT_BIG(*) FROM [dbo].[t] t WHERE [g] IS NOT NULL AND [g].STSrid = 4326 AND ([g].HasZ = 1 OR [g].HasM = 1)"
+            "SELECT COUNT_BIG(*) FROM [dbo].[t] t WHERE [g] IS NOT NULL AND [g].STSrid = 4326 AND [g].MinDbCompatibilityLevel() > 100 AND ([g].HasZ = 1 OR [g].HasM = 1)"
         );
     }
 
@@ -2226,22 +2344,49 @@ mod tests {
         // Names of their own, so the test never touches an existing table: CREATE TABLE fails on one.
         let tag = std::process::id();
         let (zm_name, flat_name) = (format!("rustgis_zm_test_{tag}"), format!("rustgis_flat_test_{tag}"));
-        for (name, rows) in
-            [(&zm_name, &["POINT (1 2 3)", "POINT (1 2 NULL 4)", "POINT (5 6)"][..]), (&flat_name, &["POINT (1 2)", "POINT (5 6)"])]
-        {
+        for (name, rows) in [
+            (
+                &zm_name,
+                &[
+                    "POINT (1 2 3)",
+                    "POINT (1 2 NULL 4)",
+                    "POINT (5 6)",
+                    "LINESTRING (0 0 1 7, 1 0 NULL 8, 1 1 3 9)",
+                    "CIRCULARSTRING (0 0 5 7, 1 1 5 8, 2 0 5 9)",
+                ][..],
+            ),
+            (&flat_name, &["POINT (1 2)", "POINT (5 6)"]),
+        ] {
             run(&format!("CREATE TABLE dbo.{name} (id INT PRIMARY KEY IDENTITY, g geometry)"));
             let values = rows.iter().map(|w| format!("(geometry::STGeomFromText('{w}', 4326))")).collect::<Vec<_>>().join(", ");
             run(&format!("INSERT INTO dbo.{name} (g) VALUES {values}"));
         }
-        let open = |name: &str| {
+        let open = |name: &str, family: Family| {
             let t = find_table(&conn, name).unwrap_or_else(|e| panic!("{e}"));
-            SqlServerSource::open(conn.clone(), t, Some(Family::Points), None).unwrap_or_else(|e| panic!("{e}")).info
+            let src = SqlServerSource::open(conn.clone(), t, Some(family), None).unwrap_or_else(|e| panic!("{e}"));
+            let (ds, report) = crate::source::materialize(&src).unwrap_or_else(|e| panic!("{e}"));
+            let zm: Vec<_> = (0..ds.features.len())
+                .map(|k| {
+                    let zm = ds.features.zm(k);
+                    (zm.as_deref().and_then(crate::Zm::z).map(<[f64]>::to_vec), zm.as_deref().and_then(crate::Zm::m).map(<[f64]>::to_vec))
+                })
+                .collect();
+            (src.info, report, zm)
         };
-        let zm = open(&zm_name);
-        let flat = open(&flat_name);
+        let (points, points_report, points_zm) = open(&zm_name, Family::Points);
+        let (lines, lines_report, lines_zm) = open(&zm_name, Family::Lines);
+        let (flat, flat_report, flat_zm) = open(&flat_name, Family::Points);
         run(&format!("DROP TABLE dbo.{zm_name}; DROP TABLE dbo.{flat_name}"));
-        assert!(zm.zm_dropped && zm.notes.says(&crate::zm_note(Some(2))), "{:?}", zm.notes);
-        assert!(!flat.zm_dropped && !flat.notes.iter().any(|n| n.contains("Z or M")), "{:?}", flat.notes);
+        let said = |r: &crate::ReadReport| r.messages.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedZm));
+        assert_eq!(points_zm, [(Some(vec![3.0]), None), (None, Some(vec![4.0])), (None, None)]);
+        assert!(!points.zm_dropped && !said(&points_report), "{:?}", points.notes);
+        assert_eq!(lines_zm[0].0.as_deref().map(|z| (z[0], z[1].is_nan(), z[2])), Some((1.0, true, 3.0)));
+        assert_eq!(lines_zm[0].1.as_deref(), Some(&[7.0, 8.0, 9.0][..]));
+        // The server drops an arc's values as it makes it straight, which is said.
+        assert_eq!(lines_zm[1], (None, None));
+        assert!(lines.zm_dropped && lines.notes.says(&crate::zm_note(Some(1))) && said(&lines_report), "{:?}", lines.notes);
+        assert_eq!(flat_zm, [(None, None), (None, None)]);
+        assert!(!flat.zm_dropped && !said(&flat_report), "{:?}", flat.notes);
     }
 
     /// A walk hands on every row a complete read gives, with the same ids, for a table with a key

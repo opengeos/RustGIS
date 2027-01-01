@@ -2,15 +2,19 @@
 
 use super::*;
 
+/// The most points a polygon or lasso frame takes.
+const MAX_FRAME_SHAPE_POINTS: usize = 10_000;
+
 /// A map frame's `shape` as `p` gives it: a rectangle (none given), circle, ellipse, a polygon or
 /// lasso of `points` in the frame's unit square, or the polygons of a layer of the frame's map
 /// that a `where` picks (#3457), grown by a `buffer` of millimetres on the page (shrunk when it is
-/// negative), an object `{"layer", "where"?, "buffer"?}`.
+/// negative), an object `{"layer", "where"?, "selectedOnly"?, "buffer"?}`; `selectedOnly` takes only
+/// its selected features (#5083).
 pub(crate) fn frame_shape(p: &Value) -> Result<FrameShape, String> {
     if let Some(o) = p.get("shape").and_then(Value::as_object) {
         let layer = o.get("layer").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty());
         let layer = layer
-            .ok_or("shape is {\"layer\": name, \"where\"?: filter, \"buffer\"?: mm} when it is an object, and this one names no layer")?;
+            .ok_or("shape is {\"layer\": name, \"where\"?: filter, \"selectedOnly\"?: true, \"buffer\"?: mm} when it is an object, and this one names no layer")?;
         let filter = match o.get("where") {
             None | Some(Value::Null) => None,
             Some(Value::String(w)) => Some(w.trim()).filter(|w| !w.is_empty()).map(str::to_string),
@@ -24,19 +28,26 @@ pub(crate) fn frame_shape(p: &Value) -> Result<FrameShape, String> {
                 .filter(|b| b.abs() <= most)
                 .ok_or_else(|| format!("a frame shape's buffer is millimetres on the page, from -{most} (inward) to {most} (outward)"))?,
         };
-        return Ok(FrameShape::Layer { layer: layer.to_string(), filter, buffer });
+        let selected_only = match o.get("selectedOnly") {
+            None | Some(Value::Null) => false,
+            Some(v) => v.as_bool().ok_or("a frame shape's selectedOnly is true or false")?,
+        };
+        return Ok(FrameShape::Layer { layer: layer.to_string(), filter, buffer, selected_only });
     }
     Ok(match given_name(p, "shape", "rectangle, circle, ellipse, polygon or lasso, or {\"layer\": name}")?.unwrap_or("rectangle") {
         "rectangle" => FrameShape::Rectangle,
         "circle" => FrameShape::Circle,
         "ellipse" => FrameShape::Ellipse,
         "polygon" | "lasso" => {
-            let pts: Vec<(f64, f64)> = p
-                .get("points")
-                .and_then(Value::as_array)
+            let given = p.get("points").and_then(Value::as_array);
+            if let Some(a) = given
+                && a.len() > MAX_FRAME_SHAPE_POINTS
+            {
+                return Err(format!("points has {} entries: a polygon or lasso frame takes at most {MAX_FRAME_SHAPE_POINTS}", a.len()));
+            }
+            let pts: Vec<(f64, f64)> = given
                 .map(|a| {
                     a.iter()
-                        .take(10_000)
                         .filter_map(|v| Some((v.get(0)?.as_f64()?, v.get(1)?.as_f64()?)))
                         .filter(|(u, v)| u.is_finite() && v.is_finite())
                         .map(|(u, v)| (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)))
@@ -69,7 +80,7 @@ pub(in crate::cmd::layout) fn say_frame_shape(s: &mut Session, li: usize, id: u3
 pub(in crate::cmd::layout) fn check_frame_shape(layout: &Layout, maps: &[Map], id: u32, say: &mut Said) {
     let Some(e) = layout.element(id) else { return };
     let ElementKind::MapFrame { map, shape: FrameShape::Layer { .. }, .. } = &e.kind else { return };
-    let Some(m) = maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)) else { return };
+    let Some(m) = maps.iter().find(|m| m.is_called(map)) else { return };
     let name = if e.name.trim().is_empty() { "Map Frame" } else { e.name.as_str() };
     let Some(said) = rustgis_render::layout::frame_shape_lost(m, e) else { return };
     let (code, said) = match said {
@@ -91,17 +102,31 @@ pub(in crate::cmd::layout) fn map_graticule_off(p: &Value) -> Result<Option<bool
     }
 }
 
+/// `"theme"`: the theme of `map` a frame follows (#4887), as the map spells it; `null` for none.
+/// None when not given.
+pub(in crate::cmd::layout) fn frame_theme(map: &Map, p: &Value) -> Result<Option<Option<String>>, String> {
+    let name = match p.get("theme") {
+        None => return Ok(None),
+        Some(Value::Null) => return Ok(Some(None)),
+        Some(v) => v.as_str().map(str::trim).filter(|n| !n.is_empty()).ok_or("theme is a map theme's name, or null for none")?,
+    };
+    let theme = map.theme_index(name).and_then(|i| map.themes.get(i));
+    theme.map(|t| Some(Some(t.name.clone()))).ok_or_else(|| format!("no map theme '{name}'"))
+}
+
 pub(in crate::cmd::layout) fn add_frame(s: &mut Session, p: &Value) -> CmdResult {
     let shape = frame_shape(p)?;
     let hide = map_graticule_off(p)?.unwrap_or(false);
-    let map = added_frame_map(s, p)?.name.clone();
+    let shown = added_frame_map(s, p)?;
+    let (map, follows) = (shown.name.clone(), frame_theme(shown, p)?.flatten());
     let i = index(s, p)?;
     let l = s.project.layouts.get(i).ok_or("no layout")?;
     let n = l.elements.len() as f64;
     let rect = place(p, l, (15.0 + n * 5.0, 25.0 + n * 5.0, l.width * 0.5, l.height * 0.5))?;
     let mut kind = frame_kind(s, &map, rect.2, shape);
-    if let ElementKind::MapFrame { hide_graticule, .. } = &mut kind {
+    if let ElementKind::MapFrame { hide_graticule, theme, .. } = &mut kind {
         *hide_graticule = hide;
+        *theme = follows;
     }
     let l = s.project.layouts.get_mut(i).ok_or("no layout")?;
     let first = l.first_frame();
@@ -109,6 +134,7 @@ pub(in crate::cmd::layout) fn add_frame(s: &mut Session, p: &Value) -> CmdResult
     // Placed past the page's edge, it is said (#3389).
     say_off_page(s, i, id);
     say_frame_shape(s, i, id);
+    crate::cmd::themes::say_frame_theme(s, i, id);
     // The first frame decides the figures of the texts (#2853): a layout that had none reads them
     // from this one now, and what its map lacks is said.
     if first.is_none() {
@@ -467,7 +493,11 @@ fn basis_text_mm(l: &Layout, m: &rustgis_map::Map, b: &BoxBasis) -> f64 {
             if i > 0 {
                 lines.push(0.0);
             }
-            let wide = crate::render::report::width_mm(line.trim_end_matches('\r'), b.size as f32, b.bold || part.look.bold);
+            let wide = crate::render::report::width_mm(
+                line.trim_end_matches('\r'),
+                part.look.size.unwrap_or(b.size as f32),
+                b.bold || part.look.bold,
+            );
             if let Some(last) = lines.last_mut() {
                 *last += wide;
             }
@@ -489,7 +519,7 @@ pub(crate) fn scale_box_auto(s: &Session, li: usize) -> Option<f64> {
     let b = scale_box_basis(s, li)?;
     let l = s.project.layouts.get(li)?;
     let ElementKind::MapFrame { map, .. } = &l.element(b.frame)?.kind else { return None };
-    let m = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map))?;
+    let m = s.project.maps.iter().find(|m| m.is_called(map))?;
     Some(basis_width(l, m, &b))
 }
 
@@ -569,7 +599,7 @@ pub(in crate::cmd::layout) fn refit_scale_box(s: &mut Session, li: usize, before
     let Some(l) = s.project.layouts.get(li) else { return };
     let Some(fr) = l.element(frame) else { return };
     // Each basis measured on its own map: a frame given another map fills the text from it.
-    let map_of = |b: &BoxBasis| s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(&b.map));
+    let map_of = |b: &BoxBasis| s.project.maps.iter().find(|m| m.is_called(&b.map));
     let (Some(m), Some(was)) = (map_of(&now), map_of(before)) else { return };
     let named = |name: &str| l.elements.iter().find(|e| e.name == name);
     let (Some(boxed), Some(bar), Some(text)) = (named("Scale Box"), named("Scale Bar"), named("Scale")) else { return };
@@ -633,7 +663,7 @@ pub(in crate::cmd::layout) fn set_frame(s: &mut Session, li: usize, frame: u32, 
     let el = l.element(frame).ok_or("no such frame")?;
     let (w, h) = (el.w, el.h);
     let ElementKind::MapFrame { map, .. } = &el.kind else { return Err("that isn't a map frame".into()) };
-    let m = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)).ok_or_else(|| format!("no map '{map}'"))?;
+    let m = s.project.maps.iter().find(|m| m.is_called(map)).ok_or_else(|| format!("no map '{map}'"))?;
     let (c, sc) = fit_scale(m, e, w, h).ok_or("nothing to zoom to")?;
     if let Some(ElementKind::MapFrame { center, scale, .. }) =
         s.project.layouts.get_mut(li).and_then(|l| l.element_mut(frame)).map(|e| &mut e.kind)
@@ -653,7 +683,10 @@ pub(crate) fn frame_zoom_layers(s: &Session, p: &Value) -> Option<(usize, Vec<u3
     unlocked(l, frame).ok()?;
     let m = frame_map(s, l, frame).ok()?;
     let ids = match ps(p, "to").unwrap_or("view") {
-        "full" => m.layers.iter().filter(|x| m.shows(x)).map(|x| x.id).collect(),
+        "full" => {
+            let shown = frame_shown(s, l, frame).ok()?;
+            shown.layers.iter().filter(|x| shown.shows(x)).map(|x| x.id).collect()
+        }
         "layer" => vec![crate::cmd::given_layer(m, p, "layer")?.ok()?.id],
         _ => return None,
     };
@@ -680,7 +713,7 @@ pub(crate) fn frame_zoom_target(s: &Session, p: &Value) -> Result<(usize, u32), 
 pub(crate) fn frame_for_labels(s: &Session, p: &Value) -> Result<(Layout, rustgis_map::layout::Element, rustgis_map::Map), String> {
     let (li, frame) = frame_zoom_target(s, p)?;
     let l = s.project.layouts.get(li).ok_or("no layout")?;
-    let map = frame_map(s, l, frame)?.detached();
+    let map = frame_shown(s, l, frame)?.detached();
     let e = l.element(frame).ok_or("no such frame")?.clone();
     Ok((l.clone(), e, map))
 }
@@ -714,7 +747,7 @@ pub(in crate::cmd::layout) fn frame_zoom(s: &mut Session, p: &Value) -> CmdResul
             }
         }
         "full" => {
-            let e = m.shown_extent();
+            let e = frame_shown(s, l, frame)?.shown_extent();
             set_frame(s, li, frame, &e)?;
         }
         "selection" => {

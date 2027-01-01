@@ -13,6 +13,8 @@ mod annotation;
 mod diagram;
 mod effects;
 mod expr;
+#[cfg(test)]
+mod interpolated_tests;
 mod labels;
 mod layout;
 #[cfg(test)]
@@ -536,6 +538,8 @@ pub struct Style {
     /// [`Style::apply`]: the importer binds the layer once its fields are checked.
     pub time: Option<String>,
     pub blend: Option<Blend>,
+    /// How its features blend with each other.
+    pub feature_blend: Option<Blend>,
     /// A raster's colouring, stretch, resampling, brightness, contrast and mask.
     pub raster: Option<crate::raster::RasterStyle>,
     /// Drawn between these scales (RustGIS's, see [`QGIS_SCALE`]): zoomed in beyond 1:`min_scale`
@@ -797,6 +801,9 @@ impl Style {
                 r.set_explicit_style(st.clone());
             }
             return;
+        }
+        if let Some(b) = self.feature_blend {
+            layer.feature_blend = b;
         }
         if let Some(r) = &self.renderer {
             layer.renderer = r.clone();
@@ -1197,6 +1204,28 @@ impl Style {
                 NoteKind::Approximated,
                 LossCode::ApproximatedQgisImport,
                 format!("its {what} renderer, which groups only points: its features drawn ungrouped"),
+            );
+        }
+    }
+
+    /// Says a style's lines that fade along them, on a layer they were applied to that isn't one of
+    /// lines, which doesn't draw them, or that draws its features merged.
+    pub fn check_line_gradients(&self, layer: &crate::Layer, name: &str, report: &mut Report) {
+        let fades = |strokes: &[LineStroke]| strokes.iter().any(|s| s.fade().is_some());
+        let any = self.line_strokes.as_deref().is_some_and(fades) || self.renderer.as_ref().is_some_and(|r| r.any_class_strokes(fades));
+        if any && (layer.graphics || layer.geometry_type() != rustgis_data::GeometryType::Polyline) {
+            report.lost(
+                name,
+                NoteKind::Approximated,
+                LossCode::ApproximatedQgisImport,
+                "its interpolated lines, which draw only on a line layer (a polygon's outline has one colour)",
+            );
+        } else if any && layer.merges() && layer.merged_apart_on(false).is_none() {
+            report.lost(
+                name,
+                NoteKind::Approximated,
+                LossCode::ApproximatedQgisImport,
+                "its merged features' interpolated lines: each merged line fades on its own, which QGIS may not do",
             );
         }
     }
@@ -1873,11 +1902,16 @@ fn read_style_node(node: Node, layer: &str, report: &mut Report) -> Style {
     if let Some(o) = opacity {
         style.transparency = Some(((1.0 - o.clamp(0.0, 1.0)) * 100.0).round());
     }
-    if let Some(mode) = child(node, "blendMode").and_then(|n| n.text()).and_then(|t| t.trim().parse::<i32>().ok()) {
-        style.blend = Some(blend_of(mode).unwrap_or_else(|| {
-            report.approximated(layer, "its blending mode, drawn as Normal");
-            Blend::Normal
-        }));
+    for (tag, note, to) in [
+        ("blendMode", "its blending mode, drawn as Normal", &mut style.blend),
+        ("featureBlendMode", "its features' blending mode, drawn as Normal", &mut style.feature_blend),
+    ] {
+        if let Some(mode) = child(node, tag).and_then(|n| n.text()).and_then(|t| t.trim().parse::<i32>().ok()) {
+            *to = Some(blend_of(mode).unwrap_or_else(|| {
+                report.approximated(layer, note);
+                Blend::Normal
+            }));
+        }
     }
     if node.attribute("hasScaleBasedVisibilityFlag") == Some("1") {
         // QGIS's minScale is the out-beyond limit (the larger number), maxScale the in-beyond;
@@ -2289,9 +2323,12 @@ fn blend_of(mode: i32) -> Option<Blend> {
         0 => Blend::Normal,
         1 => Blend::Lighten,
         2 => Blend::Screen,
+        4 => Blend::Add,
         5 => Blend::Darken,
         6 => Blend::Multiply,
         8 => Blend::Overlay,
+        9 => Blend::SoftLight,
+        10 => Blend::HardLight,
         11 => Blend::Difference,
         _ => return None,
     })

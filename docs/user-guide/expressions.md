@@ -8,7 +8,8 @@ One expression language serves every place that reads values from features:
 - **Calculate Field** and calculation attribute rules use an expression as a value, stored in
   the field after conversion to the field's type.
 - [Symbols by expression](cartography.md#symbols-by-expression) take a value per feature: a
-  marker's size, the fill and outline colours, the outline width and a marker's angle.
+  marker's size, the fill and outline colours, the outline width, a marker's angle and the two
+  colours of a line's gradient.
 - [Labels by expression](cartography.md#labeling) take a label class's text, size, colour and
   angle per feature.
 - [Unique Values](cartography.md) can class features by an expression's value instead of a
@@ -175,7 +176,7 @@ Rules shared by all of them:
 | `scale_exp(x, d0, d1, r0, r1, exponent)` | As `scale_linear`, along a curve: 0.5 grows fast then slowly, 2 slowly then fast; null with a negative exponent at the domain's start |
 | `to_string(x)` | `x` as text |
 | `to_int(x)`, `to_real(x)` | `x` as a whole number (cut toward zero), as a decimal number; null if it isn't a number |
-| `length(s)` | Number of characters |
+| `length(s)` | Number of characters in a text; for a line's length, use `line_length` |
 | `upper(s)`, `lower(s)`, `trim(s)` | Upper case, lower case, without surrounding spaces |
 | `substr(s, start[, length])` | Part of `s` from character `start` (1 is the first; negative counts from the end); a negative length leaves that many characters off the end |
 | `left(s, n)`, `right(s, n)` | The first, last `n` characters |

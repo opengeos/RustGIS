@@ -196,6 +196,8 @@ struct Shared {
     run_id: String,
     /// The port of MCP over HTTP beside the relay, while it runs ([`Relay::serve_http`]).
     http_port: Mutex<Option<u16>>,
+    /// The HTTP listener's thread, which holds the port until it ends.
+    http_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Each agent (by the token it attached with): its name in the undo history and the layer
     /// it last made active, kept apart from the user's selection.
     agents: Mutex<HashMap<String, AgentState>>,
@@ -544,11 +546,11 @@ pub(crate) fn private_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// A fresh token for one relay run: 16 bytes from the operating system's random source, as 32
-/// hex characters.
-fn random_token() -> Result<String, String> {
+/// A new token no one can guess: 16 bytes from the operating system's random source, as 32 hex
+/// characters. For one relay run, and for a JupyterLab the app starts.
+pub fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|e| format!("the MCP relay could not read the operating system's random source: {e}"))?;
+    getrandom::fill(&mut bytes).map_err(|e| format!("could not read the operating system's random source: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -664,6 +666,7 @@ impl Relay {
             grant_ids: AtomicU64::new(0),
             run_id: random_token()?.chars().take(8).collect(),
             http_port: Mutex::new(None),
+            http_thread: Mutex::new(None),
             agents: Mutex::new(HashMap::new()),
             screen: AtomicBool::new(false),
             shot: Mutex::new(None),
@@ -933,6 +936,11 @@ impl Relay {
     /// Sets the app's policy for connected agents, independent of client flags and ACP grants.
     pub fn set_connected_access(&self, level: AssistantAccess) {
         *lock(&self.owner.shared.connected_access) = Some(level);
+    }
+
+    /// What [`Relay::set_connected_access`] set.
+    pub fn connected_access(&self) -> Option<AssistantAccess> {
+        *lock(&self.owner.shared.connected_access)
     }
 
     /// Requests using the desktop relay's token, excluding requests shown in agent windows.
@@ -1860,25 +1868,25 @@ mod tests {
         };
         let path = root.path().join("allowed.png");
         let (id, rx, _) = queue(export(&path));
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         assert!(!path.exists());
         assert!(rx.try_recv().is_err());
         assert_eq!(grant.pending().len(), 1);
         assert!(grant.pending()[0].summary.contains("share.exportMap"));
         other.decide(id, true);
-        assert_eq!(relay.poll(&mut s), 0, "another run cannot approve this request");
+        assert_eq!(polled(&relay, &mut s), 0, "another run cannot approve this request");
         grant.decide(id, true);
-        assert_eq!(relay.poll(&mut s), 1);
+        assert_eq!(polled(&relay, &mut s), 1);
         assert!(path.exists());
         let reply: Value = serde_json::from_str(&rx.recv().unwrap().unwrap()).unwrap();
         assert_ne!(reply["result"]["isError"], true, "{reply}");
         let changed = root.path().join("changed.png");
         let (id, rx, _) = queue(export(&changed));
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         assert!(grant.pending().iter().any(|p| p.id == id)); // Freeze the actual first card.
         s.run("layer.select", &json!({"layer":"Cities"})).unwrap();
         grant.decide(id, true);
-        assert_eq!(relay.poll(&mut s), 1);
+        assert_eq!(polled(&relay, &mut s), 1);
         assert!(rx.recv().unwrap().unwrap().contains("changed"));
         assert!(!changed.exists());
         // A load replaced while the actual relay card is shown cannot inherit its consent.
@@ -1894,30 +1902,30 @@ mod tests {
         let (id, rx, _) = queue(
             json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"plugin:relay-policy-load/f","params":{"op":"layer.rename","params":{"layer":"Cities","name":"stale load"}}}}}),
         );
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         assert!(grant.pending().iter().any(|p| p.id == id));
         rustgis_engine::plugins::unload("relay-policy-load");
         load();
         grant.decide(id, true);
-        assert_eq!(relay.poll(&mut s), 1);
+        assert_eq!(polled(&relay, &mut s), 1);
         assert!(rx.recv().unwrap().unwrap().contains("changed"));
         assert!(s.map().layer_by_name("stale load").is_none());
         rustgis_engine::plugins::unload("relay-policy-load");
         let denied = root.path().join("denied.png");
         let (id, rx, _) = queue(export(&denied));
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         grant.decide(id, false);
         grant.set_auto(true); // An explicit decline wins even if auto approval is then enabled.
-        assert_eq!(relay.poll(&mut s), 1);
+        assert_eq!(polled(&relay, &mut s), 1);
         assert!(rx.recv().unwrap().unwrap().contains("declined"));
         assert!(!denied.exists());
         grant.set_auto(false);
         let batch_path = root.path().join("batch.png");
         let (id, rx, _) = queue(json!([{"jsonrpc":"2.0","id":0,"method":"tools/call"},export(&batch_path)]));
-        assert_eq!(relay.poll(&mut s), 0, "malformed earlier entries cannot bypass batch approval");
+        assert_eq!(polled(&relay, &mut s), 0, "malformed earlier entries cannot bypass batch approval");
         assert!(grant.pending().iter().any(|p| p.id == id && p.summary.contains("share.exportMap")));
         grant.decide(id, false);
-        assert_eq!(relay.poll(&mut s), 1);
+        assert_eq!(polled(&relay, &mut s), 1);
         assert!(rx.recv().unwrap().unwrap().contains("declined"));
         assert!(!batch_path.exists());
         // Repeated wire ids must not let a read consume the export's approval.
@@ -1926,10 +1934,10 @@ mod tests {
             {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_layers","arguments":{}}},
             export(&duplicate_path)
         ]));
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         assert!(!duplicate_path.exists());
         grant.decide(id, true);
-        assert_eq!(relay.poll(&mut s), 1);
+        assert_eq!(polled(&relay, &mut s), 1);
         let reply: Value = serde_json::from_str(&rx.recv().unwrap().unwrap()).unwrap();
         let replies = reply.as_array().unwrap();
         assert_eq!(replies.len(), 2, "{reply}");
@@ -1937,23 +1945,23 @@ mod tests {
         assert!(duplicate_path.exists());
         let expired = root.path().join("expired.png");
         let (id, _, state) = queue(export(&expired));
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         state.store(CANCELLED, SeqCst);
         grant.decide(id, true);
-        assert_eq!(relay.poll(&mut s), 0, "an expired request cannot be revived");
+        assert_eq!(polled(&relay, &mut s), 0, "an expired request cannot be revived");
         assert!(!expired.exists());
         grant.set_auto(true);
         let auto = root.path().join("auto.png");
         let (_, rx, _) = queue(export(&auto));
-        assert_eq!(relay.poll(&mut s), 1);
+        assert_eq!(polled(&relay, &mut s), 1);
         assert!(auto.exists());
         assert!(rx.recv().unwrap().is_some());
         grant.set_auto(false);
         let revoked = root.path().join("revoked.png");
         let (_, _, state) = queue(export(&revoked));
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         drop(grant);
-        assert_eq!(relay.poll(&mut s), 0);
+        assert_eq!(polled(&relay, &mut s), 0);
         assert_eq!(state.load(SeqCst), CANCELLED);
         assert!(!revoked.exists());
         relay.stop();
@@ -1985,10 +1993,23 @@ mod tests {
         client.flush().unwrap();
     }
 
+    /// [`Relay::poll`], with the work it leaves for the app's queue done here as the app does it.
+    fn polled(relay: &Relay, s: &mut Session) -> usize {
+        let mut ran = relay.poll(s);
+        while let Some(ahead) = relay.take_archive_read() {
+            let read = ahead.run(&rustgis_engine::analysis::control::Control::new());
+            relay.begin_archive_landing(s);
+            let result = read.and_then(|read| rustgis_engine::cmd::reads::read_land(s, read));
+            relay.finish_archive_read(s, result);
+            ran += 1;
+        }
+        ran
+    }
+
     /// Lets the connection thread hand the request to the app's frame, which runs it.
     fn settle(relay: &Relay, s: &mut Session) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while relay.poll(s) == 0 {
+        while polled(relay, s) == 0 {
             assert!(std::time::Instant::now() < deadline, "the relay never handed the request to the app");
             std::thread::sleep(Duration::from_millis(5)); // test-wait: legacy polling for relay dispatch
         }

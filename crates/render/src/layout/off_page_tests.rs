@@ -29,6 +29,7 @@ fn frame() -> ElementKind {
         more_extents: Vec::new(),
         extent_numbers: false,
         hide_graticule: false,
+        theme: None,
         border_color: FRAME_BORDER_COLOR,
         border_width: FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -297,6 +298,7 @@ fn a_neatline_the_pages_own_box_is_not_said() {
 #[test]
 fn texts_off_the_page_are_said_once_counted_and_one_as_before() {
     let loss = |id: u32, off_page: bool| TextLoss {
+        flow: None,
         id,
         name: format!("Label {id}"),
         left_out: 0,
@@ -318,6 +320,7 @@ fn texts_off_the_page_are_said_once_counted_and_one_as_before() {
 #[test]
 fn scale_bars_off_the_page_name_ten_and_count_the_rest() {
     let bar = |id: u32| TextLoss {
+        flow: None,
         id,
         name: format!("Bar {id}"),
         left_out: 0,

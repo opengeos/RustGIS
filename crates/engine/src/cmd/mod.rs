@@ -39,6 +39,7 @@ pub mod imagery;
 pub(crate) mod in_blocks;
 mod info_chart;
 pub mod items;
+pub(crate) mod join;
 pub(crate) mod kept_read;
 pub(crate) mod label_report;
 pub mod labels;
@@ -87,7 +88,7 @@ pub mod surface;
 pub mod symbology_copy;
 pub mod table_stats;
 pub(crate) mod terrain_blocks;
-mod themes;
+pub(crate) mod themes;
 pub mod tile_export;
 pub mod tiles;
 pub mod time;
@@ -124,6 +125,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(sources::commands());
     v.extend(connections::commands());
     v.extend(layer::commands());
+    v.extend(join::commands());
     v.extend(diagram::commands());
     v.extend(group::commands());
     v.extend(layer_copy::commands());
@@ -299,17 +301,12 @@ pub(crate) fn saved_zm_note(n: usize, (z, m): (bool, bool), target: &str) -> Opt
 }
 
 /// An opaque colour under `k`: absent `None`, null `Some(None)`, `"#RRGGBB"` `Some(Some(colour))`;
-/// anything else, a translucent `#RRGGBBAA` included, refused. Six hex digits exactly: `from_hex`
-/// alone would take a sign in a pair ("#+F0000").
+/// anything else, a translucent `#RRGGBBAA` included, refused.
 pub(crate) fn opaque_color(p: &Value, k: &str) -> Result<Option<Option<rustgis_map::Rgba>>, String> {
     match p.get(k) {
         None => Ok(None),
         Some(Value::Null) => Ok(Some(None)),
-        Some(Value::String(c)) => c
-            .trim()
-            .strip_prefix('#')
-            .filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .and_then(rustgis_map::Rgba::from_hex)
+        Some(Value::String(c)) => rustgis_map::Rgba::from_opaque_hex(c)
             .map(|rgba| Some(Some(rgba)))
             .ok_or_else(|| ErrorCode::InvalidParameter.message(format!("{k} must be \"#RRGGBB\" (opaque), not '{c}'"))),
         Some(_) => Err(ErrorCode::InvalidParameter.message(format!("{k} must be \"#RRGGBB\" or null"))),
@@ -860,6 +857,9 @@ pub enum Unlisted {
 pub(crate) struct Inputs {
     pub layers: Vec<(u64, u32)>,
     pub maps: Vec<u64>,
+    /// What drawing the maps selected by [`tiles::render_inputs`] reads: from each map as it is
+    /// drawn, which a frame that follows a map theme shows with other layers than the map (#4887).
+    pub reach: crate::policy::Effects,
     pub tables: Vec<u32>,
     pub future_layers: Vec<String>,
     pub state: serde_json::Value,
@@ -884,6 +884,7 @@ impl Inputs {
         Self {
             layers: layers.into_iter().map(|(m, l)| (m.instance_id(), l.id)).collect(),
             maps: Vec::new(),
+            reach: crate::policy::Effects::NONE,
             tables: Vec::new(),
             future_layers: Vec::new(),
             state: serde_json::Value::Null,
@@ -941,6 +942,7 @@ impl Inputs {
         Ok(Self {
             layers: vec![(s.map().instance_id(), id)],
             maps: Vec::new(),
+            reach: crate::policy::Effects::NONE,
             tables: Vec::new(),
             future_layers: Vec::new(),
             state: serde_json::Value::Null,
@@ -979,6 +981,7 @@ impl Inputs {
     pub fn extend(&mut self, other: Self) {
         self.layers.extend(other.layers);
         self.maps.extend(other.maps);
+        self.reach = self.reach.union(other.reach);
         self.tables.extend(other.tables);
         self.future_layers.extend(other.future_layers);
         self.unresolved |= other.unresolved;

@@ -1149,13 +1149,16 @@ fn delete(s: &mut Session, p: &Json) -> CmdResult {
         let mut sel = std::mem::take(&mut l.selection);
         sel.sort_unstable();
         sel.dedup();
-        let mut changes = Vec::new();
-        for r in sel.into_iter().rev() {
-            if let Some(before) = l.dataset.features.remove_row(r) {
-                changes.push(super::design::Change { before: Some(before), row: None });
-                n += 1;
-            }
-        }
+        // In one pass over the layer; the changes in reverse row order, as removing each in turn.
+        sel.reverse();
+        let changes: Vec<_> = l
+            .dataset
+            .features
+            .remove_rows(&sel)
+            .into_iter()
+            .map(|before| super::design::Change { before: Some(before), row: None })
+            .collect();
+        n += changes.len();
         l.touch_geometry();
         removed.push((l.id, changes));
     }
@@ -1691,6 +1694,8 @@ fn clean_converted_field_refs(
         (&mut l.symbol_by.stroke, "outline colour", false),
         (&mut l.symbol_by.stroke_width, "outline width", true),
         (&mut l.symbol_by.angle, "angle", true),
+        (&mut l.symbol_by.gradient_from, "gradient's first colour", false),
+        (&mut l.symbol_by.gradient_to, "gradient's last colour", false),
     ] {
         if slot.as_deref().is_some_and(|e| broken_expr(e, numeric)) {
             *slot = None;
@@ -2094,7 +2099,8 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     let heat_read = l.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref()).is_some_and(needs);
     // The symbol's expressions by feature that read the field, found while it is there (#2081).
     let by = &l.symbol_by;
-    let by_read = [&by.size, &by.fill, &by.stroke, &by.stroke_width, &by.angle].map(|t| t.as_deref().is_some_and(needs));
+    let by_read = [&by.size, &by.fill, &by.stroke, &by.stroke_width, &by.angle, &by.gradient_from, &by.gradient_to]
+        .map(|t| t.as_deref().is_some_and(needs));
     // And the labels' expressions by feature that read it, class by class, Default first (#2147).
     let label_read: Vec<[bool; 5]> = std::iter::once(&l.labels.default)
         .chain(&l.labels.classes)
@@ -2413,6 +2419,8 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         (&mut by.stroke, "outline colour"),
         (&mut by.stroke_width, "outline width"),
         (&mut by.angle, "angle"),
+        (&mut by.gradient_from, "gradient's first colour"),
+        (&mut by.gradient_to, "gradient's last colour"),
     ];
     let mut gone = Vec::new();
     for ((text, part), read) in parts.into_iter().zip(by_read) {
@@ -3140,7 +3148,22 @@ fn calculate_field(s: &mut Session, p: &Json) -> CmdResult {
     }
     let field = s.map().layer(id).and_then(|l| l.dataset.fields.get(fi)).map(|f| f.name.clone()).unwrap_or_default();
     calculation_notices(s, &field, ty, &losses);
+    if let (Calculation::Expr(expr), Some(layer)) = (&calc, s.map().layer(id))
+        && layer.dataset.geometry_type == GeometryType::Polyline
+        && let Some(unit) = rustgis_data::query::counted_unit(expr)
+    {
+        say_counted_unit(s, unit);
+    }
     Ok(json!({"rows": n}))
+}
+
+/// Says that a line layer's `length('km')` wrote a count of letters: the result is kept, as the
+/// expression language reads it (#6318).
+pub(super) fn say_counted_unit(s: &mut Session, unit: &str) {
+    s.notify_text(
+        NoticeText::format("length counts characters; line_length('{unit}') measures the line", [("unit", unit.to_string().into())]),
+        false,
+    );
 }
 
 /// `calc` on `rows` of `ds`, each result as a `ty` field holds it: the rows' new values, and what
@@ -3470,8 +3493,37 @@ mod tests {
     use super::*;
     use rustgis_data::{Dataset, Field};
 
-    /// A feature drawn or redrawn from GeoJSON has the heights it gives, in the layer's own system
-    /// too; the row's old ones go only when the new shape has none, said once (#726).
+    /// #6318: on a line layer `length('km')` counts the letters of "km". The value is kept, and
+    /// Calculate Field and Select By Attributes say which function measures the line.
+    #[test]
+    fn length_of_a_unit_on_a_line_layer_says_line_length() {
+        let mut s = Session::new(crate::sample::world_project());
+        let mut said = |command: &str, params: Json| {
+            let mark = s.notice_mark();
+            s.run(command, &params).unwrap();
+            s.notices_since(mark).iter().filter(|n| n.text.starts_with("length counts")).map(|n| n.text.clone()).collect::<Vec<_>>()
+        };
+        let hint = |unit: &str| vec![format!("length counts characters; line_length('{unit}') measures the line")];
+        for layer in ["Rivers", "Cities"] {
+            said("edit.addField", json!({"layer": layer, "name": "v", "type": "double"}));
+        }
+        let calculate = |layer: &str, expression: &str| json!({"layer": layer, "field": "v", "expression": expression});
+        assert_eq!(said("edit.calculateField", calculate("Rivers", "length('km')")), hint("km"));
+        assert_eq!(said("edit.calculateField", calculate("Rivers", "1 + length('mi') * 2")), hint("mi"));
+        assert_eq!(said("edit.calculateField", calculate("Rivers", "length('KM')")), hint("km"), "as line_length reads it");
+        assert_eq!(said("edit.calculateField", calculate("Rivers", "length('Mi')")), hint("mi"));
+        for silent in ["line_length('km')", "length('Paris')", "length(v)", "'length(''km'')'"] {
+            assert_eq!(said("edit.calculateField", calculate("Rivers", silent)), Vec::<String>::new(), "{silent}");
+        }
+        assert_eq!(said("edit.calculateField", calculate("Cities", "length('km')")), Vec::<String>::new(), "not a line layer");
+        let select = |layer: &str, clause: &str| json!({"layer": layer, "where": clause});
+        assert_eq!(said("select.byAttributes", select("Rivers", "v > length('m')")), hint("m"));
+        assert_eq!(said("select.byAttributes", select("Rivers", "v > 0")), Vec::<String>::new());
+        assert_eq!(said("select.byAttributes", select("Cities", "v > length('m')")), Vec::<String>::new(), "not a line layer");
+    }
+
+    /// A shape from GeoJSON takes the given heights, including in a held system. A redraw also
+    /// keeps heights at old vertices where the caller gave no value (#726).
     #[test]
     fn given_heights_are_kept() {
         let mut s = Session::new(crate::Project::default());
@@ -3481,7 +3533,8 @@ mod tests {
             let row = s.map().layers[0].dataset.features.get(row).unwrap();
             row.zm().and_then(rustgis_data::Zm::z).map(<[f64]>::to_vec)
         };
-        let ring = |a: Json, b: Json| json!({"type": "Polygon", "coordinates": [[[0.0, 0.0, a], [1.0, 0.0, a], [1.0, 1.0, b], [0.0, 1.0, b], [0.0, 0.0, a]]]});
+        let ring_at = |x: f64, a: Json, b: Json| json!({"type":"Polygon", "coordinates":[[[x,0.0,a], [x+1.0,0.0,a], [x+1.0,1.0,b], [x,1.0,b], [x,0.0,a]]]});
+        let ring = |a, b| ring_at(0.0, a, b);
         for held in [None, Some("EPSG:32631")] {
             if let Some(crs) = held {
                 let ds = &mut s.map_mut().layers[0].dataset;
@@ -3499,6 +3552,8 @@ mod tests {
             let lost = |s: &Session, mark| s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedZm)).count();
             assert_eq!(lost(&s, mark), 0, "{held:?}");
             s.run("edit.setGeometry", &json!({"layer": "parcels", "row": 0, "geometry": ring(Json::Null, Json::Null)})).unwrap();
+            assert_eq!((z(&s, 0), lost(&s, mark)), (Some(vec![0.0, 0.0, 8.5, 8.5, 0.0]), 0), "{held:?}");
+            s.run("edit.setGeometry", &json!({"layer": "parcels", "row": 0, "geometry": ring_at(2.0, Json::Null, Json::Null)})).unwrap();
             assert_eq!((z(&s, 0), lost(&s, mark)), (None, 1), "{held:?}");
         }
     }

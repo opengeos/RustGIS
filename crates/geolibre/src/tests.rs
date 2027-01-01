@@ -1918,7 +1918,7 @@ fn a_vector_written_into_a_tif_comes_back_as_a_vector() {
     assert!(broken.ends_with("\"coordinates\":\"x\"}}]}") && broken.matches("\"Feature\"").count() == 2, "{broken}");
     let r = finish(&job, &mut [("output.tif".into(), broken.into_bytes())], &[], None);
     let said =
-        r.messages.iter().chain(r.losses.iter().map(|l| &l.text)).any(|m| m.starts_with("Flowpaths: 1 features had unreadable geometry"));
+        r.messages.iter().chain(r.losses.iter().map(|l| &l.text)).any(|m| m.starts_with("Flowpaths: 1 feature had unreadable geometry"));
     assert!(said, "{:?} {:?}", r.messages, r.losses);
     // A JSON report written into the `.tif` is shown as one, whole: a `<` in it isn't taken for a
     // tag, and one with a `type` of its own isn't taken for GeoJSON.
@@ -2060,7 +2060,7 @@ fn a_vector_output_with_no_features_is_said_and_not_added_as_a_table() {
     let r = finish(&job, &mut [("output.geojson".into(), unreadable.to_vec())], &[], None);
     assert!(matches!(r.output, Output::Layers(ref l) if l.is_empty()), "{:?}", r.output);
     assert_eq!(r.messages, ["Polygonize: the output 'PR' has no features that could be read, so no layer is added"]);
-    assert!(r.losses.iter().any(|l| l.text.starts_with("PR: 1 features had unreadable geometry")), "{:?}", r.losses);
+    assert!(r.losses.iter().any(|l| l.text.starts_with("PR: 1 feature had unreadable geometry")), "{:?}", r.losses);
     // Features without a geometry are still a table, said by nothing new.
     let rows = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":null}]}"#;
     let r = finish(&job, &mut [("output.geojson".into(), rows.to_vec())], &[], None);
@@ -2787,6 +2787,55 @@ fn a_rewrite_of_non_finite_values_stops_for_cancel() {
         .collect::<Vec<_>>();
     assert!(said.iter().all(|m| m.is_empty() || m == &["polys: cancelled"]), "{said:?}");
     assert!(said.first().is_some_and(|m| !m.is_empty()) && said.last().is_some_and(Vec::is_empty), "{said:?}");
+}
+
+/// A folder of results would disappear with the working directory (#6347).
+#[test]
+fn tools_requiring_an_output_folder_are_refused_before_staging() {
+    let f = Fixture::new();
+    let manifest = |id: &str, name: &str, kind: &str, output: &str| {
+        json!({
+            "id": id, "display_name": name,
+            "params": [
+                {"name": "input", "io_role": "input", "data_kind": kind, "required": true},
+                {"name": output, "io_role": "output", "data_kind": "file", "required": true}
+            ]
+        })
+    };
+    for (id, name, kind, input, flag, out_kind, required) in [
+        ("raster_to_tiles", "Raster to XYZ Tiles", "raster", "dem", "output_dir", "file", true),
+        ("split_by_attributes", "Split By Attributes", "vector", "pts", "output_dir", "file", true),
+        ("select_tiles_by_polygon", "Select Tiles By Polygon", "vector", "pts", "output_directory", "lidar", true),
+        ("lidar_point_stats", "Lidar Point Stats", "lidar", "cloud.las", "output_directory", "raster", false),
+    ] {
+        let mut tool = manifest(id, name, kind, flag);
+        tool["params"][1]["data_kind"] = json!(out_kind);
+        tool["params"][1]["required"] = json!(required);
+        let (spec, meta) = spec_of(&tool).unwrap();
+        for key in ["output", flag] {
+            let params = rustgis_analysis::resolve_params(&spec, &json!({"input": input, (key): "results"})).unwrap();
+            let Err(error) = prepare_with(&spec, &meta, &f, &params) else { panic!("{id} accepted a folder output with {key}") };
+            assert!(error.contains(name) && error.contains(&format!("geolibre {id}")) && error.contains(&format!("`--{flag}`")), "{error}");
+        }
+    }
+    // Only output parameters count. The similarly named out_dir is a D8 direction raster.
+    for param in [
+        json!({"name": "out_dir", "io_role": "output", "data_kind": "raster", "required": false}),
+        json!({"name": "output_dir", "io_role": "input", "data_kind": "raster", "required": true}),
+        json!({"name": "output_dir", "data_kind": "string", "required": true}),
+    ] {
+        let (spec, meta) = spec_of(&json!({"id": "another_tool", "params": [param]})).unwrap();
+        let params = rustgis_analysis::resolve_params(&spec, &json!({"output_dir": "dem"})).unwrap();
+        prepare_with(&spec, &meta, &f, &params).unwrap();
+    }
+
+    // A single output file with the same data kind still comes back as a layer.
+    let (spec, meta) = spec_of(&manifest("slope", "Slope", "raster", "output")).unwrap();
+    let params = rustgis_analysis::resolve_params(&spec, &json!({"input": "dem", "output": "Grade"})).unwrap();
+    let job = prepare_with(&spec, &meta, &f, &params).unwrap();
+    let result = finish(&job, &mut [("output.tif".into(), f.tiff)], &[], None);
+    let Output::Layers(layers) = result.output else { panic!("expected a layer") };
+    assert!(matches!(&layers[..], [OutputLayer::Raster { name, .. }] if name == "Grade"));
 }
 
 /// Assign Projection Vector is refused (#4193): RustGIS stages a vector layer in a working system

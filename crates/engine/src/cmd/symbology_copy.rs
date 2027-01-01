@@ -51,6 +51,7 @@ struct FeatureLook {
     labels: Labeling,
     transparency: f32,
     blend: Blend,
+    feature_blend: Blend,
     shadow: Option<DropShadow>,
     glow: Option<OuterGlow>,
     line_strokes: Vec<LineStroke>,
@@ -98,6 +99,7 @@ impl Look {
                 labels: l.labels.clone(),
                 transparency: l.transparency,
                 blend: l.blend,
+                feature_blend: l.feature_blend,
                 shadow: l.shadow,
                 glow: l.glow,
                 line_strokes: l.line_strokes.clone(),
@@ -122,9 +124,7 @@ impl Look {
 fn named_fields(l: &Layer, label_expressions: &[String]) -> Vec<(String, FieldType)> {
     let mut names: Vec<&str> = l.renderer.field().into_iter().collect();
     // The fields its expressions read: a text field of that name reads, but draws nothing alike.
-    let by = &l.symbol_by;
-    let own = [&by.size, &by.fill, &by.stroke, &by.stroke_width, &by.angle].into_iter().flatten().map(String::as_str);
-    for e in l.renderer.expression().into_iter().chain(own).chain(label_expressions.iter().map(String::as_str)) {
+    for e in l.renderer.expression().into_iter().chain(l.symbol_by.texts()).chain(label_expressions.iter().map(String::as_str)) {
         if let Ok(parsed) = rustgis_data::query::parse_fields(e, &l.dataset) {
             let read = l.dataset.fields.iter().enumerate().filter(|(i, _)| rustgis_data::query::reads_field(&parsed, *i));
             names.extend(read.map(|(_, f)| f.name.as_str()));
@@ -263,12 +263,7 @@ fn refusal(l: &Layer, clip: &SymbologyClip) -> Option<String> {
             }
             // Expressions read their fields as they are drawn: one the target can't read draws as if
             // it weren't set, so the target is refused, as for a field.
-            let by = &look.symbol_by;
-            let expressions = look
-                .renderer
-                .expression()
-                .into_iter()
-                .chain([&by.size, &by.fill, &by.stroke, &by.stroke_width, &by.angle].into_iter().filter_map(|e| e.as_deref()));
+            let expressions = look.renderer.expression().into_iter().chain(look.symbol_by.texts());
             expressions.filter_map(|e| rustgis_data::query::parse_fields(e, &l.dataset).err().map(|why| (e, why))).next().map(|(e, why)| {
                 let e = crate::clip(e, 80);
                 format!("{name} can't read the expression '{e}' that the symbology copied from {source} draws by: {why}")
@@ -420,6 +415,9 @@ fn units_of(style: &RasterStyle) -> Vec<&'static str> {
     if matches!(style.stretch, Stretch::Custom { .. }) {
         named.push("stretch limits");
     }
+    if style.renderer.stops().is_some() {
+        named.push("color stops");
+    }
     match style.renderer {
         RasterRenderer::Classify { .. } => named.push("class breaks"),
         RasterRenderer::UniqueValues { .. } => named.push("class values"),
@@ -437,6 +435,7 @@ fn put_features(l: &mut Layer, look: &FeatureLook) -> super::items::LabelsPut {
     l.renderer = look.renderer.clone();
     l.transparency = look.transparency;
     l.blend = look.blend;
+    l.feature_blend = look.feature_blend;
     l.shadow = look.shadow;
     l.glow = look.glow;
     l.line_strokes.clone_from(&look.line_strokes);

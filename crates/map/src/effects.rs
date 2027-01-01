@@ -10,21 +10,60 @@ pub enum Blend {
     Normal,
     Multiply,
     Screen,
+    /// The two colours summed, up to white (QGIS's Addition; Plus or Linear Dodge elsewhere). A
+    /// document saving it requires `blend-add`.
+    Add,
     Overlay,
+    /// Darkens below mid grey and lightens above it, gently; mid grey changes nothing. A document
+    /// saving this or one of the next three requires `blend-tones`.
+    SoftLight,
+    /// As Soft Light, but stronger: Overlay with the two layers swapped.
+    HardLight,
+    /// The layer's hue and saturation, with the brightness of what's beneath.
+    Color,
+    /// The layer's brightness, with the hue and saturation of what's beneath.
+    Luminosity,
     Darken,
     Lighten,
     Difference,
 }
 
 impl Blend {
-    pub const ALL: [Blend; 7] =
-        [Blend::Normal, Blend::Multiply, Blend::Screen, Blend::Overlay, Blend::Darken, Blend::Lighten, Blend::Difference];
+    /// Whether it is Normal, which a saved layer leaves out ([`crate::Layer::feature_blend`]).
+    pub fn is_normal(&self) -> bool {
+        *self == Blend::Normal
+    }
+
+    /// Whether it is one of the modes a document saving it requires `blend-tones` for (#3998).
+    pub fn is_tones(self) -> bool {
+        matches!(self, Blend::SoftLight | Blend::HardLight | Blend::Color | Blend::Luminosity)
+    }
+
+    pub const ALL: [Blend; 12] = [
+        Blend::Normal,
+        Blend::Multiply,
+        Blend::Screen,
+        Blend::Add,
+        Blend::Overlay,
+        Blend::SoftLight,
+        Blend::HardLight,
+        Blend::Color,
+        Blend::Luminosity,
+        Blend::Darken,
+        Blend::Lighten,
+        Blend::Difference,
+    ];
     pub fn code(self) -> &'static str {
         match self {
             Blend::Normal => "normal",
             Blend::Multiply => "multiply",
             Blend::Screen => "screen",
+            Blend::Add => "add",
             Blend::Overlay => "overlay",
+            Blend::SoftLight => "softLight",
+            Blend::HardLight => "hardLight",
+            Blend::Color => "color",
+            Blend::Luminosity => "luminosity",
             Blend::Darken => "darken",
             Blend::Lighten => "lighten",
             Blend::Difference => "difference",
@@ -35,7 +74,13 @@ impl Blend {
             Blend::Normal => "Normal",
             Blend::Multiply => "Multiply",
             Blend::Screen => "Screen",
+            // Not "Add", which the interface's buttons say of adding something.
+            Blend::Add => "Additive",
             Blend::Overlay => "Overlay",
+            Blend::SoftLight => "Soft Light",
+            Blend::HardLight => "Hard Light",
+            Blend::Color => "Color",
+            Blend::Luminosity => "Luminosity",
             Blend::Darken => "Darken",
             Blend::Lighten => "Lighten",
             Blend::Difference => "Difference",

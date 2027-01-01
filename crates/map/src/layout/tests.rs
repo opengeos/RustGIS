@@ -886,6 +886,7 @@ fn a_balanced_reliefs_colour_bar_is_its_flat_ground() {
             z_adjust: None,
             tones: None,
             rock_hachures: None,
+            stops: None,
         };
         let Some(ColorScale::Ramp { lo, hi, colors }) = color_scale(&rl) else { panic!("a ramp") };
         let colorizer = Colorizer::new(&rl.style, &r, None);
@@ -970,6 +971,7 @@ fn elements_add_hit_and_remove_with_surrounds() {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -1261,7 +1263,7 @@ fn hostile_layouts_are_repaired() {
     // brought into it.
     let buffered = |l: &mut Layout, buffer: f64| {
         if let ElementKind::MapFrame { shape, .. } = &mut l.elements[0].kind {
-            *shape = FrameShape::Layer { layer: "A".into(), filter: None, buffer };
+            *shape = FrameShape::Layer { layer: "A".into(), filter: None, buffer, selected_only: false };
         }
     };
     buffered(&mut l, -2.0);
@@ -1526,6 +1528,7 @@ fn mgrs_labels_need_a_wgs84_utm_zone() {
                 more_extents: Vec::new(),
                 extent_numbers: false,
                 hide_graticule: false,
+                theme: None,
                 border_color: FRAME_BORDER_COLOR,
                 border_width: FRAME_BORDER_WIDTH,
                 bearing: 0.0,
@@ -1942,6 +1945,7 @@ fn unfilled_border_lets_clicks_through_to_enclosed_elements() {
         more_extents: Vec::new(),
         extent_numbers: false,
         hide_graticule: false,
+        theme: None,
         border_color: FRAME_BORDER_COLOR,
         border_width: FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -2544,6 +2548,7 @@ fn a_profile_keeps_to_its_frames_side() {
             more_extents: Vec::new(),
             extent_numbers: false,
             hide_graticule: false,
+            theme: None,
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3606,11 +3611,11 @@ fn legend_patches_save_only_when_set_and_load_into_range() {
 /// buffer, each left out when it has none, and its outline is its box until it is drawn.
 #[test]
 fn a_frame_shape_from_a_layer_is_saved_by_name_and_filter() {
-    let shape = FrameShape::Layer { layer: "Maciço".into(), filter: Some("nome = 'Caparaó'".into()), buffer: 2.5 };
+    let shape = FrameShape::Layer { layer: "Maciço".into(), filter: Some("nome = 'Caparaó'".into()), buffer: 2.5, selected_only: false };
     let text = serde_json::to_string(&shape).unwrap();
     assert_eq!(text, r#"{"Layer":{"layer":"Maciço","where":"nome = 'Caparaó'","buffer":2.5}}"#);
     assert_eq!(serde_json::from_str::<FrameShape>(&text).unwrap(), shape);
-    let all = FrameShape::Layer { layer: "Maciço".into(), filter: None, buffer: 0.0 };
+    let all = FrameShape::Layer { layer: "Maciço".into(), filter: None, buffer: 0.0, selected_only: false };
     assert_eq!(serde_json::to_string(&all).unwrap(), r#"{"Layer":{"layer":"Maciço"}}"#);
     assert_eq!(serde_json::from_str::<FrameShape>(r#"{"Layer":{"layer":"Maciço"}}"#).unwrap(), all);
     assert_eq!(all.outline(), FrameShape::Rectangle.outline());

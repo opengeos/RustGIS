@@ -13,7 +13,7 @@ use rustgis_map::layout::TextAlign;
 use rustgis_map::projection::Flat;
 use rustgis_map::{Camera, Map, Rgba, TileKind, TileLayer};
 use rustgis_tiles::{Frame, Kind, Spec};
-use tiny_skia::{Pixmap, PixmapPaint, Transform};
+use tiny_skia::{Pixmap, PixmapPaint};
 
 use crate::gpu_scene::{DrawCmd, MeshTile, TileQuad};
 use crate::raster::Place;
@@ -216,6 +216,7 @@ pub fn spec(t: &TileLayer) -> Spec {
 /// order, as [`source_layers::of_metadata`](rustgis_data::source_layers::of_metadata) keeps
 /// them. `None` for other tile layers, and while the archive's header is on its way.
 pub fn source_layers(t: &TileLayer) -> Option<Vec<String>> {
+    let _guard = t.open_guard.enter();
     let kind = match t.kind {
         TileKind::PmTiles => Kind::PmTiles,
         TileKind::MbTiles => Kind::MbTiles,
@@ -239,6 +240,7 @@ pub(crate) fn known_attributions(t: &TileLayer) -> rustgis_tiles::source::KnownA
 /// raster tiles and a cloud-optimised GeoTIFF do, vector tiles and a style don't, and an archive
 /// is known once its header is read (`None` until then; its error when it can't be).
 pub fn draws_pictures(t: &TileLayer) -> Result<Option<bool>, String> {
+    let _guard = t.open_guard.enter();
     let archive = |kind| rustgis_tiles::source::archive_holds_vectors(kind, &fetch_url(t)).map(|v| v.map(|vectors| !vectors));
     match t.kind {
         TileKind::Raster | TileKind::Cog => Ok(Some(true)),
@@ -292,6 +294,7 @@ pub fn labelled_tile_layers(map: &Map, camera: &Camera) -> Vec<(u64, String)> {
 /// Where a MapLibre style layer's root properties place the map; `Ok(None)` while the style is
 /// still loading (asking starts loading it). Other tile layers have no view of their own.
 pub fn style_view(t: &TileLayer) -> Result<Option<rustgis_tiles::style::StyleView>, String> {
+    let _guard = t.open_guard.enter();
     if t.kind != TileKind::Style {
         return Ok(Some(Default::default()));
     }
@@ -791,7 +794,8 @@ fn quad(p: &rustgis_tiles::Placement, origin: [f64; 2]) -> TileQuad {
 
 /// Draws one tile layer into `pm`: straight in, or (blended) on a layer of its own composited
 /// with its blend mode over what's beneath. `scratch` holds that layer between calls, so the
-/// blended layers of one draw share one allocation.
+/// blended layers of one draw share one allocation; with no memory for it the layer isn't drawn,
+/// which is its error.
 fn draw_layer(pm: &mut Pixmap, t: &TileLayer, frame: &Frame, labels: bool, scratch: &mut Option<Pixmap>) -> rustgis_tiles::Drawn {
     if t.blend == Blend::Normal {
         return rustgis_tiles::draw(pm, &spec(t), t.opacity, frame, labels);
@@ -802,15 +806,14 @@ fn draw_layer(pm: &mut Pixmap, t: &TileLayer, frame: &Frame, labels: bool, scrat
             s.fill(tiny_skia::Color::TRANSPARENT);
         }
     } else {
-        *scratch = Pixmap::new(pm.width(), pm.height());
+        *scratch = crate::shadow::try_pixmap(pm.width(), pm.height());
     }
     let Some(own) = scratch.as_mut() else {
-        log::debug!("no room to blend tile layer '{}' ({}x{}): drawing it unblended", t.name, pm.width(), pm.height());
-        return rustgis_tiles::draw(pm, &spec(t), t.opacity, frame, labels);
+        return rustgis_tiles::Drawn { error: Some(crate::single_image::NO_BLEND.to_string()), ..Default::default() };
     };
     let d = rustgis_tiles::draw(own, &spec(t), t.opacity, frame, labels);
     let paint = PixmapPaint { blend_mode: crate::blend_mode(t.blend), ..PixmapPaint::default() };
-    pm.draw_pixmap(0, 0, own.as_ref(), &paint, Transform::identity(), None);
+    crate::color_blend::place_pixmap(&mut pm.as_mut(), 0, 0, own.as_ref(), &paint);
     d
 }
 
@@ -1420,6 +1423,46 @@ pub(crate) mod tests {
         }
     }
 
+    /// Auto-refresh asks again for the one picture of a `singleImage` overlay, as the renderer
+    /// asked for it (the view's size, a HiDPI resolution), and not for the basemap's beside it.
+    #[test]
+    fn auto_refresh_asks_for_a_single_images_picture_again() {
+        let _one = ONE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        serve();
+        let address = |layer: &str| {
+            format!(
+                "https://one.test/auto/?SERVICE=WMS&REQUEST=GetMap&LAYERS={layer}&CRS=EPSG:3857&BBOX={{bbox-epsg-3857}}&WIDTH=256&HEIGHT=256"
+            )
+        };
+        let mut m = Map::new("Map");
+        m.graticule = false;
+        for layer in ["base", "radar"] {
+            let mut t = TileLayer::new(layer, TileKind::Raster, address(layer));
+            t.single_image = true;
+            t.overlay = layer == "radar";
+            m.tiles.push(t);
+        }
+        let center = m.to_map(Coord::new(7.4474, 46.948)).unwrap();
+        let view = View {
+            width: 200.0,
+            height: 100.0,
+            pixels_per_point: 2.0,
+            camera: Camera { center, res: 30.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let mut asked = || {
+            ASKED_ONE.lock().unwrap().clear();
+            crate::render_png(&mut m, &view).unwrap();
+            std::mem::take(&mut *ASKED_ONE.lock().unwrap())
+        };
+        let first = asked();
+        assert!(first.len() == 2 && first.iter().all(|u| u.contains("&WIDTH=768&HEIGHT=512") && u.contains("&DPI=")), "{first:?}");
+        assert!(asked().is_empty(), "kept between frames");
+        rustgis_tiles::cache::forget_matching(&[&address("radar")]);
+        let again = asked();
+        assert!(again.len() == 1 && again[0].contains("&LAYERS=radar&"), "{again:?}");
+    }
+
     /// A WMS layer asked for one picture of the view (#1162): one request for the view, of its
     /// size and more, in Web Mercator and in a system of its own; a small pan asks nothing new;
     /// in tiles, many.
@@ -1483,6 +1526,26 @@ pub(crate) mod tests {
         // A small pan: the same picture, from the cache.
         let (p, asked) = at(&mut m, 30.0, 300.0);
         assert_eq!((p, asked.len()), ([green; 3], 0));
+        // Blended as tiny-skia doesn't (Color, #3998) with no memory for the picture that takes, it
+        // isn't drawn and says so; in Normal, which takes none, it is, with nothing to say.
+        use rustgis_map::effects::Blend;
+        for (blend, said) in [(Blend::Color, Some("there isn't enough memory to blend its picture")), (Blend::Normal, None)] {
+            m.tiles[0].blend = blend;
+            let view = View {
+                width: 200.0,
+                height: 100.0,
+                pixels_per_point: 2.0,
+                camera: Camera { center: m.to_map(bern).unwrap(), res: 30.0, bearing: 0.0, pitch: 0.0 },
+                sky: false,
+            };
+            let mut pm = tiny_skia::Pixmap::new(400, 200).unwrap();
+            let request = crate::single_image::of(&m.tiles[0], 3857).unwrap();
+            let limit = crate::shadow::PIXMAP_LIMIT.replace(Some(1));
+            let drawn = crate::single_image::draw(&mut pm, &request, &m.tiles[0], &view, &rustgis_map::projection::Flat::Mercator);
+            crate::shadow::PIXMAP_LIMIT.set(limit);
+            assert_eq!(drawn, Some((false, said.map(str::to_string))), "{blend:?}");
+            assert_eq!(pm.pixel(200, 100).unwrap().alpha() == 255, said.is_none(), "{blend:?}");
+        }
         // A view whose picture would pass the most a service draws (1500 points at 2 a point:
         // 5632 pixels with the margin) is asked coarser, and says the resolution it came out at,
         // not the screen's.
@@ -2039,6 +2102,34 @@ pub(crate) mod tests {
             near(&mut m, "over one between them");
             m.tiles.remove(1);
         }
+    }
+
+    /// With no memory to blend it a tile layer isn't drawn as if it were Normal: it is left out,
+    /// and said (#3998).
+    #[test]
+    fn a_tile_layer_with_no_memory_to_blend_it_is_left_out_and_said() {
+        use super::{Flat, Pixmap, Place, draw};
+        use rustgis_map::effects::Blend;
+        serve();
+        let mut m = Map::new("Map");
+        m.tiles.push(TileLayer::new("Red", TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png"));
+        pixel(&mut m);
+        let camera = Camera { center: lonlat_to_merc(Coord::new(10.0, 50.0)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 200.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        let drawn = |m: &Map, limit| {
+            let mut pm = Pixmap::new(200, 100).unwrap();
+            let before = crate::shadow::PIXMAP_LIMIT.replace(limit);
+            let out = draw(&mut pm, m, &[0], &view, Place::Flat(&Flat::Mercator, ""), false, None);
+            crate::shadow::PIXMAP_LIMIT.set(before);
+            (pm.pixel(100, 50).unwrap().alpha(), out.errors)
+        };
+        for blend in [Blend::Color, Blend::Multiply] {
+            m.tiles[0].blend = blend;
+            assert_eq!(drawn(&m, None), (255, Vec::new()), "{blend:?}");
+            assert_eq!(drawn(&m, Some(1)), (0, vec!["Red: there isn't enough memory to blend its picture".to_string()]), "{blend:?}");
+        }
+        m.tiles[0].blend = Blend::Normal;
+        assert_eq!(drawn(&m, Some(1)), (255, Vec::new()));
     }
 
     /// So does one over a masked tile layer (#2530), which is drawn alone too.
@@ -2674,12 +2765,10 @@ pub(crate) mod tests {
             DrawCmd::Image { .. } => false,
             _ => true,
         }));
-        // Blended, or a style that draws more than raster tiles: still a picture.
+        // Blended, the frame is the CPU's; a style that draws more than raster tiles is a picture.
         m.tiles[0].opacity = 1.0;
         m.tiles[0].blend = rustgis_map::effects::Blend::Multiply;
-        let Some(RenderOutput::Gpu(scene)) = crate::render_backend(&mut m, &view, Backend::Gpu) else { panic!("a gpu scene") };
-        assert!(scene.cmds.iter().any(|c| matches!(c, DrawCmd::Image { .. })));
-        assert!(!scene.cmds.iter().any(|c| matches!(c, DrawCmd::Tiles { .. })));
+        assert!(matches!(crate::render_backend(&mut m, &view, Backend::Gpu), Some(RenderOutput::Cpu(_))));
         m.tiles[0].blend = rustgis_map::effects::Blend::Normal;
         m.tiles.insert(0, TileLayer::new("Blue", TileKind::Style, "https://tiles.test/style.json"));
         crate::render_complete(&mut m, &view).unwrap();
@@ -2755,11 +2844,39 @@ pub(crate) mod tests {
         m.tiles[0].blend = rustgis_map::effects::Blend::Screen;
         let p = pixel(&mut m);
         assert!(p[0] > 220 && p[1] > 80 && p[2] > 0xE0, "{p:?}");
+        // Added: the red alone and the blue alone, summed.
+        m.tiles[0].blend = rustgis_map::effects::Blend::Normal;
+        let blue = pixel(&mut m);
+        let over = m.tiles.remove(0);
+        let red = pixel(&mut m);
+        m.tiles.insert(0, over);
+        m.tiles[0].blend = rustgis_map::effects::Blend::Add;
+        let p = pixel(&mut m);
+        assert!((0..3).all(|c| p[c].abs_diff(red[c].saturating_add(blue[c])) <= 1) && p != blue, "{red:?} + {blue:?}: {p:?}");
         // And in the mosaic warped onto another projection (the globe shades it a little).
         m.tiles[0].blend = rustgis_map::effects::Blend::Multiply;
         m.projection = Projection::Globe;
         let p = pixel(&mut m);
         assert!(p[0] < 60 && p[1] < 40 && p[2] < 60, "{p:?}");
+    }
+
+    /// With no other tile layer beneath it, one blends with the basemap (#2521): added to a white
+    /// one it leaves it white, on the globe and in another projection too, where it is warped.
+    #[test]
+    fn a_blended_tile_layer_alone_blends_with_the_basemap() {
+        serve();
+        for projection in [Projection::WebMercator, Projection::Globe, Projection::Custom("EPSG:3035".into())] {
+            let mut m = Map::new("Map");
+            (m.graticule, m.basemap) = (false, rustgis_map::Basemap::Blank);
+            m.set_projection(projection.clone());
+            let paper = pixel(&mut m);
+            m.tiles.push(TileLayer::new("Blue", TileKind::Style, "https://tiles.test/style.json"));
+            let blue = pixel(&mut m);
+            assert!(blue[0] < 100, "{projection:?}: {blue:?}");
+            m.tiles[0].blend = rustgis_map::effects::Blend::Add;
+            let p = pixel(&mut m);
+            assert!((0..4).all(|c| p[c] >= paper[c]), "{projection:?}: {p:?} on {paper:?}");
+        }
     }
 
     /// A layout page drawn while a map frame's tiles are still on their way says so, for the
@@ -2801,6 +2918,7 @@ pub(crate) mod tests {
                 more_extents: Vec::new(),
                 extent_numbers: false,
                 hide_graticule: false,
+                theme: None,
                 border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
                 border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
                 bearing: 0.0,
@@ -2855,6 +2973,43 @@ pub(crate) mod tests {
             Some("every tile in view failed: http status: 400 (1 tile)"),
             "margin-only Ready tile must not hide all-failed on-screen tiles"
         );
+    }
+
+    #[test]
+    fn tile_metadata_uses_the_layers_kept_guard() {
+        use rustgis_data::open_guard::{Guard, Kept, with_guard};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (name, kind, prime_sources) in [
+            ("style.json", TileKind::Style, false),
+            ("pictures.mbtiles", TileKind::MbTiles, false),
+            ("sources.mbtiles", TileKind::MbTiles, true),
+            ("pictures.pmtiles", TileKind::PmTiles, false),
+            ("sources.pmtiles", TileKind::PmTiles, true),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"{}").unwrap();
+            let guard = Guard::new(vec![root.clone()], std::slice::from_ref(&path), "guarded metadata");
+            let mut t = TileLayer::new(name, kind, path.to_string_lossy());
+            t.open_guard = with_guard(Some(guard), Kept::now);
+            if prime_sources {
+                super::source_layers(&t);
+            }
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30); // test-wait: bound the background file read
+            loop {
+                let result = if kind == TileKind::Style {
+                    super::style_view(&t).map(|v| v.is_some())
+                } else {
+                    super::draws_pictures(&t).map(|v| v.is_some())
+                };
+                if result != Ok(false) {
+                    assert!(matches!(&result, Err(e) if e.contains("guarded metadata")), "{name}: {result:?}");
+                    break;
+                }
+                assert!(std::time::Instant::now() < end);
+                std::thread::yield_now();
+            }
+        }
     }
 
     /// #4607: a style draws labels of its own only when it has a shown symbol layer: one of

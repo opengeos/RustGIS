@@ -1320,7 +1320,7 @@ fn raster_renderers_read_as_rustgis_raster_styles() {
            <provider><resampling enabled="true" zoomedInResamplingMethod="bilinear" zoomedOutResamplingMethod="nearestNeighbour"/></provider>"#,
     );
     let r = s.raster.unwrap();
-    let RasterRenderer::Stretch { band: 0, ramp, invert: false } = &r.renderer else { panic!("{:?}", r.renderer) };
+    let RasterRenderer::Stretch { band: 0, ramp, invert: false, .. } = &r.renderer else { panic!("{:?}", r.renderer) };
     assert_eq!((ramp.at(0.0).a(), ramp.at(1.0)), (0, Rgba::rgb(0x3f, 0x3f, 0x3f)));
     assert_eq!(r.stretch, Stretch::custom(0.0, 1.0));
     assert_eq!((r.brightness, r.contrast, r.gamma, r.resampling), (20.0, -10.0, 2.0, Resampling::Bilinear));
@@ -1482,6 +1482,7 @@ fn raster_renderers_read_as_rustgis_raster_styles() {
             z_adjust: None,
             tones: None,
             rock_hachures: None,
+            stops: None,
         }
     );
     assert!(report.notes.iter().any(|n| n.text.contains("saturation")));
@@ -3972,6 +3973,7 @@ fn a_categorized_renderer_by_an_expression_classes_by_it() {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
     assert!(!rename_class(&mut r, "true", "x") && !rename_class(&mut r, "nosuch", "y"));
     assert!(rename_class(&mut r, "true", "True"));
@@ -4722,17 +4724,26 @@ fn blending_modes_read_by_the_numbers_qgis_saves() {
         (0, Blend::Normal, false),
         (1, Blend::Lighten, false),
         (2, Blend::Screen, false),
+        (4, Blend::Add, false),
+        // Dodge, beside it, isn't one of them.
+        (3, Blend::Normal, true),
         (5, Blend::Darken, false),
         (6, Blend::Multiply, false),
         (8, Blend::Overlay, false),
         (11, Blend::Difference, false),
+        (9, Blend::SoftLight, false),
+        (10, Blend::HardLight, false),
         (13, Blend::Normal, true),
-        (10, Blend::Normal, true),
     ] {
         let mut report = Report::default();
         let s = read_style(&format!("<qgis><blendMode>{number}</blendMode></qgis>"), "L", &mut report).unwrap();
         assert_eq!(s.blend, Some(blend), "{number}");
         assert_eq!(report.notes.iter().any(|n| n.text.contains("blending mode")), noted, "{number}");
+        // The same numbers for its features' (#2521).
+        let mut report = Report::default();
+        let s = read_style(&format!("<qgis><featureBlendMode>{number}</featureBlendMode></qgis>"), "L", &mut report).unwrap();
+        assert_eq!((s.blend, s.feature_blend), (None, Some(blend)), "{number}");
+        assert_eq!(report.notes.iter().any(|n| n.text.contains("its features' blending mode")), noted, "{number}");
     }
 }
 

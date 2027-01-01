@@ -351,6 +351,9 @@ pub(super) fn raster(l: &Layer, loss: &mut Losses<'_>) -> Styled {
     }
     match &st.renderer {
         _ if one_band_of.is_some() => {}
+        RasterRenderer::Stretch { stops: Some(_), .. } => {
+            loss.add("style", LossKind::RasterStyle, "its colours at fixed values aren't published, so it is drawn in grey");
+        }
         RasterRenderer::Stretch { ramp, invert, .. } => {
             // GeoLens's gray runs black to white, as RustGIS's own gray does; Greys runs white to
             // black, so it is GeoLens's gray reversed.
@@ -586,6 +589,9 @@ pub(super) fn vector(l: &Layer, ds: &Dataset, loss: &mut Losses<'_>) -> Result<S
             }
             None => single(base, &mut out, &mut builder),
         },
+    }
+    if l.renderer.heading().is_some() {
+        loss.add("style", LossKind::SymbolStyle, "the heading over its classes is left out");
     }
     strokes_and_fills(l, kind, &mut out.paint, loss);
     if kind == Geom::Polygon && l.no_fill.is_some() {
@@ -892,7 +898,10 @@ fn strokes_and_fills(l: &Layer, kind: Geom, paint: &mut Map<String, Value>, loss
     }
     match (kind, l.line_strokes.as_slice()) {
         (Geom::Line, [one]) if one.offset == 0.0 && one.markers.is_none() => {
-            if let Some(c) = one.color {
+            if one.fade().is_some_and(|g| g.from != g.to) {
+                loss.add("style", LossKind::SymbolStyle, "a colour gradient along the line is drawn in its middle colour");
+            }
+            if let Some(c) = one.fade().map(|g| g.from.lerp(g.to, 0.5)).or(one.color) {
                 // The stroke's whole colour: the symbol's opacity goes with the symbol's colour.
                 paint.insert("line-color".into(), json!(hex(c)));
                 paint.insert("line-opacity".into(), num(alpha(c)));
@@ -923,6 +932,9 @@ fn layer_effects(l: &Layer) -> Vec<String> {
     let mut dropped = Vec::new();
     if l.blend != Blend::Normal {
         dropped.push(format!("{} blending", l.blend.label()));
+    }
+    if l.feature_blend != Blend::Normal {
+        dropped.push(format!("{} blending of its features", l.feature_blend.label()));
     }
     for (on, what) in [
         (l.mask.is_some(), "mask"),

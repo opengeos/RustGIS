@@ -396,14 +396,74 @@ fn streamed_export_counts_query_omissions_across_chunks() {
     let ds = squares();
     let src = Runs::new(&ds, 3);
     let layer = Dataset::new(ds.name.clone(), ds.geometry_type, ds.fields.clone());
-    let query = Query::compile(Some("@row_number BETWEEN 5 AND 7"), &layer).unwrap();
+    let (query, _) = Matcher::new(Some("@row_number BETWEEN 5 AND 7").into(), &layer);
     let path = d.join("export.geojson");
-    let (exported, _) = write_chunks_to(&src, &layer, &path, Crs::LonLat, &GpkgTable::default(), CHUNK_BYTES, Some(&query)).unwrap();
+    let (exported, _) = write_chunks_to(&src, &layer, &path, Crs::LonLat, &GpkgTable::default(), CHUNK_BYTES, query.as_ref()).unwrap();
     assert_eq!((exported.written, exported.query.filtered, exported.left_out), (3, ds.features.len() - 3, 0));
     let written = read_back(&path);
     let count_field = written.field_index("count").unwrap();
     let counts = (0..written.features.len()).map(|row| written.value(row, count_field).to_value()).collect::<Vec<_>>();
     assert_eq!(counts, [Value::Int(4), Value::Int(5), Value::Int(6)]);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// An export of a selection writes the features with its ids that the definition query keeps, a
+/// chunk at a time or whole, `@row_number` still the row's place in the layer. A selection gone
+/// from the source, or that the query leaves out whole, is refused and writes nothing.
+#[test]
+fn exports_of_chosen_ids_keep_to_them_and_the_query() {
+    let d = folder("ids");
+    let ds = squares();
+    let id = |row: usize| ds.features.row(row).unwrap().id();
+    let src = Runs::new(&ds, 3);
+    let layer = Dataset::new(ds.name.clone(), ds.geometry_type, ds.fields.clone());
+    let chosen = HashSet::from([id(1), id(4), id(6)]);
+    let all = |query| Keep { query, ids: Some(&chosen), unread: 0 };
+    let target = |name: &str| d.join(name);
+    for ext in ["geojson", "gpkg", "fgb", "parquet", "shp", "csv"] {
+        for (query, rows, filtered) in [(None, 3, 0), (Some("@row_number >= 5"), 2, 1)] {
+            let path = target(&format!("{filtered}.{ext}"));
+            let (gpkg, layout) = (GpkgTable::default(), ParquetLayout::default());
+            let (exported, _) = write_source_filtered(&src, &layer, &path, Crs::LonLat, &gpkg, layout, all(query)).unwrap();
+            assert_eq!((exported.written, exported.query.filtered), (rows, filtered), "{ext} {query:?}");
+            let mut whole = Cow::Borrowed(&ds);
+            assert_eq!(filter_dataset(&mut whole, all(query)).unwrap().filtered, filtered);
+            let kept: Vec<u64> = whole.features.rows().map(|f| f.id()).collect();
+            assert_eq!(kept, [id(1), id(4), id(6)][filtered..], "{query:?}");
+        }
+    }
+    let gone = HashSet::from([id(1), u64::MAX]);
+    let hidden = Keep { query: Some("@row_number = 1"), ids: Some(&chosen), unread: 0 };
+    for (keep, why) in
+        [(Keep { query: None, ids: Some(&gone), unread: 0 }, "no longer in the source"), (hidden, "leaves out every selected feature")]
+    {
+        let write = |path: &Path, gpkg: &GpkgTable| {
+            let refused = write_source_filtered(&src, &layer, path, Crs::LonLat, gpkg, ParquetLayout::default(), keep);
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains(why), "{}: {refused}", path.display());
+        };
+        let files = || std::fs::read_dir(&d).unwrap().map(|f| f.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
+        let before = files();
+        for ext in ["geojson", "gpkg", "fgb", "parquet", "shp", "csv"] {
+            write(&target(&format!("refused.{ext}")), &GpkgTable::default());
+            assert_eq!(files(), before, "{ext}");
+        }
+        // Into a GeoPackage that exists: its tables stay as they were.
+        let county = target("0.gpkg");
+        let tables = crate::source::layers(&county).unwrap();
+        for (mode, name) in [(crate::io::GpkgMode::AddTable, "more"), (crate::io::GpkgMode::ReplaceTable, tables[0].as_str())] {
+            write(&county, &GpkgTable { mode, name: Some(name.into()) });
+            assert_eq!(crate::source::layers(&county).unwrap(), tables);
+            assert_eq!(read_back(&county).features.len(), 3);
+        }
+        assert!(filter_dataset(&mut Cow::Borrowed(&ds), keep).unwrap_err().to_string().contains(why));
+    }
+    // When a whole read skipped unreadable rows, a missing selected id reports unreadable rows
+    // rather than falsely claiming the feature is no longer in the source.
+    let unread_keep = Keep { query: None, ids: Some(&gone), unread: 2 };
+    let unread_err = filter_dataset(&mut Cow::Borrowed(&ds), unread_keep).unwrap_err().to_string();
+    assert!(unread_err.contains("2 feature(s) in the source could not be read"), "{unread_err}");
+    assert!(!unread_err.contains("no longer in the source"), "{unread_err}");
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -1098,4 +1158,48 @@ fn geoparquet_rows_reordered_by_location() {
     write_dataset_filtered(&ds, &numbered, Crs::LonLat, &GpkgTable::default(), v2, Some("@row_number <= 10")).unwrap();
     assert_eq!(ns(&numbered), (0..10).collect::<Vec<_>>());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn xml_export_heights_streamed_and_whole_preserve_numbers_in_feet() {
+    use crate::loss::LossCode;
+    use crate::{Shape, Zm, ZmDrops};
+    let dir = folder("xml-export-heights");
+    let mut ds = Dataset::new("heights", GeometryType::Polyline, vec![]);
+    let utm = Crs::from_epsg(26911).unwrap();
+    ds.held_in = utm;
+    ds.crs = Some(utm);
+    ds.crs_block = Some(crate::crs_block::CrsBlock::of_epsg(6360).unwrap());
+    let line = Geometry::Line(vec![vec![Coord::new(300_000.0, 4_200_000.0), Coord::new(300_050.0, 4_200_030.0)]]);
+    let point = Geometry::Point(Coord::new(300_000.0, 4_200_000.0));
+    for (row, (geometry, z, m)) in [(line, vec![f64::NAN, 12.5], Some(vec![8.0, 9.0])), (point, vec![0.0], None)].into_iter().enumerate() {
+        ds.push(Some(geometry.clone()), vec![]);
+        let shape = Shape::with_zm(geometry, Zm::new(Some(z), m).unwrap()).unwrap();
+        ds.features.set_shape(row, Some(shape), &mut ZmDrops::default());
+    }
+    let mut source = Runs::new(&ds, 1);
+    source.held = utm;
+    for ext in ["kml", "kmz", "gpx"] {
+        let path = dir.join(format!("streamed.{ext}"));
+        let streamed = write_chunks_in(&source, &ds, &path, Crs::LonLat, 1).unwrap();
+        let (whole, _) = crate::io::write_bytes_in(&ds, ext, Crs::LonLat).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes, whole, "{ext}");
+        let notes = streamed.format_notes;
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.loss == Some(LossCode::DroppedVerticalCrs) && note.text.contains("ftUS") && note.text.contains("metres")),
+            "{notes:?}"
+        );
+        assert!(notes.iter().any(|note| note.loss == Some(LossCode::DroppedZm) && note.text.contains("1 feature(s)")), "{notes:?}");
+        assert_eq!(notes.iter().filter(|note| note.text.contains("read as 0")).count(), usize::from(ext != "gpx"));
+        if ext != "kmz" {
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(text.contains(if ext == "gpx" { "<ele>12.5</ele>" } else { ",12.5</coordinates>" }), "{text}");
+            let converted = crate::io::text_bytes_in_lonlat_within(&ds, ext, None, &crate::capped::Limit::none()).unwrap();
+            assert!(String::from_utf8(converted.bytes).unwrap().contains("12.5"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

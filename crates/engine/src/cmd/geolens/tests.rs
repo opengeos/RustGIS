@@ -119,11 +119,23 @@ fn unique_values_are_categories_with_their_labels_and_a_null_branch() {
         keep_order: false,
         off: Default::default(),
         other_off: false,
+        heading: None,
     };
     let (st, loss) = styled(l);
     let want = case("polygon_categorized");
     assert_eq!((paint(&st), st.style_config.clone().unwrap()), (want["paint"].clone(), want["style_config"].clone()));
     assert!(loss.is_empty(), "{loss:?}");
+
+    // A heading over the classes (#2549) has no place in GeoLens's style: said, the rest the same.
+    let headed = |l: &mut rustgis_map::Layer, text: Option<&str>| {
+        let Renderer::Unique { heading, .. } = &mut l.renderer else { panic!() };
+        *heading = text.map(str::to_string);
+    };
+    headed(l, Some("Land use"));
+    let (with_heading, loss) = styled(l);
+    assert_eq!((paint(&with_heading), with_heading.style_config), (paint(&st), st.style_config));
+    assert_eq!(kinds(&loss), [("symbol_style", "the heading over its classes is left out")]);
+    headed(l, None);
 
     // A null class of its own is the null branch's colour; a decimal value can't be matched.
     if let Renderer::Unique { classes, .. } = &mut l.renderer {
@@ -160,6 +172,9 @@ fn unique_values_are_categories_with_their_labels_and_a_null_branch() {
         kinds(&loss),
         [("rule_style", "6 classes by the expression upper(land_use) are drawn in one colour: GeoLens matches classes on a field")]
     );
+    headed(l, Some("Land use"));
+    let (_, loss) = styled(l);
+    assert_eq!(kinds(&loss).get(1), Some(&("symbol_style", "the heading over its classes is left out")));
 }
 
 #[test]
@@ -312,6 +327,19 @@ fn a_strokes_own_colour_replaces_the_symbols_opacity() {
         l.line_strokes = vec![LineStroke { color, ..Default::default() }];
         assert_eq!(paint(&styled(l).0)["line-opacity"], opacity, "{color:?}");
     }
+
+    // A gradient of one colour is that colour, with nothing to say.
+    let gradient = Some(rustgis_map::LineGradient { from: rgb("ff0000"), to: rgb("ff0000") });
+    l.line_strokes = vec![LineStroke { gradient, ..Default::default() }];
+    let (st, loss) = styled(l);
+    assert_eq!((paint(&st)["line-color"].clone(), kinds(&loss)), (json!("#ff0000"), vec![]));
+
+    // A gradient along the line has no counterpart: its middle colour, said.
+    let gradient = Some(rustgis_map::LineGradient { from: rgb("ff0000"), to: rgb("0000ff") });
+    l.line_strokes = vec![LineStroke { gradient, ..Default::default() }];
+    let (st, loss) = styled(l);
+    assert_eq!(paint(&st)["line-color"], json!("#800080"));
+    assert_eq!(kinds(&loss), [("symbol_style", "a colour gradient along the line is drawn in its middle colour")]);
 }
 
 /// The scale denominator that is MapLibre zoom `z`, by GeoLens's publishing constant.
@@ -357,6 +385,7 @@ fn effects_and_stacks_geolens_has_no_setting_for_are_loss_items() {
     let (_, clean) = styled(l);
     assert!(clean.is_empty(), "{clean:?}");
     l.blend = rustgis_map::effects::Blend::Multiply;
+    l.feature_blend = rustgis_map::effects::Blend::Add;
     l.fill_layers = vec![Default::default(), Default::default()];
     l.extrusion = Some(rustgis_map::effects::Extrusion { field: Some("density".into()), factor: 2.0, ..Default::default() });
     let (st, loss) = styled(l);
@@ -366,7 +395,10 @@ fn effects_and_stacks_geolens_has_no_setting_for_are_loss_items() {
     );
     assert_eq!(
         kinds(&loss),
-        [("symbol_style", "2 stacked fills are drawn as the symbol's fill colour"), ("symbol_style", "not published: Multiply blending")]
+        [
+            ("symbol_style", "2 stacked fills are drawn as the symbol's fill colour"),
+            ("symbol_style", "not published: Multiply blending, Additive blending of its features"),
+        ]
     );
 }
 
@@ -905,7 +937,7 @@ fn a_raster_layer_is_uploaded_with_its_colormap_and_stretch() {
     use rustgis_map::{RasterRenderer, Stretch};
     let (mut m, id) = with_raster();
     let l = m.layer_mut(id).unwrap();
-    l.raster.as_mut().unwrap().style.renderer = RasterRenderer::Stretch { band: 0, ramp: Ramp::Viridis, invert: false };
+    l.raster.as_mut().unwrap().style.renderer = RasterRenderer::Stretch { band: 0, ramp: Ramp::Viridis, invert: false, stops: None };
     l.raster.as_mut().unwrap().style.stretch = Stretch::PercentClip { low: 2.0, high: 2.0 };
     let shows = |l: &Layer| Shows::Upload(format!("k-l{}", l.id));
     let plan = map::plan(&m, "k", &shows, &[]).unwrap();
@@ -920,7 +952,7 @@ fn a_raster_layer_is_uploaded_with_its_colormap_and_stretch() {
     let l = m.layer_mut(id).unwrap();
     let st = &mut l.raster.as_mut().unwrap().style;
     (st.renderer, st.stretch, st.gamma) =
-        (RasterRenderer::Stretch { band: 0, ramp: Ramp::Turbo, invert: false }, Stretch::HistogramEqualize, 1.5);
+        (RasterRenderer::Stretch { band: 0, ramp: Ramp::Turbo, invert: false, stops: None }, Stretch::HistogramEqualize, 1.5);
     let mut items = Vec::new();
     let styled = style::raster(l, &mut Losses { layer: "dem", items: &mut items });
     assert_eq!(styled.style_config, None);
@@ -1163,7 +1195,7 @@ fn a_colour_stretch_on_a_raster_geolens_takes_for_elevation_is_said_to_draw_as_h
         let (mut m, id) = raster_of(values, data_type);
         let l = m.layer_mut(id).unwrap();
         let st = &mut l.raster.as_mut().unwrap().style;
-        (st.renderer, st.stretch) = (RasterRenderer::Stretch { band: 0, ramp: Ramp::Viridis, invert: false }, Stretch::MinMax);
+        (st.renderer, st.stretch) = (RasterRenderer::Stretch { band: 0, ramp: Ramp::Viridis, invert: false, stops: None }, Stretch::MinMax);
         let mut items = Vec::new();
         let styled = style::raster(l, &mut Losses { layer: "dem", items: &mut items });
         assert_eq!(styled.style_config.unwrap()["builder"]["colormap"], "viridis", "the stretch is still sent");
@@ -1246,7 +1278,7 @@ fn a_one_band_style_of_a_colour_raster_is_said_to_be_left_out() {
     use rustgis_map::{RasterRenderer, Stretch};
     let (mut m, id) = bands_of(3, "UInt8", rustgis_data::raster::ColorHint::Rgb { alpha: false });
     let l = m.layer_mut(id).unwrap();
-    let ramp = RasterRenderer::Stretch { band: 2, ramp: Ramp::Viridis, invert: false };
+    let ramp = RasterRenderer::Stretch { band: 2, ramp: Ramp::Viridis, invert: false, stops: None };
     for (renderer, said) in [
         (ramp, vec!["its Stretch renderer of band 3 isn't published: GeoLens draws the raster's own colours"]),
         (RasterRenderer::Rgb { red: 0, green: 1, blue: 2 }, vec![]),
@@ -1361,19 +1393,25 @@ fn the_thumbnail_draws_only_the_layers_the_map_publishes() {
 #[test]
 fn a_gray_ramp_is_geolens_gray_and_one_running_the_other_way_is_said() {
     use rustgis_map::{RasterRenderer, Stretch};
-    let said = |ramp: Ramp, invert: bool| {
+    let drawn = |ramp: Ramp, invert: bool, stops: Option<rustgis_map::raster::RasterStops>| {
         let (mut m, id) = with_raster();
         let l = m.layer_mut(id).unwrap();
         let st = &mut l.raster.as_mut().unwrap().style;
-        (st.renderer, st.stretch) = (RasterRenderer::Stretch { band: 0, ramp, invert }, Stretch::MinMax);
+        (st.renderer, st.stretch) = (RasterRenderer::Stretch { band: 0, ramp, invert, stops }, Stretch::MinMax);
         let mut items = Vec::new();
         let styled = style::raster(l, &mut Losses { layer: "dem", items: &mut items });
         (styled.style_config.unwrap()["builder"].get("colormap").cloned(), items.into_iter().map(|i| i.detail).collect::<Vec<_>>())
     };
+    let said = |ramp, invert| drawn(ramp, invert, None);
     // RustGIS's default raster ramp runs black to white, as GeoLens's gray does.
     assert_eq!(said(Ramp::gray(), false), (Some(json!("gray")), vec![]));
     assert_eq!(said(Ramp::gray(), true), (None, vec!["its gray ramp is drawn the other way round".to_string()]));
     assert_eq!(said(Ramp::Greys, true), (Some(json!("gray")), vec![]));
     assert_eq!(said(Ramp::Greys, false), (None, vec!["its Greys ramp is drawn the other way round".to_string()]));
     assert_eq!(said(Ramp::Viridis, true), (None, vec!["its inverted Viridis ramp isn't published, so it is drawn in grey".to_string()]));
+    // Colours at fixed values (#4002) aren't published either, nor the ramp under them.
+    let at = vec![(0.0, Rgba::rgb(0, 0, 0)), (9.0, Rgba::rgb(9, 9, 9))];
+    let stops = rustgis_map::raster::RasterStops::new(at, false).ok();
+    let grey = "its colours at fixed values aren't published, so it is drawn in grey".to_string();
+    assert_eq!(drawn(Ramp::Viridis, false, stops), (None, vec![grey]));
 }

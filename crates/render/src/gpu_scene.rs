@@ -106,7 +106,7 @@ impl CmdClip {
 }
 
 /// One draw command. `Image` is a CPU-rasterized run (basemap, tiles, rasters, and layers
-/// that need tiny-skia: masks, blend modes, transparency, aggregation, extrusion) at its
+/// that need tiny-skia: masks, transparency, aggregation, extrusion) at its
 /// exact z-position; `Mesh`/`Points` are lyon-tessellated vector layers.
 pub enum DrawCmd {
     /// Screen-sized premultiplied RGBA, drawn covering the whole map view at `opacity` (the
@@ -278,7 +278,8 @@ pub struct TileMeshVertex {
     /// Points, at the level and at the level above.
     pub width: [f32; 2],
     /// Map units along its line from where the line starts (dashes are laid along it; the
-    /// shader takes it to pixels, as it takes `dashes` from widths).
+    /// shader takes it to pixels, as it takes `dashes` from widths). A fill repeating an image has
+    /// its place in the mesh's `patterns` here: -1 the first, -2 the second.
     pub along: f32,
     /// A dashed line's dash and gap lengths, in widths; all zero for a solid one.
     pub dashes: [f32; 4],

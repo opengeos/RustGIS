@@ -117,6 +117,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("raster.project", json!({"layer": dem, "crs": 32632, "cellSize": 200, "extent": "Squares", "resampling": "mode"})),
         ("raster.rasterize", json!({"layer": "Squares", "field": "name", "cellSize": 0.0005, "path": out("burned.tif")})),
         ("raster.mosaic", json!({"inputs": ["dem_later", out("tile.tif"), dem], "path": out("mosaic.tif")})),
+        ("raster.mosaic", json!({"inputs": ["dem_later", dem], "operator": "mean"})),
         ("stac.addMosaic", json!({"path": out("tiles.json")})),
         (
             "dl.classify",
@@ -185,6 +186,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     }
 
     let stac = super::serve_stac_items(&["a", "b"]).0;
+    let atlas = super::extract_session(session(&s), &super::serve_ranges(super::extract_fixture()).0);
     let exports = [
         ("data.convert", json!({"layer": "Cities", "format": "geojson", "path": out("converted.geojson")})),
         ("share.exportLayer", json!({"layer": "Cities", "path": out("cities.geojson")})),
@@ -203,6 +205,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("share.exportMap", json!({"path": out("map.pdf"), "width": 64, "height": 48})),
         ("map.exportOrbit", json!({"path": out("orbit.zip"), "frames": 3, "width": 64, "height": 64, "dpi": 48})),
         ("map.exportBlock", json!({"path": out("block.glb"), "texture": 256})),
+        ("map.extractTiles", json!({"name":"Atlas","bounds":[0,0,12,45],"minZoom":1,"maxZoom":1,"path":out("east.pmtiles")})),
         ("animation.export", json!({"path": out("animation.zip"), "fps": 2, "width": 64, "height": 64})),
         ("layout.export", json!({"path": out("layout.pdf"), "dpi": 36})),
         ("report.export", json!({"path": out("report.pdf"), "dpi": 36})),
@@ -321,7 +324,9 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         if block {
             s.run("map.terrain", &json!({"layer": dem, "block": {}})).unwrap();
         }
-        let input = if *command == "offline.package" {
+        let input = if *command == "map.extractTiles" {
+            &atlas
+        } else if *command == "offline.package" {
             &field
         } else if p["band"] == "all" {
             &bands
@@ -564,12 +569,24 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     }
     // Original TIFF headers share the read queue and both cancellation sweeps.
     read(&s, "raster.imageGrid", &json!({"layer": dem}));
-    // Check Fit and Compare All of the Georeference pane are made ahead on a thread, a Cancel stopping them.
+    // The fit and Compare All of the Georeference pane are made ahead on a thread, a Cancel stopping them.
     read(
         &s,
         "raster.gcpFit",
         &json!({"compare": true, "points": [[0, 0, 10.0, 45.0], [10, 0, 10.01, 45.0], [0, 10, 10.0, 44.99], [10, 10, 10.01, 44.99]]}),
     );
+    // A search area widened is made ahead on a thread, a Cancel stopping it between the buffer's pieces (#5956).
+    {
+        let line: Vec<[f64; 2]> = (0..40).map(|i| [10.0 + f64::from(i) * 0.001, 45.0 + f64::from(i % 2) * 0.001]).collect();
+        let shape = json!({"type": "LineString", "coordinates": line});
+        read(&s, "stac.exportScript", &json!({"as": "bash", "intersects": shape, "buffer": 50}));
+        std::fs::write(out("search-area.geojson"), shape.to_string()).unwrap();
+        read(&s, "stac.area", &json!({"path": out("search-area.geojson"), "buffer": 50}));
+        // A search asks its server on the same thread, and a static catalog's documents a few at a time (#6339).
+        let base = super::stac_catalog(100_000);
+        read(&s, "stac.search", &json!({"url": format!("{base}/v1"), "intersects": shape, "buffer": 50}));
+        read(&s, "stac.search", &json!({"url": format!("{base}/c/catalog.json")}));
+    }
     // A warp of a raster through its control points is made ahead on a thread, a Cancel reaching its rows.
     read(
         &s,
@@ -582,6 +599,25 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         "raster.georeference",
         &json!({"layer": dem, "transform": "affine", "name": "warped_file", "path": out("warped.tif"), "points": [[0, 0, 10.0, 45.0], [10, 0, 10.01, 45.0], [0, 10, 10.0, 44.99], [10, 10, 10.01, 44.99]]}),
     );
+    // The same file as a plain GeoTIFF, and a fitted scan's layer made and its file written in one job (#6172).
+    read(
+        &s,
+        "raster.georeference",
+        &json!({"layer": dem, "transform": "affine", "name": "plain_file", "cog": false, "path": out("plain.tif"), "points": [[0, 0, 10.0, 45.0], [10, 0, 10.01, 45.0], [0, 10, 10.0, 44.99], [10, 10, 10.01, 44.99]]}),
+    );
+    {
+        let mut fitted = Session::new(s.project.clone());
+        super::move_scan::add_scan(&mut fitted, 1);
+        let points = json!([[0, 0, 10, 22], [40, 0, 14, 22], [0, 20, 10, 20], [40, 20, 14, 20]]);
+        fitted
+            .run("raster.georeference", &json!({"layer": "portrait", "transform": "affine", "points": points, "keepSource": true}))
+            .unwrap();
+        read(
+            &fitted,
+            "raster.georeference",
+            &json!({"layer": "portrait", "transform": "affine", "name": "saved", "path": out("saved.tif"), "points": points}),
+        );
+    }
     // Turning a scan makes new pixels from its file on a thread, a Cancel reaching its rows and leaving the scan as it was.
     {
         let mut scanned = Session::new(s.project.clone());
@@ -791,8 +827,22 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         let _cache = super::zarr_cache_lock();
         let (dir, path) = super::zarr_store_over_time("cancel-reduce");
         read(&s, "zarr.reduce", &json!({"path": path, "variable": "t", "stat": "mean"}));
+        // And any data cube's summary and trend: a store's, and layers', a date each.
+        read(&s, "cube.reduce", &json!({"path": path, "variable": "t", "stat": "mean"}));
+        // A variable added: a slice of it, or one that follows the time slider.
+        read(&s, "layer.addZarr", &json!({"path": path, "variable": "t"}));
+        read(&s, "layer.addZarr", &json!({"path": path, "variable": "t", "time": true}));
         let _ = std::fs::remove_dir_all(dir);
     }
+    // A STAC collection's cube: its search, its sample and its files' first headers.
+    {
+        let (files, _) = super::serve_ranges(rustgis_data::raster::cog::example(512, 256));
+        read(&s, "stac.addCube", &super::small_stac_cube(&files, ".tif"));
+    }
+    let stack = json!([dem, "dem_later", dem, "dem_later"]);
+    let dates = json!(["2020-01-01", "2021-01-01", "2022-01-01", "2023-01-01"]);
+    read(&s, "cube.reduce", &json!({"layers": stack, "dates": dates, "stat": "first", "order": "-date"}));
+    read(&s, "cube.trend", &json!({"layers": stack, "dates": dates}));
     // Every layer's geometry projected, looking at Cancel between layers (#2008).
     read(&s, "cache.fill", &Value::Null);
     read(&s, "cache.auto", &json!({"on": true}));
@@ -1116,6 +1166,10 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
             "it reads a PostGIS, MySQL or SQL Server database, which CI doesn't run, or converts a DuckDB file, which this sweep's fixtures don't hold (making one needs the duckdb program); both look at Cancel between tables (postgis_live tests in rustgis-engine, convert_file_tables)",
         ),
         (
+            "cube.open",
+            "it reads what stac.addCube or layer.addZarr reads, which are run here, for an entry of the catalogue, whose stores are on the internet; with a local entry, a_catalogue_cube_and_its_licence_stop_at_each_look_at_cancel stops it at each look, between a cube and its licence too",
+        ),
+        (
             "ee.add",
             "its read ahead makes up to four sequential HTTP requests (token renewal, map POST, and one 401 retry), or with bbox one getPixels or computePixels request per part of the box, with Cancel checks (rustgis_data::progress::check) between them, while each blocking request itself has no check inside it and is bounded by its timeout (30 s for a map, 2 minutes for a part of a box, 6 for a computed one); the sweep's cases would each need a signed-in session and a mock Earth Engine, which its shared fixtures don't hold (cmd::ee, ee_maps and ee_pixels tests cover it, including Cancel between requests)",
         ),
@@ -1296,7 +1350,8 @@ fn history(s: &Session) -> (Vec<StepSnap>, Vec<StepSnap>, Value) {
             })
             .collect::<Vec<_>>()
     };
-    let state = json!([s.state(), s.dirty(), s.active_layer, s.active_layout, s.pending.len(), s.plugin_runs.len(), s.raster_runs.len()]);
+    let state =
+        json!([s.state(), s.dirty(), s.active_layer, s.active_layout, s.pending.len(), s.plugin_runs.len(), s.work.raster_runs.len()]);
     (steps_of(&s.undo), steps_of(&s.redo), state)
 }
 
