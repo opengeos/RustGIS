@@ -280,8 +280,14 @@ range), and **Full Extent** zooms to them. A layer with [subtypes](editing.md#da
 by them. **Style › Styles** saves symbology as styles to reuse on other layers and in other
 projects.
 
-**Visibility ranges of many layers** are worked out and set by two commands, for scripts and
-agents (no button yet):
+**Visibility ranges of many layers** are set in one table: **Style › Visibility Range › Visibility
+Ranges…** lists every layer of the map with its **Out Beyond** and **In Beyond** scales. Type a scale
+as `1:50,000`, `50000` or `50k`; an empty box is no limit. **Suggest** works out from the features of
+each layer the scale it can be read from, puts it in **Out Beyond** and says why beside it. A layer
+that has a range keeps it unless **Also for layers that have a range** is ticked, and a box you typed
+in stays as it is. Nothing changes on the map until **Apply**, which sets the ticked rows in one Undo
+step; untick a row to leave its layer alone. Closing the window drops what wasn't applied. Scripts and
+agents have the same two steps as commands:
 
 - `map.suggestScaleRanges` says from which scale each layer (`layers`: one or a list; none for all
   of them) can be read, and why, without changing the project. It measures the features: how far

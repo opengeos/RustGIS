@@ -121,6 +121,7 @@ mod publicationwizard;
 mod readbudgetui;
 mod roadtypes;
 mod scalelistui;
+mod scaleranges;
 mod setup;
 #[cfg(not(target_arch = "wasm32"))]
 pub use readbudgetui::read_budget_save_pending;
@@ -1715,6 +1716,8 @@ pub struct UiState {
     pub(crate) shortcut_editor: shortcutui::Editor,
     /// Whether the Label Weights window is open.
     pub(crate) label_weights: bool,
+    /// The Visibility Ranges window, while open.
+    pub(crate) scale_ranges: Option<scaleranges::Draft>,
     /// Preserve unreadable saved shortcuts until the user explicitly resets them.
     pub(crate) shortcut_preferences_blocked: bool,
     /// Saved shortcuts are stored as a non-string newer format that Reset All cannot replace.
@@ -2126,6 +2129,7 @@ impl Default for UiState {
             keymap: keymap::Keymap::default(),
             shortcut_editor: shortcutui::Editor::default(),
             label_weights: false,
+            scale_ranges: None,
             shortcut_preferences_blocked: false,
             shortcut_preferences_unreplaceable: false,
             shortcut_preferences_overtaken: false,
@@ -8132,6 +8136,7 @@ impl RustGisApp {
             "ui.shortcuts" => self.ui.shortcuts = true,
             "ui.customizeShortcuts" => self.ui.shortcut_editor.open = true,
             "ui.labelWeights" => self.ui.label_weights = true,
+            "ui.scaleRanges" => scaleranges::open(self),
             // Copy, cut and copy path also put their text on the system clipboard.
             "ui.copy" | "ui.cut" | "ui.copyPath" => {
                 let cmd = match id {
@@ -12356,6 +12361,7 @@ impl RustGisApp {
         stacformula::dialog(self, &ctx);
         layerchooser::show(self, &ctx);
         labelweights::show(self, &ctx);
+        scaleranges::show(self, &ctx);
         if !scriptwindow::owns_details(self, &ctx) {
             analysispane::script_details(self, &ctx);
         }
