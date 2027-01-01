@@ -33,13 +33,23 @@ fn arcgis_keeps_a_non_spatial_source_as_a_table() {
     std::fs::write(f.0.join("towns.csv"), "name,population\nLima,7\n").unwrap();
     let mut towns = layer();
     towns["featureTable"]["dataConnection"]["dataset"] = json!("towns.csv");
+    towns["featureTable"]["fieldDescriptions"] = json!([{"fieldName":"population","alias":"Residents","visible":false}]);
     let mut s = new_session(Project::default());
     let maps = s.project.maps.len();
     let out = s.run(ID, &params(&f, towns)).unwrap();
     assert_eq!(out["layers"], json!([]), "the table must not get a placeholder layer");
     assert!(s.map().layers.is_empty());
     assert_eq!(s.project.tables.len(), 1);
-    assert_eq!(s.project.tables[0].dataset.features.len(), 1);
+    let data = &s.project.tables[0].dataset;
+    assert_eq!(data.features.len(), 1);
+    assert_eq!(
+        data.fields[data.field_index("population").unwrap()].alias.as_deref(),
+        Some("Residents"),
+        "the table should preserve the alias"
+    );
+    assert!(out["notes"].as_array().unwrap().iter().any(|note| {
+        note["layer"] == "Towns" && note["loss"] == "dropped.arcgis-setting" && note["text"] == "hidden field" && note["count"] == 1
+    }));
     assert!(out["notes"].as_array().unwrap().iter().any(|note| {
         note["layer"] == "Towns" && note["kind"] == "approximated" && note["text"].as_str().unwrap().contains("standalone table")
     }));
@@ -651,6 +661,26 @@ fn arcgis_plain_numbers_and_hidden_geometry_are_quiet() {
         let notes = out["notes"].as_array().unwrap();
         assert_eq!(notes.len(), count, "{out}");
         assert!(notes.iter().all(|n| n["loss"] == "dropped.arcgis-setting" && n["text"] == "field number format"));
+    }
+}
+
+#[test]
+fn arcgis_reports_field_display_lost_when_data_is_missing() {
+    let f = Folder::new("missing-field-display");
+    let mut towns = layer();
+    towns["featureTable"]["dataConnection"]["dataset"] = json!("missing.geojson");
+    towns["featureTable"]["fieldDescriptions"] = json!([{"fieldName":"n","alias":"Population","visible":false}]);
+    let mut s = new_session(Project::default());
+    let out = s.run(ID, &params(&f, towns)).unwrap();
+    let notes = out["notes"].as_array().unwrap();
+    for what in ["field visibility", "field alias"] {
+        let text = format!("{what} could not be applied because the data is unavailable");
+        assert!(
+            notes
+                .iter()
+                .any(|n| { n["text"] == text && n["layer"] == "Towns" && n["loss"] == "dropped.arcgis-setting" && n["count"] == 1 }),
+            "{what} is missing from the report: {out}"
+        );
     }
 }
 

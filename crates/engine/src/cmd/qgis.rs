@@ -380,6 +380,7 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let before: std::collections::HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
         let tables_before = tables_imported;
+        let project_tables_before = s.project.tables.len();
         let tiles = s.map().tiles.len();
         // The tiles a web tile layer landed on the map as, when it is one.
         let mut landed_on = None;
@@ -398,7 +399,9 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
         {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
-        if arcgis && !matches!(result, Ok(Some(_))) && s.map().layers.len() == before.len() && tables_imported == tables_before {
+        let needs_placeholder =
+            arcgis && !matches!(result, Ok(Some(_))) && s.map().layers.len() == before.len() && tables_imported == tables_before;
+        if needs_placeholder {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             if result.is_err() {
                 report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisLayer, super::arcgis_pro::source_failure(layer));
@@ -409,32 +412,7 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
             Ok(Some((name, d))) => {
                 if arcgis && !layer.style.field_display.is_empty() {
                     for added in s.map_mut().layers.iter_mut().filter(|l| !before.contains(&l.id)) {
-                        // Geometry is stored outside the attribute table. A hidden
-                        // source field is a loss only if it becomes a visible column.
-                        let mut pending = layer.style.field_display.clone();
-                        for field in &mut added.dataset.fields {
-                            rustgis_data::progress::check().map_err(|e| e.to_string())?;
-                            if let Some(display) = pending.remove(&field.name.to_ascii_lowercase()) {
-                                if display.hidden {
-                                    report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisSetting, "hidden field");
-                                }
-                                if display.alias.is_some() {
-                                    field.alias = display.alias;
-                                }
-                            }
-                        }
-                        for display in pending.into_values() {
-                            rustgis_data::progress::check().map_err(|e| e.to_string())?;
-                            if display.alias.is_none() {
-                                continue;
-                            }
-                            report.lost(
-                                &layer.name,
-                                NoteKind::Skipped,
-                                LossCode::DroppedArcgisSetting,
-                                "alias with no matching field in the data",
-                            );
-                        }
+                        super::arcgis_pro::apply_field_display(layer, &mut added.dataset.fields, needs_placeholder, &mut report)?;
                     }
                 }
                 drawn.push((layer.name.clone(), layer.visible, d));
@@ -464,6 +442,11 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
                     }
                     let tile = key.is_some() || s.map().tiles.len() > tiles;
                     came_in.push(CameIn { index, ids, tile, key });
+                }
+            }
+            Ok(None) if arcgis && tables_imported > tables_before && !layer.style.field_display.is_empty() => {
+                for table in s.project.tables.iter_mut().skip(project_tables_before) {
+                    super::arcgis_pro::apply_field_display(layer, &mut table.dataset.fields, false, &mut report)?;
                 }
             }
             Ok(None) => {}

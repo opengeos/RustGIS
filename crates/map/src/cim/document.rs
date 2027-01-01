@@ -106,7 +106,7 @@ impl<'a> Item<'a> {
         .filter(|v| v.is_finite())
     }
     pub fn is_true(self) -> bool {
-        matches!(self, Self::Json(Value::Bool(true))) || matches!(self, Self::Xml(_)) && matches!(self.text().trim(), "true" | "1")
+        matches!(self, Self::Json(Value::Bool(true))) || (matches!(self, Self::Xml(_)) && matches!(self.text().trim(), "true" | "1"))
     }
     pub fn enabled(self) -> bool {
         let text = self.text().trim();

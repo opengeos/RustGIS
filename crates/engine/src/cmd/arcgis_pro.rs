@@ -126,6 +126,51 @@ pub(super) fn source_failure(layer: &rustgis_map::qgis::ProjectLayer) -> &'stati
     "dataConnection"
 }
 
+/// Apply display metadata to imported columns and report settings the destination cannot hold.
+pub(super) fn apply_field_display(
+    layer: &rustgis_map::qgis::ProjectLayer,
+    fields: &mut [rustgis_data::Field],
+    missing_data: bool,
+    report: &mut Report,
+) -> Result<(), String> {
+    use rustgis_data::loss::LossCode::DroppedArcgisSetting;
+    use rustgis_map::qgis::NoteKind::Skipped;
+
+    let mut pending = layer.style.field_display.clone();
+    // A hidden source field is a loss when it becomes a visible column.
+    for field in fields {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        if let Some(display) = pending.remove(&field.name.to_ascii_lowercase()) {
+            if display.hidden {
+                report.lost(&layer.name, Skipped, DroppedArcgisSetting, "hidden field");
+            }
+            if display.alias.is_some() {
+                field.alias = display.alias;
+            }
+        }
+    }
+    for display in pending.into_values() {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        if missing_data && display.hidden {
+            report.lost(
+                &layer.name,
+                Skipped,
+                DroppedArcgisSetting,
+                "field visibility could not be applied because the data is unavailable",
+            );
+        }
+        if display.alias.is_some() {
+            let reason = if missing_data {
+                "field alias could not be applied because the data is unavailable"
+            } else {
+                "alias with no matching field in the data"
+            };
+            report.lost(&layer.name, Skipped, DroppedArcgisSetting, reason);
+        }
+    }
+    Ok(())
+}
+
 /// A missing file must not take the layer and its appearance with it.
 pub(super) fn placeholder(s: &mut Session, layer: &rustgis_map::qgis::ProjectLayer) -> Result<String, String> {
     use rustgis_data::GeometryType;
