@@ -124,7 +124,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     if draft.of != of {
         draft = Draft { of, replace: draft.replace, ..Draft::default() };
     }
-    draft.land();
+    draft.land(app.session.map());
     let mut open = true;
     egui::Window::new(tl!("Visibility Ranges"))
         .id(egui::Id::unique("scale_ranges"))
@@ -141,8 +141,8 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
 }
 
 impl Draft {
-    /// Takes the suggestion's answer once it is there.
-    fn land(&mut self) {
+    /// Takes the suggestion's answer once it is there. A row left unticked stays so.
+    fn land(&mut self, map: &Map) {
         let Some(landed) = self.asked.as_ref().and_then(|a| a.answer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take())
         else {
             return;
@@ -158,11 +158,17 @@ impl Draft {
         for r in answer.get("layers").and_then(Value::as_array).into_iter().flatten() {
             let id = r.get("layerId").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok());
             let Some(instance) = id.and_then(|id| layers.get(&id)) else { continue };
+            let Some(l) = map.layers.iter().find(|l| l.instance_id() == *instance) else { continue };
             let edit = self.rows.entry(*instance).or_default();
+            // The answer is of the range the layer had when Suggest was pressed.
+            let was = |key: &str| r.get(key).and_then(Value::as_f64);
+            if (was("min"), was("max")) != (l.min_scale, l.max_scale) {
+                edit.reason = Some(tl!("Its range changed while the layers were measured.").to_string());
+                continue;
+            }
             edit.reason = r.get("reason").and_then(Value::as_str).map(String::from);
             if !edit.min.typed {
-                edit.min.text = r.get("suggested").and_then(Value::as_f64).map(|s| shown(Some(s)));
-                edit.skip = false;
+                edit.min.text = was("suggested").map(|s| shown(Some(s)));
             }
         }
     }
@@ -275,7 +281,9 @@ fn content(app: &mut RustGisApp, draft: &mut Draft, ui: &mut egui::Ui) {
                         r = r.labelled_by(*name);
                     }
                     if r.changed() {
-                        *cell = Cell { text: Some(text), typed: true };
+                        // Back at the layer's own scale, it follows the layer again.
+                        let own = text.trim() == shown(now);
+                        *cell = if own { Cell::default() } else { Cell { text: Some(text), typed: true } };
                         edit.skip = false;
                     }
                 }
@@ -394,6 +402,43 @@ mod tests {
         (!node.is_disabled(), node.toggled() == Some(Toggled::True))
     }
 
+    /// Presses Suggest, which measures on the app's worker thread: nothing has landed yet.
+    fn suggest(h: &mut Harness) {
+        h.get_by_role_and_label(Role::Button, "Suggest").click();
+        for _ in 0..8 {
+            if measuring(h) {
+                return;
+            }
+            h.run_steps(1);
+        }
+        panic!("Suggest started nothing");
+    }
+
+    fn measuring(h: &Harness) -> bool {
+        h.state().ui.scale_ranges.as_ref().is_some_and(|d| d.asked.is_some())
+    }
+
+    fn until_suggested(h: &mut Harness) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while measuring(h) {
+            assert!(std::time::Instant::now() < until, "no answer");
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: polling for the suggestion's answer to land
+            h.run_steps(1);
+        }
+        h.run_steps(3);
+    }
+
+    /// The sample with layers of small buildings, measured off the frame as the desktop app does.
+    fn towns(names: &[&str]) -> RustGisApp {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        for name in names {
+            let id = app.session.map_mut().add_dataset(town());
+            app.run("layer.rename", json!({"layer": id, "name": name})).unwrap();
+        }
+        app
+    }
+
     fn can_apply(h: &Harness) -> bool {
         !h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled()
     }
@@ -445,27 +490,13 @@ mod tests {
     /// until Apply, a range set by hand stays, and so does what is typed.
     #[test]
     fn suggested_ranges_wait_in_the_window_until_applied() {
-        let mut app = RustGisApp::with_sample();
-        app.reads_off_frame = true;
-        for name in ["Town", "Kept", "Typed"] {
-            let id = app.session.map_mut().add_dataset(town());
-            app.run("layer.rename", json!({"layer": id, "name": name})).unwrap();
-        }
+        let mut app = towns(&["Town", "Kept", "Typed"]);
         app.run("layer.scaleRange", json!({"layer": "Kept", "min": 5000})).unwrap();
         let mut h = harness(app);
         let steps = h.state().session.undo_depth();
-        let suggest = |h: &mut Harness| {
-            click(h, Role::Button, "Suggest");
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            while h.state().ui.scale_ranges.as_ref().is_some_and(|d| d.asked.is_some()) {
-                assert!(std::time::Instant::now() < until, "no answer");
-                std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: polling for the suggestion's answer to land
-                h.run_steps(1);
-            }
-            h.run_steps(3);
-        };
         write(&mut h, "Typed Out Beyond", "1:2,000");
         suggest(&mut h);
+        until_suggested(&mut h);
         assert_eq!((text(&h, "Town Out Beyond").as_str(), tick(&h, "Town")), ("1:10,000", (true, true)));
         assert!(h.query_all_by_label_contains("13 m across").next().is_some(), "the reason");
         assert_eq!((text(&h, "Kept Out Beyond").as_str(), tick(&h, "Kept")), ("1:5,000", (false, false)));
@@ -475,11 +506,42 @@ mod tests {
         assert_eq!((range(&h, "Town"), h.state().session.undo_depth()), ((None, None), steps));
         click(&mut h, Role::CheckBox, "Also for layers that have a range");
         suggest(&mut h);
+        until_suggested(&mut h);
         assert_eq!((text(&h, "Kept Out Beyond").as_str(), tick(&h, "Kept")), ("1:10,000", (true, true)));
         click(&mut h, Role::Button, "Apply");
         let set = ["Town", "Kept", "Typed", "Countries"].map(|l| range(&h, l).0);
         assert_eq!(set, [Some(10_000.0), Some(10_000.0), Some(2_000.0), None]);
         assert_eq!(h.state().session.undo_depth(), steps + 1);
+    }
+
+    /// A range set while the layers were being measured isn't the one the answer is of: it stays.
+    #[test]
+    fn a_suggestion_leaves_a_range_set_meanwhile_and_an_unticked_row() {
+        let mut h = harness(towns(&["Town", "Meanwhile"]));
+        write(&mut h, "Town In Beyond", "1:500");
+        click(&mut h, Role::CheckBox, "Town");
+        suggest(&mut h);
+        h.state_mut().run("map.setScaleRanges", json!({"ranges": [{"layer": "Meanwhile", "min": 2000}]})).unwrap();
+        until_suggested(&mut h);
+        assert_eq!((text(&h, "Meanwhile Out Beyond").as_str(), tick(&h, "Meanwhile")), ("1:2,000", (false, false)));
+        h.get_by_label("Its range changed while the layers were measured.");
+        assert_eq!((text(&h, "Town Out Beyond").as_str(), tick(&h, "Town")), ("1:10,000", (true, false)), "still unticked");
+    }
+
+    /// What was typed and taken back isn't a change waiting for Apply: the box follows the layer again.
+    #[test]
+    fn a_box_put_back_follows_the_layer() {
+        let mut h = harness(towns(&["Town"]));
+        for layer in ["Town Out Beyond", "Countries Out Beyond"] {
+            write(&mut h, layer, "1:9,000");
+            write(&mut h, layer, "");
+        }
+        h.state_mut().run("layer.scaleRange", json!({"layer": "Countries", "min": 50_000_000})).unwrap();
+        h.run_steps(2);
+        assert_eq!((text(&h, "Countries Out Beyond").as_str(), tick(&h, "Countries")), ("1:50,000,000", (false, false)));
+        suggest(&mut h);
+        until_suggested(&mut h);
+        assert_eq!((text(&h, "Town Out Beyond").as_str(), tick(&h, "Town")), ("1:10,000", (true, true)));
     }
 
     /// The step names a layer by its name, so it replays on another map; by its number only where

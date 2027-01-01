@@ -286,8 +286,8 @@ as `1:50,000`, `50000` or `50k`; an empty box is no limit. **Suggest** works out
 each layer the scale it can be read from, puts it in **Out Beyond** and says why beside it. A layer
 that has a range keeps it unless **Also for layers that have a range** is ticked, and a box you typed
 in stays as it is. Nothing changes on the map until **Apply**, which sets the ticked rows in one Undo
-step; untick a row to leave its layer alone. Closing the window drops what wasn't applied. Scripts and
-agents have the same two steps as commands:
+step; untick a row to leave its layer alone. Closing the window, or going to another map, drops what
+wasn't applied. Scripts and agents have the same two steps as commands:
 
 - `map.suggestScaleRanges` says from which scale each layer (`layers`: one or a list; none for all
   of them) can be read, and why, without changing the project. It measures the features: how far
