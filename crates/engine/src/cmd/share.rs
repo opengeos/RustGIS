@@ -776,7 +776,13 @@ fn export_view(
 /// `view` of `map` on one PDF page named after the map: the page is the view's shape at 96 points per
 /// inch of screen, kept as vectors with what is pixels by nature drawn at the view's resolution.
 /// With what it couldn't keep so, to say of the file at `path`.
-fn pdf_of(map: &mut rustgis_map::Map, view: &View, path: &str, limit: &Limit) -> Result<(Vec<u8>, Option<Note>), String> {
+fn pdf_of(
+    map: &mut rustgis_map::Map,
+    view: &View,
+    path: &str,
+    limit: &Limit,
+    room: Option<super::exports::Room>,
+) -> Result<(Vec<u8>, Option<Note>), String> {
     // Snapshot the lock before recording so an overflowed fallback draws with the same lock state
     // (preserving tile labels on a first headless locked export).
     let had_lock = (map.label_lock.clone(), map.label_lock_line_anchors.clone());
@@ -787,6 +793,7 @@ fn pdf_of(map: &mut rustgis_map::Map, view: &View, path: &str, limit: &Limit) ->
     let page = if drawing.overflowed() {
         // Too large for vectors: the map as one picture, as it is drawn on screen.
         drop(drawing);
+        fits_memory(path, view, 8, rustgis_render::beside_picture(map, view), room)?;
         (map.label_lock, map.label_lock_line_anchors) = had_lock;
         let pm = rustgis_render::render_pixmap(map, view)?;
         // Said once the picture is drawn. The budget counts the drawing's pictures (rasters,
@@ -930,14 +937,16 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
     let export = export_view(map.camera, view_size, width, height, dpi);
     let first_lock = first_export_lock(s);
     let download = s.download_room()?;
-    // Too large a side is refused for that first. A PDF is one picture too where its vectors pass
-    // the drawing limit.
+    // Flat PDF exports record vectors. Check the picture budget in pdf_of only if the
+    // drawing overflows. Tilt, globe and view effects require pixels from the outset.
     if !pdf {
         fits_pixels(&export, false)?;
     }
-    // A PDF may hold both the canvas and a compressed copy of poorly compressible pixels.
-    let each = if pdf { 8 } else { 4 };
-    fits_memory(&path, &export, each, rustgis_render::beside_picture(&map, &export), download)?;
+    if !pdf || export.camera.pitch != 0.0 || map.projection.is_globe() || !map.view.effects.is_none() {
+        // A PDF may hold both the canvas and a compressed copy of poorly compressible pixels.
+        let each = if pdf { 8 } else { 4 };
+        fits_memory(&path, &export, each, rustgis_render::beside_picture(&map, &export), download)?;
+    }
     Ok(Box::new(move || {
         let mut shadows = Vec::new();
         let mut held = None;
@@ -946,7 +955,7 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
             let (drawn, said) = rustgis_render::shadows_said(|| {
                 super::exports::held_to(download.map(|room| (room, path.as_str())), |limit| {
                     if pdf {
-                        let (bytes, note) = pdf_of(&mut map, &export, &path, limit)?;
+                        let (bytes, note) = pdf_of(&mut map, &export, &path, limit, download)?;
                         as_picture = note;
                         Ok(bytes)
                     } else {

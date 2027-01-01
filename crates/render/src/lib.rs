@@ -5803,6 +5803,7 @@ fn mesh_bytes(picture: (u32, u32)) -> u64 {
     let (nx, ny) = terrain::settled_grid(picture, (None, None));
     let points = (nx as u64 + 1) * (ny as u64 + 1);
     let point = size_of::<Option<DrapeVertex>>() + size_of::<Option<u16>>();
+    // Two triangles per cell, with up to twice the space as the list doubles.
     points * point as u64 + nx as u64 * ny as u64 * 4 * size_of::<DrapeTriangle>() as u64
 }
 

@@ -1284,6 +1284,8 @@ fn a_browsers_map_too_large_to_draw_is_refused() {
     // terrain all the bands.
     s.run("map.setPitch", &json!({"pitch": 45})).unwrap();
     map(&s, 6000, "map.png").unwrap();
+    let e = map(&s, 6000, "map.pdf").unwrap_err();
+    assert!(e.contains("more than the 256 MiB the web app has"), "{e}");
     let e = map(&s, 8000, "map.png").unwrap_err();
     assert!(e.contains("more than the 256 MiB the web app has"), "{e}");
     // Near the horizon there are several bands.
