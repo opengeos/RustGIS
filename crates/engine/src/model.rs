@@ -383,8 +383,8 @@ fn tool_has_unwired_input(g: &ModelGraph, n: &ModelNode) -> bool {
 }
 
 /// The layers each node reads, by node, with whether it changes the layer in the map; `None` when no
-/// tool of the graph changes one. A layer of the project goes by `=` and its name in lowercase, a
-/// tool's result by the tool's id.
+/// tool of the graph changes one. A layer of the project goes by `=` and its name in ASCII lowercase,
+/// as layers are found, and a tool's result by `%` and the tool's id.
 fn layers_read(g: &ModelGraph) -> Option<Vec<Vec<(String, bool)>>> {
     // The port of the layer a tool changes, rather than making a new one.
     let changed =
@@ -392,7 +392,7 @@ fn layers_read(g: &ModelGraph) -> Option<Vec<Vec<(String, bool)>>> {
     if !g.nodes.iter().any(|n| changed(n).is_some()) {
         return None;
     }
-    let named = |name: &str| format!("={}", name.trim().to_lowercase());
+    let named = |name: &str| format!("={}", name.trim().to_ascii_lowercase());
     let input_names: HashMap<&str, String> = g
         .nodes
         .iter()
@@ -406,7 +406,7 @@ fn layers_read(g: &ModelGraph) -> Option<Vec<Vec<(String, bool)>>> {
             let changes = port_changed == Some(port.id);
             let before = reads.len();
             let wires = g.edges.iter().filter(|e| e.to == n.id && e.to_port == port.id);
-            reads.extend(wires.map(|e| (input_names.get(e.from.as_str()).unwrap_or(&e.from).clone(), changes)));
+            reads.extend(wires.map(|e| (input_names.get(e.from.as_str()).cloned().unwrap_or_else(|| format!("%{}", e.from)), changes)));
             // A layer typed in the tool's parameters, which an edge would replace.
             if reads.len() == before {
                 for input in n.params.get(port.id).into_iter().flat_map(|v| inputs::step_inputs(v, port.many)) {
@@ -450,7 +450,8 @@ fn layout_in_order(g: &mut ModelGraph, order: &[usize]) {
                     let before = if *changes { read.get(layer.as_str()) } else { changed.get(layer.as_str()) };
                     if let Some(&before) = before.filter(|before| **before > *d) {
                         *d = before;
-                        // A later tool may read by name a table this one makes, which no edge says either.
+                        // Any later tool may read by name a table this one makes: that name is a layer of
+                        // the project here, with nothing to say which tool makes it.
                         floor = floor.max(before);
                     }
                 }

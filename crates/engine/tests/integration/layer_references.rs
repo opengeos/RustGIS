@@ -536,6 +536,16 @@ fn steps_around_a_selection_keep_their_order_as_a_graph() {
     assert!(beside(json!({"tool":"selectByLocation","params":{"input":"Cities","select":"%1","relationship":"Intersects"}})));
     assert!(beside(json!({"tool":"traceNetwork","params":{"network":"Rivers","starts":"%1"}})));
     assert!(!beside(json!({"tool":"traceNetwork","params":{"network":"Rivers","starts":"%1","result":"selection"}})));
+
+    // Layers are found without regard to the case of ASCII letters only, so these are two layers.
+    let graph = checked_steps_to_graph(&steps(json!([
+        {"tool":"buffer","params":{"input":"Rivers","distance":10}},
+        {"tool":"clip","params":{"input":"Ärea","clip":"%1"}},
+        {"tool":"selectByAttributes","params":{"input":"ärea","where":"1 = 1"}}
+    ])))
+    .unwrap();
+    let x = |id: &str| graph.nodes.iter().find(|n| n.id == id).unwrap().x;
+    assert_eq!(x("t3"), x("t1"));
 }
 
 #[test]
