@@ -119,8 +119,9 @@ impl Listed {
     }
 
     /// The names of these layers that `map`, showing them, didn't draw in a view of `camera` just
-    /// rendered: wholly transparent, outside their scale or zoom range, or a tile layer off its date
-    /// or whose archive can't be read. Tiles that couldn't be read are the render's to say.
+    /// rendered: wholly transparent, outside their scale or zoom range, with a source that can't be
+    /// read and nothing of it held, or a tile layer off its date or whose archive can't be read.
+    /// Tiles that couldn't be read are the render's to say.
     fn undrawn(&self, map: &rustgis_map::Map, camera: &rustgis_map::Camera) -> Vec<String> {
         use rustgis_render::rustgis_tiles::template::{style_zoom, zoom_for};
         let scale = map.ground_res_at(camera) / rustgis_geom::PIXEL_M;
@@ -140,8 +141,17 @@ impl Listed {
         let left_out = |t: &rustgis_map::TileLayer| !t.draws() || t.opacity <= 0.0 || too_far(t);
         // A wholly transparent layer still draws its labels and its selection.
         let unseen = |l: &rustgis_map::Layer| map.layer_opacity(l) <= 0.0 && !l.labels.enabled && l.selection.is_empty();
-        let layers =
-            map.layers.iter().filter(|l| self.layers.contains(&l.id) && (!map.draws_at(l, scale) || unseen(l))).map(|l| l.name.clone());
+        // A failed read leaves the rows read before it, which are drawn.
+        let unread = |l: &rustgis_map::Layer| {
+            crate::attention::has_source_error(l)
+                && l.dataset.features.is_empty()
+                && l.source.as_ref().is_none_or(|s| s.chunk_source().is_none())
+        };
+        let layers = map
+            .layers
+            .iter()
+            .filter(|l| self.layers.contains(&l.id) && (!map.draws_at(l, scale) || unseen(l) || unread(l)))
+            .map(|l| l.name.clone());
         let tiles = map.tiles.iter().enumerate().filter(|(i, t)| self.tiles.contains(i) && left_out(t));
         layers.chain(tiles.map(|(_, t)| t.name.clone())).collect()
     }
@@ -286,7 +296,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
                     said.push((
                         Some(rustgis_data::loss::LossCode::DroppedLayer),
                         NoticeText::format(
-                            "{path}: {count} of the layers listed aren't in the texture (wholly transparent, outside their scale or zoom range at its size, off their date, or their archive can't be read): {layers}",
+                            "{path}: {count} of the layers listed aren't in the texture (wholly transparent, outside their scale or zoom range at its size, off their date, or their data can't be read): {layers}",
                             [
                                 ("path", path.clone().into()),
                                 ("count", undrawn.len().to_string().into()),

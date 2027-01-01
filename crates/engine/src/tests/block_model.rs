@@ -748,6 +748,42 @@ fn the_texture_draws_the_layers_listed_hidden_or_not_and_no_others() {
     assert!(template.starts_with("{path}: {count} of the layers listed") && template.ends_with(": {layers}"), "{template}");
 }
 
+/// A listed layer whose file couldn't be read draws nothing, which the render doesn't say: it is
+/// named, unless what was read of it before is still drawn.
+#[test]
+fn a_listed_layer_whose_file_cant_be_read_is_said() {
+    let mut s = by_units(false);
+    let fixtures = [
+        ("Scan", include_str!("../../../../schema/fixtures/ascii_grid_crs.rgis")),
+        ("Wells", include_str!("../../../../schema/fixtures/linked_geojson_order.rgis")),
+    ];
+    let mut ids = Vec::new();
+    for (name, project) in fixtures {
+        let project: Value = serde_json::from_str(project).unwrap();
+        let mut layer: rustgis_map::Layer = serde_json::from_value(project["maps"][0]["layers"][0].clone()).unwrap();
+        (layer.name, layer.id) = (name.into(), 9000 + ids.len() as u32);
+        ids.push(layer.id);
+        s.map_mut().layers.push(layer);
+    }
+    let fail = |s: &mut crate::Session, why: Option<&str>| {
+        let why = why.map(str::to_string);
+        s.map_mut().layer_mut(ids[0]).unwrap().raster.as_mut().unwrap().error.clone_from(&why);
+        s.map_mut().layer_mut(ids[1]).unwrap().source.as_mut().unwrap().error = why;
+    };
+    let named = |s: &mut crate::Session| {
+        let mark = s.notice_mark();
+        exported(s, "unread.glb", json!({"layers": ids}));
+        let coded = |n: &&crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::DroppedLayer);
+        s.notices_since(mark).iter().filter(coded).map(|n| n.text.rsplit(": ").next().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    fail(&mut s, Some("the file is damaged"));
+    assert_eq!(named(&mut s), ["Scan, Wells"]);
+    // With the rows it held before, the vector layer is drawn.
+    let rows = s.map().layers.iter().find(|l| l.name.starts_with("units")).unwrap().dataset.features.clone();
+    s.map_mut().layer_mut(ids[1]).unwrap().dataset.features = rows;
+    assert_eq!(named(&mut s), ["Scan"]);
+}
+
 #[test]
 fn a_wrong_list_of_layers_is_refused_and_a_listed_web_layer_counts_as_read() {
     use crate::policy::Effect;

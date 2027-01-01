@@ -797,7 +797,7 @@ Exclusions from Needs attention that this version can't use (from a newer RustGI
 
 ### `dropped.layer` { #dropped.layer }
 
-A layer or a basemap was left out of a map published to a server, because the server can't show it, doesn't host its tiles or has no matching basemap; or a layer asked for by name couldn't be drawn in an exported picture, wholly transparent, outside its scale or zoom range there, off its date or in an archive that can't be read.
+A layer or a basemap was left out of a map published to a server, because the server can't show it, doesn't host its tiles or has no matching basemap; or a layer asked for by name couldn't be drawn in an exported picture, wholly transparent, outside its scale or zoom range there, off its date or with data that can't be read.
 
 **Where you see it:** publishing a map to GeoLens (`share.analyzeGeoLens` and
 `share.publishGeoLens` with `"target": "webMap"`) when it has a graphics layer, a raster whose data
@@ -805,7 +805,7 @@ can't be read, a web tile layer, a layer with no features, or a basemap the serv
 names up to ten omitted parts. The command result's `loss` field lists them all. Also exporting a block diagram
 (`map.exportBlock`) with a layer in `"layers"` that the texture can't draw.
 
-**What to do:** Publish the layer's data on its own, add the tiles to the map on the server, or pick a basemap the server offers there. For a picture, lower the layer's transparency, widen its scale or zoom range, export the picture larger, or repair or replace its archive.
+**What to do:** Publish the layer's data on its own, add the tiles to the map on the server, or pick a basemap the server offers there. For a picture, lower the layer's transparency, widen its scale or zoom range, export the picture larger, or repair or replace its file.
 
 ### `dropped.table` { #dropped.table }
 
