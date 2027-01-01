@@ -26,6 +26,17 @@ The same operation is available through Command Search and `edit.addPoint`, for 
 `edit.addPoint {"x":14.3,"y":-41.2,"name":"Survey"}`.
 Set `"newLayer":true` to create a Points layer regardless of selection; do not combine it with `layer`. Recorded pending additions that admitted a new layer keep this option when replayed.
 
+**Edit › Features › Traverse** (also **View › Windows › Traverse**) opens a pane that draws one line
+or polygon from bearings and distances. Choose the layer, enter the start in map coordinates or
+click **Pick on map** (it snaps when Snapping is on, and dragging still pans the map), then add
+legs; press ++enter++ in the last distance for another. Bearings run clockwise from north, or tick
+**Deflections after first leg** to turn from the previous leg. The map previews the course as you
+type, a polygon closes back to its start, and **Finish** adds the feature as one Undo step. The
+course stays in the pane until the feature is added. If the map's projection changes, the start
+keeps its place and shows its new coordinates. A start that the new projection can't show, or that
+has only X or Y, is cleared with a message, and the legs stay. [Ground to grid](#modifying-features)
+corrections apply, and `edit.traverse` does the same from the command line or a script.
+
 **Edit › Create** draws new points, lines and polygons into the layer selected in Layers: click once
 for a point, or click each vertex and double-click to finish a line or polygon (++esc++ cancels;
 ++backspace++ or ++ctrl+z++ removes the last vertex, a traced edge a point at a time, and Undo works

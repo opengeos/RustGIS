@@ -22,6 +22,7 @@ fn pane_command(pane: RightPane) -> Option<&'static str> {
         RightPane::Symbology => "ui.pane.symbology",
         RightPane::History => "ui.pane.history",
         RightPane::Editing => "ui.pane.editing",
+        RightPane::Traverse => "ui.pane.traverse",
         RightPane::Annotation => "ui.pane.annotation",
         RightPane::Design => "ui.pane.design",
         RightPane::Script => "ui.pane.script",
@@ -49,11 +50,12 @@ fn pane_command(pane: RightPane) -> Option<&'static str> {
     })
 }
 
-const PANES: [RightPane; 26] = [
+const PANES: [RightPane; 27] = [
     RightPane::Geoprocessing,
     RightPane::Symbology,
     RightPane::History,
     RightPane::Editing,
+    RightPane::Traverse,
     RightPane::Annotation,
     RightPane::Design,
     RightPane::Script,

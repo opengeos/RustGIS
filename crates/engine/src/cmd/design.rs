@@ -2864,6 +2864,15 @@ fn traverse(s: &mut Session, p: &Json) -> CmdResult {
 
 /// Constructs the stored traverse without changing the layer.
 pub(super) fn traverse_geometry(s: &Session, p: &Json) -> Result<(u32, Geometry), String> {
+    build_traverse(s, p, false)
+}
+
+/// As stored, except that the first leg of an unfinished polygon previews as a line.
+pub fn traverse_preview(s: &Session, p: &Json) -> Result<(u32, Geometry), String> {
+    build_traverse(s, p, true)
+}
+
+fn build_traverse(s: &Session, p: &Json, preview: bool) -> Result<(u32, Geometry), String> {
     let start = p
         .get("start")
         .and_then(Json::as_array)
@@ -2918,7 +2927,9 @@ pub(super) fn traverse_geometry(s: &Session, p: &Json) -> Result<(u32, Geometry)
             None => shift(last, dx, dy),
         });
     }
+    let first_leg = preview && gt == GeometryType::Polygon && legs.len() == 1;
     let g = match gt {
+        GeometryType::Polygon if first_leg => Geometry::Line(vec![pts]),
         GeometryType::Polygon => {
             pts.push(start_own.unwrap_or(start));
             Geometry::Polygon(vec![vec![pts]])
@@ -2926,7 +2937,15 @@ pub(super) fn traverse_geometry(s: &Session, p: &Json) -> Result<(u32, Geometry)
         GeometryType::Polyline => Geometry::Line(vec![pts]),
         _ => return Err("traverses go into a line or polygon layer".into()),
     };
-    let g = if start_own.is_some() { g } else { super::edit::stored_geometry(s, id, g)? };
+    let g = if start_own.is_some() {
+        g
+    } else if first_leg {
+        // A line cannot pass the polygon layer's storage check.
+        let held = held_places(s, id, &[], &[&g]);
+        l.dataset.edit_from_lonlat(g, &held)?
+    } else {
+        super::edit::stored_geometry(s, id, g)?
+    };
     if !g.is_finite() {
         return Err("the traverse reaches a place that has no finite coordinates".into());
     }
