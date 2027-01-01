@@ -539,7 +539,7 @@ fn an_underline_takes_room_among_the_names() {
     const CROWDS: [f64; 6] = [0.011, 0.012, 0.013, 0.0135, 0.014, 0.0145];
     for repel in [true, false] {
         let shown = [CalloutStyle::Simple, CalloutStyle::Underline].map(|style| {
-            let (mut shown, mut underlined) = (0, 0);
+            let (mut shown, mut underlined) = (0, [0; 2]);
             for apart in CROWDS {
                 let mut m = Map::new("Map");
                 let mut d = Dataset::new("areas", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
@@ -560,7 +560,11 @@ fn an_underline_takes_room_among_the_names() {
                     m.label_display.locked = locked;
                     let labels = render(&mut m, &view()).unwrap().labels;
                     let lined: Vec<_> = labels.iter().filter_map(|l| Some((l, under(l)?))).collect();
-                    underlined += lined.len();
+                    assert!(
+                        style == CalloutStyle::Underline || lined.is_empty(),
+                        "repel {repel}, {apart} apart, locked {locked}: underlined"
+                    );
+                    underlined[usize::from(locked)] += lined.len();
                     for (l, line) in &lined {
                         let own = boxes_extent(&label_boxes(l).0).unwrap();
                         assert!(
@@ -583,7 +587,8 @@ fn an_underline_takes_room_among_the_names() {
                 }
                 shown += render(&mut m, &view()).unwrap().labels.len();
             }
-            assert_eq!(underlined > 2 * CROWDS.len(), style == CalloutStyle::Underline, "repel {repel}: {underlined} underlined");
+            let enough = underlined.iter().all(|n| *n > CROWDS.len());
+            assert!(style == CalloutStyle::Simple || enough, "repel {repel}: {underlined:?} underlined, unlocked and locked");
             shown
         });
         assert!(shown[1] + 3 * CROWDS.len() >= shown[0], "repel {repel}: {shown:?}");
