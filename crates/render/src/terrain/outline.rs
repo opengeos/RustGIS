@@ -108,8 +108,9 @@ const KEPT: usize = 4;
 
 /// Gives `each` polygon of `l` that `filter` picks among the rows its definition query keeps (all
 /// of them without one), and among the `selected` rows (in order) when given, in row order, as its
-/// rings in Web Mercator, until it breaks or `stopped`, looked at every [`crate::cancel::EVERY_VERTICES`] rows and corners, says so. `None` when the
-/// filter doesn't read, before the rows are looked at.
+/// rings in Web Mercator, until it breaks or `stopped`, looked at every
+/// [`crate::cancel::EVERY_VERTICES`] rows and corners, says so. `None` when the filter doesn't
+/// read, before the rows are looked at.
 fn picked_polygons(
     l: &rustgis_map::Layer,
     filter: Option<&str>,
