@@ -253,6 +253,11 @@ fn surfaces() -> Vec<Surface> {
             None => Surface::new(format!("dialog {name}"), commands, move |a, _| a.dialogs.open == Some(*name)),
         });
     }
+    // Export Features' rows for a PostGIS table, with no database connected.
+    let postgis = vec![cities.clone(), ("ui.dialog", json!({"name": "pgExportLayer"}))];
+    all.push(Surface::new("dialog exportLayer, PostGIS", postgis, |a, _| {
+        a.dialogs.open == Some("exportLayer") && a.dialogs.mode == "postgis"
+    }));
     // The STAC Index menu's Custom formula dialog, a window of its own, open for a listed item with bands.
     all.push(
         Surface::new("stac custom formula", vec![], |_, ctx| {
@@ -310,6 +315,9 @@ fn surfaces() -> Vec<Surface> {
     all.push(Surface::new("pane Script, long script", vec![("ui.pane.script", Value::Null)], |a, _| a.ui.right == Some(RightPane::Script)));
     all.push(Surface::new("Script window", vec![("ui.script.window", json!({"detached": true}))], |a, _| a.workflow.script_window.out));
     all.push(Surface::new("table window", vec![table.clone(), ("ui.table.window", json!({"detached": true}))], |a, _| a.table.window.out));
+    all.push(Surface::new("Save Setup window", vec![("ui.setup.save", Value::Null)], |_, ctx| {
+        ctx.memory(|m| m.area_rect(Id::unique("save_setup_window")).is_some())
+    }));
     all.push(Surface::new("Label Weights window", vec![("ui.labelWeights", Value::Null)], |a, _| a.ui.label_weights));
     // A right pane in a window of its own: the Symbology pane, one of the fullest.
     let symbology_out = ("ui.pane.window", json!({"pane": "Symbology", "detached": true}));
