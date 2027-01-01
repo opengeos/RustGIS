@@ -25,6 +25,12 @@ fn said(s: &mut Session) -> usize {
     std::mem::take(&mut s.notices).iter().filter(|n| n.loss() == Some(LossCode::DroppedColorStops)).count()
 }
 
+/// Whether the interface can say each of a preset's notices in its own language: as a template, not
+/// a finished text.
+fn translatable(s: &Session) -> bool {
+    s.notices.iter().all(|n| n.translated(|key, _| key.to_string()).is_some_and(|t| t.contains("{label}")))
+}
+
 fn two() -> Value {
     json!([[200, "#4E7A52"], [900.5, "#C9C7A0"]])
 }
@@ -148,9 +154,13 @@ fn a_colorbar_draws_the_stops_colours_at_its_values() {
 /// Another band's values are in other units: the stops go with theirs, and it is said.
 #[test]
 fn stops_go_with_their_band() {
-    for (command, p) in
-        [("raster.symbology", json!({"type": "stretch", "band": 2})), ("raster.bands", json!({"red": 3, "green": 2, "blue": 1}))]
-    {
+    let more = json!([[1, "#000000"], [2, "#FFFFFF"]]);
+    for (command, p, left) in [
+        ("raster.symbology", json!({"type": "stretch", "band": 2}), None),
+        // Those given for the other band replace the layer's, which are lost all the same.
+        ("raster.symbology", json!({"type": "stretch", "band": 2, "stops": more}), Some((vec![1.0, 2.0], false))),
+        ("raster.bands", json!({"red": 3, "green": 2, "blue": 1}), None),
+    ] {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
         let bands = vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]];
         let r = Raster::new("three", 2, 1, bands, gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
@@ -160,7 +170,7 @@ fn stops_go_with_their_band() {
         let mut p = p;
         p["layer"] = json!(id);
         s.run(command, &p).unwrap();
-        assert_eq!((stops(&s, id), said(&mut s)), (None, 1), "{command}");
+        assert_eq!((stops(&s, id), said(&mut s)), (left, 1), "{command}");
     }
 }
 
@@ -181,7 +191,8 @@ fn stops_that_cant_be_read_are_refused_and_change_nothing() {
     let (mut s, id) = with_dem();
     let was = style(&s, id).clone();
     for (p, why) in [
-        (json!({"stops": [[1, "#000000"]]}), "2 to 64"),
+        (json!({"stops": [[1, "#000000"]]}), "2 to 64 stops, not 1"),
+        (json!({"stops": (0..100).map(|i| json!([i, "#000000"])).collect::<Vec<_>>()}), "2 to 64 stops, not 100"),
         (json!({"stops": [[2, "#000000"], [1, "#FFFFFF"]]}), "ascending"),
         (json!({"stops": [[1, "#000000"], [2, "#FFFFFF80"]]}), "[value, \"#RRGGBB\"]"),
         (json!({"stops": [[1, "#000000"], ["2", "#FFFFFF"]]}), "[value, \"#RRGGBB\"]"),
@@ -231,6 +242,7 @@ fn relief_presets_save_and_restore_stops() {
     assert_eq!(said(&mut s), 0);
     s.run("raster.symbology", &json!({"layer": id, "type": "shadedRelief", "stops": [[1, "#000000"], [2, "#FFFFFF"]]})).unwrap();
     s.run("raster.reliefPreset", &json!({"layer": id, "preset": "Tinted"})).unwrap();
+    assert!(translatable(&s));
     assert_eq!((stops(&s, id), said(&mut s)), (Some((vec![200.0, 900.5], true)), 1));
 
     // On a toned relief, the tones the stops take the place of are said once.
@@ -239,6 +251,14 @@ fn relief_presets_save_and_restore_stops() {
     s.run("raster.reliefPreset", &json!({"layer": id, "preset": "Tinted"})).unwrap();
     assert!(stops(&s, id).is_some());
     assert_eq!(s.notices.iter().map(|n| n.loss()).collect::<Vec<_>>(), [Some(LossCode::DroppedReliefColor)]);
+
+    // A preset's tones are left out on a layer with stops, and that is said.
+    s.run("raster.symbology", &json!({"layer": id, "type": "shadedRelief", "tones": {"flat": "#E8E0D0"}})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"layer": id, "save": "Toned"})).unwrap();
+    s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "stops": two()})).unwrap();
+    s.notices.clear();
+    s.run("raster.reliefPreset", &json!({"layer": id, "preset": "Toned"})).unwrap();
+    assert!(s.notices.iter().any(|n| n.text.contains("has color stops")) && translatable(&s));
 
     // Over a qualitative ramp, the relief is in the stops' colours, not said to be grey.
     s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "ramp": "Harbour", "stops": two()})).unwrap();

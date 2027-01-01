@@ -13,6 +13,7 @@
 use serde_json::{Map, Value, json};
 
 use super::ps;
+use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, Session};
 use rustgis_map::raster::RasterRenderer;
 
@@ -419,7 +420,10 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
     if stops_replaced {
         s.notify_loss(
             rustgis_data::loss::LossCode::DroppedColorStops,
-            format!("relief preset \"{label}\": the layer's colors at fixed values were replaced by the preset's").into(),
+            NoticeText::format(
+                "relief preset \"{label}\": the layer's colors at fixed values were replaced by the preset's",
+                [("label", label.to_string().into())],
+            ),
         );
     }
     // The light applied lacks them: a loss, with its code, though the preset keeps them.
@@ -447,13 +451,13 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
     if tones_left_out {
         s.notify_loss(
             rustgis_data::loss::LossCode::DroppedReliefColor,
-            match stops {
-                Some(_) => {
-                    format!("relief preset \"{label}\": its tones were left out, as the layer has color stops that color the relief")
-                }
-                None => format!("relief preset \"{label}\": its tones were left out, as the layer has a color ramp that colors the relief"),
-            }
-            .into(),
+            NoticeText::format(
+                match stops {
+                    Some(_) => "relief preset \"{label}\": its tones were left out, as the layer has color stops that color the relief",
+                    None => "relief preset \"{label}\": its tones were left out, as the layer has a color ramp that colors the relief",
+                },
+                [("label", label.to_string().into())],
+            ),
         );
     }
     if let Some(said) = &greyed {

@@ -4193,9 +4193,7 @@ impl RasterStops {
     /// Refuses too few or too many stops, a colour that isn't opaque, and values that aren't
     /// ascending as the raster's own numbers (`f32`), which they are compared as.
     pub fn new(at: Vec<(f64, Rgba)>, stepped: bool) -> Result<RasterStops, String> {
-        if !Self::COUNT.contains(&at.len()) {
-            return Err(format!("stops takes {} to {} stops, not {}", Self::COUNT.start(), Self::COUNT.end(), at.len()));
-        }
+        Self::check_count(at.len())?;
         if at.iter().any(|(v, _)| !(*v as f32).is_finite()) {
             return Err("a stop's value must be a finite number a raster can hold".into());
         }
@@ -4206,6 +4204,14 @@ impl RasterStops {
             return Err("a stop's colour must be opaque".into());
         }
         Ok(RasterStops { at, stepped })
+    }
+
+    /// Refuses a list of `n` stops that is too short or too long ([`Self::COUNT`]).
+    pub fn check_count(n: usize) -> Result<(), String> {
+        if Self::COUNT.contains(&n) {
+            return Ok(());
+        }
+        Err(format!("stops takes {} to {} stops, not {n}", Self::COUNT.start(), Self::COUNT.end()))
     }
 
     /// Each stop's value and colour, ascending.

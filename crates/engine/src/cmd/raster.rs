@@ -3408,7 +3408,7 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
             return Err("\"stops\" color a Stretch or a Shaded Relief: give one of them as \"type\"".into());
         }
         let stops_off = p.get("stops").is_some_and(Value::is_null);
-        stops_dropped = had_stops && stops.is_none() && !stops_off;
+        stops_dropped = had_stops && !keeps && !stops_off;
         // The layer's stretch waits under stops as its ramp does, "none" too, and is there again after them.
         let stretch_waits = (stops.is_some() || (had_stops && stops_off))
             && matches!(rl.style.renderer, RasterRenderer::Stretch { .. } | RasterRenderer::ShadedRelief { .. });
@@ -3980,9 +3980,9 @@ pub(crate) fn color_stops(p: &Value, current: Option<RasterStops>) -> Result<Opt
                 _ => None,
             };
             // Counted before they are read, so a huge list is refused as cheaply as a short one.
+            RasterStops::check_count(given.len())?;
             let read = given
                 .iter()
-                .take(RasterStops::COUNT.end() + 1)
                 .map(|v| pair(v).ok_or_else(|| "each of \"stops\" must be [value, \"#RRGGBB\"]: a number and an opaque color".to_string()));
             Some(read.collect::<Result<Vec<_>, _>>()?)
         }
