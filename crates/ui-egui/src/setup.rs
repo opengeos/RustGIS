@@ -89,8 +89,8 @@ pub struct SetupState {
     extensions: Rc<RefCell<BTreeSet<String>>>,
     /// Save Setup's window, while it is open.
     saving: Option<Saving>,
-    /// The parts no setup changes, where the shell saves no preferences.
-    mine: String,
+    /// The parts no setup changes, as last chosen, where the preference couldn't be saved.
+    mine: Option<String>,
 }
 
 struct Active {
@@ -206,7 +206,7 @@ fn open_built_in(app: &mut RustGisApp, id: &Value) -> Result<(), String> {
 
 /// The parts no setup changes. Read as they are saved, so another window's choice counts too.
 fn mine(app: &RustGisApp) -> Vec<&'static str> {
-    let saved = app.services.load_pref.as_ref().and_then(|load| load(MINE)).unwrap_or_else(|| app.setup.mine.clone());
+    let saved = app.setup.mine.clone().or_else(|| app.services.load_pref.as_ref()?(MINE)).unwrap_or_default();
     OWN_PARTS.into_iter().filter(|part| saved.split(',').any(|s| s == *part)).collect()
 }
 
@@ -215,10 +215,13 @@ fn set_mine(app: &mut RustGisApp, list: &Value) -> Result<(), String> {
     let known = |v: &Value| OWN_PARTS.into_iter().find(|part| v.as_str() == Some(*part));
     let parts: Option<Vec<&str>> = list.as_array().and_then(|list| list.iter().map(known).collect());
     let parts = parts.ok_or_else(|| i18n::fmt("mine is a list of: {names}", &[("names", &OWN_PARTS.join(", "))]))?;
-    app.setup.mine = parts.join(",");
+    let parts = parts.join(",");
     if let Some(save) = &app.services.save_pref {
-        save(MINE, &app.setup.mine);
+        save(MINE, &parts);
     }
+    // A browser may refuse to save it: the choice then lasts while the app is open.
+    let saved = app.services.load_pref.as_ref().and_then(|load| load(MINE));
+    app.setup.mine = (saved.as_ref() != Some(&parts)).then_some(parts);
     Ok(())
 }
 
@@ -944,7 +947,8 @@ fn save(app: &mut RustGisApp, p: &Value, path: Option<&str>) -> Result<Value, St
 }
 
 /// What the ribbon to save hides, when the command names the `tabs` and `groups` it shows (as a
-/// setup file does). A name that isn't here is refused: it would be lost from the file.
+/// setup file does). They stand in for the user's own ribbon: with only one of them, the other hides
+/// nothing. A name that isn't here is refused: it would be lost from the file.
 fn asked_ribbon(app: &RustGisApp, p: &Value) -> Result<Option<ribbon::HiddenOnRibbon>, String> {
     let given = ["tabs", "groups"].into_iter().filter_map(|k| p.get(k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone())));
     let interface: Map<String, Value> = given.collect();
@@ -958,7 +962,7 @@ fn asked_ribbon(app: &RustGisApp, p: &Value) -> Result<Option<ribbon::HiddenOnRi
     }
     let tabs = read.prefs.get("hidden_tabs").map(|t| t.split(',').filter(|t| !t.is_empty()).map(String::from).collect());
     let groups = read.prefs.get("hidden_groups").and_then(|t| serde_json::from_str(t).ok());
-    Ok(Some((tabs.unwrap_or_else(|| app.ui.hidden_tabs.clone()), groups.unwrap_or_else(|| app.ui.hidden_groups.clone()))))
+    Ok(Some((tabs.unwrap_or_default(), groups.unwrap_or_default())))
 }
 
 /// The tabs and groups that show with those `hidden`, as a setup file has them: a tab is among the

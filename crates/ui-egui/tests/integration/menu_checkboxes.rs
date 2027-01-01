@@ -776,7 +776,6 @@ fn the_setup_in_use_is_left_from_the_tab_row() {
     assert!(tab(&h, "Publish") && h.query_by_label("Setup Lesson 1").is_none());
 }
 
-/// Save Setup lists the parts and writes the ticked ones.
 /// Save Setup's tree of tabs and groups makes the setup's ribbon, and leaves the app's own as it is.
 #[test]
 fn save_setup_writes_the_tabs_and_groups_chosen_there() {
@@ -812,6 +811,7 @@ fn save_setup_writes_the_tabs_and_groups_chosen_there() {
     assert!(ui.hidden_tabs.is_empty() && ui.hidden_groups.is_empty(), "the ribbon is as it was");
 }
 
+/// Save Setup lists the parts and writes the ticked ones.
 #[test]
 fn save_setup_writes_the_ticked_parts() {
     use std::sync::{Arc, Mutex};

@@ -176,6 +176,46 @@ fn what_is_always_mine_holds_without_saved_preferences() {
     assert_eq!(app.ui.language, "de");
 }
 
+/// A choice the shell couldn't save (a browser with its storage full) still counts while the app is
+/// open, over the older one it has saved.
+#[test]
+fn what_is_always_mine_holds_when_it_cannot_be_saved() {
+    let mut app = RustGisApp::with_sample().with_services(crate::Services {
+        load_pref: Some(Box::new(|key| (key == super::MINE).then(String::new))),
+        save_pref: Some(Box::new(|_, _| {})),
+        ..Default::default()
+    });
+    app.ui.language = "de".into();
+    assert_eq!(app.run("ui.setup", json!({"mine": ["language"]})).unwrap()["mine"], json!(["language"]));
+    open(&mut app, lesson()).unwrap();
+    assert_eq!(app.ui.language, "de");
+}
+
+/// What the command names stands in for the user's own ribbon: a group they hide is in the file as
+/// shown, and with only tabs or only groups, nothing of the other kind is hidden.
+#[test]
+fn a_saved_ribbon_takes_nothing_from_the_users_own() {
+    let dir = std::env::temp_dir().join(format!("rustgis-setup-own-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lesson.rgissetup").display().to_string();
+    let mut app = started(&prefs(&[("hidden_tabs", "Edit"), ("hidden_groups", r#"[["Home","Inspect"]]"#)]));
+    assert_eq!(app.ui.hidden_groups.len(), 1);
+    let mut save = |p: Value| -> Value {
+        let mut p = p;
+        p["save"] = json!(path);
+        app.run("ui.setup", p).unwrap();
+        serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap()["interface"].clone()
+    };
+    let own = save(json!({}));
+    assert!(!own["tabs"].to_string().contains("Edit") && own["groups"].get("Home").is_some(), "{own}");
+    let tabs = save(json!({"tabs": ["Home", "Edit"]}));
+    assert_eq!((&tabs["tabs"], &tabs["groups"]), (&json!(["Home", "Edit"]), &json!({})));
+    let groups = save(json!({"groups": {"Style": ["Effects"]}}));
+    assert!(groups["tabs"].to_string().contains("Edit"), "{groups}");
+    assert_eq!(groups["groups"], json!({"Style": ["Effects"]}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The command saves the tabs and groups it is given, not the ribbon's; a name that isn't here, or
 /// tabs without the ribbon part, saves nothing.
 #[test]
