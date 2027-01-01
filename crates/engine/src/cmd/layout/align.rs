@@ -65,7 +65,8 @@ fn along(l: &Layout, id: u32, vertical: bool) -> (f64, f64) {
     if vertical { (y, h) } else { (x, w) }
 }
 
-// On the UI thread with no Cancel check: the work grows with the layout's elements (at most 500), never with data.
+// On the UI thread with no Cancel check: the work grows with the layout's element count (each name costs one scan of
+// them; saving and loading keep 500), never with data.
 /// Moves each element by its (id, shift) along the axis, puts profiles back beside their frames,
 /// and says the elements left out and the ones that now run off the page. Nothing moved is no step
 /// to undo.
