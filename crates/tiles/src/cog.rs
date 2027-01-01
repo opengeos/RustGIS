@@ -1779,8 +1779,14 @@ fn stats(
         }
     }
     if lon.0 > lon.1 || lat.0 > lat.1 {
-        done(Err(message_with_address(&url, "the GeoTIFF's corners aren't on the globe")));
-        return;
+        // An orthographic disk can lie wholly inside the image with none of its edges on the globe.
+        let extent = rustgis_data::raster::extent_of(&t, &transformer, full.width, full.height);
+        if extent.is_empty() {
+            done(Err(message_with_address(&url, "the GeoTIFF's corners aren't on the globe")));
+            return;
+        }
+        lon = (extent.min_x, extent.max_x);
+        lat = (extent.min_y, extent.max_y);
     }
     let bounds = [lon.0.max(-180.0), lat.0.max(-85.05), lon.1.min(180.0), lat.1.min(85.05)];
     let merc = {

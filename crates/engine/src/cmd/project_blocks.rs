@@ -26,6 +26,8 @@ pub(super) fn run(
         if !in_blocks::affordable(first_chunk) {
             return Err(budget_error("one input TIFF tile exceeds the memory budget"));
         }
+        // A window keeps native pixels and full-grid placement even where its own
+        // geographic extent is empty (for example, an orthographic raster's corner).
         let (first, first_held, _) = control::uncounted(|| reading.window([0, 0, 1, 1]))?;
         let source = &first.raster;
         let transform = first.grid.0;
@@ -216,8 +218,7 @@ impl Blocks<'_, '_> {
     fn palette_nodata(&self, w: u32, h: u32) -> Result<Option<f64>, String> {
         let nodata = self.template.nodata;
         let byte_nodata = nodata.filter(|v| cogwrite::PixelType::UInt8.holds_nodata(*v));
-        let named = self.template.bands.first().is_some_and(|b| !b.classes.is_empty());
-        let known = self.template.data_type == "UInt8" && (byte_nodata.is_some() || (!named && nodata.is_none()));
+        let known = self.template.data_type == "UInt8" && byte_nodata.is_some();
         if !matches!(self.template.color, ColorHint::Palette(_)) || known {
             return Ok(nodata);
         }

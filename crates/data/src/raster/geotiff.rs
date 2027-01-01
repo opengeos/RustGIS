@@ -3244,7 +3244,11 @@ fn read_image(
         }
         None => (w, h, overview),
     };
-    let mut r = Raster::new(name, w, h, bands, transform, crs, nodata, color, data_type)?;
+    let mut r = if span.is_some() {
+        Raster::new_window(name, w, h, bands, transform, crs, nodata, color, data_type, grid)?
+    } else {
+        Raster::new(name, w, h, bands, transform, crs, nodata, color, data_type)?
+    };
     r.white_is_zero = white_is_zero;
     r.sample_bits = sample_bits;
     r.overview = overview;

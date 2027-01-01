@@ -655,7 +655,7 @@ impl Method {
 /// whose centre falls in it. A cell no pixel centre falls in (a grid finer than the raster) takes
 /// the pixel under its centre. Outside cells use 0 in every band when alpha is present or
 /// added; otherwise they use explicit no-data. Without either, they use NaN for floating-point
-/// data, RGB data with more than three bands, or when any band has class names, else 0.
+/// data, palettes, RGB data with more than three bands, or when any band has class names, else 0.
 /// A three-band RGB image with neither alpha nor
 /// no-data gains an alpha band for see-through cells.
 pub fn project(r: &Raster, g: &Grid, method: Method, name: String) -> Result<Raster, String> {
@@ -1106,7 +1106,9 @@ impl Canvas {
         // Cells with no value: no-data where the raster has some. Colours with alpha are zero there.
         let clear = alpha_src.is_some() || add_alpha;
         let labelled = r.bands.iter().any(|b| !b.classes.is_empty());
-        let none = if picture || rgbi || labelled || r.data_type.starts_with("Float") { f32::NAN } else { 0.0 };
+        // An unnamed palette can use index zero too.
+        let palette = matches!(r.color, ColorHint::Palette(_));
+        let none = if picture || rgbi || labelled || palette || r.data_type.starts_with("Float") { f32::NAN } else { 0.0 };
         let outside = if clear { 0.0 } else { r.nodata.map_or(none, |d| d as f32) };
         let color = match (add_alpha, rgb) {
             (true, true) => ColorHint::Rgb { alpha: true },
@@ -1163,7 +1165,7 @@ impl Canvas {
 
     /// The output on `g`, keeping band labels and credits, and class names when values are preserved.
     fn finish(&self, r: &Raster, g: &Grid, bands: Vec<Vec<f32>>, method: Method, name: String) -> Result<Raster, String> {
-        let mut out = Raster::new(
+        let out = Raster::new(
             name,
             g.width as u32,
             g.height as u32,
@@ -1175,6 +1177,10 @@ impl Canvas {
             r.data_type.clone(),
         )
         .map_err(|e| e.to_string())?;
+        Ok(Self::with_metadata(out, r, method))
+    }
+
+    fn with_metadata(mut out: Raster, r: &Raster, method: Method) -> Raster {
         for (i, band) in out.bands.iter_mut().enumerate() {
             if let Some(source) = r.bands.get(i) {
                 band.copy_identity_from(source);
@@ -1189,7 +1195,7 @@ impl Canvas {
         out.white_is_zero = r.white_is_zero;
         out.sample_bits = r.sample_bits;
         out.keep_rounded_mark(r);
-        Ok(out)
+        out
     }
 }
 
@@ -1551,8 +1557,24 @@ impl<'a> BlockProjection<'a> {
     }
 
     pub fn template(&self, r: &Raster, name: String) -> Result<Raster, String> {
-        let g = Grid { width: 1, height: 1, ..*self.grid };
-        self.canvas.finish(r, &g, self.canvas.bands(1, 1)?, self.method, name)
+        let g = self.grid;
+        let transform = g.transform();
+        // The writer takes the true pixel placement from this template. Test its location
+        // against the full grid when the template pixel itself is outside the CRS domain.
+        let out = Raster::new_window(
+            name,
+            1,
+            1,
+            self.canvas.bands(1, 1)?,
+            transform,
+            g.crs,
+            r.nodata,
+            self.canvas.color.clone(),
+            r.data_type.clone(),
+            (transform, g.width as u32, g.height as u32),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Canvas::with_metadata(out, r, self.method))
     }
 
     fn source(&self, x: f64, y: f64) -> Option<(f64, f64)> {
@@ -1875,6 +1897,15 @@ mod tests {
     fn scan(w: u32, h: u32, bands: Vec<Vec<f32>>, color: ColorHint, data_type: &str) -> Raster {
         let gt = GeoTransform { origin_x: 0.0, origin_y: f64::from(h), pixel_width: 1.0, pixel_height: -1.0 };
         Raster::new("scan", w, h, bands, gt, Crs::LonLat, None, color, data_type).unwrap()
+    }
+
+    #[test]
+    fn block_projection_rejects_a_grid_outside_the_projection_domain() {
+        let source = scan(2, 2, vec![vec![1.0; 4]], ColorHint::Gray, "Float32");
+        let crs = Crs::parse("+proj=ortho +lat_0=0 +lon_0=0 +datum=WGS84 +units=m").unwrap();
+        let grid = Grid::snapped_for_stream(crs, [8_000_000.0, 0.0, 9_000_000.0, 1_000_000.0], (1000.0, 1000.0), (0.0, 0.0)).unwrap();
+        let projection = BlockProjection::new(&source, source.transform, (2, 2), &grid, Method::Sample(Resampling::Nearest)).unwrap();
+        assert!(projection.template(&source, "out".into()).unwrap_err().contains("location couldn't be worked out"));
     }
 
     fn opts(cell: Option<f64>, resampling: Resampling) -> Options {
