@@ -177,6 +177,15 @@ fn what_is_always_mine_holds_without_saved_preferences() {
     assert_eq!(app.ui.language, "de");
 }
 
+/// A part of a newer version's list stays in it when the user changes theirs here.
+#[test]
+fn what_a_newer_version_keeps_as_mine_stays() {
+    let saved = prefs(&[(super::MINE, "theme,font")]);
+    let mut app = started(&saved);
+    assert_eq!(app.run("ui.setup", json!({"mine": ["language"]})).unwrap()["mine"], json!(["language"]));
+    assert_eq!(saved.lock().unwrap()[super::MINE], "language,font");
+}
+
 /// A choice the shell couldn't save (a browser with its storage full) still counts while the app is
 /// open, over the older one it has saved.
 #[test]

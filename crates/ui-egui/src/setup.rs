@@ -206,8 +206,13 @@ fn open_built_in(app: &mut RustGisApp, id: &Value) -> Result<(), String> {
 
 /// The parts no setup changes. Read as they are saved, so another window's choice counts too.
 fn mine(app: &RustGisApp) -> Vec<&'static str> {
-    let saved = app.setup.mine.clone().or_else(|| app.services.load_pref.as_ref()?(MINE)).unwrap_or_default();
+    let saved = saved_mine(app);
     OWN_PARTS.into_iter().filter(|part| saved.split(',').any(|s| s == *part)).collect()
+}
+
+/// What [`mine`] is read from: names between commas, those of a newer version too.
+fn saved_mine(app: &RustGisApp) -> String {
+    app.setup.mine.clone().or_else(|| app.services.load_pref.as_ref()?(MINE)).unwrap_or_default()
 }
 
 /// Sets the parts no setup changes. The setup in use stays as it is.
@@ -215,8 +220,10 @@ fn set_mine(app: &mut RustGisApp, list: &Value) -> Result<(), String> {
     let known = |v: &Value| OWN_PARTS.into_iter().find(|part| v.as_str() == Some(*part));
     let parts: Option<Vec<&str>> = list.as_array().and_then(|list| list.iter().map(known).collect());
     let parts = parts.ok_or_else(|| i18n::fmt("mine is a list of: {names}", &[("names", &OWN_PARTS.join(", "))]))?;
-    // Each once, in one order.
-    let parts = OWN_PARTS.into_iter().filter(|part| parts.contains(part)).collect::<Vec<_>>().join(",");
+    // Each once, in one order, and after them those only a newer version knows, which stay.
+    let was = saved_mine(app);
+    let newer = was.split(',').filter(|part| !part.is_empty() && !OWN_PARTS.contains(part));
+    let parts = OWN_PARTS.into_iter().filter(|part| parts.contains(part)).chain(newer).collect::<Vec<_>>().join(",");
     if let Some(save) = &app.services.save_pref {
         save(MINE, &parts);
     }
@@ -472,7 +479,8 @@ fn own_pref(app: &RustGisApp, key: &str) -> Option<String> {
     app.setup.own.as_ref().and_then(|(load, _)| load.as_ref()).and_then(|load| load(key))
 }
 
-/// Reads the settings of `setup`, but for the parts that are `mine`.
+/// Reads the settings of `setup`, except the parts that are `mine`: those are only noted in
+/// `read.mine`.
 fn read_settings(app: &RustGisApp, read: &mut Read, setup: &Value, mine: &[&'static str]) {
     let Some(settings) = part(read, setup, "settings") else { return };
     for (key, value) in settings {
