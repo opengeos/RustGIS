@@ -9813,8 +9813,11 @@ mod tests {
     fn the_popup_grip_follows_a_popup_that_overflowed_while_narrowing() {
         let mut attrs = serde_json::Map::new();
         attrs.insert("name".into(), json!("Wrapped"));
+        // Long enough that the narrow rows reach well past the 40px the drag adds, also in a font with
+        // lower lines (macOS): at two lines each, they ended 3px short of it there.
+        let long = "a value that fits on one line of a wide popup and takes several in a narrow one, enough for the popup to grow by all of the drag";
         for i in 0..6 {
-            attrs.insert(format!("field_{i}"), json!("a value that fits on one line of a wide popup and takes several in a narrow one"));
+            attrs.insert(format!("field_{i}"), json!(long));
         }
         for by in [-10.0, 10.0] {
             let mut h = popup_harness(vec2(1200., 700.), Value::Object(attrs.clone()));
