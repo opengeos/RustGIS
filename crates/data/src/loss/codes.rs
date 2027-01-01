@@ -2,6 +2,13 @@
 // Optional guide-only fields mark inline code in the meaning, add a note before
 // the context or extend the action. Run cargo xtask loss-guide after editing.
 loss_codes! {
+    DroppedCatalogLink => (
+        "dropped.catalog-link",
+        Dropped,
+        "A STAC catalog link was left out because its address was missing or unusable, or the catalog was not allowed to reach it.",
+        "Check the catalog's links. Use short, valid HTTP or HTTPS addresses that the catalog is allowed to reach.",
+        "listing collections, searching a static STAC catalog or browsing a saved STAC connection.",
+    ),
     DroppedLegend => (
         "dropped.legend",
         Dropped,
@@ -396,10 +403,59 @@ loss_codes! {
         "To draw one, set the layer's Shadow or Glow in RustGIS (its Effects); for an effect RustGIS has none of, change the source style to a drop shadow or an outer glow on its renderer.",
         "importing a QGIS project or style with draw effects (`.qgs`, `.qgz`, `.qml`).",
     ),
+    DroppedArcgisSetting => (
+        "dropped.arcgis-setting",
+        Dropped,
+        "Unsupported properties or objects were left out of the ArcGIS Pro import.",
+        "Check the named item in the source document and simplify it before importing again.",
+        "opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.",
+    ),
+    DroppedArcgisLayer => (
+        "dropped.arcgis-layer",
+        Dropped,
+        "Unsupported layers or data connections were left out of the ArcGIS Pro import.",
+        "Check the named item in the source document and simplify it before importing again.",
+        "opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.",
+    ),
+    DroppedArcgisPopup => (
+        "dropped.arcgis-popup",
+        Dropped,
+        "Layer pop-ups were left out of the ArcGIS Pro import.",
+        "Check the named item in the source document and simplify it before importing again.",
+        "opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.",
+    ),
+    DroppedArcgisExpression => (
+        "dropped.arcgis-expression",
+        Dropped,
+        "Expressions outside the supported field and concatenation syntax were left out of the ArcGIS Pro import.",
+        "Check the named item in the source document and simplify it before importing again.",
+        "opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.",
+    ),
+    DroppedArcgisSymbol => (
+        "dropped.arcgis-symbol",
+        Dropped,
+        "Unsupported symbols or drawing settings were left out of the ArcGIS Pro import.",
+        "Check the named item in the source document and simplify it before importing again.",
+        "opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.",
+    ),
+    ApproximatedArcgisSymbol => (
+        "approximated.arcgis-symbol",
+        Approximated,
+        "The ArcGIS Pro symbol was drawn with the nearest available shape, size or colour.",
+        "Check the layer in Symbology and adjust its appearance.",
+        "opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.",
+    ),
+    ApproximatedArcgisSetting => (
+        "approximated.arcgis-setting",
+        Approximated,
+        "An ArcGIS Pro map or layer setting was adjusted during import, such as transparency outside the supported range.",
+        "Compare the named layer with the source map and adjust its appearance if needed.",
+        "opening an ArcGIS Pro layer or map file with `project.importArcgisPro`.",
+    ),
     DroppedQgisExport => (
         "dropped.qgis-export",
         Dropped,
-        "A layer's look was exported as a QGIS style (.qml) without part of it: settings a style written by RustGIS doesn't hold yet (label callouts, other places tried round a point and every label drawn where they crowd, labels moved by hand, which QGIS keeps beside its style, classes of an empty value, diagrams, colours, outline widths and angles from expressions (and a field's angle under one) on a marker of several marks, colours and widths from expressions (widths by a field's range of values too) on a line of several strokes or a polygon of several fills, sizes from fields or expressions on marks of no size or of a symbol of no size, and masks), that a QGIS style doesn't hold (definition queries, which QGIS keeps on the layer as its filter rather than in its style, time windows, and the heading over a layer's classes in the Layers pane), that QGIS has no setting for (hexagon and square bins, display filters, draw priority, an extrusion's base and its walls facing away, labels' viewing distances, two lines or smaller sizes tried where a label doesn't fit, an order by expression, room kept round a label, duplicates left out, crowded labels moved apart, labels curved along or turned square to another layer's lines, names fitted to their lines, and other places tried along a line or inside a polygon), that a QGIS style can't keep undrawn (Merge features or Fill outside polygons, a heat map, clusters or displacement on a layer that isn't of points, clusters or displacement under a heat map, or an extrusion on a layer that isn't of polygons, or sizes, fill colours and angles from fields or expressions on layers RustGIS doesn't draw them on, each kept but not drawn), or that a QGIS renderer can't hold (an extrusion of a layer with classes or proportional symbols, in degrees, or of a height QGIS's 2.5D renderer can't take, written flat, and the point symbols kept under a heat map).",
+        "A layer's look was exported as a QGIS style (.qml) without part of it: settings a style written by RustGIS doesn't hold yet (label callouts, other places tried round a point and every label drawn where they crowd, labels moved by hand, which QGIS keeps beside its style, classes of an empty value, diagrams, colours, outline widths and angles from expressions (and a field's angle under one) on a marker of several marks, colours and widths from expressions (widths by a field's range of values too) on a line of several strokes or a polygon of several fills, sizes from fields or expressions on marks of no size or of a symbol of no size, and masks), that a QGIS style doesn't hold (definition queries, which QGIS keeps on the layer as its filter rather than in its style, time windows, and the heading over a layer's classes in the Layers pane), that QGIS has no setting for (hexagon and square bins, display filters, draw priority, an extrusion's base and its walls facing away, labels' viewing distances, two lines or smaller sizes tried where a label doesn't fit, an order by expression, room kept round a label, duplicates left out, crowded labels moved apart, labels curved along or turned square to another layer's lines, names fitted to their lines, labels that slide along their lines when dragged, and other places tried along a line or inside a polygon), that a QGIS style can't keep undrawn (Merge features or Fill outside polygons, a heat map, clusters or displacement on a layer that isn't of points, clusters or displacement under a heat map, or an extrusion on a layer that isn't of polygons, or sizes, fill colours and angles from fields or expressions on layers RustGIS doesn't draw them on, each kept but not drawn), or that a QGIS renderer can't hold (an extrusion of a layer with classes or proportional symbols, in degrees, or of a height QGIS's 2.5D renderer can't take, written flat, and the point symbols kept under a heat map).",
         "Set what was left out again in QGIS after loading the style, or keep the layer's own look in a RustGIS project, which holds all of it.",
         "exporting a layer's style as a QGIS style (**Export QGIS Style…** in the Symbology pane, `style.exportQgis`).",
         code: [".qml"],
@@ -613,9 +669,9 @@ loss_codes! {
     DroppedLayer => (
         "dropped.layer",
         Dropped,
-        "A layer or a basemap was left out of a map published to a server, because the server can't show it, doesn't host its tiles or has no matching basemap.",
-        "Publish the layer's data on its own, add the tiles to the map on the server, or pick a basemap the server offers there.",
-        "publishing a map to GeoLens (`share.analyzeGeoLens` and\n`share.publishGeoLens` with `\"target\": \"webMap\"`) when it has a graphics layer, a raster whose data\ncan't be read, a web tile layer, a layer with no features, or a basemap the server doesn't offer. The notice\nnames up to ten omitted parts. The command result's `loss` field lists them all.",
+        "A layer or a basemap was left out of a map published to a server, because the server can't show it, doesn't host its tiles or has no matching basemap; or a layer asked for by name couldn't be drawn in an exported picture, wholly transparent, outside its scale or zoom range there, off its date or with data that can't be read.",
+        "Publish the layer's data on its own, add the tiles to the map on the server, or pick a basemap the server offers there. For a picture, lower the layer's transparency, widen its scale or zoom range, export the picture larger, or repair or replace its file.",
+        "publishing a map to GeoLens (`share.analyzeGeoLens` and\n`share.publishGeoLens` with `\"target\": \"webMap\"`) when it has a graphics layer, a raster whose data\ncan't be read, a web tile layer, a layer with no features, or a basemap the server doesn't offer. The notice\nnames up to ten omitted parts. The command result's `loss` field lists them all. Also exporting a block diagram\n(`map.exportBlock`) with a layer in `\"layers\"` that the texture can't draw.",
     ),
     DroppedTable => (
         "dropped.table",

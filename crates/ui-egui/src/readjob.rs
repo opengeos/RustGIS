@@ -560,6 +560,7 @@ fn run_presented(
                 | "raster.scaled"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
+                | "layer.styleRoads"
                 | "analysis.lineOfSight"
                 | "profile.create"
                 | "profile.autoComplete"
@@ -745,6 +746,7 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
             | "data.profile"
             | "data.explore"
             | "layer.sizeBy"
+            | "layer.styleRoads"
             | "analysis.route"
             | "analysis.simulate"
     )
@@ -886,7 +888,9 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "analysis.route") => tl_raw!("Network Analysis"),
         (true, "analysis.simulate") => tl_raw!("Simulation"),
         (true, "labels.report") => tl_raw!("Label Report"),
+        (true, "map.suggestScaleRanges") => tl_raw!("Suggest Visibility Ranges"),
         (true, "layer.sizeBy") => tl_raw!("Size by Field"),
+        (true, "layer.styleRoads") => tl_raw!("Roads by Type"),
         (true, "cache.fill" | "cache.auto") => tl_raw!("Fill Cache"),
         (true, "plugin.prepare") => tl_raw!("Prepare Plugin Environment"),
         (true, "zarr.reduce") => tl_raw!("Summarise Zarr Over Time"),
@@ -905,6 +909,7 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "style.apply") => tl_raw!("Apply Style"),
         (true, "layer.pasteSymbology") => tl_raw!("Paste Symbology"),
         (true, "style.importQgis") => tl_raw!("Import QGIS Style"),
+        (true, "project.importArcgisPro") => tl_raw!("Import ArcGIS Pro Layers"),
         (true, "project.importQgis") => tl_raw!("Import QGIS Project"),
         (true, "service.add") => tl_raw!("Add Service Layer"),
         (true, "service.layers") => tl_raw!("List Service Layers"),
@@ -1012,7 +1017,14 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
     // project-wide, and sign-in and a plugin's environment own no map.
     if !matches!(
         asked.command,
-        "project.importQgis" | "project.open" | "offline.keepRows" | "ee.signIn" | "cache.fill" | "cache.auto" | "plugin.prepare"
+        "project.importArcgisPro"
+            | "project.importQgis"
+            | "project.open"
+            | "offline.keepRows"
+            | "ee.signIn"
+            | "cache.fill"
+            | "cache.auto"
+            | "plugin.prepare"
     ) && app.session.map().instance_id() != asked.map
     {
         return Err(Gone::Map);
@@ -3860,6 +3872,22 @@ mod tests {
         app.reads.fail_spawn = true;
         let error = app.run_by_user("labels.report", json!({"layer": "Cities"})).unwrap_err();
         assert!(error.contains("background worker could not start"), "{error}");
+    }
+
+    #[test]
+    fn suggested_scale_ranges_are_measured_on_the_worker_and_change_nothing() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let layers = app.session.map().layers.len();
+        let (mark, undo) = (app.session.notice_mark(), app.session.undo_depth());
+        let started = app.run_by_user("map.suggestScaleRanges", Value::Null).unwrap();
+        assert_eq!(started["started"], "Suggest Visibility Ranges");
+        landed(&mut app, 60);
+        let said = app.session.notices_since(mark);
+        let end = format!("of {layers} layers");
+        assert!(said.iter().any(|n| n.text.starts_with("Suggest Visibility Ranges: ") && n.text.ends_with(&end)), "{said:?}");
+        assert_eq!(app.session.undo_depth(), undo);
+        assert!(app.session.map().layers.iter().all(|l| l.min_scale.is_none() && l.max_scale.is_none()));
     }
 
     #[test]

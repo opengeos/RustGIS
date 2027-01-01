@@ -119,6 +119,7 @@ mod problemreport;
 mod profilelayout;
 mod publicationwizard;
 mod readbudgetui;
+mod roadtypes;
 mod scalelistui;
 mod setup;
 #[cfg(not(target_arch = "wasm32"))]
@@ -379,7 +380,7 @@ impl PickKept {
         match purpose {
             "text" => ui.pending_csv = self.csv,
             "shapefile" => ui.pending_shapefile = self.shapefile,
-            "item" | "geolibre" | "qgisProject" | "ramp" | "video" => ui.pending_open = self.open,
+            "item" | "geolibre" | "arcgisProject" | "qgisProject" | "ramp" | "video" => ui.pending_open = self.open,
             "picture" => {
                 ui.pending_layout_picture = self.layout_picture;
                 ui.pending_layout_picture_for = self.layout_picture_for;
@@ -475,7 +476,7 @@ pub const MARKER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "svg"];
 
 /// Extensions offered when opening a project, shared between desktop (`ui.open`) and browser
 /// (`purpose == "project"`).
-pub const PROJECT_EXTS: &[&str] = &["rgis", "rgisx", "rgispkg", "rgisfield", "qgs", "qgz", "geolibre", "json"];
+pub const PROJECT_EXTS: &[&str] = &["rgis", "rgisx", "rgispkg", "rgisfield", "qgs", "qgz", "lyrx", "mapx", "geolibre", "json"];
 
 /// ArcGIS packages, which the desktop's Add Data and Open Project unpack and add the data of
 /// (#4159); the browser has no folder to unpack them to.
@@ -574,6 +575,7 @@ const OPEN_ITEMS: &[(&str, &str, &[&str], &str, &str)] = &[
     ("ramps", "ramp.add", &["rgisramp", "xml", "qml", "txt", "clr", "cpt"], "Colour ramps (RustGIS, QGIS, GDAL, GMT)", "ramp"),
     ("importStyles", "style.import", &["rgislyr", "rgismap", "rgis", "rgisx"], "RustGIS layers, maps and projects", "item"),
     ("geolibreProject", "project.importGeolibre", GEOLIBRE_EXTS, "GeoLibre project", "geolibre"),
+    ("arcgisProject", "project.importArcgisPro", &["lyrx", "mapx"], "ArcGIS Pro layers", "arcgisProject"),
     ("qgisProject", "project.importQgis", &["qgs", "qgz"], "QGIS project", "qgisProject"),
     ("qgisStyle", "style.importQgis", &["qml"], "QGIS layer style", "item"),
     ("template", "project.fromTemplate", &["rgistemplate"], "RustGIS project template", "item"),
@@ -2415,6 +2417,8 @@ pub struct RustGisApp {
     pub dialogs: dialogs::Dialogs,
     /// The Query tab's preview and the last UI pass that requested it.
     definition_query_count: Option<(u64, matchcount::Count)>,
+    /// Whether the active layer has road types, which the Symbology pane offers a style for.
+    road_types: roadtypes::Look,
     pub gp: panes::GpForm,
     /// While a command runs whose file is offered as a download ([`Self::run_offering`]): what is
     /// said once the host takes it.
@@ -2651,6 +2655,16 @@ fn sync_state_said(app: &mut RustGisApp, landed: Landed) {
         _ => i18n::fmt("{layer} was edited, and {file} changed, since the layer was read from it ({parts})", &args),
     };
     app.session.notify(text, false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn scale_ranges_said(app: &mut RustGisApp, landed: Landed) {
+    let Landed::Ran(Ok(v)) = landed else { return };
+    let rows = v.get("layers").and_then(Value::as_array);
+    let suggested = rows.into_iter().flatten().filter(|r| r.get("suggested").is_some_and(Value::is_number)).count();
+    let layers = rows.map_or(0, Vec::len);
+    let args = [("suggested", &*suggested.to_string()), ("layers", &*layers.to_string())];
+    app.session.notify(i18n::fmt("Suggest Visibility Ranges: a range for {suggested} of {layers} layers", &args), false);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2891,6 +2905,7 @@ impl RustGisApp {
             map: mapview::MapView::default(),
             dialogs: dialogs::Dialogs::default(),
             definition_query_count: None,
+            road_types: Default::default(),
             gp: panes::GpForm::default(),
             offering: None,
             #[cfg(test)]
@@ -4109,7 +4124,9 @@ impl RustGisApp {
         let lower = name.to_ascii_lowercase();
         // A project import picked in an embedded session is refused whatever the file is called:
         // a GeoLibre or QGIS project named `map.json` would otherwise pass the name gate below.
-        if self.embedded && matches!(self.ui.pending_open, Some("project.importGeolibre" | "project.importQgis")) {
+        if self.embedded
+            && matches!(self.ui.pending_open, Some("project.importGeolibre" | "project.importQgis" | "project.importArcgisPro"))
+        {
             self.ui.pending_open = None;
             let error = tl!("Embedded sessions open peer project JSON only").to_string();
             self.session.notify(error.clone(), true);
@@ -4121,6 +4138,7 @@ impl RustGisApp {
             && (rustgis_engine::project::is_project_file(name)
                 || rustgis_engine::map::geolibre::is_project_file(name)
                 || is_qgis_project_file(&lower)
+                || rustgis_engine::map::cim::is_file(&lower)
                 || lower.ends_with(".rgispkg"))
         {
             self.ui.pending_open.take();
@@ -4143,6 +4161,8 @@ impl RustGisApp {
         let item = [
             (".geolibre", "project.importGeolibre"),
             (".geolibre.json", "project.importGeolibre"),
+            (".lyrx", "project.importArcgisPro"),
+            (".mapx", "project.importArcgisPro"),
             (".qgs", "project.importQgis"),
             (".qgz", "project.importQgis"),
             (".rgismap", "map.import"),
@@ -4324,7 +4344,7 @@ impl RustGisApp {
             p if p.starts_with("georefPoints:") => {
                 analysispane::georef_points_cancelled(self, p.strip_prefix("georefPoints:").unwrap_or_default());
             }
-            "item" | "geolibre" | "qgisProject" | "ramp" | "video" => self.ui.pending_open = None,
+            "item" | "geolibre" | "arcgisProject" | "qgisProject" | "ramp" | "video" => self.ui.pending_open = None,
             "picture" => {
                 self.ui.pending_layout_picture = false;
                 self.ui.pending_layout_picture_for = None;
@@ -4519,7 +4539,7 @@ impl RustGisApp {
                     dialogs::add_dxf_file(self, q)
                 }
             }
-            "item" | "geolibre" | "qgisProject" | "ramp" => {
+            "item" | "geolibre" | "arcgisProject" | "qgisProject" | "ramp" => {
                 let Some(cmd) = self.ui.pending_open.take() else { return Ok(Value::Null) };
                 if cmd == "model.import" {
                     modeldesigner::import_path(self, path);
@@ -5536,7 +5556,43 @@ impl RustGisApp {
             annotation::show_grid_result(self, Landed::Ran(result.clone()));
             return result;
         }
-        self.run(id, params)
+        // What is made in a pane is shown there, as the pane's own button does: asked for from
+        // Command Search or a key, a new task or notebook would otherwise be made out of sight.
+        let pane = match id {
+            "task.new" => Some(RightPane::Tasks),
+            "report.new" => Some(RightPane::Report),
+            "presentation.new" => Some(RightPane::Presentation),
+            "notebook.new" => Some(RightPane::Notebook),
+            _ => None,
+        };
+        match pane {
+            Some(pane) => self.run_in_pane(id, params, pane),
+            None => self.run(id, params),
+        }
+    }
+
+    /// Runs `id`, which makes an item, and opens `pane` on it. The task whose step is being edited
+    /// stays the one shown, so that what is typed isn't lost: the new one is in the pane's list.
+    fn run_in_pane(&mut self, id: &str, params: Value, pane: RightPane) -> rustgis_engine::CmdResult {
+        let made = self.run(id, params)?;
+        // The other panes show the project's active item, which the new one is.
+        if pane == RightPane::Tasks
+            && let Some(task) = made.get("task").and_then(Value::as_str)
+        {
+            if self.ws.task_edit.is_some() {
+                self.session.notify(
+                    crate::i18n::fmt(
+                        "Created {task}. The step you are editing stays open. Choose the new task in the list.",
+                        &[("task", task)],
+                    ),
+                    false,
+                );
+            } else {
+                workspacepanes::show_task(self, task);
+            }
+        }
+        self.ui.open_right(pane);
+        Ok(made)
     }
 
     /// Asks for plugin command `id`, which may wait for a server: the window says so first
@@ -5564,6 +5620,10 @@ impl RustGisApp {
     /// Reconciles UI handles (active edit drags, annotations, pending symbology pick, table views)
     /// with the current session after a command or peer project replacement.
     fn sync_after_session_change(&mut self) {
+        // Removing the last task must retire its draft before another can reuse its name.
+        if !self.ws.task.is_empty() && !self.session.project.tasks.iter().any(|t| t.name == self.ws.task) {
+            workspacepanes::show_task(self, "");
+        }
         // Nested commands (including scripts) can replace rows too; never retarget a chosen
         // vertex or held gesture to the replacement feature at the same row.
         crate::vertexedit::cancel_stale_drag(self);
@@ -5809,7 +5869,7 @@ impl RustGisApp {
                 // Before the routes below start them (an export, a queued read or table edit, a
                 // workflow tool): each would change the project the open replaces. Selecting by
                 // radius is declared to change it but only selects, which is fine meanwhile.
-                if matches!(id, "service.add" | "layer.repairSource" | "project.importQgis")
+                if matches!(id, "service.add" | "layer.repairSource" | "project.importQgis" | "project.importArcgisPro")
                     || (id != "select.byRadius" && rustgis_engine::cmd::spec(id).is_some_and(changes_project))
                 {
                     return Err(self.refused_while_opening(id));
@@ -5978,8 +6038,8 @@ impl RustGisApp {
             if id == "raster.measure" && rustgis_engine::cmd::imagery::measure_reads_ahead(&self.session, &params) {
                 return readjob::run(self, "raster.measure", params);
             }
-            if id == "layer.sizeBy" {
-                return readjob::run(self, "layer.sizeBy", params);
+            if let Some(command) = ["layer.sizeBy", "layer.styleRoads"].into_iter().find(|command| *command == id) {
+                return readjob::run(self, command, params);
             }
             // Preparing every layer's geometry goes over all of it, a plugin's Python and packages
             // are downloaded, and a Zarr summary reads a slice a date: on that thread too, with
@@ -6062,6 +6122,9 @@ impl RustGisApp {
             }
             // Importing a project reads its files and asks its services for their layers: on a copy
             // of the session on a thread of its own, with progress and Cancel (#2476).
+            if id == "project.importArcgisPro" {
+                return readjob::run(self, "project.importArcgisPro", params);
+            }
             if id == "project.importQgis" {
                 return readjob::run(self, "project.importQgis", params);
             }
@@ -6114,6 +6177,11 @@ impl RustGisApp {
                 let params = if params.is_null() { json!({}) } else { params };
                 return readjob::run_then(self, "labels.report", params, Some(label_report_said));
             }
+            // It measures every feature of the layers (#6287).
+            if id == "map.suggestScaleRanges" {
+                let params = if params.is_null() { json!({}) } else { params };
+                return readjob::run_then(self, "map.suggestScaleRanges", params, Some(scale_ranges_said));
+            }
         }
         // While a project is read to open, the one it replaces doesn't change: what changed would
         // be lost, or keep the open from landing. Looking around, Add Data (which waits for the
@@ -6151,20 +6219,29 @@ impl RustGisApp {
         }
         let mark = self.session.notice_mark();
         let ahead = rustgis_engine::cmd::reads::read_ahead(&mut self.session, "identify", params).inspect_err(|error| {
-            // The last click's answer isn't this one's: it closes, as Explore's does.
-            self.map.popup = None;
+            // A failed read is a blank place, as an Explore click's is: an unpinned pop-up
+            // closes, a pinned one stays, and an older candidate lets go.
+            if !self.map.popup_pinned {
+                self.map.popup = None;
+            }
+            self.map.clear_pending_identify();
             self.command_failed("identify", error, mark);
         })?;
         let info = ahead.identify_candidates().cloned().unwrap_or(Value::Null);
         let coord = |key| params.get(key).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
         if let (false, Some(lon), Some(lat)) = (info.is_null(), coord("lon"), coord("lat")) {
-            let map = self.session.project.active_map;
-            let mut popup = mapview::Popup::new(info.clone(), rustgis_engine::geom::Coord::new(lon, lat), map, self.session.opened);
-            popup.capture_layers(self.session.map());
-            self.map.popup = Some(popup);
-            mapview::start_pixel_read(self, ahead);
+            // As an Explore click's installation: a real feature replaces the pop-up, a WMS-only
+            // ask waits in the background while a pinned pop-up shows, and a newer Identify
+            // invalidates an older blank click's hidden candidate. The command never owns the
+            // selection, as it always has — not even here, where embedding pages may run it.
+            mapview::install_identify(self, info.clone(), rustgis_engine::geom::Coord::new(lon, lat), ahead, false);
         } else {
-            self.map.popup = None;
+            // A blank place: an unpinned pop-up closes; while pinned it stays, as an Explore
+            // click's. A newer Identify also lets go of an older click's hidden candidate.
+            if !self.map.popup_pinned {
+                self.map.popup = None;
+            }
+            self.map.clear_pending_identify();
         }
         Ok(info)
     }
@@ -8461,11 +8538,7 @@ impl RustGisApp {
                 }
             }
             "ui.newReport" => {
-                let r = self.run("report.new", Value::Null);
-                if r.is_ok() {
-                    self.ui.open_right(RightPane::Report);
-                }
-                return r;
+                return self.run_in_pane("report.new", Value::Null, RightPane::Report);
             }
             "ui.reportLayoutFile" => {
                 if let Some(open) = &self.services.open_async {
@@ -8680,7 +8753,13 @@ impl RustGisApp {
                     .map(|&(_, cmd, exts, label, purpose)| (cmd, exts, label, purpose))
                     .ok_or_else(|| format!("unknown item '{kind}'"))?;
                 if let Some(open) = &self.services.open_async {
-                    self.ui.pending_open = Some(cmd);
+                    // Browser layer and map documents route by extension. With no pending
+                    // command, cancelling the picker cannot redirect a later drag and drop.
+                    let routes_by_extension = cfg!(target_arch = "wasm32") && matches!(purpose, "arcgisProject" | "qgisProject");
+                    if routes_by_extension && self.embedded {
+                        return Err(tl!("Embedded sessions open peer project JSON only").to_string());
+                    }
+                    self.ui.pending_open = (!routes_by_extension).then_some(cmd);
                     if let Some(snapshot) = &self.services.open_options {
                         snapshot(&self.ui);
                     }
@@ -8855,9 +8934,7 @@ impl RustGisApp {
                             self.session.say(left_out);
                         }
                         if let Some(task) = r.get("task").and_then(Value::as_str) {
-                            self.ws.task = task.to_string();
-                            self.ws.task_step = 0;
-                            self.ws.task_edit = None;
+                            workspacepanes::show_task(self, task);
                             self.ws.task_editing = true;
                         }
                         self.ui.open_right(RightPane::Tasks);
@@ -8966,11 +9043,7 @@ impl RustGisApp {
                 } else {
                     ("notebook.new", RightPane::Notebook)
                 };
-                let r = self.run(cmd, Value::Null);
-                if r.is_ok() {
-                    self.ui.open_right(pane);
-                }
-                return r;
+                return self.run_in_pane(cmd, Value::Null, pane);
             }
             "ui.presentationPicture" => {
                 if let Some(open) = &self.services.open_async {
@@ -9827,7 +9900,7 @@ impl RustGisApp {
             if file.is_some_and(rustgis_engine::map::geolibre::is_project_file)
                 || file.is_some_and(|f| {
                     let f = f.to_ascii_lowercase();
-                    f.ends_with(".rgispkg") || is_qgis_project_file(&f)
+                    f.ends_with(".rgispkg") || is_qgis_project_file(&f) || rustgis_engine::map::cim::is_file(&f)
                 })
             {
                 return Err(tl!("Embedded sessions open peer project JSON only").into());
@@ -12212,6 +12285,7 @@ impl RustGisApp {
         holdwatch::step(self, || tl_raw!("split map window"), |app| splitwindow::show(app, &ctx));
         // After every place the Layer Properties pane is drawn, its window included: a count no
         // pane drew this frame is dropped.
+        self.road_types.frame();
         if self.definition_query_count.as_ref().is_some_and(|(pass, _)| *pass != ctx.cumulative_pass_nr()) {
             self.definition_query_count = None;
         }
@@ -17882,6 +17956,15 @@ mod peer_output_tests {
         for ext in std::iter::once(&"rgislayout").chain(modeldesigner::MODEL_EXTS.iter()) {
             assert!(ITEM_EXTS.contains(ext), "ITEM_EXTS is missing .{ext}");
         }
+    }
+
+    #[test]
+    fn arcgis_documents_from_the_browser_picker_open_as_maps() {
+        let text=br#"{"type":"CIMLayerDocument","layerDefinitions":[{"type":"CIMFeatureLayer","name":"Towns","featureTable":{"type":"CIMFeatureTable"}}]}"#;
+        let mut app = RustGisApp::new(Session::new(Project::default()));
+        app.open_bytes_with("Towns.LYRX", text, None).unwrap();
+        assert!(app.session.map().layer_by_name("Towns").is_some());
+        assert_eq!(rustgis_engine::project::open_command("Towns.MAPX"), "project.importArcgisPro");
     }
 
     /// Opening a `.qgs` or `.qgz` file from bytes without a pending picker command (as browser

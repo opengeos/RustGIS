@@ -139,6 +139,7 @@ mod plugin_summaries;
 
 #[path = "tests/heat_map.rs"]
 mod heat_map;
+mod heights_grid_notices;
 mod inverted_polygons;
 mod keyframe_turn;
 mod label_convert_callout;
@@ -150,6 +151,7 @@ mod label_priority;
 mod label_repel;
 mod label_report;
 mod label_shrink;
+mod label_slid;
 mod label_stack;
 mod line_arrows;
 mod line_gradients;
@@ -160,6 +162,7 @@ mod merged_features;
 mod point_clusters;
 #[path = "tests/point_displacement.rs"]
 mod point_displacement;
+mod roads;
 
 #[path = "tests/georeference_save.rs"]
 mod georeference_save;
@@ -244,6 +247,7 @@ mod scopes_and_redaction;
 mod deferred_rasters;
 #[path = "tests/engine_guards.rs"]
 mod engine_guards;
+mod scale_ranges;
 mod scaled_in_place;
 #[path = "tests/tiled_files.rs"]
 mod tiled_files;
