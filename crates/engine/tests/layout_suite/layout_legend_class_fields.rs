@@ -324,6 +324,32 @@ fn a_drawn_layer_comes_before_a_hidden_one_of_its_name() {
     }
 }
 
+/// The layer drawn is the one the frame's map theme shows, whatever the map shows.
+#[test]
+fn the_frames_theme_says_which_layer_is_drawn() {
+    for (shown, ks) in [("Units", "Shale"), ("More", "Second")] {
+        let (mut s, legend) = units();
+        let more = "x,y,unit,name\n1,1,Ks,Second\n";
+        s.run("layer.addDataText", &json!({"fileName": "more.csv", "text": more, "name": "More"})).unwrap();
+        s.run("layer.symbology", &json!({"layer": "More", "type": "unique", "field": "unit"})).unwrap();
+        for of_theme in [true, false] {
+            for l in s.map_mut().layers.iter_mut().filter(|l| l.name == "Units" || l.name == "More") {
+                l.visible = (l.name == shown) == of_theme;
+            }
+            if of_theme {
+                s.run("map.theme.add", &json!({"name": "Sheet"})).unwrap();
+            }
+        }
+        for l in s.map_mut().layers.iter_mut().filter(|l| l.name == "More") {
+            l.name = "Units".into();
+        }
+        let frame: u64 = s.project.layouts[0].elements.iter().find(|e| e.kind.code() == "mapFrame").unwrap().id.into();
+        s.run("layout.update", &json!({"element": frame, "theme": "Sheet"})).unwrap();
+        give(&mut s, legend, json!({"Units": {"title": "name"}}));
+        assert_eq!(details(&s, legend)["Units"]["Ks"], json!({"title": ks}), "{shown}");
+    }
+}
+
 /// The label of one's `<all other values>` is that row's in the other too, where it is a class: its
 /// features are counted with those, and it isn't read.
 #[test]

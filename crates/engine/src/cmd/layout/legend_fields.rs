@@ -79,7 +79,8 @@ pub(in crate::cmd::layout) fn read_class_details<'p>(
     }
     // A layer named twice or too many of them are refused before any row is read.
     named_class_details(s, (l, frame), p)?;
-    let map = legend_map(s, l, frame)?;
+    // Its layers shown and hidden by the map theme the frame follows.
+    let map = &*frame_shown(s, l, frame)?;
     // On the map series page shown and at the frame's scale, which the filters and an expression that
     // gives the classes may read.
     let env = crate::render::layout::series_env(l, &s.project.maps)?;
