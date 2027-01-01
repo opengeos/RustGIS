@@ -14998,7 +14998,9 @@ fn zonal_stats_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<
             _ => (none(), false, 0, Some(format!("feature {}: missing or empty geometry", f.id()))),
         })
     };
-    // Window reads share one memory allowance and report progress within a large zone.
+    // Each window read can use the full decoder allowance, and overlapping zones can decode
+    // the same tiles. Keep one zone reading at a time so the decoder buffers cannot stack up
+    // and progress tracks that zone's blocks. The block path can still split work by band.
     let worked = if let Some(source) = blocked {
         target_rows
             .iter()

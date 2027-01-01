@@ -915,12 +915,51 @@ impl Source<'_> {
     }
 }
 
-/// A full-resolution window and the bounded reads that visit it in cell order.
+/// A full-resolution window and the bounded reads that visit its blocks left to right in each strip.
 pub(crate) struct WindowBlocks {
     pub(crate) cols: std::ops::Range<u32>,
     pub(crate) rows: std::ops::Range<u32>,
-    width: u32,
-    height: u32,
+    columns: WindowAxis,
+    strips: WindowAxis,
+}
+
+/// A step along one axis, with the first step shortened to reach a tile boundary.
+struct WindowAxis {
+    first: u32,
+    step: u32,
+}
+
+impl WindowAxis {
+    fn new(range: &std::ops::Range<u32>, step: u32, tile: u32, aligned: bool) -> Self {
+        let first = if aligned && step >= tile { step - range.start % tile } else { step };
+        Self { first, step }
+    }
+
+    fn ranges(&self, range: &std::ops::Range<u32>) -> impl Iterator<Item = std::ops::Range<u32>> {
+        let first_end = range.start.saturating_add(self.first).min(range.end);
+        let end = range.end;
+        let step = self.step;
+        std::iter::once(range.start..first_end)
+            .chain((first_end..end).step_by(step as usize).map(move |start| start..start.saturating_add(step).min(end)))
+    }
+
+    fn count(&self, len: usize) -> usize {
+        1 + len.saturating_sub(self.first as usize).div_ceil(self.step as usize)
+    }
+
+    fn decoded(&self, range: &std::ops::Range<u32>, tile: u32, aligned: bool) -> u64 {
+        let tile = u64::from(tile);
+        let len = u64::from(range.end - range.start);
+        let cells = u64::from(self.step).min(len);
+        let offset = if aligned && u64::from(self.step) >= tile {
+            return u64::from(self.step);
+        } else if len <= u64::from(self.first) {
+            u64::from(range.start) % tile
+        } else {
+            tile - 1
+        };
+        (cells + offset).div_ceil(tile) * tile
+    }
 }
 
 impl WindowBlocks {
@@ -938,41 +977,62 @@ impl WindowBlocks {
             .min(memory::thread_scratch() as u64);
         let bands = reading.held().band_count() as u64;
         let (cw, ch) = chunk;
-        if cw == 0 || ch == 0 || cols.is_empty() || rows.is_empty() {
+        if cw == 0 || ch == 0 || cols.is_empty() || rows.is_empty() || max_rows == 0 {
             return Err("the TIFF window or tile has no pixels".into());
         }
-        let fits = |w: u32, h: u32| {
-            // The first and last TIFF tile may extend past the requested cells.
-            let tiled_w = u64::from(w.saturating_add(cw - 1).div_ceil(cw)) * u64::from(cw);
-            let tiled_h = u64::from(h.saturating_add(ch - 1).div_ceil(ch)) * u64::from(ch);
-            let need = tiled_w.saturating_mul(tiled_h).saturating_mul(bands).saturating_mul(16).saturating_add(u64::from(w) * u64::from(h));
-            need <= budget && affordable(need) && reading.part_fits(w, h)
+        let (w, h) = (cols.end - cols.start, rows.end - rows.start);
+        let fits = |width, height, split_cols| {
+            let columns = WindowAxis::new(&cols, width, cw, split_cols);
+            let strips = WindowAxis::new(&rows, height, ch, true);
+            let cells = u64::from(width.min(w)) * u64::from(height.min(h));
+            let need = columns
+                .decoded(&cols, cw, split_cols)
+                .saturating_mul(strips.decoded(&rows, ch, true))
+                .saturating_mul(bands)
+                .saturating_mul(16)
+                .saturating_add(cells);
+            (need <= budget && affordable(need) && reading.part_fits(width.min(w), height.min(h))).then_some((columns, strips))
         };
-        let (mut width, mut height) = (cols.end - cols.start, (rows.end - rows.start).min(max_rows));
-        while height > 1 && !fits(width, height) {
-            height = height.div_ceil(2);
+        let mut height = if max_rows >= ch { h.div_ceil(ch).min(max_rows / ch) * ch } else { h.min(max_rows) };
+        // Keep full-width strips if they fit with at least one TIFF tile row per read.
+        while height > ch && fits(w, height, false).is_none() {
+            height = (height / ch).div_ceil(2) * ch;
         }
-        while width > 1 && !fits(width, height) {
-            width = width.div_ceil(2);
+
+        let mut width = w;
+        let mut split_cols = false;
+        loop {
+            if let Some((columns, strips)) = fits(width, height, split_cols) {
+                return Ok(Self { cols, rows, columns, strips });
+            }
+            // Split at tile columns before splitting a tile row. Adjacent blocks can then
+            // decode disjoint tiles, even if the requested window starts inside a tile.
+            if !split_cols || width > cw {
+                let tiles = if split_cols { width / cw } else { width.div_ceil(cw) };
+                width = tiles.div_ceil(2).saturating_mul(cw);
+                split_cols = true;
+            } else if height > 1 {
+                height = height.div_ceil(2);
+            } else if width > 1 {
+                width = width.div_ceil(2);
+            } else {
+                return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(
+                    "A full-resolution TIFF block exceeds the memory budget. Retile the source with smaller tiles or use a smaller area.",
+                ));
+            }
         }
-        if !fits(width, height) {
-            return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(
-                "A full-resolution TIFF block exceeds the memory budget. Retile the source with smaller tiles or use a smaller area.",
-            ));
-        }
-        Ok(Self { cols, rows, width, height })
     }
 
-    pub(crate) fn strips(&self) -> impl Iterator<Item = std::ops::Range<u32>> + '_ {
-        (self.rows.start..self.rows.end).step_by(self.height as usize).map(|y| y..y.saturating_add(self.height).min(self.rows.end))
+    pub(crate) fn strips(&self) -> impl Iterator<Item = std::ops::Range<u32>> {
+        self.strips.ranges(&self.rows)
     }
 
-    pub(crate) fn columns(&self) -> impl Iterator<Item = std::ops::Range<u32>> + '_ {
-        (self.cols.start..self.cols.end).step_by(self.width as usize).map(|x| x..x.saturating_add(self.width).min(self.cols.end))
+    pub(crate) fn columns(&self) -> impl Iterator<Item = std::ops::Range<u32>> {
+        self.columns.ranges(&self.cols)
     }
 
     pub(crate) fn count(&self) -> usize {
-        self.cols.len().div_ceil(self.width as usize).saturating_mul(self.rows.len().div_ceil(self.height as usize))
+        self.columns.count(self.cols.len()).saturating_mul(self.strips.count(self.rows.len()))
     }
 }
 
@@ -984,6 +1044,41 @@ mod tests {
     use crate::Project;
     use crate::Session;
     use crate::cmd::workflows::Input;
+
+    #[test]
+    fn wide_tiff_windows_split_columns_without_revisiting_tiles() {
+        use super::{AFFORDS, Reading, WindowBlocks};
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        use std::collections::HashSet;
+
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("rgb", 1, 1, vec![vec![0.0]; 3], gt, Crs::LonLat, None, ColorHint::Rgb { alpha: false }, "UInt8").unwrap();
+        let mut s = Session::new(Project::default());
+        s.map_mut().add_raster("rgb", rustgis_map::raster::RasterLayer::from_path(r, "rgb.tif"));
+        let input = Input::of(&s, "rgb").unwrap();
+        let reading = Reading::of(&input, "rgb", "rgb.tif", (16_384, 16_384));
+        let tile = 512;
+        let old = AFFORDS.with(|limit| limit.replace(Some(256 << 20)));
+        let plan = WindowBlocks::new(&reading, (tile, tile), 11..16_380, 17..16_379, tile, 0);
+        AFFORDS.with(|limit| limit.set(old));
+        let plan = plan.unwrap();
+        assert!(plan.columns().count() > 1);
+        assert!(plan.strips().skip(1).take(30).all(|rows| rows.len() == tile as usize));
+        let mut seen = HashSet::new();
+        let mut blocks = 0;
+        for rows in plan.strips() {
+            for cols in plan.columns() {
+                blocks += 1;
+                for y in rows.start / tile..rows.end.div_ceil(tile) {
+                    for x in cols.start / tile..cols.end.div_ceil(tile) {
+                        assert!(seen.insert((x, y)), "tile ({x}, {y}) was decoded twice");
+                    }
+                }
+            }
+        }
+        assert_eq!(seen.len(), 32 * 32);
+        assert_eq!(plan.count(), blocks);
+    }
 
     #[test]
     fn in_blocks_excludes_multi_input_chains_and_multi_raster_band_math() {

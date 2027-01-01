@@ -68,6 +68,14 @@ impl Source {
         !reading.part_fits(cols.len() as u32, rows.len() as u32) || !in_blocks::affordable(samples.saturating_mul(12))
     }
 
+    /// A window-thread script may clip in memory, but may not scan an oversized polygon window.
+    pub(super) fn check_scan(&self, (cols, rows): (Range<u32>, Range<u32>)) -> Result<(), String> {
+        if self.clip.allowed.is_err() && self.needs_blocks(&cols, &rows) {
+            self.clip.allowed.clone()?;
+        }
+        Ok(())
+    }
+
     /// The ordinary in-memory clip reads the exact part when the planned window fits.
     pub(super) fn read_clip(
         &self,
@@ -215,7 +223,16 @@ impl Source {
             .english();
             said.push((Note::loss(LossCode::ChangedAlphaScale, text), false));
         }
-        in_blocks::file_layer_with_info(name, &dest, staged, overview, "clipped in blocks at full resolution", said, info, after)
+        let byte_rgb_as_float = template.data_type == "UInt8"
+            && matches!(template.color, ColorHint::Rgb { .. })
+            && bands >= 3
+            && overview.as_ref().is_some_and(|r| r.data_type == "Float32");
+        let mut made =
+            in_blocks::file_layer_with_info(name, &dest, staged, overview, "clipped in blocks at full resolution", said, info, after)?;
+        if byte_rgb_as_float {
+            made.layer_mut().style.stretch = rustgis_map::Stretch::Custom { min: 0.0, max: 255.0, bands: None };
+        }
+        Ok(made)
     }
 
     fn strips(

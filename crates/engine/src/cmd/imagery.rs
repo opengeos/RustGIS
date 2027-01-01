@@ -3595,6 +3595,7 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
                     let Some(placed) = placed else {
                         return Err(no_clip_cells(r.held(), &pl, failed.len()));
                     };
+                    source.check_scan(placed.window())?;
                     let window = placed.covered_window()?.ok_or_else(|| no_clip_cells(r.held(), &pl, failed.len()))?;
                     let (extra, then) = clip_notes(&pl, skipped, failed.len(), query_notice);
                     return match source.read_clip(&r, &window, Some(&placed), &out)? {
@@ -4743,13 +4744,7 @@ fn mosaic_matches(first: &Raster, r: &Raster) -> Result<(), String> {
     Ok(())
 }
 
-/// The cells of `r` in a column and row window, as a new raster on the same grid. With a mask
-/// (row-major over the window), the cells it leaves out have no value, as Project Raster leaves
-/// the cells outside its source (`rustgis_analysis::warp`): in a raster with alpha they are
-/// see-through, 0 in every band, and a three-band colour raster with neither alpha nor no-data gains an alpha
-/// band for them, so an 8-bit image stays 8-bit (#1731). Otherwise they are its no-data, or
-/// -3.4e38 when it has none. Its corner is `corner` when given (found on the whole grid a part of
-/// a file was read from, as a clip of all of it places it), else the window's on `r`.
+/// Opens a tiled clip source or uses the held overview for a TIFF without tiled reads.
 #[cfg(not(target_arch = "wasm32"))]
 fn clip_source(
     input: super::workflows::Input,
@@ -4806,6 +4801,13 @@ fn clip_notes(
     (extra, then)
 }
 
+/// The cells of `r` in a column and row window, as a new raster on the same grid. With a mask
+/// (row-major over the window), the cells it leaves out have no value, as Project Raster leaves
+/// the cells outside its source (`rustgis_analysis::warp`): in a raster with alpha they are
+/// see-through, 0 in every band, and a three-band colour raster with neither alpha nor no-data gains an alpha
+/// band for them, so an 8-bit image stays 8-bit (#1731). Otherwise they are its no-data, or
+/// -3.4e38 when it has none. Its corner is `corner` when given (found on the whole grid a part of
+/// a file was read from, as a clip of all of it places it), else the window's on `r`.
 fn clip_window(
     r: &Raster,
     cols: std::ops::Range<u32>,

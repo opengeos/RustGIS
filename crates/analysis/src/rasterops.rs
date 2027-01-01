@@ -4416,7 +4416,7 @@ pub(crate) fn zonal_statistics_from(
 /// A consumer of a full-resolution block and its placement on the original grid.
 pub type ZoneBlock<'a> = dyn FnMut(&Raster, (u32, u32), Range<u32>, Range<u32>) -> Result<(), String> + 'a;
 
-/// Reads a sequence of bounded windows of a zone in row-major cell order.
+/// Reads a zone in bounded blocks, left to right within each strip and top to bottom across strips.
 pub trait ZoneRaster {
     /// The transform and dimensions of the full-resolution grid.
     fn grid(&self) -> (GeoTransform, (u32, u32));
@@ -4442,8 +4442,8 @@ pub(crate) fn zonal_statistics_blocks(
             if threads <= 1 || bands.len() <= 1 || mask.len() < crate::parallel::MIN_ROW_WORK {
                 return accumulate_zone(r, at, bands, cols, rows, &mask, &mut accs);
             }
-            // Different bands are independent. Each worker continues its own accumulator in
-            // cell order, so neither the block boundaries nor scheduling change any float sum.
+            // Each band follows the same block and within-block cell order on any thread.
+            // With column splits, this order can round differently from a whole-raster scan.
             accs = crate::parallel::try_map_by(
                 bands.len(),
                 threads,
