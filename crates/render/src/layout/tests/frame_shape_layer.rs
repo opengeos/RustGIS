@@ -325,7 +325,8 @@ fn a_frame_shaped_by_the_selected_features_follows_the_selection() {
         assert_eq!(shown(&map, Some("n = 1")).0, [true, false, false], "the filter narrows them");
         let (at, said) = shown(&map, Some("n = 9"));
         assert_eq!(at, [true; 3]);
-        assert!(said.contains("the filter picks none of the selected polygons of 'Area' with an area"), "{said}");
+        let why = "none of the selected features of 'Area' is a polygon with an area that the map draws and the filter picks";
+        assert!(said.contains(why), "{said}");
         select(&mut map, &[]);
         let (at, said) = shown(&map, None);
         assert_eq!(at, [true; 3], "its rectangle");

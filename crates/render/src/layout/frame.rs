@@ -696,7 +696,10 @@ pub fn unshaped_reason<'a>(map: &Map, layer: &str, picks: impl Into<Picks<'a>>) 
         [l] => match picks.filter.map(|f| rustgis_data::rows::Query::compile(Some(f), &l.dataset)) {
             Some(Err(e)) => format!("the filter on '{layer}' doesn't read: {e}"),
             _ if picks.selected_only && l.selection.is_empty() => format!("no feature of '{layer}' is selected"),
-            Some(Ok(_)) if picks.selected_only => format!("the filter picks none of the selected polygons of '{layer}' with an area"),
+            // Either the filter or the layer's definition query may leave them out.
+            Some(Ok(_)) if picks.selected_only => {
+                format!("none of the selected features of '{layer}' is a polygon with an area that the map draws and the filter picks")
+            }
             None if picks.selected_only => {
                 format!("none of the selected features of '{layer}' is a polygon with an area that the map draws")
             }
