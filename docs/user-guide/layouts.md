@@ -402,7 +402,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   a basin or an island is drawn alone with its outline as the map's edge (#3457): pick
   **Polygons of** the layer in the frame's **Shape** box in the Format pane, and type a **Filter**
   to keep some of them (empty: all), or run `layout.addFrame` or `layout.update` with `"shape": {"layer": "Massif", "where": "name =
-  'Caparaó'"}` (the `where` is optional; the layer's definition query applies too). The outline
+  'Caparaó'"}` (the `where` is optional; the layer's definition query applies too). Check
+  **Selected only** (`"selectedOnly": true` in the shape) to take only the layer's selected
+  features, of those the filter keeps: the frame then follows the selection, and while nothing is
+  selected it is drawn as its rectangle, which is said. Such a frame doesn't highlight that
+  layer's selection. The outline
   is worked out each time the frame is drawn, so it follows a pan, a zoom, a new scale or bearing
   and edits to the layer; holes are kept, and polygons that overlap are joined into one map,
   though the border runs along each polygon's own edge. Polygons that reach past the frame are
@@ -1215,13 +1219,19 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   21, the ends included), the labels' **Text size** (4 to 100 points, 8 unless set; the bar makes
   room for them), their **Decimals** (Automatic, or 0 to 6 with the thousands set apart and the
   layout's decimal mark, never shortened to `K` or `M`; too few for the ticks' step repeats a
-  label) and **Reverse** (high values first). Where labels would touch, the first and last
-  that fit in the box are drawn and those between are thinned evenly, as on the scale bar, so an
+  label) and **Reverse** (high values first). A raster coloured at fixed values (`stops`) has the
+  bar run from its first value to its last, whatever the stretch, and its own values labelled in
+  place of the ticks, each where it stands; stepped, it has a box for each colour, all as wide,
+  with the value the colour starts at on its edge. Of its labels, one that would touch the label
+  before it or the last is left out, and that is said with the page's cut-off texts. Colours closer
+  together than the page can show look like one. On other colorbars, where labels would touch, the
+  first and last that fit in the box are drawn and those between are thinned evenly, as on the
+  scale bar, so an
   end label that doesn't fit gives way to the next one that does; where even those two would
   touch, only the one nearer the left, or the top, is drawn. Labels that don't fit in the box,
   and an end left out because the two would touch, are said with the page's cut-off texts. An RGB
   raster or a hillshade
-  without a tint has no colour scale and shows a placeholder, as does a picked layer that was
+  with neither a tint nor values of its own has no colour scale and shows a placeholder, as does a picked layer that was
   renamed or removed (it is kept by name, like a table or chart frame's layer) until another is
   picked. From a command:
   `layout.addElement={"kind":"colorbar","layer":"DEM","title":"Elevation (m)","orientation":"vertical","ticks":3,"textSize":12,"decimals":1}`.

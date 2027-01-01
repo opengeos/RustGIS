@@ -24,6 +24,7 @@ use vector_read::Mode;
 pub use vector_read::{ReadInput, ReadOptions, ReadSource, read};
 
 pub(crate) mod vector_write;
+mod xlsx_write;
 use vector_write::{ByteWriter, Losses, PathInput, PathWriter, TextInput, TextWriter};
 
 mod shapefile_encode;
@@ -483,6 +484,10 @@ pub fn default_export_crs(ds: &Dataset, ext: &str) -> Crs {
     if ds.coord_crs() == Crs::Engineering && export_loss_kind(&ext) == Losses::Csv {
         return Crs::Engineering;
     }
+    // An Excel file holds no geometry, so nothing is converted for it.
+    if export_loss_kind(&ext) == Losses::Xlsx {
+        return ds.coord_crs();
+    }
     ds.crs.filter(|&c| PROJECTED_FORMATS.contains(&ext.as_str()) && check_projected(&ext, c).is_ok()).unwrap_or(Crs::LonLat)
 }
 
@@ -688,6 +693,11 @@ impl<'a> Placing<'a> {
         self.to.filter(|to| self.leaving_out && !to.is_identity()).map(|_| self.converted)
     }
 
+    /// Whether a layer is written with no target system, so its geometries are not converted.
+    pub(crate) fn is_unconverted(&self) -> bool {
+        self.to.is_none()
+    }
+
     /// Gives `add` `ds`'s rows as features, a run at a time, in order, converted when they are to
     /// be: as they are held, the parts they are kept in ([`crate::Features::visit_row_chunks`]);
     /// converted, runs of enough rows to convert on several threads, within about
@@ -732,7 +742,7 @@ impl<'a> Placing<'a> {
         geometry: bool,
         add: &mut dyn FnMut(&dyn crate::source::parquet::GroupRows) -> Result<()>,
     ) -> Result<()> {
-        use crate::source::parquet::{WRITE_GROUP_ROWS, group_end, group_row_bytes, text_columns};
+        use crate::source::parquet::{WRITE_GROUP_ROWS, group_end, group_row_bytes, group_row_bytes_with_coords, text_columns};
         (self.unplaced, self.converted) = (0, rustgis_geom::Extent::EMPTY);
         let len = order.map_or(ds.features.len(), <[usize]>::len);
         let row = |i: usize| match order {
@@ -741,7 +751,7 @@ impl<'a> Placing<'a> {
         };
         let (text, width) = (text_columns(&ds.fields), ds.fields.len());
         let size = |i: usize, g: Option<&Geometry>| row(i).map_or(0, |r| group_row_bytes(r, g, &text, width));
-        let held = |i: usize| size(i, row(i).and_then(|r| r.geometry()).as_deref());
+        let held = |i: usize| row(i).map_or(0, |r| group_row_bytes_with_coords(r, r.coord_count(), &text, width));
         let mut group = Vec::with_capacity(WRITE_GROUP_ROWS.min(len));
         // The converted geometry of the rows from `start` on, with their heights and measures when
         // they change with it, ahead of the cut.
@@ -895,10 +905,17 @@ impl crate::source::parquet::GroupRows for LayerRows<'_> {
         self.rows.get(i).copied()
     }
 
-    fn geometry(&self, i: usize) -> Option<Cow<'_, Geometry>> {
+    fn geometry_into<'s>(&'s self, i: usize, out: &'s mut Option<Geometry>) -> Option<&'s Geometry> {
         match &self.placed {
-            Some(converted) => converted.get(i).and_then(|(g, _)| g.as_ref()).map(Cow::Borrowed),
-            None => self.rows.get(i).and_then(|row| row.geometry()),
+            Some(converted) => converted.get(i).and_then(|(g, _)| g.as_ref()),
+            None => self.rows.get(i).and_then(|row| row.geometry_into(out)),
+        }
+    }
+
+    fn extent(&self, i: usize) -> rustgis_geom::Extent {
+        match &self.placed {
+            Some(converted) => converted.get(i).and_then(|(g, _)| g.as_ref()).map_or(rustgis_geom::Extent::EMPTY, Geometry::extent),
+            None => self.rows.get(i).map_or(rustgis_geom::Extent::EMPTY, |row| row.extent()),
         }
     }
 
@@ -2354,7 +2371,8 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// [`write_new`], the new file taking the mode of the file at `like` (on Unix, when there is one)
 /// before any content is written: a private part (`0600`) stays private once the new file
 /// replaces it, and its content is never readable by others meanwhile. A mode that can't be set
-/// is an error, rather than a part made readable.
+/// is an error, rather than a part made readable. On Linux its access control list is kept the
+/// same way ([`access_acl`]).
 #[cfg(any(not(target_arch = "wasm32"), test))]
 fn write_new_like(path: &Path, like: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
@@ -2364,10 +2382,17 @@ fn write_new_like(path: &Path, like: &Path, bytes: &[u8]) -> std::io::Result<()>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    #[cfg(target_os = "linux")]
+    let acl = if mode.is_some() { access_acl(like).map_err(|e| acl_error(like, e))? } else { None };
     #[cfg(not(unix))]
     let _ = like;
     write_new_with(path, |file, w| {
         // Through the handle opened, not the path, which could name another file by now.
+        // The list goes first: it sets the mode's group bits, which a list's mask takes.
+        #[cfg(target_os = "linux")]
+        if mode.is_some() {
+            set_access_acl(file, acl.as_deref()).map_err(|e| acl_error(like, e))?;
+        }
         #[cfg(unix)]
         if let Some(mode) = mode {
             use std::os::unix::fs::PermissionsExt;
@@ -2379,6 +2404,47 @@ fn write_new_like(path: &Path, like: &Path, bytes: &[u8]) -> std::io::Result<()>
         let _ = file;
         w.write_all(bytes)
     })
+}
+
+/// Where Linux keeps a file's POSIX access control list.
+#[cfg(target_os = "linux")]
+const ACCESS_ACL: &str = "system.posix_acl_access";
+
+/// The access control list of the file at `path`, as the kernel stores it: `None` when it has
+/// only a mode, or the filesystem has no such lists.
+#[cfg(target_os = "linux")]
+fn access_acl(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use rustix::io::Errno;
+    // The most the kernel lets an extended attribute hold.
+    let mut acl = vec![0; 64 << 10];
+    match rustix::fs::lgetxattr(path, ACCESS_ACL, &mut acl[..]) {
+        Ok(len) => {
+            acl.truncate(len);
+            Ok(Some(acl))
+        }
+        Err(Errno::NODATA | Errno::NOTSUP) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Gives `file` the access control list `acl`, or with `None` takes away the one it got from its
+/// folder's default list.
+#[cfg(target_os = "linux")]
+fn set_access_acl(file: &std::fs::File, acl: Option<&[u8]>) -> std::io::Result<()> {
+    use rustix::io::Errno;
+    match acl {
+        Some(acl) => Ok(rustix::fs::fsetxattr(file, ACCESS_ACL, acl, rustix::fs::XattrFlags::empty())?),
+        None => match rustix::fs::fremovexattr(file, ACCESS_ACL) {
+            Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => Ok(()),
+            Err(e) => Err(e.into()),
+        },
+    }
+}
+
+/// `e`, saying that it was the access control list of the file at `path` that couldn't be kept.
+#[cfg(target_os = "linux")]
+fn acl_error(path: &Path, e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{}: can't keep its access control list: {e}", path.display()))
 }
 
 /// [`write_new`] with the content written by `write`, through a buffer, as it goes; `write` is
@@ -3542,7 +3608,8 @@ pub(crate) struct FeatureMembers {
 
 /// What a read says of `n` GeoJSON features left out for their geometry.
 pub fn unreadable_geometry(n: usize) -> crate::loss::Note {
-    crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{n} features had unreadable geometry"))
+    let feature = if n == 1 { "feature" } else { "features" };
+    crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{n} {feature} had unreadable geometry"))
 }
 
 impl FeatureMembers {
@@ -8956,6 +9023,37 @@ fn read_zip_gpkg(
     Ok(out)
 }
 
+/// Whether the lowercase `.txt` name `leaf` is a licensing note or a version note (Natural Earth's
+/// `ne_….VERSION.txt`, or its `ne_VERSION.txt`), which hold no data.
+fn is_licence_or_version_note(leaf: &str) -> bool {
+    let stem = leaf.strip_suffix(".txt").unwrap_or(leaf);
+    matches!(stem, "license" | "licence" | "copying" | "notice" | "version" | "ne_version")
+        || (stem.starts_with("ne_") && stem.ends_with(".version"))
+}
+
+/// Whether `text`, which sniffs as a table of one column, is a note instead: a heading that the
+/// lowercase `.txt` name `leaf` ends with (`NOTICE` in `notice.txt`), over an unquoted sentence:
+/// several words ending in a full stop, `!` or `?`. Anything else, such as rows of ids, place
+/// names or quoted cells, stays a table.
+fn is_headed_note(leaf: &str, text: &str) -> bool {
+    let stem = leaf.strip_suffix(".txt").unwrap_or(leaf);
+    let mut lines = text.trim_start_matches('\u{feff}').lines().map(str::trim);
+    // The CSV reader skips blank lines before the header, so this does too.
+    let heading = lines.find(|line| !line.is_empty()).unwrap_or_default().to_ascii_lowercase();
+    if !matches!(heading.as_str(), "license" | "licence" | "copying" | "notice" | "version") || !stem.ends_with(&heading) {
+        return false;
+    }
+    // A quoted cell, which may run over several lines, makes it a table.
+    let mut sentence = false;
+    for line in lines {
+        if line.starts_with('"') {
+            return false;
+        }
+        sentence |= line.contains(char::is_whitespace) && line.ends_with(['.', '!', '?']);
+    }
+    sentence
+}
+
 /// A text table has matching CSV records, or an identifier-only header for an empty table.
 /// Read records rather than counting separators: quoted commas and embedded newlines belong
 /// to cells. A one-line prose readme with punctuation isn't an empty GTFS table.
@@ -9395,9 +9493,10 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         false
     });
     let ctl_stems = ctl_stems.into_inner();
+    // The File Geodatabase folders of the archive, none of which is read.
+    let geodatabases: std::cell::RefCell<std::collections::BTreeSet<String>> = Default::default();
     // A `.pbf` is read only as an OpenStreetMap extract (`.osm.pbf`): a vector tile set's
     // `z/x/y.pbf` files aren't extracted at all.
-    let geodatabase = std::cell::Cell::new(false);
     // Members of formats read when added by themselves that aren't read from a zip, said: a zip
     // inside the zip, and a `.pbf` that isn't an extract (a service's page). A tile set's
     // `z/x/y.pbf` files are left out without a word. Names only.
@@ -9417,8 +9516,10 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         if crate::progress::check().is_err() || only.as_ref().is_some_and(|o| !its_part(o)) {
             return false;
         }
-        if !is_resource_fork(n) && n.split('/').any(|part| part.to_ascii_lowercase().ends_with(".gdb")) {
-            geodatabase.set(true);
+        if !is_resource_fork(n)
+            && let Some(at) = n.split('/').position(|part| part.to_ascii_lowercase().ends_with(".gdb"))
+        {
+            geodatabases.borrow_mut().insert(n.split('/').take(at + 1).collect::<Vec<_>>().join("/"));
             return false;
         }
         let e = ext_of(n);
@@ -9525,8 +9626,15 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     // The layers that count toward [`MAX_ZIP_LAYERS`]: a Shapefile another layer is picked over is
     // only named, so it hides no picked layer behind it.
     let held = |out: &[ZipLayerRead]| out.iter().filter(|r| !matches!(r, ZipLayerRead::Unpicked { .. })).count();
-    // Members that couldn't be read are skipped, and said in the first layer's report.
+    // Members that couldn't be read are skipped, and said in the first layer's report, with
+    // `LossCode::DroppedFeature`.
     let mut skipped: Vec<String> = left_inside.into_inner();
+    // Past [`MAX_ZIP_LAYERS`], with `LossCode::DroppedOverLimit`: members not read as layers,
+    // whose layers aren't known, and layers of members that were read.
+    let mut not_read: Vec<String> = Vec::new();
+    let mut past_limit: Vec<String> = Vec::new();
+    // Readmes, licences and version notes, which hold no data: said, but not a loss.
+    let mut not_tables: Vec<String> = Vec::new();
     // Shapefiles picked to be read in place but read from the archive, each with why.
     #[cfg(not(target_arch = "wasm32"))]
     let mut not_unpacked: Vec<String> = Vec::new();
@@ -9566,7 +9674,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     let mut overlays_left: Vec<(String, usize)> = Vec::new();
     for n in shps {
         if held(&out) >= MAX_ZIP_LAYERS {
-            skipped.push(format!("{n} (past the {MAX_ZIP_LAYERS}-layer limit)"));
+            not_read.push(n.clone());
             // Its `.dbf` goes with it, as a read one's does: it isn't a table of its own.
             if let Some(dbf) = take(&mut entries, &stem(&n), "dbf") {
                 if let Some(why) = crate::zip::over_limit(&dbf, inflated.get()) {
@@ -9808,10 +9916,18 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         let b = inflate(&entry)?;
         // Prose readmes aren't tables; optional empty GTFS tables still have headers.
         if ext_of(&n) == "txt" {
-            let columns = delimited_text(&n, &b).map_or(0, |(text, _)| delimited_table_columns(&text));
-            let readme = n.rsplit('/').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case("readme.txt"));
-            if columns == 0 || (columns == 1 && readme) {
-                skipped.push(format!("{n} (not recognised as a data table; extract it and open separately to read as text)"));
+            let text = delimited_text(&n, &b).map(|(text, _)| text).unwrap_or_default();
+            let columns = delimited_table_columns(&text);
+            let leaf = leaf.to_ascii_lowercase();
+            let readme = leaf == "readme.txt";
+            let note = is_licence_or_version_note(&leaf);
+            if columns == 0 || (columns == 1 && (readme || (note && is_headed_note(&leaf, &text)))) {
+                let said = format!("{n} (not recognised as a data table; extract it and open separately to read as text)");
+                if readme || note {
+                    not_tables.push(said)
+                } else {
+                    skipped.push(said)
+                }
                 continue;
             }
         }
@@ -9819,7 +9935,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             if let Some(cpg) = cpg_entry {
                 check(&cpg)?;
             }
-            skipped.push(format!("{n} (past the {MAX_ZIP_LAYERS}-layer limit)"));
+            not_read.push(n.clone());
             continue;
         }
         let plain = |reads: Vec<(Dataset, ReadReport)>| {
@@ -9906,7 +10022,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             let result = read_zip_gpkg(leaf, &n, b, room, budget, &mut overflow, pick, &mut unpicked, &mut gpkg_rasters).map(plain);
             out.extend(unpicked.into_iter().map(|name| ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() }));
             for name in overflow {
-                skipped.push(format!("{n}: {name} (past the {MAX_ZIP_LAYERS}-layer limit)"));
+                past_limit.push(format!("{n}: {name}"));
             }
             result
         } else {
@@ -9920,7 +10036,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             Ok(layers) => {
                 for mut layer in layers {
                     if held(&out) >= MAX_ZIP_LAYERS {
-                        skipped.push(format!("{n}: {} (past the {MAX_ZIP_LAYERS}-layer limit)", layer.dataset.name));
+                        past_limit.push(format!("{n}: {}", layer.dataset.name));
                         continue;
                     }
                     layer.dataset.source = Some(format!("{file_name}/{n}"));
@@ -9975,7 +10091,14 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     // Those of a zip a layer picked was found in were left out on purpose, whichever file had it.
     let picked = pick.is_some_and(|want| out.iter().any(|layer| layer.is_picked(want)));
     let gpkg_rasters = if picked { Vec::new() } else { cap(gpkg_rasters) };
+    // Counted before the names are capped.
+    let skipped_count = skipped.len();
+    let not_read_count = not_read.len();
+    let past_count = past_limit.len();
     let mut skipped = cap(skipped);
+    let past_limit = cap(past_limit);
+    let not_read = cap(not_read);
+    let not_tables = cap(not_tables);
     let over_limit_count = over_limit.len();
     let over_limit = cap(over_limit);
     let mut geotiffs = geotiffs.into_inner();
@@ -10000,9 +10123,13 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         skipped.extend(unread_rasters.iter().cloned());
         skipped.extend(gpkg_rasters.iter().cloned());
     }
-    if geodatabase.get() {
-        skipped.push("File Geodatabase contents (unzip the archive and add the .gdb folder on the desktop)".into());
-    }
+    let geodatabases: Vec<String> = geodatabases.into_inner().into_iter().collect();
+    let geodatabases = (!geodatabases.is_empty()).then(|| {
+        let count = geodatabases.len();
+        let what = if count == 1 { "File Geodatabase" } else { "File Geodatabases" };
+        let names = cap(geodatabases).join("; ");
+        format!("{count} {what} not read: {names} (unzip the archive and add the .gdb folder on the desktop)")
+    });
     // One notice for every member's overlays, said with the layers or, when there are none, with
     // the refusal.
     let overlays = (!overlays_left.is_empty()).then(|| {
@@ -10013,6 +10140,10 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     });
     if out.is_empty() {
         let mut reasons = skipped;
+        reasons.extend(geodatabases);
+        reasons.extend(not_read);
+        reasons.extend(past_limit);
+        reasons.extend(not_tables);
         reasons.extend(over_limit);
         let why = if reasons.is_empty() { String::new() } else { format!(": {}", reasons.join("; ")) };
         let hint = if reasons.is_empty() && overlays.is_none() {
@@ -10029,17 +10160,6 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         && let Some(overlays) = overlays
     {
         first.messages_mut().push(format!("{file_name}: {overlays}"));
-    }
-    if let Some(first) = out.first_mut()
-        && let Some(said) = unread_rasters
-    {
-        first.messages_mut().push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{file_name}: {said}")));
-    }
-    if let Some(first) = out.first_mut()
-        && !gpkg_rasters.is_empty()
-    {
-        let said = gpkg_rasters.join("; ");
-        first.messages_mut().push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{file_name}: {said}")));
     }
     // One notice for every table that lacked a column named, with how many took the columns given.
     if let Some(first) = out.first_mut()
@@ -10058,19 +10178,46 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     {
         first.messages_mut().push(format!("{file_name}: encoding was ignored because the archive has no readable Shapefile or dBASE data"));
     }
-    if let Some(first) = out.first_mut()
-        && !over_limit.is_empty()
-    {
-        let what = if over_limit_count == 1 { "member" } else { "members" };
-        first.messages_mut().push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedOverLimit,
-            format!("{file_name}: skipped {over_limit_count} {what} past the size limit: {}", over_limit.join("; ")),
-        ));
+    // One notice for each loss code.
+    let mut left_out = Vec::new();
+    if !skipped.is_empty() {
+        let what = if skipped_count == 1 { "member" } else { "members" };
+        left_out.push(format!("skipped {skipped_count} {what}: {}", skipped.join("; ")));
+    }
+    left_out.extend(geodatabases);
+    left_out.extend(unread_rasters);
+    if !gpkg_rasters.is_empty() {
+        left_out.push(gpkg_rasters.join("; "));
     }
     if let Some(first) = out.first_mut()
-        && !skipped.is_empty()
+        && !left_out.is_empty()
     {
-        first.messages_mut().push(format!("{file_name}: skipped {}", skipped.join("; ")));
+        let said = format!("{file_name}: {}", left_out.join("; "));
+        first.messages_mut().push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, said));
+    }
+    let mut limited = Vec::new();
+    if !over_limit.is_empty() {
+        let what = if over_limit_count == 1 { "member" } else { "members" };
+        limited.push(format!("{over_limit_count} {what} past the size limit: {}", over_limit.join("; ")));
+    }
+    if !not_read.is_empty() {
+        let what = if not_read_count == 1 { "member" } else { "members" };
+        limited.push(format!("{not_read_count} {what} not read past the {MAX_ZIP_LAYERS}-layer limit: {}", not_read.join("; ")));
+    }
+    if !past_limit.is_empty() {
+        let what = if past_count == 1 { "layer" } else { "layers" };
+        limited.push(format!("{past_count} {what} past the {MAX_ZIP_LAYERS}-layer limit: {}", past_limit.join("; ")));
+    }
+    if let Some(first) = out.first_mut()
+        && !limited.is_empty()
+    {
+        let said = format!("{file_name}: skipped {}", limited.join("; "));
+        first.messages_mut().push(crate::loss::Note::loss(crate::loss::LossCode::DroppedOverLimit, said));
+    }
+    if let Some(first) = out.first_mut()
+        && !not_tables.is_empty()
+    {
+        first.messages_mut().push(format!("{file_name}: skipped {}", not_tables.join("; ")));
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(first) = out.first_mut()
@@ -12913,6 +13060,7 @@ pub fn export_losses_notes_in(ds: &Dataset, ext: &str, name_field: Option<usize>
             losses.kml_notes(&ds.fields, name_field, target)
         }
         Losses::Gpx => gpx_notes(ds, name_field, target)?,
+        Losses::Xlsx => xlsx_write::notes(ds, target)?,
         _ => Vec::new(),
     };
     notes.extend(text_losses_written(ds, ext, name_field)?.notes(&ds.fields, target));
@@ -13893,6 +14041,42 @@ mod tests {
         std::fs::write(&path, b"").unwrap();
         assert!(open_lock_file(&path, false, 0o600).is_ok());
         assert!(open_lock_file(&path, true, 0o600).is_ok());
+    }
+
+    /// A file replacing one with an access control list gets that list, and one replacing a file
+    /// without a list doesn't gain its folder's (#5403).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_staged_part_keeps_the_access_control_list() {
+        use std::os::unix::fs::PermissionsExt;
+        // Version 2, then each entry's tag, permissions and id: the owner reads and writes, the
+        // owning group is denied, group 12345 reads, the mask allows reading, others are denied.
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [(1u16, 6u16, u32::MAX), (4, 0, u32::MAX), (8, 4, 12345), (0x10, 4, u32::MAX), (0x20, 0, u32::MAX)] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perm.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (listed, plain) = (dir.path().join("listed.shp"), dir.path().join("plain.shp"));
+        for path in [&listed, &plain] {
+            std::fs::write(path, b"old").unwrap();
+        }
+        match set_access_acl(&std::fs::File::open(&listed).unwrap(), Some(&acl)) {
+            // The temporary folder's filesystem, or its user namespace, has no such lists.
+            Err(e) if matches!(e.raw_os_error(), Some(95 | 22)) => return,
+            set => set.unwrap(),
+        }
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o640)).unwrap();
+        rustix::fs::setxattr(dir.path(), "system.posix_acl_default", &acl, rustix::fs::XattrFlags::empty()).unwrap();
+
+        let staged = stage_shapefile(&[(listed, b"new".to_vec()), (plain, b"new".to_vec())]).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for ((tmp, _), acl) in staged.iter().zip([Some(acl), None]) {
+            assert_eq!(std::fs::read(tmp).unwrap(), b"new");
+            assert_eq!(access_acl(tmp).unwrap(), acl);
+            assert_eq!(mode(tmp), 0o640);
+        }
     }
 
     /// A mode the destination is given while a file is written to replace it is kept.
@@ -15538,9 +15722,29 @@ mod tests {
             let losses = notes.iter().filter(|note| note.loss == Some(crate::loss::LossCode::DroppedFeature));
             assert_eq!(
                 losses.map(|note| note.as_str()).collect::<Vec<_>>(),
-                ["Repeated GeoJSON \"features\" member: dropped 2 earlier features", "1 features had unreadable geometry"]
+                ["Repeated GeoJSON \"features\" member: dropped 2 earlier features", "1 feature had unreadable geometry"]
             );
         }
+    }
+
+    #[test]
+    fn geojson_unreadable_geometry_says_the_count_with_matching_grammar() {
+        let bad = r#"{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":"x"}}"#;
+        for (skipped, message) in [(1, "1 feature had unreadable geometry"), (2, "2 features had unreadable geometry")] {
+            let features = vec![bad; skipped].join(",");
+            let text = format!(r#"{{"type":"FeatureCollection","features":[{features}]}}"#);
+            let (ds, report) = read_geojson(&text, "features").unwrap();
+            assert!(ds.features.is_empty(), "unreadable features must not be retained");
+            assert_eq!(report.skipped, skipped);
+            assert_eq!(report.messages.texts().collect::<Vec<_>>(), [message]);
+            assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedFeature));
+        }
+
+        let clean = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        let (ds, report) = read_geojson(clean, "features").unwrap();
+        assert_eq!(ds.features.len(), 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.messages.is_empty(), "clean input must not report a geometry loss: {:?}", report.messages);
     }
 
     #[test]
@@ -15810,7 +16014,7 @@ mod tests {
                 let (ds, report) = read_geojson(&root.to_string(), "collection").unwrap();
                 assert!(ds.features.is_empty(), "must not retain a partial collection: {root}");
                 assert_eq!(report.skipped, 1);
-                assert_eq!(report.messages.texts().collect::<Vec<_>>(), ["1 features had unreadable geometry"]);
+                assert_eq!(report.messages.texts().collect::<Vec<_>>(), ["1 feature had unreadable geometry"]);
                 assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedFeature));
                 assert!(to_geojson(&ds)["features"].as_array().unwrap().is_empty());
             }
@@ -16146,7 +16350,7 @@ mod tests {
         let (ds, rep) = read_geojson(mixed, "mixed").unwrap();
         assert!(ds.features.is_empty() && !ds.zm_dropped && !said(&rep));
         assert_eq!(rep.skipped, 1);
-        assert_eq!(rep.messages.texts().collect::<Vec<_>>(), ["1 features had unreadable geometry"]);
+        assert_eq!(rep.messages.texts().collect::<Vec<_>>(), ["1 feature had unreadable geometry"]);
         let curve = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Curve","coordinates":[[1,2,3]]}},{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
         let (ds, rep) = read_geojson(curve, "curve").unwrap();
         assert!(!ds.zm_dropped && !said(&rep) && rep.skipped == 1, "{rep:?}");
@@ -19259,6 +19463,17 @@ mod tests {
         let mixed = crate::zip::write(&entries).unwrap();
         let layers = read_zip("mixed.zip", &mixed).unwrap();
         assert!(layers[0].1.messages.iter().any(|m| m.contains(".gdb folder")));
+        // Geodatabases are counted by folder, not among the other members skipped.
+        let said = layers[0].1.messages.texts().collect::<Vec<_>>().join(" | ");
+        assert!(said.contains("skipped 21 members: ") && said.contains("1 File Geodatabase not read: county.gdb ("), "{said}");
+        entries.truncate(2);
+        let layers = read_zip("mixed.zip", &crate::zip::write(&entries).unwrap()).unwrap();
+        let said = layers[0].1.messages.texts().collect::<Vec<_>>().join(" | ");
+        assert!(said.starts_with("mixed.zip: 1 File Geodatabase not read: county.gdb ("), "{said}");
+        entries.push(("roads.gdb/a00000001.gdbtable".into(), vec![0]));
+        let layers = read_zip("mixed.zip", &crate::zip::write(&entries).unwrap()).unwrap();
+        let said = layers[0].1.messages.texts().collect::<Vec<_>>().join(" | ");
+        assert!(said.starts_with("mixed.zip: 2 File Geodatabases not read: county.gdb; roads.gdb ("), "{said}");
     }
 
     #[test]
@@ -19362,7 +19577,10 @@ mod tests {
         let entries: Vec<_> = (0..33).map(|i| (format!("tables/table{i:02}.dbf"), dbf.clone())).collect();
         let limited = read_zip("tables.zip", &crate::zip::write(&entries).unwrap()).unwrap();
         assert_eq!(limited.len(), MAX_ZIP_LAYERS);
-        assert_eq!(limited[0].1.messages, ["tables.zip: skipped tables/table32.dbf (past the 32-layer limit)"]);
+        assert_eq!(
+            limited[0].1.messages.texts().collect::<Vec<_>>(),
+            ["tables.zip: skipped 1 member not read past the 32-layer limit: tables/table32.dbf"]
+        );
     }
 
     /// A small file can expand into many owned rows; both loose and zipped tables must fit
@@ -19556,7 +19774,10 @@ mod tests {
         assert!(clean[0].1.messages.is_empty());
         entries.push(("tables/Addresses.MID".into(), b"1,Main St".to_vec()));
         let mixed = read_zip("map.zip", &crate::zip::write(&entries).unwrap()).unwrap();
-        assert_eq!(mixed[0].1.messages, ["map.zip: skipped tables/Addresses.MID (no .mif beside it)"]);
+        assert_eq!(
+            mixed[0].1.messages.texts().collect::<Vec<_>>(),
+            ["map.zip: skipped 1 member: tables/Addresses.MID (no .mif beside it)"]
+        );
         let error = read_zip("map.zip", &crate::zip::write(&entries[1..]).unwrap()).unwrap_err().to_string();
         assert!(error.contains("tables/Addresses.MID (no .mif beside it)"), "{error}");
     }
@@ -19575,6 +19796,117 @@ mod tests {
             at = i + 46;
         }
         zip
+    }
+
+    /// Members left out of a zip that opens carry a loss code, one notice for each code; a readme
+    /// that isn't a table carries none (#6402).
+    #[test]
+    fn zip_members_left_out_have_a_loss_code() {
+        use crate::loss::LossCode::{DroppedFeature, DroppedOverLimit};
+        let codes = |entries: &[(String, Vec<u8>)]| {
+            let layers = read_zip("x.zip", &crate::zip::write(entries).unwrap()).unwrap();
+            layers[0].1.messages.iter().map(|m| (m.loss, m.text.clone())).collect::<Vec<_>>()
+        };
+        let csv = |i: usize| (format!("t{i:02}.csv"), b"a,b\n1,2\n".to_vec());
+        let mut entries: Vec<_> = (0..MAX_ZIP_LAYERS).map(csv).collect();
+        assert_eq!(codes(&entries), []);
+        entries.push(("readme.txt".to_string(), b"About this data\n".to_vec()));
+        assert_eq!(
+            codes(&entries),
+            [(
+                None,
+                "x.zip: skipped readme.txt (not recognised as a data table; extract it and open separately to read as text)".to_string()
+            )]
+        );
+        entries.pop();
+        for note in ["ne_10m.VERSION.txt", "ne_VERSION.txt", "LICENSE.txt", "licence.txt", "COPYING.txt", "NOTICE.txt"] {
+            entries.push((note.to_string(), b"Free to use, with no warranty of any kind.\n".to_vec()));
+            let said = codes(&entries);
+            assert!(said.len() == 1 && said[0].0.is_none() && said[0].1.contains(note), "{said:?}");
+            entries.pop();
+        }
+        entries.push(("data.txt".to_string(), Vec::new()));
+        assert_eq!(codes(&entries).iter().map(|(loss, _)| *loss).collect::<Vec<_>>(), [Some(DroppedFeature)]);
+        entries.pop();
+        // A name that only ends like a version note is a data member.
+        entries.push(("conversion.txt".to_string(), b"id,name\n1,a\x01b\n".to_vec()));
+        assert_eq!(codes(&entries).iter().map(|(loss, _)| *loss).collect::<Vec<_>>(), [Some(DroppedFeature)]);
+        entries.pop();
+        // Skipped members and unread rasters share one notice.
+        entries.push(("lone.mid".to_string(), b"1\n".to_vec()));
+        entries.push(("scan.tif".to_string(), b"II*\0".to_vec()));
+        let said = codes(&entries);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].0 == Some(DroppedFeature) && said[0].1.contains("skipped 1 member: lone.mid") && said[0].1.contains("scan.tif"),
+            "{said:?}"
+        );
+        entries.truncate(entries.len() - 2);
+        // A heading over prose reads as one column, and is still prose, past the limit too.
+        entries.push(("NOTICE.txt".to_string(), b"NOTICE\nFree to use without warranty.\n".to_vec()));
+        let said = codes(&entries);
+        assert!(said.len() == 1 && said[0].0.is_none() && said[0].1.contains("NOTICE.txt"), "{said:?}");
+        entries.pop();
+        // At the layer limit, a one-column table of ids named like a note is read whole, beside a
+        // prose note that is only named.
+        let mut full: Vec<_> = (0..MAX_ZIP_LAYERS - 1).map(csv).collect();
+        full.push(("notice.txt".to_string(), b"id\n1\n2\n".to_vec()));
+        full.push(("LICENSE.txt".to_string(), b"LICENSE\nAll rights reserved.\n".to_vec()));
+        let layers = read_zip("x.zip", &crate::zip::write(&full).unwrap()).unwrap();
+        assert_eq!(layers.len(), MAX_ZIP_LAYERS);
+        assert_eq!(layers.iter().find(|(ds, _)| ds.name == "notice").map(|(ds, _)| ds.features.len()), Some(2));
+        let said: Vec<_> = layers.iter().flat_map(|(_, r)| r.messages.iter()).collect();
+        assert!(said.len() == 1 && said[0].loss.is_none() && said[0].text.contains("LICENSE.txt"), "{said:?}");
+        // Blank lines before the heading don't make a prose note a table.
+        let zip = crate::zip::write(&[csv(0), ("NOTICE.txt".to_string(), b"\n\nNOTICE\nFree to use without warranty.\n".to_vec())]);
+        let layers = read_zip("x.zip", &zip.unwrap()).unwrap();
+        assert_eq!(layers.len(), 1);
+        assert!(layers[0].1.messages.iter().all(|m| m.loss.is_none()), "{:?}", layers[0].1.messages);
+        // Without the matching heading, or without a sentence under it, it stays a table.
+        // A heading that only ends the name, such as `on` in `version.txt`, is a column name.
+        let zip = crate::zip::write(&[("version.txt".to_string(), b"on\nHello there.\n".to_vec())]).unwrap();
+        assert_eq!(read_zip("x.zip", &zip).unwrap().len(), 1);
+        // Quoted cells are a table even under a matching heading.
+        for table in [
+            &b"id\nNew York\n"[..],
+            b"notice\n1\n2\n",
+            b"notice\nNew York\nLos Angeles\n",
+            b"city\n\"New York\"\n\"Los Angeles\"\n",
+            b"notice\n\"New York\"\n\"Los Angeles\"\n",
+            b"notice\n\"Road closed, use detour\"\n\"Water main work\"\n",
+            b"notice\n\"Road closed.\nUse the detour.\"\n",
+            b"notice\n\"Road closed, use detour\"\nWater main work.\n",
+        ] {
+            let zip = crate::zip::write(&[("notice.txt".to_string(), table.to_vec())]).unwrap();
+            assert_eq!(read_zip("x.zip", &zip).unwrap().len(), 1);
+        }
+        // A suffix of another name doesn't make it a version note.
+        entries.push(("stations_version.txt".to_string(), b"id,name\n1,a\x01b\n".to_vec()));
+        assert_eq!(codes(&entries).iter().map(|(loss, _)| *loss).collect::<Vec<_>>(), [Some(DroppedFeature)]);
+        entries.pop();
+        // Only Natural Earth's `ne_….VERSION.txt` is a version note by its suffix.
+        entries.push(("stations.version.txt".to_string(), b"id,name\n1,a\x01b\n".to_vec()));
+        assert_eq!(codes(&entries).iter().map(|(loss, _)| *loss).collect::<Vec<_>>(), [Some(DroppedFeature)]);
+        entries.pop();
+        // A table with a header that a control character keeps from being read.
+        entries.push(("stations.txt".to_string(), b"id,name\n1,a\x01b\n".to_vec()));
+        assert_eq!(codes(&entries).iter().map(|(loss, _)| *loss).collect::<Vec<_>>(), [Some(DroppedFeature)]);
+        entries.pop();
+        entries.push(("z.gpkg".to_string(), b"never opened".to_vec()));
+        assert_eq!(
+            codes(&entries),
+            [(Some(DroppedOverLimit), "x.zip: skipped 1 member not read past the 32-layer limit: z.gpkg".to_string())]
+        );
+        entries.pop();
+        entries.push(csv(MAX_ZIP_LAYERS));
+        entries.push(("lone.mid".to_string(), b"1\n".to_vec()));
+        assert_eq!(
+            codes(&entries),
+            [
+                (Some(DroppedFeature), "x.zip: skipped 1 member: lone.mid (no .mif beside it)".to_string()),
+                (Some(DroppedOverLimit), "x.zip: skipped 1 member not read past the 32-layer limit: t32.csv".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -19659,7 +19991,10 @@ mod tests {
         }
         let layers = read_zip("x.zip", &crate::zip::write(&shapefiles(MAX_ZIP_LAYERS + 2)).unwrap()).unwrap();
         assert_eq!(layers.len(), MAX_ZIP_LAYERS);
-        assert_eq!(layers[0].1.messages, ["x.zip: skipped s32.shp (past the 32-layer limit); s33.shp (past the 32-layer limit)"]);
+        assert_eq!(
+            layers[0].1.messages.texts().collect::<Vec<_>>(),
+            ["x.zip: skipped 2 members not read past the 32-layer limit: s32.shp; s33.shp"]
+        );
         let layers = read_zip("x.zip", &crate::zip::write(&shapefiles(MAX_ZIP_LAYERS)).unwrap()).unwrap();
         assert_eq!(layers.len(), MAX_ZIP_LAYERS);
         assert!(layers.iter().all(|(_, r)| r.messages.is_empty()), "{:?}", layers[0].1.messages);
@@ -19671,7 +20006,7 @@ mod tests {
         };
         let layers = read_zip("x.zip", &crate::zip::write(&mifs(MAX_ZIP_LAYERS + 1)).unwrap()).unwrap();
         assert_eq!(layers.len(), MAX_ZIP_LAYERS);
-        assert_eq!(layers[0].1.messages, ["x.zip: skipped m32.mif (past the 32-layer limit)"]);
+        assert_eq!(layers[0].1.messages.texts().collect::<Vec<_>>(), ["x.zip: skipped 1 member not read past the 32-layer limit: m32.mif"]);
         let layers = read_zip("x.zip", &crate::zip::write(&mifs(MAX_ZIP_LAYERS)).unwrap()).unwrap();
         assert!(layers.iter().all(|(_, r)| r.messages.is_empty()), "{:?}", layers[0].1.messages);
         // A damaged `.mid` beside a `.mif` past the limit is still checked: the archive is refused.
@@ -19785,6 +20120,20 @@ mod tests {
         assert_eq!(read.iter().map(|l| l.dataset.name.as_str()).collect::<Vec<_>>(), ["small"]);
         let text = &read[0].report.messages.iter().find(|m| m.loss == Some(crate::loss::LossCode::DroppedOverLimit)).unwrap().text;
         assert!(text.contains("big.csv") && text.contains("a file may expand to"), "{text}");
+
+        // A member past the size limit and a layer past the layer limit share one notice.
+        let mut many: Vec<_> = (0..=MAX_ZIP_LAYERS).map(|i| (format!("t{i:02}.csv"), b"id\n1\n".to_vec())).collect();
+        many.push(("big.csv".into(), format!("id,name\n{}", "1,abcdef\n".repeat(32)).into_bytes()));
+        let many = crate::zip::write(&many).unwrap();
+        let read = with_max_bytes(128, || {
+            read_zip_source("many.zip", &many[..], &CsvOptions::default(), &mut csv_memory_budget(), None, &mut ZipRows::reserve())
+        })
+        .unwrap();
+        let notes: Vec<_> = read[0].report.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedOverLimit)).collect();
+        assert_eq!(notes.len(), 1, "{:?}", read[0].report.messages);
+        let text = &notes[0].text;
+        assert!(text.contains("1 member past the size limit: big.csv"), "{text}");
+        assert!(text.contains("1 member not read past the 32-layer limit: t32.csv"), "{text}");
 
         // Corrupt small member alongside oversized member still fails the archive.
         let corrupt = patch_sizes(&wrong_crc(&gtfs, "stops.txt"), &[("stop_times.txt", 1033u32 << 20)]);

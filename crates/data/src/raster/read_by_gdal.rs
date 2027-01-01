@@ -220,6 +220,55 @@ fn gdal_reads_every_system_colour_and_tile_we_write() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A float colour raster with whole-number colours is written as bytes: its opaque alpha, 1, is
+/// GDAL's opaque 255.
+#[test]
+fn gdal_reads_a_float_alpha_written_as_bytes_as_opaque() {
+    if !super::gdal::test_runs().unwrap() {
+        return;
+    }
+    let utm = SYSTEMS[1];
+    let colours = |alpha: f32| vec![vec![10.0, 20.0], vec![40.0; 2], vec![50.0; 2], vec![alpha, 0.0]];
+    let of = |alpha, data_type| raster((2, 1), colours(alpha), utm, None, ColorHint::Rgb { alpha: true }, data_type);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("float.tif");
+    let float = of(1.0, PixelType::Float32);
+    for file in [geotiff::write(&float, 0).unwrap(), cogwrite::write(&float, 0).unwrap()] {
+        std::fs::write(&path, file).unwrap();
+        let found = differences(&path, &of(255.0, PixelType::UInt8), utm.1, &[0, 1, 2, 3], PixelType::UInt8, None);
+        assert_eq!(found, Vec::<String>::new());
+    }
+}
+
+/// A raster file copied a row of tiles at a time keeps its pixel type, colours and no-data value.
+#[test]
+fn gdal_reads_a_stream_in_the_source_pixel_type() {
+    if !super::gdal::test_runs().unwrap() {
+        return;
+    }
+    let utm = SYSTEMS[1];
+    let table: Vec<[u8; 4]> = (0..256u32).map(|i| [i as u8, 255 - i as u8, 7, 255]).collect();
+    let cells = |top: f32| (0..6).map(|i| top - i as f32).collect::<Vec<f32>>();
+    let cases = [
+        (vec![cells(65_534.0)], ColorHint::Gray, PixelType::UInt16, Some(65_535.0)),
+        (vec![cells(5.0)], ColorHint::Gray, PixelType::Int16, None),
+        (vec![cells(200.0), cells(100.0), cells(50.0)], ColorHint::Rgb { alpha: false }, PixelType::UInt8, None),
+        (vec![cells(9.0)], ColorHint::Palette(table), PixelType::UInt8, Some(255.0)),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (i, (bands, color, data_type, nodata)) in cases.into_iter().enumerate() {
+        let r = raster((3, 2), bands, utm, nodata, color, data_type);
+        let path = dir.path().join(format!("{i}.tif"));
+        let mut file = std::fs::File::create(&path).unwrap();
+        let mut stream = cogwrite::TileStream::new(&r, 3, 2, cogwrite::Samples::Source, &mut file).unwrap();
+        let rows: Vec<&[f32]> = r.bands.iter().map(|b| b.data.as_slice()).collect();
+        stream.put_bands(&rows).unwrap();
+        stream.finish().unwrap();
+        let written: Vec<usize> = (0..r.bands.len()).collect();
+        assert_eq!(differences(&path, &r, utm.1, &written, data_type, nodata), Vec::<String>::new(), "case {i}");
+    }
+}
+
 /// Compare every pixel with GDAL, then give the in-place decoder only the metadata and one chunk
 /// at a time, as a range reader does. The GDAL-dependent case runs on hosts with its CLI.
 #[test]
@@ -306,4 +355,34 @@ fn packed_wide_geotiffs_agree_with_gdal() {
             assert_eq!(local.data.as_slice(), whole.data.as_slice());
         }
     }
+}
+
+#[test]
+fn gdal_reads_valid_int16_stream_overview_cells_averaging_to_nodata() {
+    if !super::gdal::test_runs().unwrap() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("stream.tif");
+    let width = cogwrite::TILE + 2;
+    let template = raster((1, 1), vec![vec![0.0]], SYSTEMS[0], Some(0.0), ColorHint::Gray, PixelType::Int16);
+    let mut cells = vec![0.0; 2 * width as usize];
+    for row in cells.chunks_exact_mut(width as usize) {
+        row[..2].copy_from_slice(&[-1.0, 1.0]);
+    }
+    let mut sink = std::io::BufWriter::new(std::fs::File::create(&file).unwrap());
+    let mut stream = cogwrite::TileStream::new(&template, width, 2, cogwrite::Samples::Source, &mut sink).unwrap();
+    stream.put(&cells).unwrap();
+    stream.finish().unwrap();
+    std::io::Write::flush(&mut sink).unwrap();
+    let path = file.to_str().unwrap();
+    let info: Json = serde_json::from_str(&gdal("gdalinfo", &["-json", path])).unwrap();
+    assert_eq!(info["bands"][0]["type"], "Int16");
+    assert_eq!(info["bands"][0]["noDataValue"].as_f64(), Some(0.0));
+    assert_eq!(info["bands"][0]["overviews"][0]["size"], serde_json::json!([width / 2, 1]));
+    let xyz = gdal("gdal_translate", &["-q", "-ovr", "0", "-of", "XYZ", path, "/vsistdout/"]);
+    let values: Vec<_> = xyz.lines().map(|line| line.split_whitespace().nth(2).unwrap().parse::<i16>().unwrap()).collect();
+    let mut expected = vec![0; (width / 2) as usize];
+    expected[0] = 1;
+    assert_eq!(values, expected);
 }

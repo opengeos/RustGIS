@@ -1352,6 +1352,9 @@ pub struct Raster {
     /// when this raster is exported; a raster made from it (clipped, reprojected) starts
     /// without.
     pub copyright: Option<String>,
+    /// The credits `copyright` joins, each as it was given, when it was made from several. Not in the
+    /// file: a layer keeps them (`Layer::credit_sources`).
+    pub credits: Vec<String>,
     /// The file says 0 is white (a TIFF's MinIsWhite): the values are as stored, and a stretch of
     /// them is drawn the other way round. A raster with other values made from it starts without.
     pub white_is_zero: bool,
@@ -1484,7 +1487,7 @@ impl Raster {
         color: ColorHint,
         data_type: impl Into<String>,
     ) -> Result<Raster> {
-        Raster::build(name, width, height, bands, transform, crs, nodata, color, data_type, true)
+        Raster::build(name, width, height, bands, transform, crs, nodata, color, data_type, true, None)
     }
 
     /// [`Raster::new`] without statistics (each band's are empty): a part of a larger raster,
@@ -1500,7 +1503,24 @@ impl Raster {
         color: ColorHint,
         data_type: impl Into<String>,
     ) -> Result<Raster> {
-        Raster::build(name, width, height, bands, transform, crs, nodata, color, data_type, false)
+        Raster::build(name, width, height, bands, transform, crs, nodata, color, data_type, false, None)
+    }
+
+    /// Builds a window on a larger grid. The window can have an empty geographic extent
+    /// (for example, outside an orthographic disk) if the containing grid can be placed.
+    pub fn new_window(
+        name: impl Into<String>,
+        width: u32,
+        height: u32,
+        bands: Vec<Vec<f32>>,
+        transform: GeoTransform,
+        crs: Crs,
+        nodata: Option<f64>,
+        color: ColorHint,
+        data_type: impl Into<String>,
+        grid: (GeoTransform, u32, u32),
+    ) -> Result<Raster> {
+        Raster::build(name, width, height, bands, transform, crs, nodata, color, data_type, true, Some(grid))
     }
 
     fn build(
@@ -1514,6 +1534,7 @@ impl Raster {
         color: ColorHint,
         data_type: impl Into<String>,
         measure: bool,
+        grid: Option<(GeoTransform, u32, u32)>,
     ) -> Result<Raster> {
         let n = (width as usize).checked_mul(height as usize).ok_or_else(|| DataError::Format("raster too large".into()))?;
         if n == 0 || bands.is_empty() {
@@ -1578,6 +1599,7 @@ impl Raster {
             rounded: Vec::new(),
             rounded_some: Vec::new(),
             copyright: None,
+            credits: Vec::new(),
             white_is_zero: false,
             sample_bits: None,
             in_physical_units: false,
@@ -1589,7 +1611,9 @@ impl Raster {
             extent: Extent::EMPTY,
         };
         r.extent = r.compute_extent();
-        if r.extent.is_empty() {
+        if r.extent.is_empty()
+            && grid.is_none_or(|(transform, width, height)| extent_of(&transform, r.transformer(), width, height).is_empty())
+        {
             return Err(DataError::Format("the raster's location couldn't be worked out".into()));
         }
         Ok(r)
@@ -2884,7 +2908,14 @@ pub struct PartRead {
 /// part read decodes whole ([`read_path_part`]); `None` when they can't be read.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn chunk_size(path: &Path) -> Option<(u32, u32)> {
-    geotiff::chunk_size(path)
+    geotiff::chunk_layout(path).map(|(size, _)| size)
+}
+
+/// The full image's tile size, or `Some(None)` for strips. Returns `None` if the
+/// TIFF header cannot be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn tiled_chunk_size(path: &Path) -> Option<Option<(u32, u32)>> {
+    geotiff::chunk_layout(path).map(|(size, tiled)| tiled.then_some(size))
 }
 
 /// Bits per sample the GeoTIFF at `path` stores (the most of any sample), which a part of it is
@@ -4208,7 +4239,8 @@ pub(crate) fn read_prj_file(prj: &Path) -> std::io::Result<Option<String>> {
 /// Longitude/latitude bounds of a `width` × `height` grid placed by `transform` in `transformer`'s
 /// system, from points along its edges and inside it ([`Raster::compute_extent`]): also for a
 /// placement checked before any pixel is moved.
-fn extent_of(transform: &GeoTransform, transformer: &Transformer, width: u32, height: u32) -> Extent {
+/// The extent is empty when none of the sampled points can be placed.
+pub fn extent_of(transform: &GeoTransform, transformer: &Transformer, width: u32, height: u32) -> Extent {
     let mut e = Extent::EMPTY;
     let (w, h) = (width as f64, height as f64);
     let steps = 32;
