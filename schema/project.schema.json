@@ -1515,6 +1515,7 @@
           "layout-extent-fill",
           "layout-frame-layer-shape",
           "layout-frame-shape-buffer",
+          "layout-frame-shape-selected",
           "layout-legend-order",
           "layout-legend-column-breaks",
           "layout-legend-one-row",
@@ -1620,7 +1621,8 @@
           "feature-blend",
           "blend-tones",
           "select-table",
-          "delete-table-rows"
+          "delete-table-rows",
+          "raster-color-stops"
         ],
         "type": "string"
       },
@@ -1806,6 +1808,7 @@
     "layout-extent-fill",
     "layout-frame-layer-shape",
     "layout-frame-shape-buffer",
+    "layout-frame-shape-selected",
     "layout-legend-order",
     "layout-legend-column-breaks",
     "layout-legend-one-row",
@@ -1911,7 +1914,8 @@
     "feature-blend",
     "blend-tones",
     "select-table",
-    "delete-table-rows"
+    "delete-table-rows",
+    "raster-color-stops"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2
