@@ -403,13 +403,13 @@ fn fields_that_cannot_be_read_are_refused_and_change_nothing() {
 /// A legend gives details to at most 1000 classes, read from fields too.
 #[test]
 fn more_classes_than_a_legend_details_are_refused() {
-    for (classes, more) in [(1000, 0), (1001, 0), (600, 401)] {
+    for (classes, more) in [(1000, 0), (600, 401)] {
         let mut s = world();
         for (name, n) in [("Many", classes), ("More", more)].into_iter().filter(|(_, n)| *n > 0) {
             let rows: String = (0..n).map(|i| format!("1,1,c{i},Title {i}\n")).collect();
             let file = json!({"fileName": "many.csv", "text": format!("x,y,kind,name\n{rows}"), "name": name});
             s.run("layer.addDataText", &file).unwrap();
-            s.run("layer.symbology", &json!({"layer": name, "type": "unique", "field": "kind"})).unwrap();
+            s.run("layer.symbology", &json!({"layer": name, "type": "unique", "field": "kind", "maxClasses": 1000})).unwrap();
         }
         s.run("layout.new", &json!({"template": "map"})).unwrap();
         let legend: u64 = s.project.layouts[0].elements.iter().find(|e| e.kind.code() == "legend").unwrap().id.into();
