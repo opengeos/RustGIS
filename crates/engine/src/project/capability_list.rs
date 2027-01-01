@@ -6,8 +6,8 @@
 /// Where the page is kept, from the repository's root.
 pub const PATH: &str = "docs/saved-file-capabilities.md";
 
-/// A capability: its name in `requires`, and in Markdown what needs it and what an older reader
-/// would do without it.
+/// A capability: its name in `requires`, and in Markdown what needs it, and often what an older
+/// reader would do without it.
 struct Capability {
     name: &'static str,
     needed_by: &'static str,
@@ -1584,9 +1584,9 @@ style, or brought by a saved `style.add`, `style.import`, `layer.addLayerFile`, 
         super::UNIQUE_HEADING,
         r#"
 A heading over Unique Values' classes, stored as `heading` on a layer or in a saved style, or brought by a
-saved step's inline text as `unique-keep-order` is; or a saved `layer.symbology` step of type `unique` with
-`"heading"`, `null` included: given alone it leaves the classes as they are, where an older reader ignores it
-and makes them anew.
+saved `style.add`, `style.import`, `layer.addLayerFile`, `map.import` or `project.openText` step whose inline
+text has it; or a saved `layer.symbology` step of type `unique` with `"heading"`, `null` included: given alone
+it leaves the classes as they are, where an older reader ignores it and makes them anew.
 "#,
     ),
     capability(
@@ -2096,8 +2096,9 @@ layout has such a picture, and a layout file (`.rgislayout`) with one lists it i
     capability(
         super::BLEND_ADD,
         r#"
-A layer or tile layer of additive blend, stored as `"blend": "Add"` or set by a saved `layer.blend`,
-`map.addTiles` or `map.setTiles` step.
+A layer or tile layer blended with Add, or a layer whose features are, stored as `blend` or `feature_blend`, or
+set by a saved `layer.blend` step's `mode` or `features`, or a saved `map.addTiles` or `map.setTiles` step's
+`blend`.
 "#,
     ),
     capability(
@@ -2110,8 +2111,9 @@ A layer whose features blend with each other, stored as `feature_blend` or set a
     capability(
         super::BLEND_TONES,
         r#"
-A layer or tile layer blended with Soft Light, Hard Light, Color or Luminosity, or a layer's features so,
-stored or set as `blend-add` and `feature-blend` are.
+A layer or tile layer blended with Soft Light, Hard Light, Color or Luminosity, or a layer whose features are,
+stored as `blend` or `feature_blend`, or set by a saved `layer.blend` step's `mode` or `features`, or a saved
+`map.addTiles` or `map.setTiles` step's `blend`.
 "#,
     ),
     capability(

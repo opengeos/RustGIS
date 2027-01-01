@@ -38,13 +38,15 @@ A saved command that fixes a Blank map's paper to white.
 
 ## `blend-add`
 
-A layer or tile layer of additive blend, stored as `"blend": "Add"` or set by a saved `layer.blend`,
-`map.addTiles` or `map.setTiles` step.
+A layer or tile layer blended with Add, or a layer whose features are, stored as `blend` or `feature_blend`, or
+set by a saved `layer.blend` step's `mode` or `features`, or a saved `map.addTiles` or `map.setTiles` step's
+`blend`.
 
 ## `blend-tones`
 
-A layer or tile layer blended with Soft Light, Hard Light, Color or Luminosity, or a layer's features so,
-stored or set as `blend-add` and `feature-blend` are.
+A layer or tile layer blended with Soft Light, Hard Light, Color or Luminosity, or a layer whose features are,
+stored as `blend` or `feature_blend`, or set by a saved `layer.blend` step's `mode` or `features`, or a saved
+`map.addTiles` or `map.setTiles` step's `blend`.
 
 ## `classes-switched-off`
 
@@ -1613,9 +1615,9 @@ reader can't keep the layer. A style read from the web needs nothing.
 ## `unique-heading`
 
 A heading over Unique Values' classes, stored as `heading` on a layer or in a saved style, or brought by a
-saved step's inline text as `unique-keep-order` is; or a saved `layer.symbology` step of type `unique` with
-`"heading"`, `null` included: given alone it leaves the classes as they are, where an older reader ignores it
-and makes them anew.
+saved `style.add`, `style.import`, `layer.addLayerFile`, `map.import` or `project.openText` step whose inline
+text has it; or a saved `layer.symbology` step of type `unique` with `"heading"`, `null` included: given alone
+it leaves the classes as they are, where an older reader ignores it and makes them anew.
 
 ## `unique-keep-order`
 
