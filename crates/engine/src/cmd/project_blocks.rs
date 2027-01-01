@@ -111,15 +111,17 @@ pub(super) fn run(
         if let Some(alpha) = super::alpha_band(&blocks.template)
             .filter(|_| output.data_type.starts_with("Float") && rustgis_data::raster::alpha_max(&blocks.template.data_type) > 1.0)
         {
-            written.push(Note::loss(
-                LossCode::ChangedAlphaScale,
-                format!(
-                    "{}: alpha in band {} divided by {} to keep its opacity in the Float32 output",
-                    dest.display(),
-                    alpha + 1,
-                    rustgis_data::raster::alpha_max(&blocks.template.data_type)
-                ),
-            ));
+            let text = crate::notice_text::NoticeText::format(
+                "{path}: {type} pixels written as Float32, with alpha in band {band} divided by {divisor} to keep its opacity",
+                [
+                    ("path", dest.display().to_string().into()),
+                    ("type", blocks.template.data_type.clone().into()),
+                    ("band", (alpha + 1).to_string().into()),
+                    ("divisor", rustgis_data::raster::alpha_max(&blocks.template.data_type).to_string().into()),
+                ],
+            )
+            .english();
+            written.push(Note::loss(LossCode::ChangedAlphaScale, text));
         }
         let mut said = std::mem::take(&mut notes);
         said.extend(written.into_iter().map(|n| (n, false)));
