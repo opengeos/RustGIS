@@ -19,11 +19,9 @@ pub(super) fn prepare(
     let Some(layer) = layer.filter(|l| l.is_raster()) else { return Ok((None, false)) };
     let input = workflows::Input::of_layer(layer)?;
     if let Some(reading) = in_blocks::project_candidate(&input) {
+        reading.check_original()?;
         if let Some(chunk) = in_blocks::project_read(&reading)? {
             return Ok((Some(Source::open(reading, chunk)?), true));
-        }
-        if let Some((name, path)) = input.file() {
-            input.held().check_original_file(std::path::Path::new(path)).map_err(|e| format!("{name}: {e}"))?;
         }
     } else if !input.holds_local_tiff_overview() {
         return Ok((None, false));

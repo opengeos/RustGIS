@@ -4241,9 +4241,9 @@ fn clip_and_zonal_raster_blocks_cancel_before_applying() {
     }
     let p = json!({"layer":"checks","operation":"clip","extent":[10.0,45.0,11.0,46.0],"name":"Cancelled clip"});
     crate::cmd::gp::PART_SAMPLES.with(|cap| cap.set(Some(220_000)));
-    let work = crate::cmd::imagery::process_work(&s, &p).unwrap();
     let control = rustgis_analysis::control::Control::cancelled_at_look(250);
-    let ran = rustgis_analysis::run_under("Clip Raster", &control, || work().map(|_| ()));
+    let run = crate::cmd::workflows::raster_start(&mut s, "raster.process", &p).unwrap();
+    let ran = run.run(&control).map(|_| ());
     crate::cmd::gp::PART_SAMPLES.with(|cap| cap.set(None));
     assert!(ran.unwrap_err().contains("cancelled"));
     assert!(!d.join("Survey.rgis.data").exists());

@@ -238,7 +238,10 @@ pub(crate) fn writes_file(context: &impl super::InputSource, id: &str, params: &
     // The layer as the run finds it: by its name, its id, or its id as text.
     let Ok(name) = super::imagery::raster_name(context.input_context().map(), params) else { return false };
     let Ok(input) = Input::of(context, name) else { return false };
-    if id == "raster.project" || clip {
+    if clip {
+        return project_candidate(&input).is_some_and(|reading| super::imagery::clip_may_write(&reading, params));
+    }
+    if id == "raster.project" {
         // The source can change between permission planning and execution.
         return project_candidate(&input).is_some();
     }
@@ -398,6 +401,13 @@ impl Reading {
             ));
         }
         Ok(())
+    }
+
+    /// Check the layer's kept guard and revision before a block reader inspects its header.
+    pub(crate) fn check_original(&self) -> Result<(), String> {
+        let path = Path::new(&self.path);
+        self.input.open_guard().check(path).map_err(|e| format!("{}: {e}", self.layer))?;
+        self.held().check_original_file(path).map_err(|e| format!("{}: {e}", self.layer))
     }
 
     /// The file's full columns and rows.

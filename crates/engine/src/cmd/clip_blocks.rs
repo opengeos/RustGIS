@@ -15,16 +15,23 @@ use super::clip_window;
 pub(super) struct Clip {
     reading: in_blocks::Reading,
     allowed: Result<(), String>,
+    may_write: bool,
     folder: Result<PathBuf, String>,
 }
 
 impl Clip {
     pub(super) fn plan(s: &crate::Session, input: &workflows::Input) -> Option<Self> {
         let reading = in_blocks::project_candidate(input)?;
-        Some(Self { allowed: reading.refused_in_script(s), folder: in_blocks::results_folder(s), reading })
+        Some(Self {
+            allowed: reading.refused_in_script(s),
+            may_write: s.admitted_file_effect("raster.process"),
+            folder: in_blocks::results_folder(s),
+            reading,
+        })
     }
 
     pub(super) fn open(self) -> Result<Option<Source>, String> {
+        self.reading.check_original()?;
         let Some(chunk) = in_blocks::project_read(&self.reading)? else { return Ok(None) };
         in_blocks::WindowBlocks::new(&self.reading, chunk, 0..1, 0..1, 1, 0)?;
         let (first, held, _) = control::uncounted(|| self.reading.window([0, 0, 1, 1]))?;
@@ -91,6 +98,11 @@ impl Source {
         after: Option<workflows::Then>,
     ) -> Result<workflows::Made, String> {
         self.clip.allowed.clone()?;
+        if !self.clip.may_write {
+            return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(
+                "The clip needs a results file because its window no longer fits in memory. Use a smaller extent or run the clip again.",
+            ));
+        }
         let folder = self.clip.folder.as_deref().map_err(Clone::clone)?;
         let grid = self.first.grid.0;
         let corner = grid.to_world(f64::from(cols.start), f64::from(rows.start));

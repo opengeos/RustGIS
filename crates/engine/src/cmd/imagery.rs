@@ -3473,6 +3473,30 @@ fn process(s: &mut Session, p: &Value) -> CmdResult {
 #[path = "clip_blocks.rs"]
 mod clip_blocks;
 
+/// Whether an extent clip may need a results file. Planning uses the displayed grid alone
+/// and pads the window before scaling it to the full grid. Execution checks the admitted
+/// effect before writing, in case the exact window or available memory differs.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn clip_may_write(reading: &super::in_blocks::Reading, p: &Value) -> bool {
+    if clip_polygon(p).is_some() {
+        return true;
+    }
+    let Some(extent) = p.get("extent").and_then(Value::as_array) else { return true };
+    let bounds: Vec<_> = extent.iter().filter_map(Value::as_f64).collect();
+    let [x0, y0, x1, y1] = bounds.as_slice() else { return true };
+    let r = reading.held();
+    let Ok((cols, rows)) = extent_window(r, &Extent::new(*x0, *y0, *x1, *y1)) else { return true };
+    let (w, h) = reading.full();
+    let scale = |size: usize, held: u32, full: u32| {
+        (size as u64 + 2).saturating_mul(u64::from(full)).div_ceil(u64::from(held.max(1))).min(u64::from(full))
+    };
+    let samples = scale(cols.len(), r.width, w).saturating_mul(scale(rows.len(), r.height, h)).saturating_mul(r.band_count() as u64);
+    let limit = rustgis_data::raster::max_samples();
+    #[cfg(test)]
+    let limit = super::gp::PART_SAMPLES.with(std::cell::Cell::get).unwrap_or(limit);
+    samples.saturating_mul(2) > limit as u64 || !super::in_blocks::affordable(samples.saturating_mul(12))
+}
+
 /// What a clip or resample reads of the session (the raster, and the polygons or extent it is
 /// clipped to), and the work that makes it.
 pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::Work, String> {
