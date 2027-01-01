@@ -657,7 +657,7 @@ loss_codes! {
         Changed,
         "Text, or a list a file gave, was cut short to fit a format or a limit.",
         "Shorten the text, name or list in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage.",
-        "exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names; Paste Layers and Add Layer File; opening a project or importing a layout file with texts or lists in a layout past their limits; opening a project, or importing a map, layer or style file, with label class names longer than a class name holds; exporting a layout or report with a legend that lists more than fits its box.",
+        "exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names; Paste Layers and Add Layer File; opening a project or importing a layout file with texts or lists in a layout past their limits; opening a project, or importing a map, layer or style file, with label class names longer than a class name holds; exporting a layout or report with a legend that lists more than fits its box; reading a legend's class details (`classDetails`) from fields whose values are past a code's, title's or text's limit.",
         extra: " Make a legend's box larger, or give the legend a fit.",
     ),
     ChangedBody => (

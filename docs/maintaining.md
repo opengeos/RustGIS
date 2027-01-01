@@ -839,7 +839,9 @@ say that they don't draw it, so a code asks for no other name (a saved
 command that gives one is refused there, which is said). They keep a text too and say that they don't
 draw it, so a legend with one asks for no other name, but a saved command that gives one requires
 `layout-legend-class-texts` as well, even with a `null` or blank `text`: those readers refuse the
-key whatever it holds. Saved `layout.addElement` and `layout.update` commands whose `classDetails`
+key whatever it holds. A saved command that reads them from fields (`{"<layer>": {"title": "<field>"}}`)
+requires `layout-legend-class-fields` instead, as readers of the class by class form refuse it; the
+legend it makes holds the values it read in that form, and asks for no more. Saved `layout.addElement` and `layout.update` commands whose `classDetails`
 give a code, a title or a text require `layout-legend-class-titles`; those that only take them off,
 with `null`, a blank one or an empty object, don't. A saved `layout.import` whose `text` has such a legend requires it as
 well, and a layout file (`.rgislayout`) with one lists it in its header.
