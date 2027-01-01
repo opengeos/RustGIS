@@ -28,12 +28,10 @@ fn chosen(l: &Layout, p: &Value) -> Result<Vec<u32>, String> {
     Ok(ids.into_iter().collect())
 }
 
-/// Why a command doesn't move an element, whether it still marks the edge the others line up with,
-/// and whether it goes where its frame goes anyway, so "left in place" would be false of it.
+/// Why a command doesn't move an element, and whether it still marks the edge the others line up with.
 struct Pin {
     why: &'static str,
     marks: bool,
-    follows: bool,
 }
 
 /// Why a command leaves the element where it is, if it does, and whether it still marks the edge
@@ -42,11 +40,11 @@ struct Pin {
 fn pinned(l: &Layout, id: u32) -> Option<Pin> {
     let e = l.element(id)?;
     if matches!(&e.kind, ElementKind::Profile(p) if !l.is_free_profile(p)) {
-        Some(Pin { why: "it is placed by its frame and goes with it", marks: false, follows: true })
+        Some(Pin { why: "it is placed by its frame and goes with it", marks: false })
     } else if e.anchor.is_some() {
-        Some(Pin { why: "it is drawn where its frame's map shows a place", marks: false, follows: true })
+        Some(Pin { why: "it is drawn where its frame's map shows a place", marks: false })
     } else if e.locked {
-        Some(Pin { why: "it is locked", marks: true, follows: false })
+        Some(Pin { why: "it is locked", marks: true })
     } else {
         None
     }
@@ -70,42 +68,43 @@ fn along(l: &Layout, id: u32, vertical: bool) -> (f64, f64) {
 /// Moves each element by its (id, shift) along the axis, puts profiles back beside their frames,
 /// and says the elements left out and the ones that now run off the page. Nothing moved is no step
 /// to undo.
-fn apply(
-    s: &mut Session,
-    li: usize,
-    command: &str,
-    vertical: bool,
-    shifts: &[(u32, f64)],
-    kept: &[(u32, &'static str, bool)],
-) -> CmdResult {
+fn apply(s: &mut Session, li: usize, command: &str, vertical: bool, shifts: &[(u32, f64)], kept: &[(u32, &'static str)]) -> CmdResult {
     let maps = &s.project.maps;
     let l = s.project.layouts.get_mut(li).ok_or("open a layout first")?;
-    let before: Vec<(f64, f64)> = l.elements.iter().map(|e| (e.x, e.y)).collect();
+    let before: Vec<(f64, f64, f64, f64)> = l.elements.iter().map(|e| (e.x, e.y, e.w, e.h)).collect();
     let off_before = rustgis_render::layout::elements_off_page_placed(l, maps);
-    // Every new place is checked first, so a refused call moves nothing: the range `layout.update` keeps x and y in.
-    // A shift the loop below skips as nothing isn't checked for range, but one that isn't a number is refused whatever its size.
-    for &(id, by) in shifts.iter().filter(|(_, by)| !by.is_finite() || by.abs() > 1e-9) {
-        let at = l.element(id).map_or(0.0, |e| if vertical { e.y } else { e.x });
-        if !by.is_finite() || !(-5000.0..=5000.0).contains(&(at + by)) {
-            let name = l.element(id).map_or("", |e| e.name.as_str());
-            return Err(format!("{command} would take '{name}' outside -5000 to 5000 mm: choose elements that lie closer together"));
-        }
-    }
-    for &(id, by) in shifts.iter().filter(|(_, by)| by.abs() > 1e-9) {
+    // A shift that isn't a number is applied too, so the check below refuses it, and one under 1e-9 is nothing.
+    let applied = |by: f64| by.is_nan() || by.abs() > 1e-9;
+    for &(id, by) in shifts.iter().filter(|(_, by)| applied(*by)) {
         if let Some(e) = l.element_mut(id) {
             if vertical { e.y += by } else { e.x += by }
         }
     }
     // Only after a move: a refit with nothing moved could resize a profile under a "moved nothing" answer.
-    if shifts.iter().any(|(_, by)| by.abs() > 1e-9) {
+    if shifts.iter().any(|(_, by)| applied(*by)) {
         l.fit_profiles();
+    }
+    // The result is checked whole, once, by the rule saving holds a layout to (`Layout::clamp`): every element but a
+    // profile beside its frame keeps x and y finite and within ±5000 mm, or it would come back moved on reopening.
+    // A profile is laid by its frame, so it may pass. A refused call puts every box back.
+    let out = l.elements.iter().zip(&before).find(|(e, at)| {
+        (e.x, e.y) != (at.0, at.1)
+            && !matches!(&e.kind, ElementKind::Profile(p) if !l.is_free_profile(p))
+            && !(e.x.is_finite() && e.y.is_finite() && e.x.abs() <= 5000.0 && e.y.abs() <= 5000.0)
+    });
+    if let Some((e, _)) = out {
+        let msg = format!("{command} would take '{}' outside -5000 to 5000 mm: choose elements that lie closer together", e.name);
+        for (e, at) in l.elements.iter_mut().zip(&before) {
+            (e.x, e.y, e.w, e.h) = *at;
+        }
+        return Err(msg);
     }
     // Every element whose place changed, a profile that went with its frame too.
     let moved: Vec<Value> = l
         .elements
         .iter()
         .zip(&before)
-        .filter(|(e, at)| (e.x, e.y) != **at)
+        .filter(|(e, at)| (e.x, e.y) != (at.0, at.1))
         .map(|(e, _)| json!({"element": e.id, "x": e.x, "y": e.y}))
         .collect();
     // What runs off the page now and didn't, or ran off differently, before (#3389, #4013), as `layout.update` says it.
@@ -113,25 +112,21 @@ fn apply(
         .into_iter()
         .filter(|now| !off_before.iter().any(|was| was.id == now.id && same_off_page(now, was)))
         .collect();
-    // One that goes where its frame goes isn't "left in place": the two are said apart.
-    let mut said = Vec::new();
-    for (follows, what) in [(false, "left in place"), (true, "not moved on their own and go with their frame")] {
-        let group: Vec<_> = kept.iter().filter(|(_, _, f)| *f == follows).collect();
+    // One notice for every element the command didn't move, each with its reason: a locked one stays, one that goes
+    // where its frame goes moves with it, and "left in place" would be false of that.
+    if !kept.is_empty() {
         let names: Vec<String> =
-            group.iter().take(5).map(|(id, why, _)| format!("'{}' ({why})", l.element(*id).map_or("", |e| e.name.as_str()))).collect();
-        let more = if group.len() > 5 { ", …" } else { "" };
-        if !group.is_empty() {
-            said.push(format!("{command}: {} element(s) {what}: {}{more}", group.len(), names.join(", ")));
-        }
-    }
-    for text in said {
-        s.warn(text);
+            kept.iter().take(5).map(|(id, why)| format!("'{}' ({why})", l.element(*id).map_or("", |e| e.name.as_str()))).collect();
+        let more = if kept.len() > 5 { ", …" } else { "" };
+        s.warn(format!("{command}: {} element(s) not moved by it: {}{more}", kept.len(), names.join(", ")));
     }
     say_off_pages(s, &off);
-    if moved.is_empty() {
+    // Not while a raster waits to give the project its system: the next command that changes the project takes it
+    // inside its own step, so this one keeps its step to hold it, as `layout.update` does.
+    if moved.is_empty() && s.project.first_layer.pending.is_empty() {
         s.request_only = true;
     }
-    Ok(json!({"moved": moved, "kept": kept.iter().map(|(id, why, _)| json!({"element": id, "why": why})).collect::<Vec<_>>()}))
+    Ok(json!({"moved": moved, "kept": kept.iter().map(|(id, why)| json!({"element": id, "why": why})).collect::<Vec<_>>()}))
 }
 
 pub(in crate::cmd::layout) fn align(s: &mut Session, p: &Value) -> CmdResult {
@@ -167,7 +162,7 @@ pub(in crate::cmd::layout) fn align(s: &mut Session, p: &Value) -> CmdResult {
     let (mut shifts, mut kept) = (Vec::new(), Vec::new());
     for id in ids {
         match pinned(l, id) {
-            Some(p) => kept.push((id, p.why, p.follows)),
+            Some(p) => kept.push((id, p.why)),
             None => {
                 let (start, size) = along(l, id, vertical);
                 shifts.push((id, line - at * size - start));
@@ -194,7 +189,7 @@ pub(in crate::cmd::layout) fn distribute(s: &mut Session, p: &Value) -> CmdResul
     let (mut row, mut kept) = (Vec::new(), Vec::new());
     for id in chosen(l, p)? {
         match pinned(l, id) {
-            Some(p) => kept.push((id, p.why, p.follows)),
+            Some(p) => kept.push((id, p.why)),
             None => row.push((id, along(l, id, vertical))),
         }
     }

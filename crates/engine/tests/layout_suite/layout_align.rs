@@ -31,7 +31,7 @@ fn align_lines_elements_up_with_the_selection_or_the_page() {
     // The answer lists what moved: the first and third boxes move to the second's right edge; the second stays.
     let moved: Vec<u64> = r["moved"].as_array().unwrap().iter().map(|m| m["element"].as_u64().unwrap()).collect();
     assert_eq!(moved, [id[0], id[2]]);
-    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("left in place")), "nothing was kept, nothing is said");
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("not moved by it")), "nothing was kept, nothing is said");
     assert_eq!([xy(&s, id[0]).0, xy(&s, id[1]).0, xy(&s, id[2]).0], [70.0, 50.0, 80.0]);
     s.run("layout.align", &json!({"elements": id, "to": "middle", "relativeTo": "page"})).unwrap();
     let h = lay(&s).height;
@@ -74,7 +74,7 @@ fn a_locked_element_stays_marks_the_edge_and_is_said() {
     let mark = s.notice_mark();
     s.run("layout.align", &json!({"elements": id, "to": "left"})).unwrap();
     assert_eq!((xy(&s, id[0]).0, xy(&s, id[1]).0), (10.0, 10.0));
-    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("left in place") && n.text.contains("locked")));
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("not moved by it") && n.text.contains("locked")));
 }
 
 #[test]
@@ -140,7 +140,32 @@ fn an_anchored_element_is_left_out_and_does_not_mark_the_edge() {
     s.run("layout.align", &json!({"elements": id, "to": "left"})).unwrap();
     // The other two line up with each other (60), not with the anchored one (10), which stays.
     assert_eq!([xy(&s, id[0]).0, xy(&s, id[1]).0, xy(&s, id[2]).0], [10.0, 60.0, 60.0]);
-    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("not moved on their own") && n.text.contains("frame's map")));
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("not moved by it") && n.text.contains("frame's map")));
+}
+
+#[test]
+fn every_element_kept_is_said_once_with_at_most_five_names() {
+    let mut s = world();
+    // A locked one and an anchored one with two that move: one notice names both kept, each with its reason.
+    let id = boxes(&mut s, &[(10.0, 0.0, 10.0, 10.0), (60.0, 20.0, 10.0, 10.0), (90.0, 40.0, 10.0, 10.0), (30.0, 60.0, 10.0, 10.0)]);
+    let frame = s.run("layout.addFrame", &json!({"x": 100, "y": 100, "w": 50, "h": 50})).unwrap()["element"].clone();
+    s.run("layout.update", &json!({"element": id[0], "anchor": {"frame": frame, "lon": 0, "lat": 0}})).unwrap();
+    s.run("layout.update", &json!({"element": id[1], "locked": true})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.align", &json!({"elements": id, "to": "left"})).unwrap();
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("not moved by it")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("layout.align: 2 element(s)") && said[0].contains("locked") && said[0].contains("frame's map"), "{said:?}");
+    // Seven locked ones and two that move: the count is seven, the names five, and the rest are "…".
+    let id = boxes(&mut s, &(0..9).map(|i| (10.0 * f64::from(i), 10.0 * f64::from(i), 5.0, 5.0)).collect::<Vec<_>>());
+    for &i in &id[..7] {
+        s.run("layout.update", &json!({"element": i, "locked": true})).unwrap();
+    }
+    let mark = s.notice_mark();
+    s.run("layout.align", &json!({"elements": id, "to": "left"})).unwrap();
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("not moved by it")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("7 element(s)") && said[0].matches("(it is locked)").count() == 5 && said[0].ends_with(", …"), "{said:?}");
 }
 
 #[test]
@@ -167,12 +192,17 @@ fn a_move_out_of_the_supported_range_is_refused_whole() {
     let e = s.run("layout.align", &json!({"elements": id, "to": "right"})).unwrap_err();
     assert!(e.to_string().contains("5000"), "{e}");
     assert_eq!(*lay(&s), before, "a refused call moves nothing");
+    // One that moves first and a later one that can't: the first goes back too.
+    let id = boxes(&mut s, &[(0.0, 0.0, 10.0, 10.0), (4999.0, 20.0, 5000.0, 10.0), (0.0, 40.0, 10.0, 10.0)]);
+    let before = lay(&s).clone();
+    assert!(s.run("layout.align", &json!({"elements": [id[0], id[1], id[2]], "to": "right"})).is_err());
+    assert_eq!(*lay(&s), before);
 }
 
 #[test]
 fn a_shift_that_moves_nothing_is_not_refused_for_its_range() {
     let mut s = world();
-    // Right edges 9999.2 and 10000: the shift onto the wide box is under 1e-9 from a start at the limit.
+    // Both right edges are 9999.2 (5000 + 4999.2): the float shift onto the limit is under 1e-9, and must not be refused for its range.
     let id = boxes(&mut s, &[(5000.0, 0.0, 4999.2, 10.0), (5000.0, 20.0, 4999.2, 10.0)]);
     let r = s.run("layout.align", &json!({"elements": id, "to": "right"})).unwrap();
     assert!(r["moved"].as_array().unwrap().is_empty());
