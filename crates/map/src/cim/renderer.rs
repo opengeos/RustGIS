@@ -126,11 +126,14 @@ fn symbol(reference: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Symbol>, S
     let mut painted = false;
     c.rest(v, &["symbolLayers"]);
     let mut seen = BTreeSet::new();
-    for layer in v.list("symbolLayers") {
+    let layers = v.list("symbolLayers");
+    let mut all_disabled = !layers.is_empty();
+    for layer in layers {
         check()?;
         if !layer.get("enable").enabled() {
             continue;
         }
+        all_disabled = false;
         let kind = layer.kind();
         if !seen.insert(kind) {
             c.lost(DROP, kind);
@@ -151,6 +154,7 @@ fn symbol(reference: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Symbol>, S
                 s.size = size(layer, "size", MAX_MARKER_SIZE, c);
                 let graphics = layer.list("markerGraphics");
                 let mut fill = false;
+                let mut graphic_disabled = false;
                 for (i, g) in graphics.iter().enumerate() {
                     check()?;
                     if i > 0 {
@@ -158,19 +162,17 @@ fn symbol(reference: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Symbol>, S
                         continue;
                     }
                     c.rest(*g, &["symbol", "geometry"]);
-                    let shape = g.get("geometry");
-                    if shape.present() {
-                        // This step handles plain markers only. No path is partly consumed.
-                        c.lost(APPROX, "marker geometry");
-                    }
                     let inner = g.get("symbol");
                     c.rest(inner, &["symbolLayers"]);
                     let mut used = BTreeSet::new();
-                    for part in inner.list("symbolLayers") {
+                    let parts = inner.list("symbolLayers");
+                    graphic_disabled = !parts.is_empty();
+                    for part in parts {
                         check()?;
                         if !part.get("enable").enabled() {
                             continue;
                         }
+                        graphic_disabled = false;
                         if !used.insert(part.kind()) {
                             c.lost(DROP, part.kind());
                             continue;
@@ -190,8 +192,12 @@ fn symbol(reference: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Symbol>, S
                             _ => c.lost(DROP, part.kind()),
                         }
                     }
+                    if !graphic_disabled && g.get("geometry").present() {
+                        // This step handles plain markers only. No path is partly consumed.
+                        c.lost(APPROX, "marker geometry");
+                    }
                 }
-                if !fill {
+                if !fill && !graphic_disabled {
                     c.lost(APPROX, "marker fill");
                     s.fill = Rgba::rgb(96, 96, 96)
                 }
@@ -203,10 +209,10 @@ fn symbol(reference: Item<'_>, c: &mut Coverage<'_>) -> Result<Option<Symbol>, S
         }
         painted = true;
     }
-    if !painted && seen.is_empty() {
+    if !painted && !all_disabled && seen.is_empty() {
         c.lost(DROP, "symbol")
     }
-    Ok(painted.then_some(s))
+    Ok((painted || all_disabled).then_some(s))
 }
 
 // Only a sequence of field references and quoted literals separated by +.

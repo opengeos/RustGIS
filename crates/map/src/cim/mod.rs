@@ -457,8 +457,12 @@ fn connection(v: Item<'_>, dir: &str, c: &mut Coverage<'_>) -> Option<Source> {
         "FileGDB" | "SQLite" | "GeoPackage" => Some(dataset.to_owned()),
         factory @ ("Shapefile" | "FileSystem" | "DelimitedTextFile" | "") => {
             let lower_path = path.to_ascii_lowercase();
-            let split_shapefile = factory == "Shapefile" && !lower_path.ends_with(".shp");
-            if !dataset.is_empty() && (split_shapefile || !lower_path.ends_with(&format!("/{}", dataset.to_ascii_lowercase()))) {
+            let join_dataset = if factory == "Shapefile" {
+                !lower_path.ends_with(".shp")
+            } else {
+                !lower_path.ends_with(&format!("/{}", dataset.to_ascii_lowercase()))
+            };
+            if !dataset.is_empty() && join_dataset {
                 path = std::path::Path::new(&path).join(dataset).to_string_lossy().into_owned();
             }
             if factory == "Shapefile" && !path.to_ascii_lowercase().ends_with(".shp") {

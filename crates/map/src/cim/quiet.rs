@@ -12,7 +12,7 @@ pub(super) fn plain_number(format: Item<'_>) -> bool {
             "alignmentoption" => v.text() == "esriAlignRight",
             "alignmentwidth" => v.num() == Some(0.),
             "roundingoption" => v.text() == "esriRoundNumberOfDecimals",
-            "roundingvalue" => matches!(v.num(), Some(0. | 6.)),
+            "roundingvalue" => v.num() == Some(6.),
             "showplussign" | "useseparator" | "zeropad" => !v.enabled(),
             _ => false,
         })
