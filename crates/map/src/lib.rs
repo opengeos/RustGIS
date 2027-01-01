@@ -47,7 +47,7 @@ pub mod slots;
 pub mod source;
 pub mod texture_light;
 pub mod themes;
-pub use class_firsts::ClassFirsts;
+pub use class_firsts::{ClassFirst, ClassFirsts};
 pub use slots::{LayerRole, Slot, SlotPos, TileRole};
 pub use themes::MapTheme;
 pub mod symbol_by;

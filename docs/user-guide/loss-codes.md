@@ -1305,6 +1305,14 @@ The map drew a sample of the features in view.
 
 **What to do:** Zoom in to see all features.
 
+### `approximated.first-feature` { #approximated.first-feature }
+
+One value was taken for a group of features that have several: the first one's.
+
+**Where you see it:** reading a legend's class details (`classDetails`) from fields, for a class whose features have different codes, titles or texts.
+
+**What to do:** Filter the layer so that the feature meant is the first, make the group's values agree, or give the value yourself, class by class for a legend's `classDetails`.
+
 ### `approximated.grouping` { #approximated.grouping }
 
 Some points of a clustered or displaced layer were drawn alone at their own place, because a view groups only as many points as memory allows.

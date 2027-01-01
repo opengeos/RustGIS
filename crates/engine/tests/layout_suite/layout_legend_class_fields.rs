@@ -48,7 +48,6 @@ fn fields_give_each_class_its_first_features_values() {
     give(&mut s, legend, json!({" units ": {"title": "name"}}));
     let read = json!({"Units": {"Qa": {"title": "Alluvium"}, "Ks": {"title": "Shale"}, "Tv": {"title": "Basalt"}}});
     assert_eq!(details(&s, legend), read);
-    assert_eq!(said(&mut s), [], "a clean read says nothing");
     assert_eq!(s.undo_depth(), depth + 1);
     s.run("edit.undo", &Value::Null).unwrap();
     assert_eq!(details(&s, legend), Value::Null);
@@ -74,6 +73,67 @@ fn fields_give_each_class_its_first_features_values() {
     assert_eq!(details(&s, legend)["Units"]["Ks"], json!({"title": "new"}));
 }
 
+/// What is said of a class whose features have other values than its first one's.
+fn differ(of: &str) -> (String, Option<LossCode>) {
+    (
+        format!("'Units': class details were taken from the first feature of classes whose other features have different values: {of}"),
+        Some(LossCode::ApproximatedFirstFeature),
+    )
+}
+
+/// The first feature of a class speaks for the others: a class where they differ is said, one where
+/// they agree isn't, nor is a missing value beside a blank one, as neither writes anything.
+#[test]
+fn a_class_whose_features_differ_is_said() {
+    let (mut s, legend) = units();
+    give(&mut s, legend, json!({"Units": {"code": "unit", "title": "name"}}));
+    assert_eq!(said(&mut s), [differ("the title of 1 class, from 'name' ('Qa')")]);
+    give(&mut s, legend, json!({"Units": {"code": "unit"}}));
+    assert_eq!(said(&mut s), [], "every feature of a class has its unit");
+    // The values are compared whole, not as cut to fit.
+    let long = "abcdefghijklmnopqrstuvwxy";
+    s.run("edit.calculateField", &json!({"layer": "Units", "field": "sym", "expression": format!("if(age = 2, '{long}!', '{long}')")}))
+        .unwrap();
+    s.notices.clear();
+    give(&mut s, legend, json!({"Units": {"code": "sym"}}));
+    assert!(said(&mut s).contains(&differ("the code of 1 class, from 'sym' ('Qa')")));
+    // Only the features the query keeps are compared.
+    s.run("layer.definitionQuery", &json!({"layer": "Units", "where": "age <> 2"})).unwrap();
+    s.notices.clear();
+    give(&mut s, legend, json!({"Units": {"title": "name"}}));
+    assert_eq!(said(&mut s), []);
+}
+
+/// A feature that a display filter hides at the frame's scale, or that is out of the time window,
+/// gives nothing: the legend doesn't count it either. A filter for other scales hides nothing.
+#[test]
+fn features_the_frame_hides_are_not_read() {
+    let (mut s, legend) = units();
+    let filter = |s: &mut Session, filters: Value| {
+        s.run("layer.displayFilters", &json!({"layer": "Units", "filters": filters})).unwrap();
+        s.notices.clear();
+    };
+    filter(&mut s, json!([{"where": "age > 1 and age < 70"}]));
+    give(&mut s, legend, json!({"Units": {"title": "name"}}));
+    let of = |title: &str| json!({"title": title});
+    assert_eq!(details(&s, legend), json!({"Units": {"Qa": of("Beach sand"), "Tv": of("Basalt")}}));
+    let unread = "'Units': class details weren't read for 1 class without a feature the map draws, which keeps what it had ('Ks')";
+    assert_eq!(said(&mut s), [(unread.to_string(), None)]);
+    filter(&mut s, json!([{"where": "age > 1 and age < 70", "minScale": 1}]));
+    give(&mut s, legend, json!({"Units": {"title": "name"}}));
+    assert_eq!(details(&s, legend)["Units"]["Qa"], of("Alluvium"));
+
+    filter(&mut s, json!([]));
+    s.run("edit.calculateField", &json!({"layer": "Units", "field": "age", "expression": "if(unit = 'Qa', 2000 + age, 2002)"})).unwrap();
+    let units = s.map_mut().layers.iter_mut().find(|l| l.name == "Units").unwrap();
+    let mut time = rustgis_map::time::TimeBinding::new("age");
+    // The year 2002, in milliseconds since 1970.
+    time.apply(&units.dataset, Some((1_009_843_200_000.0, 1_041_379_200_000.0)));
+    units.time = Some(time);
+    give(&mut s, legend, json!({"Units": {"title": "name"}}));
+    assert_eq!(details(&s, legend)["Units"]["Qa"], of("Beach sand"));
+}
+
 /// A value its first feature leaves empty takes that part off, as a blank one given does, and one past
 /// its limit is cut; both are said, the cut as a loss.
 #[test]
@@ -97,6 +157,7 @@ fn empty_and_long_values_are_said() {
                 "'Units': class details read from fields were cut: the code of 1 class to 20 characters, from 'sym' ('Tv')".to_string(),
                 Some(LossCode::ChangedCut)
             ),
+            differ("the code of 1 class, from 'sym' ('Qa'); the text of 1 class, from 'note' ('Qa')"),
             (
                 "'Units': the first features of some classes have no value for their class details: no text for 1 class, from 'note' ('Ks')"
                     .to_string(),
@@ -123,7 +184,8 @@ fn a_class_without_a_feature_and_the_other_values_are_said_and_kept() {
         said(&mut s),
         [
             (
-                "'Units': class details weren't read for 2 classes without a feature, which keep what they had ('Qa', 'Tv')".to_string(),
+                "'Units': class details weren't read for 2 classes without a feature the map draws, which keep what they had ('Qa', 'Tv')"
+                    .to_string(),
                 None
             ),
             (
@@ -136,7 +198,7 @@ fn a_class_without_a_feature_and_the_other_values_are_said_and_kept() {
     // None at all has nothing to give, and doesn't take all the details off.
     s.run("layer.definitionQuery", &json!({"layer": "Units", "where": "unit = 'none'"})).unwrap();
     let err = s.run("layout.update", &json!({"element": legend, "classDetails": {"Units": {"title": "name"}}})).unwrap_err();
-    assert!(err.contains("no class of 'Units' has a feature to read its details from"), "{err}");
+    assert!(err.contains("no class of 'Units' has a feature the map draws to read its details from"), "{err}");
     assert_eq!(details(&s, legend), kept);
 }
 
@@ -177,6 +239,12 @@ fn layers_of_one_name_are_read_together() {
     assert_eq!(read["Kg"], json!({"title": "Granite"}));
     assert_eq!(read["Ks"], json!({"title": "Shale"}));
     assert_eq!(read["Qa"], json!({"title": if first == "units" { "Second" } else { "Alluvium" }}));
+    // Qa's two layers differ.
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Units").unwrap().definition_query = Some("age <> 2".into());
+    s.notices.clear();
+    give(&mut s, legend, json!({"Units": {"title": "name"}}));
+    let said = said(&mut s);
+    assert!(said.len() == 1 && said[0].0.ends_with("the title of 1 class, from 'name' ('Qa')"), "{said:?}");
 }
 
 /// Classes may themselves be called `code`, `title` or `text`: what such a key holds says which form

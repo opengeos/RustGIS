@@ -1060,14 +1060,17 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     layer is given the fields its codes, titles and texts are in:
     `layout.update {"element": 3, "classDetails": {"Geology": {"code": "SYMBOL", "title": "NAME", "text": "DESCRIPTION"}}}`.
     Every class of Unique Values or Graduated Colors gets the values of its first feature, in the
-    layer's order, among those the definition query keeps. A part no field is named for stays as it
-    was. They are read once, when the command runs, and kept as if given class by class: change one
-    with its label, and run the command again after the data, the classes or the query change. A field's name is a
-    text, while a class is given an object or `null`, so a class called `code`, `title` or `text` can
-    still be given details by its label; the two forms can't be mixed in one layer. What isn't taken whole is said:
+    layer's order, among those the legend's map frame draws: the ones that the definition query, the
+    time window and the display filters for its scale keep, wherever the frame is. A part no field is
+    named for stays as it was. They are read once, when the command runs, and kept as if given class
+    by class: change one with its label, and run the command again after the data, the classes or the
+    filters change. A field's name is a text, while a class is given an object or `null`, so a class
+    called `code`, `title` or `text` can still be given details by its label; the two forms can't be
+    mixed in one layer. What isn't taken whole is said:
+    - a class whose other features have different values, which gets its first one's;
     - an empty or null value, which takes that part off the class;
     - a value past a part's limit, which is cut to it;
-    - a class without a feature, which keeps the details it had;
+    - a class without a feature that is drawn, which keeps the details it had;
     - `<all other values>` and `No data`, when features fall there (and a class under that same
       label): they may be of several kinds, so one feature's details don't name them. Give them
       details by that label.

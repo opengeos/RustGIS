@@ -920,6 +920,13 @@ loss_codes! {
         "Zoom in to see all features.",
         "drawing a layer with more features in view than the map can draw.",
     ),
+    ApproximatedFirstFeature => (
+        "approximated.first-feature",
+        Approximated,
+        "One value was taken for a group of features that have several: the first one's.",
+        "Filter the layer so that the feature meant is the first, make the group's values agree, or give the value yourself, class by class for a legend's `classDetails`.",
+        "reading a legend's class details (`classDetails`) from fields, for a class whose features have different codes, titles or texts.",
+    ),
     ApproximatedGrouping => (
         "approximated.grouping",
         Approximated,

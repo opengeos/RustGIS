@@ -62,10 +62,11 @@ fn names_field(classes: &Value) -> bool {
 /// again after the data changes.
 ///
 /// It runs on the calling thread, the app's for a click, as the command changes the legend by what it
-/// reads and a layout command has no background path: one whole walk over the rows, in memory, for
-/// the field the classes are of (half a second for five million features in a dev build). A layer read
-/// from its file a part at a time, whose walk would read it whole, is refused
-/// ([`rustgis_map::Layer::class_firsts`]).
+/// reads and a layout command has no background path (#1562): one walk over the rows in memory, as
+/// `layer.symbology` makes there to find the same classes. In a release build, 20 million features
+/// take 0.6 s and 50 million 1.6 s, and with three fields that agree in every class, the longest,
+/// 1.6 s and 4 s, where making the classes takes 1.1 s and 2.7 s. A layer read from its file a part
+/// at a time, whose walk would read it whole, is refused ([`rustgis_map::Layer::class_firsts`]).
 pub(in crate::cmd::layout) fn read_class_details<'p>(
     s: &Session,
     (l, frame): (&Layout, u32),
@@ -78,16 +79,15 @@ pub(in crate::cmd::layout) fn read_class_details<'p>(
     // A layer named twice or too many of them are refused before any row is read.
     named_class_details(s, (l, frame), p)?;
     let map = legend_map(s, l, frame)?;
-    // At the frame's scale, which an expression that gives the classes may read.
+    // At the frame's scale, which display filters and an expression that gives the classes read.
     let scale = match l.element(frame).map(|e| &e.kind) {
-        Some(ElementKind::MapFrame { center, scale, .. }) => Some(crate::render::layout::frame_render_scale(map, *center, *scale)),
-        _ => None,
+        Some(ElementKind::MapFrame { center, scale, .. }) => crate::render::layout::frame_render_scale(map, *center, *scale),
+        _ => return Err("the legend's frame isn't a map frame".into()),
     };
-    let env = Env::default().at_scale(scale);
     let mut read = serde_json::Map::new();
     for (layer, classes) in given_details(p) {
         let classes = match part_fields(classes)? {
-            Some(fields) => read_layer(map, legend_layer(map, layer)?, &fields, &env, &mut said)?,
+            Some(fields) => read_layer(map, legend_layer(map, layer)?, &fields, scale, &mut said)?,
             None => classes.clone(),
         };
         read.insert(layer.clone(), classes);
@@ -99,20 +99,25 @@ pub(in crate::cmd::layout) fn read_class_details<'p>(
     Ok((Cow::Owned(p), said))
 }
 
-/// The details of each class of the layers named `name` (any case) that has a feature: its first
-/// one's values of `fields`, a missing or blank one empty, which takes that part off. What is cut,
-/// empty or not read is added to `said`.
-fn read_layer(map: &Map, name: &str, fields: &[PartField], env: &Env, said: &mut DetailsSaid) -> Result<Value, String> {
+/// What a class's details are read from: the text its first feature has in each field, whole, and
+/// whether another of its features has another text there.
+struct ClassRead {
+    texts: Vec<String>,
+    differs: Vec<bool>,
+}
+
+/// The details of each class of the layers named `name` (any case) that draws a feature at 1:`scale`:
+/// its first one's values of `fields`, a missing or blank one empty, which takes that part off. What
+/// is cut, taken from features that differ, empty or not read is added to `said`.
+fn read_layer(map: &Map, name: &str, fields: &[PartField], scale: f64, said: &mut DetailsSaid) -> Result<Value, String> {
     let listed: std::collections::HashSet<String> = class_rows(map, name).into_iter().collect();
-    let mut read = serde_json::Map::new();
-    // Every class met, in the legend's order.
+    // Every class met, in the legend's order, and what was read of those with a feature.
     let (mut classes, mut met) = (Vec::new(), std::collections::HashSet::new());
-    let (mut cut, mut empty) = (vec![Vec::new(); fields.len()], vec![Vec::new(); fields.len()]);
+    let mut read: std::collections::HashMap<String, ClassRead> = Default::default();
     let mut rest = Vec::new();
     // Not a layer the legend lists without classes, a heat map say, though its renderer has some.
-    let lists = |l: &rustgis_map::Layer| !crate::render::layout::class_row_labels(l).is_empty();
+    let lists = |l: &rustgis_map::Layer| l.has_feature_classes() && !crate::render::layout::class_row_labels(l).is_empty();
     for l in map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name) && lists(l)) {
-        let Some(firsts) = l.class_firsts(env)? else { continue };
         let ds = &l.dataset;
         let at = fields
             .iter()
@@ -122,42 +127,65 @@ fn read_layer(map: &Map, name: &str, fields: &[PartField], env: &Env, said: &mut
                     .ok_or_else(|| ErrorCode::FieldNotFound.message(format!("'{}' has no field '{field}'", l.name)))
             })
             .collect::<Result<Vec<usize>, String>>()?;
+        let Some(firsts) = l.class_firsts(scale, &Env::default(), &at)? else { continue };
         rest.extend(firsts.rest.filter(|(label, _)| listed.contains(label)));
-        for (class, first) in firsts.classes.into_iter().filter(|(class, _)| listed.contains(class)) {
-            if met.insert(class.clone()) {
-                classes.push(class.clone());
+        for class in firsts.classes.into_iter().filter(|class| listed.contains(&class.label)) {
+            if met.insert(class.label.clone()) {
+                classes.push(class.label.clone());
             }
-            // Of two layers of one name, the first with a feature in the class gives its details.
-            let Some(row) = first.filter(|_| !read.contains_key(&class)) else { continue };
-            let mut detail = serde_json::Map::new();
-            for (((part, most, _), fi), (cut, empty)) in fields.iter().zip(at.iter()).zip(cut.iter_mut().zip(&mut empty)) {
+            let Some(row) = class.row else { continue };
+            let text = |fi: &usize| {
                 let value = ds.value(row, *fi);
-                let mut text = if value.is_null() { String::new() } else { value.to_string() };
-                if text.trim().is_empty() {
-                    text.clear();
-                    empty.push(class.clone());
-                } else if let Some((end, _)) = text.char_indices().nth(*most) {
-                    text.truncate(end);
-                    cut.push(class.clone());
+                if value.is_null() { String::new() } else { value.to_string().trim().to_string() }
+            };
+            let texts: Vec<String> = at.iter().map(text).collect();
+            match read.entry(class.label) {
+                // Of two layers of one name, the first with a feature in the class gives its details.
+                std::collections::hash_map::Entry::Occupied(mut held) => {
+                    let ClassRead { texts: first, differs } = held.get_mut();
+                    for (i, differs) in differs.iter_mut().enumerate() {
+                        *differs |= class.differs.get(i) == Some(&true) || first.get(i) != texts.get(i);
+                    }
                 }
-                detail.insert((*part).into(), text.into());
+                std::collections::hash_map::Entry::Vacant(new) => _ = new.insert(ClassRead { texts, differs: class.differs }),
             }
-            read.insert(class, detail.into());
         }
     }
     if classes.is_empty() {
         return Err(format!("'{name}' has no classes of features to read details for from its fields"));
     }
     if read.is_empty() {
-        return Err(format!("no class of '{name}' has a feature to read its details from"));
+        return Err(format!("no class of '{name}' has a feature the map draws to read its details from"));
     }
-    say_read(name, fields, (&cut, &empty), said);
-    let without: Vec<String> = classes.into_iter().filter(|c: &String| !read.contains_key(c)).collect();
+    let mut details = serde_json::Map::new();
+    let (mut found, mut without) = (vec![FieldRead::default(); fields.len()], Vec::new());
+    for class in classes {
+        let Some(ClassRead { texts, differs }) = read.remove(&class) else {
+            without.push(class);
+            continue;
+        };
+        let mut detail = serde_json::Map::new();
+        for (((part, most, _), found), (mut text, differs)) in fields.iter().zip(&mut found).zip(texts.into_iter().zip(differs)) {
+            if differs {
+                found.differ.push(class.clone());
+            }
+            if text.is_empty() {
+                found.empty.push(class.clone());
+            } else if let Some((end, _)) = text.char_indices().nth(*most) {
+                text.truncate(end);
+                found.cut.push(class.clone());
+            }
+            detail.insert((*part).into(), text.into());
+        }
+        details.insert(class, detail.into());
+    }
+    say_read(name, fields, &found, said);
     if !without.is_empty() {
+        let keep = if without.len() == 1 { "keeps what it had" } else { "keep what they had" };
         said.push((
             None,
             format!(
-                "'{name}': class details weren't read for {} without a feature, which keep what they had ({})",
+                "'{name}': class details weren't read for {} without a feature the map draws, which {keep} ({})",
                 counted(without.len(), "class", "classes"),
                 some_of(&without)
             ),
@@ -170,28 +198,50 @@ fn read_layer(map: &Map, name: &str, fields: &[PartField], env: &Env, said: &mut
             format!("'{name}': class details weren't read for '{label}', the row of {features} in no class: give them by that label"),
         ));
     }
-    Ok(Value::Object(read))
+    Ok(Value::Object(details))
 }
 
-/// Says the values a read of `fields` cut, a loss, and those it found empty: the classes of each
-/// field in the order of `fields`.
-fn say_read(name: &str, fields: &[PartField], (cut, empty): (&[Vec<String>], &[Vec<String>]), said: &mut DetailsSaid) {
-    let of = |classes: &[Vec<String>], text: &dyn Fn(&PartField, &[String]) -> String| {
-        let some = fields.iter().zip(classes).filter(|(_, classes)| !classes.is_empty());
-        some.map(|(field, classes)| text(field, classes)).collect::<Vec<_>>().join("; ")
+/// The classes whose value of a field was cut, was taken from a first feature the others differ
+/// from, and was empty.
+#[derive(Clone, Default)]
+struct FieldRead {
+    cut: Vec<String>,
+    differ: Vec<String>,
+    empty: Vec<String>,
+}
+
+/// Says what a read of `fields` cut, what it took from one of features that differ, both losses, and
+/// what it found empty: `found`, in the order of `fields`.
+fn say_read(name: &str, fields: &[PartField], found: &[FieldRead], said: &mut DetailsSaid) {
+    let mut say = |of: fn(&FieldRead) -> &Vec<String>, text: &dyn Fn(&PartField, &str) -> String, code: Option<LossCode>, what: &str| {
+        let some = fields.iter().zip(found).map(|(field, found)| (field, of(found))).filter(|(_, classes)| !classes.is_empty());
+        let parts: Vec<String> = some
+            .map(|(field, classes)| {
+                format!("{}, from '{}' ({})", text(field, &counted(classes.len(), "class", "classes")), field.2, some_of(classes))
+            })
+            .collect();
+        if !parts.is_empty() {
+            said.push((code, format!("'{name}': {what}: {}", parts.join("; "))));
+        }
     };
-    let cut = of(cut, &|(part, most, field), classes| {
-        format!("the {part} of {} to {most} characters, from '{field}' ({})", counted(classes.len(), "class", "classes"), some_of(classes))
-    });
-    if !cut.is_empty() {
-        said.push((Some(LossCode::ChangedCut), format!("'{name}': class details read from fields were cut: {cut}")));
-    }
-    let empty = of(empty, &|(part, _, field), classes| {
-        format!("no {part} for {}, from '{field}' ({})", counted(classes.len(), "class", "classes"), some_of(classes))
-    });
-    if !empty.is_empty() {
-        said.push((None, format!("'{name}': the first features of some classes have no value for their class details: {empty}")));
-    }
+    say(
+        |f| &f.cut,
+        &|(part, most, _), classes| format!("the {part} of {classes} to {most} characters"),
+        Some(LossCode::ChangedCut),
+        "class details read from fields were cut",
+    );
+    say(
+        |f| &f.differ,
+        &|(part, ..), classes| format!("the {part} of {classes}"),
+        Some(LossCode::ApproximatedFirstFeature),
+        "class details were taken from the first feature of classes whose other features have different values",
+    );
+    say(
+        |f| &f.empty,
+        &|(part, ..), classes| format!("no {part} for {classes}"),
+        None,
+        "the first features of some classes have no value for their class details",
+    );
 }
 
 fn counted(n: usize, one: &str, many: &str) -> String {
