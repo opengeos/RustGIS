@@ -1504,9 +1504,17 @@ pub fn write_in(ds: &crate::Dataset, crs: Crs) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Counts from the completed pass only. Rows without geometry write no values.
+#[derive(Debug)]
+pub(crate) struct Written {
+    pub left_out: usize,
+    pub rounded: Vec<usize>,
+    pub unfit: Vec<usize>,
+}
+
 /// Writes FlatGeobuf with a spatial index to `out`, in `crs`'s coordinates: the features `feed`
 /// hands to the function it is given, a run at a time, their attributes named by `fields`.
-/// Returns how many were left out for having no geometry. The writer keeps each feature in a
+/// Returns the omitted row count and per-column numeric losses. The writer keeps each feature in a
 /// temporary file on native targets and holds the encoded features in memory on wasm. Index
 /// construction also holds bounds and an index entry per written feature on both targets.
 ///
@@ -1523,13 +1531,13 @@ pub(crate) fn write_features(
     crs: FileCrs,
     out: &mut dyn std::io::Write,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
-) -> Result<usize> {
+) -> Result<Written> {
     let crs = &crs;
     let mut holds = Holds::default();
     // Each run that starts again finds one of the three it didn't know of.
     for _ in 0..4 {
         match write_run(name, geometry_type, fields, crs, holds, out, feed)? {
-            Ok(left_out) => return Ok(left_out),
+            Ok(written) => return Ok(written),
             Err(found) => holds = found,
         }
     }
@@ -1602,11 +1610,6 @@ fn typed(ty: FieldType, value: ValueRef<'_>) -> Option<Value> {
     }
 }
 
-/// Whether [`write_features`] writes `value` as null in a column of type `ty` although it isn't.
-pub(crate) fn unfit(ty: FieldType, value: ValueRef<'_>) -> bool {
-    matches!(ty, FieldType::Integer | FieldType::Double | FieldType::Boolean) && !value.is_null() && typed(ty, value).is_none()
-}
-
 /// One run of [`write_features`] of a file that `holds` what is known so far: how many were left
 /// out, or, when the features turned out to need more, what the file holds then. With
 /// `mixed_points`, a point layer's geometry of another kind (a line, a polygon) is refused: a
@@ -1619,7 +1622,7 @@ fn write_run(
     holds: Holds,
     out: &mut dyn std::io::Write,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
-) -> Result<std::result::Result<usize, Holds>> {
+) -> Result<std::result::Result<Written, Holds>> {
     let Holds { mixed_points, dims } = holds;
     use flatgeobuf::geozero::wkb::Wkb;
     use flatgeobuf::{FgbCrs, FgbWriter, FgbWriterOptions, GeometryType as G};
@@ -1651,7 +1654,8 @@ fn write_run(
         };
         w.add_column(&f.name, t, |_, c| c.nullable = true);
     }
-    let (mut left_out, mut first_multi, mut again) = (0, None, None);
+    let mut written = Written { left_out: 0, rounded: vec![0; fields.len()], unfit: vec![0; fields.len()] };
+    let (mut first_multi, mut again) = (None, None);
     #[cfg(target_arch = "wasm32")]
     let mut staging = 0usize;
     let fed = feed(&mut |features| {
@@ -1665,7 +1669,7 @@ fn write_run(
         for feat in features {
             crate::progress::step(1)?;
             let Some(g) = &feat.geometry else {
-                left_out += 1;
+                written.left_out += 1;
                 continue;
             };
             if geometry_type == GeometryType::Point {
@@ -1715,8 +1719,20 @@ fn write_run(
                     // The column says how its bytes are read, whatever kind the value is.
                     let held = match f.ty {
                         FieldType::Integer | FieldType::Double | FieldType::Boolean => match typed(f.ty, v.view()) {
-                            Some(held) => Cow::Owned(held),
-                            None => continue,
+                            Some(held) => {
+                                if f.ty == FieldType::Double && matches!(v, Value::Int(_)) && v.view().rounds_as_double() {
+                                    super::rounded_at(&mut written.rounded, i);
+                                }
+                                Cow::Owned(held)
+                            }
+                            None => {
+                                if !v.asks_null()
+                                    && let Some(count) = written.unfit.get_mut(i)
+                                {
+                                    *count += 1;
+                                }
+                                continue;
+                            }
                         },
                         FieldType::Text if !v.is_null() && !matches!(v, Value::Text(_)) => Cow::Owned(Value::Text(v.to_string())),
                         _ => Cow::Borrowed(v),
@@ -1758,7 +1774,7 @@ fn write_run(
     }
     fed?;
     w.write(out).map_err(err)?;
-    Ok(Ok(left_out))
+    Ok(Ok(written))
 }
 
 #[cfg(test)]

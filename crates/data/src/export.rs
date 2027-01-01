@@ -530,7 +530,7 @@ fn write_chunks_as(
     let mut text_in_dates = Vec::new();
     let mut unheld_yes_no = Vec::new();
     let mut written_values = Vec::new();
-    let (mut rounded_numbers, mut fgb_unfit) = (Vec::new(), Vec::new());
+    let mut rounded_numbers = Vec::new();
     // Measured ($area, $length) in the system the source gives its features in.
     // Copy only schema metadata (not `layer.features`) so in-memory chunk exports hold no second reference.
     let mut scratch = query.map(|expr| {
@@ -566,7 +566,6 @@ fn write_chunks_as(
         unheld_yes_no.clear();
         written_values.clear();
         rounded_numbers.clear();
-        fgb_unfit.clear();
         if let Some(count) = &mut ring_sides {
             count.reset();
         }
@@ -685,13 +684,9 @@ fn write_chunks_as(
             }
             crate::source::add_unread_dates(
                 &mut rounded_numbers,
-                &crate::io::rounded_whole_numbers(chunk.iter().map(crate::Feature::as_row), &layer.fields, ext),
+                &crate::io::rounded_whole_numbers(chunk.iter().map(crate::Feature::as_row), &layer.fields, ext)?,
             );
             if ext == "fgb" {
-                crate::source::add_unread_dates(
-                    &mut fgb_unfit,
-                    &crate::io::fgb_unfit_values(chunk.iter().map(crate::Feature::as_row), &layer.fields),
-                );
                 crate::source::add_unread_dates(
                     &mut written_values,
                     &crate::io::written_values(chunk.iter().map(crate::Feature::as_row), &layer.fields),
@@ -766,9 +761,14 @@ fn write_chunks_as(
             w.finish()?;
             Ok::<_, DataError>(0)
         })?,
-        "fgb" => write_atomic_with(path, |out| {
-            crate::source::fgb::write_features(&layer.name, geometry_type, &layer.fields, file_crs.clone(), out, &mut feed)
-        })?,
+        "fgb" => {
+            let written = write_atomic_with(path, |out| {
+                crate::source::fgb::write_features(&layer.name, geometry_type, &layer.fields, file_crs.clone(), out, &mut feed)
+            })?;
+            unfit = written.unfit;
+            rounded_numbers = written.rounded;
+            written.left_out
+        }
         _ => write_atomic_with(path, |out| {
             let (_, counts, messages) =
                 crate::source::parquet::write_features_laid(layout, geometry_type, &layer.fields, file_crs.clone(), out, &mut feed)?;
@@ -779,9 +779,6 @@ fn write_chunks_as(
     };
     #[cfg(target_arch = "wasm32")]
     let _ = (&mut format_notes, &mut declaration_changes);
-    if ext == "fgb" {
-        unfit = fgb_unfit;
-    }
     let written = total.saturating_sub(left_out);
     if matches!(ext, "geojson" | "json") {
         format_notes.extend(crate::io::geojson_written_names_note(&layer.fields, written, &path.to_string_lossy()));

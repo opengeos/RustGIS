@@ -1258,8 +1258,7 @@ pub fn coalesce_read_zm(notes: &mut rustgis_data::loss::Notes, file: &str, ds: &
 /// What a GeoPackage export of `ds` says of its dates: date-times written in UTC, and text in
 /// date fields that isn't a date, and rounded to the millisecond, and of values in yes/no fields
 /// that aren't yes or no, written empty; for a FlatGeobuf, its date fields with no values. Nothing for
-/// another format, or when there was none. What either (and a GeoParquet) says of its numbers is
-/// [`export_numbers_notes`]'.
+/// another format, or when there was none.
 pub fn gpkg_dates_note(ds: &rustgis_data::Dataset, ext: &str, path: &str) -> Vec<rustgis_data::loss::Note> {
     use rustgis_data::io::{
         fine_dates, fine_dates_note, offset_dates, text_in_dates, text_in_dates_note, unheld_yes_no, unheld_yes_no_note, utc_dates_note,
@@ -1283,20 +1282,19 @@ pub fn gpkg_dates_note(ds: &rustgis_data::Dataset, ext: &str, path: &str) -> Vec
         .collect()
 }
 
-/// What an export of `ds` says of the values its typed columns can't hold: whole numbers rounded in
-/// decimal fields, and for a FlatGeobuf or GeoParquet, those written as null.
-pub fn export_numbers_notes(ds: &rustgis_data::Dataset, ext: &str, path: &str) -> Vec<rustgis_data::loss::Note> {
-    use rustgis_data::io::{fgb_unfit_values, rounded_whole_numbers, rounded_whole_numbers_note};
-    use rustgis_data::source::parquet::{unfit_note, values_note};
-    let unfit = match ext {
-        "parquet" | "geoparquet" => values_note(ds, path),
-        "fgb" => unfit_note(&ds.fields, &fgb_unfit_values(ds.features.rows(), &ds.fields), path),
-        _ => None,
+/// Count numeric losses before committing the file. FlatGeobuf counts in its writer,
+/// since a feature that loses its geometry in reprojection writes no attributes.
+pub fn export_numbers_notes(ds: &rustgis_data::Dataset, ext: &str, path: &str) -> Result<Vec<rustgis_data::loss::Note>, String> {
+    use rustgis_data::io::{rounded_whole_numbers, rounded_whole_numbers_note};
+    let rounded = rounded_whole_numbers(ds.features.rows(), &ds.fields, ext).map_err(|e| e.to_string())?;
+    let unfit = if matches!(ext, "parquet" | "geoparquet") {
+        let note = rustgis_data::source::parquet::values_note(ds, path);
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        note
+    } else {
+        None
     };
-    unfit
-        .into_iter()
-        .chain(rounded_whole_numbers_note(&ds.fields, &rounded_whole_numbers(ds.features.rows(), &ds.fields, ext), path))
-        .collect()
+    Ok(unfit.into_iter().chain(rounded_whole_numbers_note(&ds.fields, &rounded, path)).collect())
 }
 
 /// Writes layer `l` to `path` in `asked`, or in the format's default system (using `project` for a
@@ -1457,6 +1455,7 @@ pub(crate) fn write_layer(
     } else {
         let mut format_notes =
             rustgis_data::io::export_losses_notes_in(ds, &ext, rustgis_data::io::name_field(ds), path, crs).map_err(|e| e.to_string())?;
+        let numbers = export_numbers_notes(ds, &ext, path)?;
         // The layer's box in longitude/latitude comes back with the write, taken from the places
         // converted for the file when it is written there, so each is converted once.
         let (written, lonlat) = if let Some(room) = download {
@@ -1476,7 +1475,7 @@ pub(crate) fn write_layer(
         let null_numbers = rustgis_data::export::numbers_written_as_null(&ds.features, &ds.fields, &ext);
         let mut dates = read_notes(path, &ds.name, &unreadable);
         dates.extend(gpkg_dates_note(ds, &ext, path));
-        dates.extend(export_numbers_notes(ds, &ext, path));
+        dates.extend(numbers);
         (ds.features.len().saturating_sub(left_out), left_out, unread, table, None, null_numbers, None, format_notes, dates)
     };
     // Use the extent of the rows kept by the export when available. Streamed writers count

@@ -1313,8 +1313,8 @@ pub fn write_bytes_noted_within(
         copy_fits(ds, crs, limit)?;
     }
     let (projected, unplaced, placed) = project_leaving_out_placed(ds, crs, crate::ZmHeld::of(&ext))?;
-    let (bytes, left_out, dbf_notes) = projected_bytes_within(&projected, &ext, (crs, layout), limit, Some(name))?;
-    let notes = unplaced_export_note(name, &ds.name, unplaced, crs).into_iter().chain(dbf_notes).collect();
+    let (bytes, left_out, value_notes) = projected_bytes_within(&projected, &ext, (crs, layout), limit, Some(name))?;
+    let notes = unplaced_export_note(name, &ds.name, unplaced, crs).into_iter().chain(value_notes).collect();
     Ok((bytes, left_out, notes, lonlat_extent_placed(ds, crs, placed)?))
 }
 
@@ -1334,7 +1334,7 @@ fn projected_bytes(ds: &Dataset, ext: &str, crs: Crs) -> Result<(Vec<u8>, usize)
 }
 
 /// [`projected_bytes`] within `limit` ([`write_bytes_noted_within`]); when `loss_target` is
-/// given, dBase value losses for zipped Shapefiles are counted inside the writer loop without a
+/// given, zipped Shapefiles and FlatGeobuf count value losses inside the writer loop without a
 /// second full pass.
 fn projected_bytes_within(
     ds: &Dataset,
@@ -1360,7 +1360,10 @@ fn projected_bytes_within(
                 Some(ByteWriter::Binary(write)) => write(ds, crs, limit),
                 Some(ByteWriter::Fed(write)) => {
                     let mut out = limit.buffer();
-                    write(ds, crs, layout, &mut Placing::held(), &mut out).map(|left_out| (out.into_inner(), left_out))
+                    return limit.whole(
+                        write(ds, crs, layout, &mut Placing::held(), &mut out, loss_target)
+                            .map(|(left_out, notes)| (out.into_inner(), left_out, notes)),
+                    );
                 }
                 _ => Err(DataError::Unsupported(ext.to_string())),
             };
@@ -1861,9 +1864,10 @@ fn write_path_as(
         }
         (_, _, Some(write)) => {
             crate::progress::begin(ds.features.len());
-            let left_out = write_atomic_with(path, |file| write(ds, crs, layout, &mut placing, file))?;
+            let (left_out, notes) =
+                write_atomic_with(path, |file| write(ds, crs, layout, &mut placing, file, leaving_out.then_some(target.as_ref())))?;
             (unplaced, placed) = (placing.unplaced, placing.placed());
-            PathWritten { left_out, table: None, notes: Vec::new(), declaration_changes: DeclarationChanges::Unchanged }
+            PathWritten { left_out, table: None, notes, declaration_changes: DeclarationChanges::Unchanged }
         }
         // On the desktop, a zipped Shapefile's parts are encoded straight into the archive's entries.
         #[cfg(not(target_arch = "wasm32"))]
@@ -11720,20 +11724,20 @@ pub fn unheld_yes_no_note(fields: &[Field], counts: &[usize], target: &str) -> O
     ))
 }
 
-/// For each field, how many whole numbers past 2^53 in its Double fields a GeoPackage, GeoParquet
-/// or FlatGeobuf export (`ext`) writes rounded, as those store a decimal in binary. None for the
-/// other formats: text keeps the digits, and a Shapefile says what it leaves empty.
-pub fn rounded_whole_numbers<'a>(rows: impl IntoIterator<Item = crate::RowRef<'a>>, fields: &[Field], ext: &str) -> Vec<usize> {
-    if !matches!(ext, "gpkg" | "parquet" | "geoparquet" | "fgb") {
-        return Vec::new();
+/// Whole numbers rounded in decimal columns of a GeoPackage or GeoParquet.
+/// FlatGeobuf counts inside its writer, since reprojection can exclude rows.
+pub fn rounded_whole_numbers<'a>(rows: impl IntoIterator<Item = crate::RowRef<'a>>, fields: &[Field], ext: &str) -> Result<Vec<usize>> {
+    if !matches!(ext, "gpkg" | "parquet" | "geoparquet") {
+        return Ok(Vec::new());
     }
     let mut counts = vec![0usize; fields.len()];
-    for f in rows.into_iter().filter(|f| ext != "fgb" || f.has_geometry()) {
+    for f in rows {
+        crate::progress::check()?;
         for ((n, field), v) in counts.iter_mut().zip(fields).zip(f.values()) {
             *n += usize::from(field.ty == FieldType::Double && matches!(v, ValueRef::Int(_)) && v.rounds_as_double());
         }
     }
-    counts
+    Ok(counts)
 }
 
 /// What an export to `target` says of the whole numbers it rounded ([`rounded_whole_numbers`]).
@@ -11741,19 +11745,6 @@ pub fn rounded_whole_numbers<'a>(rows: impl IntoIterator<Item = crate::RowRef<'a
 pub fn rounded_whole_numbers_note(fields: &[Field], counts: &[usize], target: &str) -> Option<crate::loss::Note> {
     let target: String = target.chars().map(dbf_notice_char).collect();
     crate::source::rounded_dates_note(fields, counts).map(|n| n.prefixed(&target))
-}
-
-/// For each field, how many values a FlatGeobuf export writes as null, as its column can't hold
-/// them: a fraction in a whole-number field, text that isn't a number. Said by
-/// [`crate::source::parquet::unfit_note`].
-pub fn fgb_unfit_values<'a>(rows: impl IntoIterator<Item = crate::RowRef<'a>>, fields: &[Field]) -> Vec<usize> {
-    let mut counts = vec![0usize; fields.len()];
-    for f in rows.into_iter().filter(|f| f.has_geometry()) {
-        for ((n, field), v) in counts.iter_mut().zip(fields).zip(f.values()) {
-            *n += usize::from(crate::source::fgb::unfit(field.ty, v));
-        }
-    }
-    counts
 }
 
 /// What a GeoPackage export to `target` says of the text it wrote in date fields
@@ -21139,17 +21130,31 @@ mod tests {
             let out = dir.path().join(format!("double.{ext}"));
             write_path(&ds, &out).unwrap();
             assert_eq!(cells(&read_path(&out).unwrap().0), [9_007_199_254_740_992.0, 12.0, 1.5].map(Value::Float), "{ext}");
-            assert_eq!(rounded_whole_numbers(ds.features.rows(), &ds.fields, ext), [0, 1], "{ext}");
+            if ext == "fgb" {
+                let (_, _, notes, _) = write_bytes_noted(&ds, "fgb", ds.coord_crs(), "double.fgb").unwrap();
+                assert_eq!(notes.iter().filter_map(|n| n.loss).collect::<Vec<_>>(), [crate::loss::LossCode::ChangedRounded]);
+            } else {
+                assert_eq!(rounded_whole_numbers(ds.features.rows(), &ds.fields, ext).unwrap(), [0, 1], "{ext}");
+            }
         }
-        assert!(fgb_unfit_values(ds.features.rows(), &ds.fields).iter().all(|n| *n == 0));
-        assert!(rounded_whole_numbers(ds.features.rows(), &ds.fields, "geojson").is_empty());
+        assert!(rounded_whole_numbers(ds.features.rows(), &ds.fields, "geojson").unwrap().is_empty());
         // Read in place, the same column is Integer and still holds the fraction.
         ds.fields[1].ty = FieldType::Integer;
         let out = dir.path().join("integer.fgb");
         write_path(&ds, &out).unwrap();
         assert_eq!(cells(&read_path(&out).unwrap().0), [Value::Int(big), Value::Int(12), Value::Null]);
-        assert_eq!(fgb_unfit_values(ds.features.rows(), &ds.fields), [0, 1]);
-        assert_eq!(rounded_whole_numbers(ds.features.rows(), &ds.fields, "fgb"), [0, 0]);
+        let (_, _, notes, _) = write_bytes_noted(&ds, "fgb", ds.coord_crs(), "integer.fgb").unwrap();
+        assert_eq!(notes.iter().filter_map(|n| n.loss).collect::<Vec<_>>(), [crate::loss::LossCode::DroppedValue]);
+    }
+
+    #[test]
+    fn counting_rounded_numbers_stops_on_cancel() {
+        let mut ds = Dataset::new("numbers", GeometryType::None, vec![Field::new("n", FieldType::Double)]);
+        ds.push(None, vec![Value::Int(1)]);
+        let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(100), ..Default::default() });
+        let _guard = crate::progress::install(Some(probe));
+        let rows = (0..500_000).flat_map(|_| ds.features.rows());
+        assert!(matches!(rounded_whole_numbers(rows, &ds.fields, "gpkg"), Err(DataError::Cancelled)));
     }
 
     /// A fraction that rounds up into the whole digits is reported; one that keeps them isn't.

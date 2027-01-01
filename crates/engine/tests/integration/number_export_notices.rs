@@ -2,7 +2,7 @@
 //! are rounded, and a fraction in a whole-number field of a FlatGeobuf is left empty. Said for a
 //! layer held in memory and for one read in place, and not for numbers the file holds.
 use rustgis_engine::{
-    Project, Session,
+    Project,
     data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value, io, loss::LossCode},
 };
 use serde_json::json;
@@ -32,7 +32,7 @@ fn ids(dir: &Path, name: &str, kind: u8, cells: &[&str]) -> PathBuf {
 
 /// The coded notices about numbers that exporting `shp` as `ext` gives.
 fn said(dir: &Path, shp: &Path, stream: bool, ext: &str) -> Vec<(LossCode, String)> {
-    let mut s = Session::new(Project::default());
+    let mut s = super::common::new_session(Project::default());
     let id = s.run("layer.addData", &json!({"path": shp, "stream": stream})).unwrap()["layer"].as_u64().unwrap();
     let mark = s.notice_mark();
     let name = shp.file_stem().unwrap().to_string_lossy();
@@ -66,4 +66,37 @@ fn an_export_says_which_numbers_its_columns_cannot_hold() {
     assert_eq!(notes[0].0, LossCode::DroppedValue);
     assert!(notes[0].1.contains("1 value couldn't be written as its column's type"), "{notes:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flatgeobuf_counts_only_numbers_on_written_rows() {
+    use rustgis_engine::data::raster::Crs;
+    let dir = super::common::temp_dir::Dir::new("placed-numbers");
+    let mut ds =
+        Dataset::new("points", GeometryType::Point, vec![Field::new("id", FieldType::Double), Field::new("count", FieldType::Integer)]);
+    ds.held_in = Crs::Epsg(32631);
+    ds.push(Some(Geometry::Point(Coord::new(451_000.0, 5_411_000.0))), vec![Value::Int(1), Value::Int(2)]);
+    ds.push(Some(Geometry::Point(Coord::new(1e9, 5_411_500.0))), vec![Value::Int(9_007_199_254_740_993), Value::Float(1.5)]);
+    let mut s = super::common::new_session(Project::default());
+    let id = s.map_mut().add_dataset(ds);
+    let path = dir.0.join("placed.fgb");
+    let mark = s.notice_mark();
+    s.run("share.exportLayer", &json!({"layer":id,"path":path,"crs":"EPSG:4326"})).unwrap();
+    assert_eq!(io::read_path(&path).unwrap().0.features.len(), 1);
+    let losses: Vec<_> = s.notices_since(mark).iter().filter_map(|n| n.loss()).collect();
+    assert!(losses.contains(&LossCode::DroppedFeature) && losses.contains(&LossCode::DroppedGeometry), "{losses:?}");
+    assert!(!losses.contains(&LossCode::ChangedRounded) && !losses.contains(&LossCode::DroppedValue), "{losses:?}");
+}
+
+#[test]
+fn flatgeobuf_explicit_nulls_are_not_dropped_values() {
+    let dir = super::common::temp_dir::Dir::new("null-numbers");
+    let mut ds =
+        Dataset::new("points", GeometryType::Point, vec![Field::new("id", FieldType::Double), Field::new("count", FieldType::Integer)]);
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Value::Text(String::new()), Value::Text("<null>".into())]);
+    let mut s = super::common::new_session(Project::default());
+    let id = s.map_mut().add_dataset(ds);
+    let mark = s.notice_mark();
+    s.run("share.exportLayer", &json!({"layer":id,"path":dir.0.join("nulls.fgb")})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedValue)));
 }
