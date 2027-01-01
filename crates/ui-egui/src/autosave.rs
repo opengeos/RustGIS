@@ -410,6 +410,7 @@ fn tick_at(app: &mut RustGisApp, ctx: Option<&egui::Context>, now: Instant) {
     if let Some(e) = store.take_error() {
         copy_failed(app, &e);
     }
+    // Borrow the store again after copy_failed took the whole app.
     let Some(store) = &app.services.recovery else { return };
     let phone = app.autosave.phone;
     if !app.session.dirty() {

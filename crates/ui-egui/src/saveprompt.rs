@@ -731,9 +731,18 @@ mod tests {
         let log = saved.clone();
         h.state_mut().services.save_pref = Some(Box::new(move |k, v| log.lock().unwrap().push((k.to_string(), v.to_string()))));
         assert!(h.state().ui.ask_on_exit, "asks unless turned off");
+        // No command may turn off the native safeguard on behalf of a script.
         assert!(h.state_mut().run("ui.askOnExit", json!({"on": false})).is_err());
         assert!(h.state().ui.ask_on_exit);
-        h.state_mut().set_ask_on_exit(false);
+        let dir = folder("unasked");
+        h.state_mut().services.recovery = Some(Box::new(crate::FolderStore::open(&dir).unwrap()));
+        h.state_mut().ui.tab = "Settings".into();
+        h.set_size(vec2(3200.0, 860.0));
+        frames(&mut h, 4);
+        h.get_by_role_and_label(Role::CheckBox, "Ask to Save on Exit").click();
+        frames(&mut h, 3);
+        assert!(!h.state().ui.ask_on_exit);
+        h.state_mut().services.recovery = None;
         assert_eq!(saved.lock().unwrap().last().cloned(), Some((EXIT_PREF.to_string(), "off".to_string())));
         edit(&mut h, "Changed");
         // With no recovery folder nothing would keep the changes: it still asks.
@@ -742,7 +751,6 @@ mod tests {
         frames(&mut h, 2);
         assert!(asking(&h));
         click(&mut h, "Cancel");
-        let dir = folder("unasked");
         h.state_mut().services.recovery = Some(Box::new(crate::FolderStore::open(&dir).unwrap()));
         // Replacing the project asks as before.
         h.state_mut().run_by_user("project.new", Value::Null).unwrap();
