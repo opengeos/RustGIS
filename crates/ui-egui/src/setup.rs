@@ -171,7 +171,7 @@ pub(crate) fn command(app: &mut RustGisApp, p: &Value) -> Result<Value, String> 
         match (action, value) {
             ("open", Value::Bool(true)) => return ask_open(app),
             ("open", Value::String(path)) if !path.trim().is_empty() => open_file(app, path.trim())?,
-            ("save", Value::Bool(true)) if ["name", "parts", "tabs", "groups"].iter().all(|k| p.get(k).is_none()) => {
+            ("save", Value::Bool(true)) if ["name", "parts", "tabs", "groups"].iter().all(|k| p.get(k).is_none_or(Value::is_null)) => {
                 app.setup.saving = Some(Saving {
                     name: app.setup.name().unwrap_or_default().to_string(),
                     parts: parts(app),
@@ -819,6 +819,9 @@ fn keep(app: &mut RustGisApp) -> Result<(), String> {
         save(&key, &value);
     }
     app.ui.hidden_groups_unreadable = groups_unreadable;
+    if groups_unreadable {
+        app.ui.hidden_groups_unsaved = app.ui.hidden_groups.clone();
+    }
     app.extensions.unreadable = extensions_unreadable;
     app.set_new_map_look();
     app.session.notify(i18n::fmt("The settings of the setup {name} are your own now.", &[("name", &name)]), false);

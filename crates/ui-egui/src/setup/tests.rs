@@ -232,6 +232,9 @@ fn a_setup_is_saved_with_the_tabs_and_groups_asked_for() {
         assert!(app.run("ui.setup", bad.clone()).is_err(), "{bad}");
         assert!(!std::path::Path::new(&path).exists());
     }
+    // A key given as null is one not given: the window opens, as for `{"save": true}` alone.
+    app.run("ui.setup", json!({"save": true, "tabs": null, "parts": null})).unwrap();
+    assert!(app.setup.saving.take().is_some());
     app.run("ui.setup", json!({"save": path, "tabs": ["Home", "Style"], "groups": {"Style": ["Drawing", "Effects"]}})).unwrap();
     let file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(file["interface"]["tabs"], json!(["Home", "Style"]));
@@ -374,6 +377,35 @@ fn a_saved_list_that_cannot_be_read_is_not_written_over_by_keeping_a_setup() {
     assert_eq!((saved["hidden_groups"].as_str(), saved["extensions"].as_str()), ("not a list", "nor this"));
     assert_eq!(saved["ui_scale"], "1.25");
     assert!(app.session.notices.iter().any(|n| n.text.contains("can't be read, so they are left")));
+}
+
+/// The groups hidden while the saved list can't be read come back after a setup, and after Show
+/// Everything, as they last until the app closes. So do those of a setup kept meanwhile.
+#[test]
+fn groups_hidden_without_a_readable_list_come_back_after_a_setup() {
+    let mut app = started(&prefs(&[("hidden_groups", "not a list")]));
+    app.run("ui.customizeRibbon", json!({"tab": "Home", "group": "Inspect"})).unwrap();
+    let inspect = [("Home".to_string(), "Inspect".to_string())];
+    assert_eq!(app.ui.hidden_groups, inspect);
+    app.run("ui.setup", json!({"builtIn": "make"})).unwrap();
+    assert!(app.ui.hidden_groups.is_empty());
+    app.run("ui.setup", json!({"leave": true})).unwrap();
+    assert_eq!(app.ui.hidden_groups, inspect);
+
+    // A setup that names no groups, under Show Everything.
+    open(&mut app, setup(json!({"interface": {"tabs": ["Home"]}}))).unwrap();
+    for on in [true, false] {
+        app.run("ui.setup", json!({"everything": on})).unwrap();
+        assert_eq!(app.ui.hidden_groups.is_empty(), on);
+    }
+    app.run("ui.setup", json!({"leave": true})).unwrap();
+
+    open(&mut app, setup(json!({"interface": {"groups": {"Home": ["Project"]}}}))).unwrap();
+    let kept = app.ui.hidden_groups.clone();
+    app.run("ui.setup", json!({"keep": true})).unwrap();
+    app.run("ui.setup", json!({"builtIn": "make"})).unwrap();
+    app.run("ui.setup", json!({"leave": true})).unwrap();
+    assert_eq!(app.ui.hidden_groups, kept);
 }
 
 #[test]
