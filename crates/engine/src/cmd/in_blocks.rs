@@ -228,7 +228,9 @@ fn written(full: (u32, u32)) -> bool {
 /// as before, and the check has asked for more than the run needed.
 pub(crate) fn writes_file(context: &impl super::InputSource, id: &str, params: &Value) -> bool {
     let resample = id == "raster.process" && params.get("operation").and_then(Value::as_str) == Some("resample");
-    if !resample
+    let clip = id == "raster.process" && params.get("operation").and_then(Value::as_str) == Some("clip");
+    if !clip
+        && !resample
         && !matches!(id, "raster.project" | "raster.index" | "raster.classifySupervised" | "raster.function" | "raster.functionChain")
     {
         return false;
@@ -236,7 +238,7 @@ pub(crate) fn writes_file(context: &impl super::InputSource, id: &str, params: &
     // The layer as the run finds it: by its name, its id, or its id as text.
     let Ok(name) = super::imagery::raster_name(context.input_context().map(), params) else { return false };
     let Ok(input) = Input::of(context, name) else { return false };
-    if id == "raster.project" {
+    if id == "raster.project" || clip {
         // The source can change between permission planning and execution.
         return project_candidate(&input).is_some();
     }
@@ -420,7 +422,10 @@ impl Reading {
         };
         let wide: u64 = if wide_held || wide_stored() { 2 } else { 1 };
         let samples = u64::from(cols).saturating_mul(u64::from(rows)).saturating_mul(held.band_count().max(1) as u64).saturating_mul(wide);
-        samples <= rustgis_data::raster::max_samples() as u64
+        let limit = rustgis_data::raster::max_samples();
+        #[cfg(test)]
+        let limit = super::gp::PART_SAMPLES.with(std::cell::Cell::get).unwrap_or(limit);
+        samples <= limit as u64
     }
 
     /// The columns and rows of its file's tiles (a strip's: the image's width), which a block
@@ -897,6 +902,67 @@ impl Source<'_> {
         }
         let (grid, crs) = placed.ok_or_else(|| format!("{}: it has no pixels", self.layer))?;
         Ok((grid, crs, rounded))
+    }
+}
+
+/// A full-resolution window and the bounded reads that visit it in cell order.
+pub(crate) struct WindowBlocks {
+    pub(crate) cols: std::ops::Range<u32>,
+    pub(crate) rows: std::ops::Range<u32>,
+    width: u32,
+    height: u32,
+}
+
+impl WindowBlocks {
+    pub(crate) fn new(
+        reading: &Reading,
+        chunk: (u32, u32),
+        cols: std::ops::Range<u32>,
+        rows: std::ops::Range<u32>,
+        max_rows: u32,
+        reserved: u64,
+    ) -> Result<Self, String> {
+        use rustgis_data::memory;
+        let budget = (memory::planned(rustgis_data::raster::samples_floor().saturating_mul(4), usize::MAX, 1) as u64)
+            .saturating_sub(reserved)
+            .min(memory::thread_scratch() as u64);
+        let bands = reading.held().band_count() as u64;
+        let (cw, ch) = chunk;
+        if cw == 0 || ch == 0 || cols.is_empty() || rows.is_empty() {
+            return Err("the TIFF window or tile has no pixels".into());
+        }
+        let fits = |w: u32, h: u32| {
+            // The first and last TIFF tile may extend past the requested cells.
+            let tiled_w = u64::from(w.saturating_add(cw - 1).div_ceil(cw)) * u64::from(cw);
+            let tiled_h = u64::from(h.saturating_add(ch - 1).div_ceil(ch)) * u64::from(ch);
+            let need = tiled_w.saturating_mul(tiled_h).saturating_mul(bands).saturating_mul(16).saturating_add(u64::from(w) * u64::from(h));
+            need <= budget && affordable(need) && reading.part_fits(w, h)
+        };
+        let (mut width, mut height) = (cols.end - cols.start, (rows.end - rows.start).min(max_rows));
+        while height > 1 && !fits(width, height) {
+            height = height.div_ceil(2);
+        }
+        while width > 1 && !fits(width, height) {
+            width = width.div_ceil(2);
+        }
+        if !fits(width, height) {
+            return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(
+                "A full-resolution TIFF block exceeds the memory budget. Retile the source with smaller tiles or use a smaller area.",
+            ));
+        }
+        Ok(Self { cols, rows, width, height })
+    }
+
+    pub(crate) fn strips(&self) -> impl Iterator<Item = std::ops::Range<u32>> + '_ {
+        (self.rows.start..self.rows.end).step_by(self.height as usize).map(|y| y..y.saturating_add(self.height).min(self.rows.end))
+    }
+
+    pub(crate) fn columns(&self) -> impl Iterator<Item = std::ops::Range<u32>> + '_ {
+        (self.cols.start..self.cols.end).step_by(self.width as usize).map(|x| x..x.saturating_add(self.width).min(self.cols.end))
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.cols.len().div_ceil(self.width as usize).saturating_mul(self.rows.len().div_ceil(self.height as usize))
     }
 }
 

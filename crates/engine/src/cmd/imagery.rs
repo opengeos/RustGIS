@@ -3469,10 +3469,16 @@ fn process(s: &mut Session, p: &Value) -> CmdResult {
     super::workflows::made_or_ran(s, p, "raster.process")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "clip_blocks.rs"]
+mod clip_blocks;
+
 /// What a clip or resample reads of the session (the raster, and the polygons or extent it is
 /// clipped to), and the work that makes it.
 pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::Work, String> {
     let r = input(s, p)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let tiled_clip = (ps(p, "operation") == Some("clip")).then(|| clip_blocks::Clip::plan(s, &r)).flatten();
     match ps(p, "operation").ok_or("operation is required")? {
         "clip" if p.get("polygon").is_some_and(|v| !v.is_null()) => {
             // Before the mask, which places the polygons on the raster's coordinates.
@@ -3556,6 +3562,22 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
                     log::warn!("{pl}: {} feature(s) failed polygon validation during clipping", failed_features.len());
                 }
                 let skipped = failed_features.len();
+                #[cfg(not(target_arch = "wasm32"))]
+                let (r, source) = clip_source(r, tiled_clip)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(source) = source {
+                    let mut failed = Vec::new();
+                    let placed = source.polygon(held, &polygons, &mut failed).map_err(|e| format!("{pl}: {e}"))?;
+                    let Some(placed) = placed else {
+                        return Err(no_clip_cells(r.held(), &pl, failed.len()));
+                    };
+                    let window = placed.covered_window()?.ok_or_else(|| no_clip_cells(r.held(), &pl, failed.len()))?;
+                    let (extra, then) = clip_notes(&pl, skipped, failed.len(), query_notice);
+                    return match source.read_clip(&r, &window, Some(&placed), &out)? {
+                        Some(clipped) => super::workflows::made_then(clipped, extra, then),
+                        None => source.write(out, window, Some(&placed), extra, then),
+                    };
+                }
                 // Only the part of a file read in place under the polygons is read (#2865).
                 let mut input = match polygon_part(&r, held, &polygons).map_err(|e| format!("{pl}: {e}"))? {
                     Some((part, share)) => r.read_part(part, share)?,
@@ -3571,11 +3593,7 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
                     found = polygon_window(&input, held, &polygons, &mut failed_parts).map_err(|e| format!("{pl}: {e}"))?;
                 }
                 let Some((Some((cols, rows, corner)), mask)) = found else {
-                    return Err(format!(
-                        "no cell of {} falls inside {pl} ({} polygon part(s) failed raster projection)",
-                        input.name,
-                        failed_parts.len()
-                    ));
+                    return Err(no_clip_cells(&input, &pl, failed_parts.len()));
                 };
                 input.used();
                 let clipped = clip_window(&input, cols, rows, Some(&mask), corner, out)?;
@@ -3583,35 +3601,7 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
                 drop(input);
                 // Each a loss with its code: said as a notice once the clip is added, and kept in the
                 // answer's `messages` for a script.
-                let mut notes = Vec::new();
-                if skipped > 0 {
-                    notes.push(rustgis_data::loss::Note::loss(
-                        rustgis_data::loss::LossCode::DroppedFeature,
-                        format!("{pl}: skipped {skipped} feature(s) with invalid polygon geometry"),
-                    ));
-                }
-                if !failed_parts.is_empty() {
-                    notes.push(rustgis_data::loss::Note::loss(
-                        rustgis_data::loss::LossCode::DroppedGeometry,
-                        format!(
-                            "{pl}: skipped {} polygon part(s) that could not be projected onto the raster grid; valid parts were retained",
-                            failed_parts.len()
-                        ),
-                    ));
-                }
-                let messages: Vec<String> =
-                    query_notice.iter().map(crate::notice_text::NoticeText::english).chain(notes.iter().map(|n| n.text.clone())).collect();
-                let extra = (!messages.is_empty()).then(|| json!({"messages": messages}));
-                let then: Option<super::workflows::Then> = extra.is_some().then(|| {
-                    Box::new(move |s: &mut Session, _: &mut Value| {
-                        if let Some(notice) = query_notice {
-                            s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
-                        }
-                        for note in notes {
-                            s.say(note);
-                        }
-                    }) as super::workflows::Then
-                });
+                let (extra, then) = clip_notes(&pl, skipped, failed_parts.len(), query_notice);
                 super::workflows::made_then(clipped, extra, then)
             }))
         }
@@ -3643,6 +3633,16 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
             let part = extent_part(r.held(), &e);
             let out = name(p, format!("{}_clip", r.held().name))?;
             Ok(Box::new(move || {
+                #[cfg(not(target_arch = "wasm32"))]
+                let (r, source) = clip_source(r, tiled_clip)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(source) = source {
+                    let window = source.extent(&e)?;
+                    return match source.read_clip(&r, &window, None, &out)? {
+                        Some(clipped) => super::workflows::made(clipped, None),
+                        None => source.write(out, window, None, None, None),
+                    };
+                }
                 // A third of what a run holds: the part, its clip, and the clip's file at once.
                 let input = match part {
                     Some(part) => r.read_part(part, 3)?,
@@ -4726,6 +4726,62 @@ fn mosaic_matches(first: &Raster, r: &Raster) -> Result<(), String> {
 /// band for them, so an 8-bit image stays 8-bit (#1731). Otherwise they are its no-data, or
 /// -3.4e38 when it has none. Its corner is `corner` when given (found on the whole grid a part of
 /// a file was read from, as a clip of all of it places it), else the window's on `r`.
+#[cfg(not(target_arch = "wasm32"))]
+fn clip_source(
+    input: super::workflows::Input,
+    tiled: Option<clip_blocks::Clip>,
+) -> Result<(super::workflows::Input, Option<clip_blocks::Source>), String> {
+    let Some(tiled) = tiled else {
+        return Ok((if input.holds_local_tiff_overview() { input.use_held_overview()? } else { input }, None));
+    };
+    match tiled.open()? {
+        Some(source) => Ok((input, Some(source))),
+        None => Ok((input.use_held_overview()?, None)),
+    }
+}
+
+fn no_clip_cells(raster: &Raster, polygon: &str, failed: usize) -> String {
+    format!("no cell of {} falls inside {polygon} ({failed} polygon part(s) failed raster projection)", raster.name)
+}
+
+fn clip_notes(
+    pl: &str,
+    skipped: usize,
+    failed_parts: usize,
+    query_notice: Option<crate::notice_text::NoticeText>,
+) -> (Option<Value>, Option<super::workflows::Then>) {
+    let mut notes = Vec::new();
+    if skipped > 0 {
+        notes.push(rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedFeature,
+            format!("{pl}: skipped {skipped} feature(s) with invalid polygon geometry"),
+        ));
+    }
+    if failed_parts > 0 {
+        notes.push(rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedGeometry,
+            format!(
+                "{pl}: skipped {} polygon part(s) that could not be projected onto the raster grid; valid parts were retained",
+                failed_parts
+            ),
+        ));
+    }
+    let messages: Vec<String> =
+        query_notice.iter().map(crate::notice_text::NoticeText::english).chain(notes.iter().map(|n| n.text.clone())).collect();
+    let extra = (!messages.is_empty()).then(|| json!({"messages": messages}));
+    let then: Option<super::workflows::Then> = extra.is_some().then(|| {
+        Box::new(move |s: &mut Session, _: &mut Value| {
+            if let Some(notice) = query_notice {
+                s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+            }
+            for note in notes {
+                s.say(note);
+            }
+        }) as super::workflows::Then
+    });
+    (extra, then)
+}
+
 fn clip_window(
     r: &Raster,
     cols: std::ops::Range<u32>,
