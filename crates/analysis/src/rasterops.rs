@@ -3228,6 +3228,54 @@ pub struct Aligned {
     pub rounded: usize,
 }
 
+/// The cells [`map_pieces`] and [`fill_missing`] take at a time.
+const PIECE_CELLS: usize = 1 << 20;
+
+/// `f` of each run of up to a million of `cells` cells, in their order, on several threads when there
+/// are enough; a cancelled run stops between them.
+pub fn map_pieces<R: Send>(cells: usize, f: impl Fn(Range<usize>) -> R + Sync) -> Result<Vec<R>, String> {
+    let pieces: Vec<usize> = (0..cells.div_ceil(PIECE_CELLS)).collect();
+    let threads = crate::parallel::threads_for_rows(pieces.len(), cells, 0);
+    crate::control::begin(pieces.len());
+    crate::parallel::try_map_shared_on(
+        &pieces,
+        threads,
+        || (),
+        |_, _, k| {
+            let from = k * PIECE_CELLS;
+            Ok::<_, String>(f(from..(from + PIECE_CELLS).min(cells)))
+        },
+    )
+}
+
+/// Gives the cells of `bands` without a value (NaN) `fill`. Returns how many others equal it. On
+/// several threads, stopping when cancelled.
+pub fn fill_missing(bands: &mut [Vec<f32>], fill: f32) -> Result<usize, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let equal = AtomicUsize::new(0);
+    crate::control::begin(bands.iter().map(|b| b.len().div_ceil(PIECE_CELLS)).sum());
+    for band in bands {
+        let threads = crate::parallel::threads_for_rows(band.len().div_ceil(PIECE_CELLS), band.len(), 0);
+        crate::parallel::for_each_row(
+            band.chunks_mut(PIECE_CELLS),
+            threads,
+            || (),
+            |_, _, piece| {
+                let mut same = 0;
+                for v in piece {
+                    if v.is_nan() {
+                        *v = fill;
+                    } else {
+                        same += usize::from(*v == fill);
+                    }
+                }
+                equal.fetch_add(same, Ordering::Relaxed);
+            },
+        )?;
+    }
+    Ok(equal.into_inner())
+}
+
 /// The value an image of three colour bands has for `band` of a mosaic of `bands` when that is the
 /// alpha band of other images in it: opaque, wherever one of its colours has a value.
 pub fn opaque_beside(r: &Raster, band: usize, bands: usize) -> Option<f32> {

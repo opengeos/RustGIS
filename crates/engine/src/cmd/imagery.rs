@@ -4535,8 +4535,7 @@ impl Tiles {
 /// value with data there, or NaN where none has one. A cell an input's alpha draws see-through has
 /// none in its colour and alpha bands; a three-band colour input among ones with alpha is opaque
 /// ([`rasterops::opaque_beside`]). Counts the inputs' rows, as [`Tiles::join`] says.
-fn first_wins(rs: &[Arc<Raster>], places: &[(usize, usize)], (w, h): (usize, usize), bands: usize) -> Result<Vec<Vec<f32>>, String> {
-    let count = bands;
+fn first_wins(rs: &[Arc<Raster>], places: &[(usize, usize)], (w, h): (usize, usize), count: usize) -> Result<Vec<Vec<f32>>, String> {
     let mut bands = (0..count).map(|_| raster::filled(w, h, f32::NAN)).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
     let rows = rs.iter().map(|r| (r.height as usize).saturating_mul(count)).fold(0, usize::saturating_add);
     rustgis_data::progress::begin(rows);
@@ -4598,56 +4597,51 @@ struct Gaps {
 ///
 /// `color` is how the mosaic is coloured before that: as `first`, or with the alpha of a later input.
 fn fill_gaps(bands: &mut Vec<Vec<f32>>, first: &Raster, color: &ColorHint, (w, h): (usize, usize), max: i64) -> Result<Gaps, String> {
-    let check = || rustgis_data::progress::check().map_err(|e| e.to_string());
-    let fill = |bands: &mut [Vec<f32>], fill: f32| -> Result<usize, String> {
-        let mut equal = 0;
-        for piece in bands.iter_mut().flat_map(|band| band.chunks_mut(MOSAIC_PIECE)) {
-            check()?;
-            for v in piece {
-                if v.is_nan() {
-                    *v = fill;
-                } else {
-                    equal += usize::from(*v == fill);
-                }
-            }
-        }
-        Ok(equal)
-    };
     if let Some(nodata) = first.nodata {
-        return Ok(Gaps { nodata: Some(nodata), lost: fill(bands, nodata as f32)?, ..Gaps::default() });
+        return Ok(Gaps { nodata: Some(nodata), lost: rasterops::fill_missing(bands, nodata as f32)?, ..Gaps::default() });
     }
     let mut used = [false; 256];
     // A later input of another type, or a resampled one, may bring decimals under an 8-bit type.
     let mut bytes = first.data_type == "UInt8";
     let mut gaps = 0;
-    for piece in bands.iter().flat_map(|band| band.chunks(MOSAIC_PIECE)) {
+    for band in bands.iter() {
         if !bytes {
             break;
         }
-        check()?;
-        for v in piece {
-            if v.is_nan() {
-                gaps += 1;
-            } else if v.fract() == 0.0
-                && (0.0..=255.0).contains(v)
-                && let Some(used) = used.get_mut(*v as usize)
-            {
-                *used = true;
-            } else {
-                bytes = false;
+        // Which bytes a piece holds and how many gaps, or none when it holds something else.
+        let found = rasterops::map_pieces(band.len(), |piece| {
+            let (mut used, mut gaps) = ([false; 256], 0usize);
+            for v in band.get(piece).unwrap_or_default() {
+                let byte = *v as u8;
+                if v.is_nan() {
+                    gaps += 1;
+                } else if f32::from(byte) != *v {
+                    return None;
+                } else if let Some(used) = used.get_mut(usize::from(byte)) {
+                    *used = true;
+                }
             }
+            Some((used, gaps))
+        })?;
+        for piece in found {
+            let Some((held, missing)) = piece else {
+                bytes = false;
+                break;
+            };
+            used.iter_mut().zip(held).for_each(|(used, held)| *used |= held);
+            gaps += missing;
         }
     }
     if bytes && gaps == 0 {
         return Ok(Gaps::default());
     }
     if bytes && let Some(added_alpha) = hide_gaps(bands, first, color, (w, h), max)? {
-        fill(bands, 0.0)?;
+        rasterops::fill_missing(bands, 0.0)?;
         return Ok(Gaps { added_alpha, ..Gaps::default() });
     }
     let free = if bytes { (0..=255u8).rev().find(|v| used.get(usize::from(*v)) == Some(&false)) } else { None };
     let nodata = free.map_or(NODATA, f32::from);
-    let lost = fill(bands, nodata)?;
+    let lost = rasterops::fill_missing(bands, nodata)?;
     Ok(Gaps { nodata: Some(f64::from(nodata)), lost, unmarked: if bytes && free.is_none() { gaps } else { 0 }, ..Gaps::default() })
 }
 
@@ -4679,15 +4673,15 @@ fn hide_gaps(
     let Some(key) = bands.get(key_band) else { return Ok(None) };
     for (index, band) in bands.iter().enumerate() {
         let beside = alpha.as_ref().is_some_and(|(band, colour)| index != *band && !colour.contains(&index));
-        for (piece, key) in band.chunks(MOSAIC_PIECE).zip(key.chunks(MOSAIC_PIECE)) {
-            check()?;
-            let hidden = |(v, key): (&f32, &f32)| {
-                // An added alpha has to leave a cell with a value in some band as it is, too.
-                if gains { v.is_nan() == key.is_nan() } else { !v.is_nan() || (key.is_nan() && !beside) }
-            };
-            if !piece.iter().zip(key).all(hidden) {
-                return Ok(None);
-            }
+        let hidden = |(v, key): (&f32, &f32)| {
+            // An added alpha has to leave a cell with a value in some band as it is, too.
+            if gains { v.is_nan() == key.is_nan() } else { !v.is_nan() || (key.is_nan() && !beside) }
+        };
+        let agree = rasterops::map_pieces(band.len().min(key.len()), |piece| {
+            band.get(piece.clone()).unwrap_or_default().iter().zip(key.get(piece).unwrap_or_default()).all(hidden)
+        })?;
+        if agree.contains(&false) {
+            return Ok(None);
         }
     }
     if gains {
