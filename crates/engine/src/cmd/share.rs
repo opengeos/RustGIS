@@ -72,11 +72,11 @@ pub fn commands() -> Vec<C> {
             .export("Export Features", layer_work)
             .view()
             .when(need_layer)
-            .params(r#"{"layer"?, "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx", "selectedOnly"?: "true to write only the selected features the definition query keeps, refused when there are none (default: false, every feature it keeps)", "crs"?: "EPSG:… (or WKT) for a GeoPackage, Shapefile or FlatGeobuf, EPSG:… for a GeoParquet (default: the layer's system; only for a layer without one, the project's, omitting its vertical part if the layer's heights aren't known to match; EPSG:4326 if no usable system), or for a CSV's coordinate columns, x and y in a projected one (default: EPSG:4326)", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the layer's name)", "geoparquet"?: "1.1 (default, read by more programs) | 2.0 (Parquet's own geometry type, whose row-group statistics let readers skip the parts of the file outside an area), for a GeoParquet", "covering"?: "true to keep the bbox column with each row's box, false to leave it out, for a GeoParquet (default: kept in 1.1, left out in 2.0)", "spatialOrder"?: "true to write the rows reordered by location (a Hilbert curve through their boxes' centres), so reads of an area skip more of the file, false to keep the layer's order, for a GeoParquet (default: reordered in 2.0, kept in 1.1; kept, with a notice, for a layer written from its source a chunk at a time or a definition query that reads @row_number)"} Applies the layer's definition query and reports how many features it leaves out."#),
+            .params(r#"{"layer"?, "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx|*.xlsx", "selectedOnly"?: "true to write only the selected features the definition query keeps, refused when there are none (default: false, every feature it keeps)", "crs"?: "EPSG:… (or WKT) for a GeoPackage, Shapefile or FlatGeobuf, EPSG:… for a GeoParquet (default: the layer's system; only for a layer without one, the project's, omitting its vertical part if the layer's heights aren't known to match; EPSG:4326 if no usable system), or for a CSV's coordinate columns, x and y in a projected one (default: EPSG:4326); refused for .xlsx, which holds no geometry", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the layer's name)", "geoparquet"?: "1.1 (default, read by more programs) | 2.0 (Parquet's own geometry type, whose row-group statistics let readers skip the parts of the file outside an area), for a GeoParquet", "covering"?: "true to keep the bbox column with each row's box, false to leave it out, for a GeoParquet (default: kept in 1.1, left out in 2.0)", "spatialOrder"?: "true to write the rows reordered by location (a Hilbert curve through their boxes' centres), so reads of an area skip more of the file, false to keep the layer's order, for a GeoParquet (default: reordered in 2.0, kept in 1.1; kept, with a notice, for a layer written from its source a chunk at a time or a definition query that reads @row_number)"} Applies the layer's definition query and reports how many features it leaves out."#),
         C::new("share.exportTable", "Export Table", "Publish › Output", |s, p| super::exports::write_here(s, p, "share.exportTable")).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Export Table", table_work)
         .params(
-            r#"{"table": name|id (a standalone table), "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the table's name)", "sort"?: [{"field": name, "descending"?: false}], "limit"?: "nonnegative integer: keep the first N rows after sorting"} Applies the table's definition query and reports how many rows it leaves out."#,
+            r#"{"table": name|id (a standalone table), "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx|*.xlsx", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the table's name)", "sort"?: [{"field": name, "descending"?: false}], "limit"?: "nonnegative integer: keep the first N rows after sorting"} Applies the table's definition query and reports how many rows it leaves out."#,
         )
         .view(),
     ]
@@ -125,7 +125,13 @@ fn nothing_selected(l: &rustgis_map::Layer) -> String {
 
 /// The ids of the selected features of layer `l` (one read in place shares them with its source),
 /// gathered on the export's thread within the planned memory budget.
-fn ids_to_export(l: &rustgis_map::Layer) -> Result<std::collections::HashSet<u64>, String> {
+pub(crate) fn ids_to_export(l: &rustgis_map::Layer) -> Result<std::collections::HashSet<u64>, String> {
+    if l.unstable_selection_ids()? {
+        return Err(format!(
+            "{}: this keyless source numbers rows per query, so selected features can't be matched against the full source; export all features instead",
+            l.name
+        ));
+    }
     // HashSet<u64> keeps one u64 plus control bytes and hash-table load slack (~24 bytes per entry
     // at capacity). Charge against the planned memory budget before allocating so overcommitting
     // systems refuse with a way out instead of exhausting memory.
@@ -1116,6 +1122,9 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
     let asked = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(Crs::parse_coded).transpose()?;
     // Checked now, so a bad table option is refused before the export starts.
     let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ext == "xlsx" && asked.is_some() {
+        return Err(format!("{path}: an Excel file has no geometry, so \"crs\" doesn't apply"));
+    }
     let gpkg = gpkg_table(p, &ext)?;
     let layout = parquet_layout(p, &ext)?;
     let parquet_given = parquet_keys_given(p);
@@ -1144,10 +1153,7 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
         };
         let mut wrote = write_layer((&l, only.as_ref()), &path, &path, asked, project, (gpkg, layout, parquet_given), download)?;
         if unused > 0 {
-            wrote.notes.push(Note::plain(format!(
-                "{path}: the selection on {} ({unused} selected) was not used: selectedOnly exports the selected features alone",
-                l.name
-            )));
+            wrote.notes.push(unused_selection_note(&path, &l.name, unused));
         }
         wrote.notes.extend(note);
         if let Some(note) = compatibility {
@@ -1155,6 +1161,14 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
         }
         Ok(wrote)
     }))
+}
+
+/// What an export of layer `layer` to `to` says of its selection of `unused` features, all being
+/// written.
+pub(crate) fn unused_selection_note(to: &str, layer: &str, unused: usize) -> Note {
+    Note::plain(format!(
+        "{to}: the selection on {layer} ({unused} selected) was not used: selectedOnly exports the selected features alone"
+    ))
 }
 
 /// What a whole read of layer `layer` for the export to `file` did to its dates: values read as
@@ -1226,12 +1240,6 @@ pub(crate) fn write_layer(
     (gpkg, layout, parquet_given): (GpkgTable, ParquetLayout, bool),
     download: Option<Room>,
 ) -> Result<Wrote, String> {
-    if ids.is_some() && l.unstable_selection_ids()? {
-        return Err(format!(
-            "{}: this keyless source numbers rows per query, so selected features can't be matched against the full source; export all features instead",
-            l.name
-        ));
-    }
     let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     // A layer read in place from the GeoPackage it goes into is read whole first: SQLite can't
     // write a file while the same export is reading it.

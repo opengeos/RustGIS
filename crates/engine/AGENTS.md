@@ -32,5 +32,18 @@ These rules add to the root [AGENTS.md](../../AGENTS.md).
 - Add a new background raster command or export, or a tool whose work grows with its input, to
   `long_commands` (`src/tests/cancellation.rs`). Passing shows the work looks at Cancel, not that it
   looks often.
+- Before applying a background result, check that the project, layer and data it was asked for are
+  still the same. If not, fit it to the change where that is safe (`fit_to_changes`) or refuse it
+  with an error. If only the recording has ended, keep the result and don't record the step.
 - In the browser, GeoLibre tools run asynchronously (`external_start` → `Services::geolibre_run` →
   `gp.finish`), never as a blocking call.
+
+## Tests
+- **New tests using only exported engine APIs (e.g., `Session::run`) go in `crates/engine/tests/`**,
+  as a child module of an existing target (no new top-level `tests/*.rs`): `layout_suite` (layouts),
+  `engine_part1` (layers, selection, labels, styles), `engine_part2` (import, rasters, providers),
+  or `integration` (cross-command workflows, persistence). Open sessions via `tests/common/mod.rs`
+  (`new_session`; add `#[path = "../common/mod.rs"] mod common;` to `integration/main.rs` first).
+- **New internal tests:** put module-private tests in their owning module, or crate-internal tests
+  in a submodule under `crates/engine/src/tests/` (declare `mod` in `src/tests.rs`; don't add new
+  test bodies to `src/tests.rs`).

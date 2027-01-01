@@ -3528,14 +3528,31 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
                     log::warn!("{pl}: {} feature(s) failed polygon validation during clipping", failed_features.len());
                 }
                 let skipped = failed_features.len();
-                let r = r.read()?;
+                // Only the part of a file read in place under the polygons is read (#2865).
+                let mut input = match polygon_part(&r, held, &polygons).map_err(|e| format!("{pl}: {e}"))? {
+                    Some((part, share)) => r.read_part(part, share)?,
+                    None => r.read()?,
+                };
                 let mut failed_parts = Vec::new();
-                let (cols, rows, mask) = rasterops::polygon_mask_in(&r, held, &polygons, &mut failed_parts)
-                    .map_err(|e| format!("{pl}: {e}"))?
-                    .ok_or_else(|| {
-                        format!("no cell of {} falls inside {pl} ({} polygon part(s) failed raster projection)", r.name, failed_parts.len())
-                    })?;
-                let clipped = clip_window(&r, cols, rows, Some(&mask), None, out)?;
+                let mut found = polygon_window(&input, held, &polygons, &mut failed_parts).map_err(|e| format!("{pl}: {e}"))?;
+                // A part that doesn't hold all of the polygons' window: the whole file, as before.
+                if matches!(found, Some((None, _))) {
+                    drop(input);
+                    input = r.read()?;
+                    failed_parts.clear();
+                    found = polygon_window(&input, held, &polygons, &mut failed_parts).map_err(|e| format!("{pl}: {e}"))?;
+                }
+                let Some((Some((cols, rows, corner)), mask)) = found else {
+                    return Err(format!(
+                        "no cell of {} falls inside {pl} ({} polygon part(s) failed raster projection)",
+                        input.name,
+                        failed_parts.len()
+                    ));
+                };
+                input.used();
+                let clipped = clip_window(&input, cols, rows, Some(&mask), corner, out)?;
+                // The part goes before the clip is written as a file.
+                drop(input);
                 // Each a loss with its code: said as a notice once the clip is added, and kept in the
                 // answer's `messages` for a script.
                 let mut notes = Vec::new();
@@ -4070,13 +4087,74 @@ fn part_window(r: &super::workflows::Read, e: &Extent) -> Result<Option<PartWind
     // Only the desktop reads a part of a file.
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(place) = r.place() {
-        let ((c, row), (gt, w, h)) = (place.at, place.grid);
+        let (gt, w, h) = place.grid;
         let (cols, rows) = grid_window(r, &gt, (w, h), place.bounds, e)?;
-        let inside = cols.start >= c && rows.start >= row && cols.end <= c + r.width && rows.end <= row + r.height;
-        let corner = gt.to_world(f64::from(cols.start), f64::from(rows.start));
-        return Ok(inside.then(|| (cols.start - c..cols.end - c, rows.start - row..rows.end - row, Some(corner))));
+        return Ok(onto_part(r, place, cols, rows));
     }
     extent_window(r, e).map(|(cols, rows)| Some((cols, rows, None)))
+}
+
+/// A window found on the whole grid `r`, a part of a file, was read from, moved onto the part in
+/// whole pixels, with its corner on that grid: `None` when the part doesn't hold all of it.
+#[cfg(not(target_arch = "wasm32"))]
+fn onto_part(r: &Raster, place: &super::workflows::Place, cols: std::ops::Range<u32>, rows: std::ops::Range<u32>) -> Option<PartWindow> {
+    let (c, row) = place.at;
+    let inside = cols.start >= c && rows.start >= row && cols.end <= c + r.width && rows.end <= row + r.height;
+    let corner = place.grid.0.to_world(f64::from(cols.start), f64::from(rows.start));
+    inside.then(|| (cols.start - c..cols.end - c, rows.start - row..rows.end - row, Some(corner)))
+}
+
+/// The cells of `r` inside `polygons` (in `from`) and their window, as [`part_window`] gives an
+/// extent's: a part of a file's found on the whole grid it was read from, so they are the cells a
+/// whole read finds. A part that doesn't hold all of the polygons' window gives no window, and no
+/// mask is made: on the whole grid it could be far larger than the part. `None` when no cell's
+/// centre is inside.
+pub(crate) fn polygon_window(
+    r: &super::workflows::Read,
+    from: Crs,
+    polygons: &[Vec<Vec<Coord>>],
+    failed_parts: &mut Vec<usize>,
+) -> Result<Option<(Option<PartWindow>, Vec<bool>)>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(place) = r.place() {
+        let (gt, w, h) = &place.grid;
+        let Some(placed) = rasterops::place_polygons(r, (gt, (*w, *h)), from, polygons, failed_parts)? else { return Ok(None) };
+        let (cols, rows) = placed.window();
+        if onto_part(r, place, cols, rows).is_none() {
+            return Ok(Some((None, Vec::new())));
+        }
+        return Ok(placed.mask()?.map(|(cols, rows, mask)| (onto_part(r, place, cols, rows), mask)));
+    }
+    let Some(placed) = rasterops::place_polygons(r, (&r.transform, (r.width, r.height)), from, polygons, failed_parts)? else {
+        return Ok(None);
+    };
+    Ok(placed.mask()?.map(|(cols, rows, mask)| (Some((cols, rows, None)), mask)))
+}
+
+/// The part of a layer's file under `polygons` (in `from`), for one read in place: their window on
+/// the overview the layer holds, a pixel of it wider each way, as the overview's pixels can lie a
+/// little off the file's. With the share of what a run holds to read it within: a third, as a clip
+/// by extent, when the part is at most a third of the raster, so that it fits at the level the
+/// whole file would be read at; else all of it, as the whole file is, so it is never read coarser
+/// than that. `None` for a layer held whole, or when none reaches it.
+pub(crate) fn polygon_part(
+    input: &super::workflows::Input,
+    from: Crs,
+    polygons: &[Vec<Vec<Coord>>],
+) -> Result<Option<(rustgis_data::raster::Part, usize)>, String> {
+    if !input.reads_local_file() {
+        return Ok(None);
+    }
+    let r = input.held();
+    let placed = rasterops::place_polygons(r, (&r.transform, (r.width, r.height)), from, polygons, &mut Vec::new())?;
+    Ok(placed.and_then(|placed| {
+        let (cols, rows) = placed.window();
+        let wider = |v: std::ops::Range<u32>| (v.start.saturating_sub(1), v.end.saturating_add(1));
+        // Two pixels more each way: the part is read out to whole pixels.
+        let area = (cols.len() as u64 + 4) * (rows.len() as u64 + 4);
+        let share = if area * 3 <= u64::from(r.width) * u64::from(r.height) { 3 } else { 1 };
+        Some((rustgis_data::raster::Part::pixels(wider(cols), wider(rows), (r.width, r.height))?, share))
+    }))
 }
 
 /// A window of a raster's columns and rows, and its corner when found on another grid
@@ -4318,7 +4396,7 @@ impl Tiles {
         let name = if given.is_empty() { format!("{}_mosaic", first.name) } else { given };
         let at: Vec<(usize, usize)> = places.iter().map(|(pc, pr)| ((pc - c0) as usize, (pr - r0) as usize)).collect();
         let size = (w as usize, h as usize);
-        let bands = match overlap {
+        let (bands, lost) = match overlap {
             None => first_wins(&rs, &at, size, fill)?,
             Some(overlap) => {
                 let placed: Vec<(&Raster, (usize, usize))> = rs.iter().map(|r| &**r).zip(at).collect();
@@ -4328,14 +4406,13 @@ impl Tiles {
                     let text = format!("{name}: {rounded} value(s) rounded to whole numbers, which is what {} holds", first.data_type);
                     losses.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedRounded, text));
                 }
-                if lost > 0 {
-                    let text =
-                        format!("{name}: {lost} value(s) equal {fill}, the mosaic's no-data value ({}'s), and read as no-data", first.name);
-                    losses.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, text));
-                }
-                bands
+                (bands, lost)
             }
         };
+        if lost > 0 {
+            let text = format!("{name}: {lost} value(s) equal {fill}, the mosaic's no-data value ({}'s), and read as no-data", first.name);
+            losses.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, text));
+        }
         let o = first.transform.to_world(c0 as f64, r0 as f64);
         let gt = GeoTransform { origin_x: o.x, origin_y: o.y, ..first.transform };
         let mut out = Raster::new(name, w, h, bands, gt, first.crs, nodata, first.color.clone(), first.data_type.clone())
@@ -4392,8 +4469,13 @@ impl Tiles {
 }
 
 /// `rs`, each `places` cells from the corner of a grid of `w` × `h`: a cell takes the first one's
-/// value with data there, or `fill`. Counts the inputs' rows, as [`Tiles::join`] says.
-fn first_wins(rs: &[Arc<Raster>], places: &[(usize, usize)], (w, h): (usize, usize), fill: f32) -> Result<Vec<Vec<f32>>, String> {
+/// value with data there, or `fill`. Also returns how many cells took a value equal to `fill`,
+/// which reads as no-data. Counts the inputs' rows, as [`Tiles::join`] says.
+fn first_wins(rs: &[Arc<Raster>], places: &[(usize, usize)], (w, h): (usize, usize), fill: f32) -> Result<(Vec<Vec<f32>>, usize), String> {
+    // Holds the place of a cell that took a value equal to `fill`, so no later input fills it. A
+    // NaN no input gives, as NaN is never a valid value.
+    const TAKEN: u32 = 0x7fc0_7a6b;
+    let mut lost = 0;
     let mut bands = (0..rs.first().map_or(0, |r| r.band_count()))
         .map(|_| raster::filled(w, h, fill))
         .collect::<Result<Vec<_>, _>>()
@@ -4414,8 +4496,13 @@ fn first_wins(rs: &[Arc<Raster>], places: &[(usize, usize)], (w, h): (usize, usi
                     };
                     for (d, v) in dst.iter_mut().zip(src) {
                         // Earlier inputs keep their cells; later ones only fill the gaps.
-                        if (*d == fill || d.is_nan()) && r.is_valid(*v) {
-                            *d = *v;
+                        if (*d == fill || d.is_nan()) && d.to_bits() != TAKEN && r.is_valid(*v) {
+                            if *v == fill {
+                                *d = f32::from_bits(TAKEN);
+                                lost += 1;
+                            } else {
+                                *d = *v;
+                            }
                         }
                     }
                 }
@@ -4423,7 +4510,15 @@ fn first_wins(rs: &[Arc<Raster>], places: &[(usize, usize)], (w, h): (usize, usi
             }
         }
     }
-    Ok(bands)
+    if lost > 0 {
+        for piece in bands.iter_mut().flat_map(|band| band.chunks_mut(MOSAIC_PIECE)) {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            for d in piece.iter_mut().filter(|d| d.to_bits() == TAKEN) {
+                *d = fill;
+            }
+        }
+    }
+    Ok((bands, lost))
 }
 
 /// About how many cells a mosaic copies between two looks at Cancel: whole rows, one at least.

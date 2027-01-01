@@ -8,10 +8,15 @@ use rustgis_engine::{Project, Session, sample};
 use serde_json::{Value, json};
 
 mod arc_grid;
+mod arcgis_pro;
 mod city_model_group;
+mod elevation_tiles;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_own_source;
+#[cfg(not(target_arch = "wasm32"))]
+mod export_selected;
 mod formats_out;
+mod frame_export_limits;
 mod grads;
 mod graphics_delete;
 #[cfg(not(target_arch = "wasm32"))]
@@ -19,14 +24,46 @@ mod hdf4;
 #[cfg(not(target_arch = "wasm32"))]
 mod held_databases;
 mod label_keys;
+mod mercator_terrain;
 mod mosaic_operator;
+#[path = "../../../../tests/support/ogc_server.rs"]
+mod ogc_server;
 mod own_grid_edits;
 mod own_segments;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../common/process_fixture.rs"]
+mod process_fixture;
 mod qgis_atlas;
+mod qgis_services;
+#[path = "../common/range_server_fixture.rs"]
+mod range_server_fixture;
+mod raster_io;
+mod raster_mask;
+mod raster_relief;
 #[cfg(not(target_arch = "wasm32"))]
 mod remembered_database_packets;
+mod reverse_geocode;
+mod scaled_tiles;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../common/scene_export_fixture.rs"]
+mod scene_export_fixture;
+#[cfg(not(target_arch = "wasm32"))]
+mod scene_losses;
+mod service_discovery;
+mod service_feature_reads;
 #[cfg(not(target_arch = "wasm32"))]
 mod sources_own;
+#[path = "../common/symbology_dem.rs"]
+mod symbology_dem;
+mod terrain_edges;
+mod tile_fetch_error;
+mod tile_json_zoom;
+mod transparent_export;
+mod unplaced_read_coded;
+#[cfg(not(target_arch = "wasm32"))]
+mod wfs_cut_answers;
+mod zip_geotiff;
+mod zm_exports;
 
 #[test]
 fn area_rules_refuse_ambiguous_geometry_during_edits() {
@@ -391,7 +428,7 @@ fn exporting_features_adds_or_replaces_a_table_in_an_existing_geopackage() {
     });
     assert_eq!(kind(&s), Some(rustgis_data::GeometryType::Polygon));
     let in_place = s.map_mut().layers.iter_mut().find(|layer| layer.name == "InPlace").unwrap();
-    let moved = rustgis_map::symbology::MovedLabel { id: in_place.dataset.features.row(0).unwrap().id(), at: [4.0, 5.0] };
+    let moved = rustgis_map::symbology::MovedLabel { id: in_place.dataset.features.row(0).unwrap().id(), at: [4.0, 5.0], line: None };
     in_place.labels.default.moved.push(moved);
     let mut class = in_place.labels.default.clone();
     class.name = "Subset".into();
@@ -2546,6 +2583,58 @@ fn geotagged_photos_become_a_photo_layer() {
 }
 
 #[test]
+fn adding_a_photo_upgrades_an_older_photo_layer_and_undo_restores_it() {
+    use base64::Engine;
+    use rustgis_data::photo;
+
+    let upload = |name: &str, le: bool| {
+        let data = base64::engine::general_purpose::STANDARD.encode(photo::example(le, (43.4674, "N"), (11.8851, "E")));
+        json!({"fileName": name, "data": data})
+    };
+    let mut original = new_session(Project::default());
+    original.run("layer.addDataBytes", &upload("first.jpg", true)).unwrap();
+    let layer_id = original.map().layer_by_name("Photos").unwrap().id;
+    let ds = &mut original.map_mut().layer_mut(layer_id).unwrap().dataset;
+    for column in (7..ds.fields.len()).rev() {
+        ds.features.remove_column(column);
+        ds.fields.pop();
+    }
+    let legacy_fields = ds.fields.clone();
+    let text = serde_json::to_string(&original.project).unwrap();
+    let mut s = new_session(Project::default());
+    s.run("project.openText", &json!({"text": text})).unwrap();
+    let previous = &s.map().layer(layer_id).unwrap().dataset;
+    assert_eq!(previous.fields, legacy_fields);
+    assert!(photo::is_photo_layer(previous), "the old schema still identifies Photos");
+    let old_row = previous.features.row(0).unwrap().to_feature();
+
+    let undo_before = s.undo_depth();
+    s.run("layer.addDataBytes", &upload("next.jpg", false)).unwrap();
+    assert_eq!(s.undo_depth(), undo_before + 1, "schema upgrade and added photo make one Undo step");
+    let layer = s.map().layer(layer_id).unwrap();
+    assert_eq!(layer.dataset.fields, photo::fields());
+    assert_eq!(layer.dataset.features.len(), 2);
+    let kept = layer.dataset.features.row(0).unwrap().to_feature();
+    assert_eq!(kept.id, old_row.id);
+    assert_eq!(kept.geometry, old_row.geometry);
+    assert_eq!(kept.attrs.get(..7), old_row.attrs.get(..7));
+    assert_eq!(kept.attrs.get(7), Some(&rustgis_data::Value::Null));
+    assert_eq!(kept.attrs.get(8), Some(&rustgis_data::Value::Null));
+
+    s.run("edit.undo", &json!({})).unwrap();
+    let undone = s.map().layer(layer_id).unwrap();
+    assert_eq!(undone.dataset.fields, legacy_fields);
+    assert_eq!(undone.dataset.features.len(), 1);
+    assert_eq!(undone.dataset.features.row(0).unwrap().to_feature(), old_row);
+
+    s.run("edit.redo", &json!({})).unwrap();
+    let restored = &s.map().layer(layer_id).unwrap().dataset;
+    assert_eq!(restored.fields, photo::fields());
+    assert_eq!(restored.features.len(), 2);
+    assert_eq!(restored.features.row(0).unwrap().to_feature(), kept);
+}
+
+#[test]
 fn needs_input_reads_descriptions() {
     use rustgis_engine::needs_input;
     assert!(!needs_input("{}"));
@@ -2691,6 +2780,8 @@ fn expression_keys_are_marked_by_their_type() {
         "layer.definitionQuery where",
         "layer.symbolBy angle",
         "layer.symbolBy fill",
+        "layer.symbolBy gradientFrom",
+        "layer.symbolBy gradientTo",
         "layer.symbolBy size",
         "layer.symbolBy stroke",
         "layer.symbolBy strokeWidth",
@@ -2931,7 +3022,7 @@ fn geojson_collection_import_reports_loss_even_without_surviving_geometry() {
     let mut s = new_session(Project::default());
     s.run("layer.addDataText", &json!({"fileName":"collection.geojson", "text":collection.to_string()})).unwrap();
     let dropped = rustgis_data::loss::LossCode::DroppedFeature;
-    assert_eq!(s.notices.iter().filter(|n| n.loss() == Some(dropped) && n.text.contains("1 features had unreadable geometry")).count(), 1);
+    assert_eq!(s.notices.iter().filter(|n| n.loss() == Some(dropped) && n.text.contains("1 feature had unreadable geometry")).count(), 1);
     assert!(s.map().layers.is_empty(), "a partial geometry must never become a layer");
 
     let mut clean = new_session(Project::default());
@@ -9371,7 +9462,7 @@ fn a_pdf_is_added_back_as_a_raster() {
             place,
             layers,
             None,
-            true,
+            &Default::default(),
         )
         .unwrap();
         let id = s.download_started();
@@ -9481,7 +9572,7 @@ fn an_uploaded_or_downloaded_pdf_with_layers_is_added_as_a_group_of_them() {
         place,
         layers_wanted,
         None,
-        true,
+        &Default::default(),
     )
     .unwrap();
     let mut d = new_session(Project::default());
@@ -15495,7 +15586,7 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
         [expected.clone(), expected.clone(), expected],
         "clip, projection and resample must preserve RGB interpretations"
     );
-    let grey = |band| RasterRenderer::Stretch { band, ramp: rustgis_map::Ramp::gray(), invert: false };
+    let grey = |band| RasterRenderer::Stretch { band, ramp: rustgis_map::Ramp::gray(), invert: false, stops: None };
     s.run("layer.addDataBytes", &json!({"fileName": "Single.tif", "data": tiff(1, ColorHint::Gray, &[], &[], &[])})).unwrap();
     assert_eq!(s.map().layer_by_name("Single").unwrap().raster.as_ref().unwrap().style.renderer, grey(0));
     let palette = rustgis_data::raster::cog::example_with(&rustgis_data::raster::cog::Example {
