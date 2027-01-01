@@ -179,11 +179,18 @@ fn csv_wkt_curves_unreadable_column_keeps_text_with_notice() {
     assert_eq!(report.messages[0].loss, Some(rustgis_data::loss::LossCode::DroppedGeometry));
     assert!(report.messages[0].as_str().contains("2 rows"));
 
-    let (_, report) = rustgis_data::io::read_csv("wkt,id\nunreadable,1\n<Null>,2\n", "bad").unwrap();
-    assert_eq!(report.messages[0].loss, Some(rustgis_data::loss::LossCode::DroppedGeometry));
-    let (ds, report) = rustgis_data::io::read_csv("wkt,id\nMain Street,1\nPOINT (1 2),2\n", "table").unwrap();
-    assert_eq!(ds.fields.len(), 2);
-    assert!(report.messages.is_empty());
+    // A column of other text is no lost geometry, whatever its name, and later rows aren't read.
+    for csv in [
+        "wkt,id\nunreadable,1\n<Null>,2\n",
+        "wkt,id\nMain Street,1\nPOINT (1 2),2\n",
+        "wkt,id\nMain Street,1\nPOINT (1,2\n",
+        "wkt,id\n\"GEOGCS[\"\"WGS 84\"\",DATUM[\"\"WGS_1984\"\"]]\",4326\n",
+    ] {
+        let (ds, report) = rustgis_data::io::read_csv(csv, "table").unwrap();
+        assert_eq!(ds.fields.len(), 2, "{csv}");
+        let lost = |n: &rustgis_data::loss::Note| n.loss == Some(rustgis_data::loss::LossCode::DroppedGeometry);
+        assert!(!report.messages.iter().any(lost), "{csv}: {:?}", report.messages);
+    }
 }
 
 #[test]
@@ -194,4 +201,45 @@ fn unreadable_wkt_counts_each_row_once_across_columns() {
     assert_eq!(report.messages.len(), 1);
     assert_eq!(report.messages[0].loss, Some(rustgis_data::loss::LossCode::DroppedGeometry));
     assert!(report.messages[0].as_str().starts_with("3 rows"), "{:?}", report.messages);
+}
+
+#[test]
+fn csv_wkt_curves_that_are_malformed_or_hostile() {
+    use rustgis_data::loss::LossCode;
+    let nested = format!("{}CIRCULARSTRING(0 0,1 1,2 0){}", "GEOMETRYCOLLECTION(".repeat(5000), ")".repeat(5000));
+    let compound = format!("{}(0 0,1 1){}", "COMPOUNDCURVE(".repeat(5000), ")".repeat(5000));
+    // 5 million coordinates is the most a geometry may hold, and each of these circles has 128.
+    let huge = format!("CIRCULARSTRING(0 0{})", ",1 0,0 0".repeat(40_000));
+    for bad in [
+        "CIRCULARSTRING(0 0)",
+        "CIRCULARSTRING(0 0,1 1)",
+        "CIRCULARSTRING(0 0,1 1,2 0,3 1)",
+        "CIRCULARSTRING(0 0,NaN 1,2 0)",
+        "CIRCULARSTRING(0 0,1e200 1e200,2 0)",
+        "CIRCULARSTRING(0 0,1 1,2 0",
+        "COMPOUNDCURVE((0 0,1 1),(5 5,6 6))",
+        "CURVEPOLYGON(POLYGON((0 0,1 1,1 0,0 0)))",
+        "MULTISURFACE(CIRCULARSTRING(0 0,1 1,2 0))",
+        "MULTICURVE(MULTICURVE((0 0,1 1)))",
+        &nested,
+        &compound,
+        &huge,
+    ] {
+        let shown = &bad[..bad.len().min(60)];
+        let csv = format!("wkt,id\n\"LINESTRING(0 0,1 1)\",1\n\"{bad}\",2\n");
+        let (ds, report) = rustgis_data::io::read_csv(&csv, "bad").unwrap();
+        assert!(ds.features.geometry(0).is_some() && ds.features.geometry(1).is_none(), "{shown}");
+        let lost: Vec<_> = report.messages.iter().filter_map(|n| n.loss).collect();
+        assert_eq!(lost, [LossCode::DroppedGeometry], "{shown}");
+    }
+}
+
+#[test]
+fn csv_wkt_curves_in_any_case_with_an_srid() {
+    let csv = "wkt,id\n\"srid=2263;curvepolygon z(circularstring z(1000000 200000 1,1000100 200000 3,1000000 200000 1))\",1\n";
+    let (ds, report) = rustgis_data::io::read_csv(csv, "areas").unwrap();
+    assert_eq!(ds.geometry_type, rustgis_data::GeometryType::Polygon);
+    assert_eq!(ds.crs.map(|c| c.epsg()), Some(2263));
+    assert_eq!(ds.features.zm(0).unwrap().z().unwrap().len(), 129);
+    assert_eq!(report.messages.iter().filter(|n| n.loss.is_some()).count(), 1, "{:?}", report.messages);
 }

@@ -6266,29 +6266,20 @@ fn found_wkt(headers: &[String], rows: &[impl TextRow], budget: Option<&CsvReadB
     let mut failed_columns = Vec::new();
     let mut last_failure = 0;
     let mut beside = 0;
-    for (i, header) in candidates.clone() {
-        let explicitly_wkt = ["wkt", "ewkt", "wkt_geom"].iter().any(|name| header.trim().eq_ignore_ascii_case(name));
+    for (i, _) in candidates.clone() {
         let mut failed = 0;
         let mut end = 0;
-        let mut other_text = false;
         for (n, row) in rows.iter().enumerate() {
             if n.is_multiple_of(4096) {
                 crate::progress::check()?;
             }
             let Some(text) = row.cell(i).map(str::trim).filter(|s| !s.is_empty() && !Value::is_null_marker(s)) else { continue };
             if csv_parse_wkt(text, budget, beside)?.is_some() {
-                if other_text {
-                    // A later geometry must not cause an ordinary text field to be discarded.
-                    failed = 0;
-                    break;
-                }
                 return Ok((Some(i), 0));
             }
+            // Not a geometry, such as the definition of a coordinate system in a column named `wkt`.
             if !starts_as_wkt(text) {
-                if !explicitly_wkt {
-                    break;
-                }
-                other_text = true;
+                break;
             }
             failed += 1;
             end = n + 1;
@@ -6908,6 +6899,18 @@ fn csv_parse_wkt(text: &str, budget: Option<&CsvReadBudget<'_>>, beside: usize) 
     }
 }
 
+/// The bytes of the curves read so far with a row's `shapes`, or an error past `limit`.
+fn add_curves<'a>(held: usize, shapes: impl Iterator<Item = &'a Shape>, limit: usize) -> Result<usize> {
+    let held = shapes.fold(held, |n, s| n.saturating_add(s.heap_bytes(&allocation_block)));
+    if held > limit {
+        let limit = limit >> 20;
+        return Err(DataError::Format(format!(
+            "the curves take more than {limit} MiB as straight segments; import fewer rows, or store them without curves"
+        )));
+    }
+    Ok(held)
+}
+
 const CSV_LOSS_COUNTS: usize = 4;
 
 /// CSV and gzip CSV share this width check. The copied headers, compact inference text and
@@ -7195,6 +7198,9 @@ where
     }
     let (mut bad_wkt, mut zm_rows, mut mixed_rows) = (unreadable, 0usize, 0usize);
     let mut curved_rows = 0;
+    // A workbook's rows are read without a budget, and a short arc grows to many vertices.
+    let curve_limit = if csv_budget.is_none() { csv_memory_budget() } else { usize::MAX };
+    let mut curve_bytes = 0usize;
     let mut zm_by_kind = [false; 3];
     let (mut extra_cells, mut extra_rows) = (0usize, 0usize);
     let mut grouped_text = String::new();
@@ -7224,6 +7230,9 @@ where
                         }
                         mixed_rows += usize::from(!parsed.additional.is_empty());
                         others = parsed.additional;
+                        if parsed.curved {
+                            curve_bytes = add_curves(curve_bytes, parsed.shape.iter().chain(&others), curve_limit)?;
+                        }
                         parsed.shape
                     }
                     None => {
@@ -17875,6 +17884,16 @@ mod tests {
         let (ds, _) = read_csv("id,n\na,\"1,234,567.0\"\nb,\"2,000,000\"\n", "t").unwrap();
         assert_eq!(ds.fields[1].ty, FieldType::Double);
         assert_eq!(ds.value(0, 1), &Value::Float(1234567.0));
+    }
+
+    #[test]
+    fn curves_of_a_workbook_are_refused_past_their_limit() {
+        let line = Shape::flat(Geometry::Line(vec![vec![Coord::new(0.0, 0.0); 1000]]));
+        let row = add_curves(0, [&line].into_iter(), usize::MAX).unwrap();
+        assert!(row >= 16_000);
+        assert_eq!(add_curves(row, [&line].into_iter(), 2 * row).unwrap(), 2 * row);
+        let error = add_curves(row, [&line].into_iter(), 2 * row - 1).unwrap_err();
+        assert!(error.to_string().contains("as straight segments"), "{error}");
     }
 
     #[test]
