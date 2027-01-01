@@ -14,6 +14,8 @@ pub mod design;
 pub mod diagram;
 pub mod effects;
 pub mod exclusions;
+mod field_reads;
+pub use field_reads::FieldRead;
 pub mod fills;
 pub mod generalize;
 pub mod geolibre;
@@ -2078,14 +2080,7 @@ impl Layer {
             labels && self.labels.enabled && class.visible && scale.is_none_or(at) && distance.is_none_or(away)
         };
         for class in self.labels.in_order().filter(|class| drawn(class)) {
-            texts.extend([
-                class.where_.as_deref(),
-                class.by.text.as_deref(),
-                class.by.size.as_deref(),
-                class.by.color.as_deref(),
-                class.by.angle.as_deref(),
-                class.priority.as_deref(),
-            ]);
+            texts.extend(class.expressions().map(Some));
         }
         texts.into_iter().flatten().collect()
     }
