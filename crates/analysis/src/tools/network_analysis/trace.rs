@@ -26,13 +26,22 @@ pub(in crate::tools) const UNKNOWN_FLOW: &[&str] = &["both ways", "left out"];
 /// The most entries Flow Values takes: each is compared with the others, and with every line's value.
 const MOST_VALUES: usize = 200;
 
+/// A value listed in Flow Values.
+struct Listed {
+    text: String,
+    /// The number the text is, for a field of numbers.
+    number: Option<f64>,
+    /// `None` where its direction is unknown.
+    ways: Option<u8>,
+}
+
 /// Which way each line flows, by a field of the network.
 struct Flow<'a> {
     ds: &'a Dataset,
     field: usize,
-    /// Each listed value and its ways, `None` where its direction is unknown. Empty reads the
-    /// values as the other network tools read a one-way field ([`way_of`]).
-    values: Vec<(String, Option<u8>)>,
+    /// The listed values. Empty reads the field as the other network tools read a one-way field
+    /// ([`way_of`]).
+    values: Vec<Listed>,
     /// The ways of a line whose direction is unknown: both or none.
     unknown: u8,
 }
@@ -55,7 +64,7 @@ impl<'a> Flow<'a> {
                 );
             }
         };
-        let mut values: Vec<(String, Option<u8>)> = Vec::new();
+        let mut values: Vec<Listed> = Vec::new();
         for entry in listed.split([',', ';']).map(str::trim).filter(|e| !e.is_empty()) {
             let (value, way) = entry
                 .rsplit_once('=')
@@ -69,13 +78,13 @@ impl<'a> Flow<'a> {
                 "unknown" => None,
                 _ => return Err(format!("{TOOL}: Flow Values reads with, against, both and unknown, not '{entry}'")),
             };
-            if values.iter().any(|(listed, _)| listed.eq_ignore_ascii_case(value)) {
+            if values.iter().any(|listed| listed.text.eq_ignore_ascii_case(value)) {
                 return Err(format!("{TOOL}: Flow Values lists '{value}' more than once"));
             }
             if values.len() == MOST_VALUES {
                 return Err(format!("{TOOL}: Flow Values takes at most {MOST_VALUES} entries"));
             }
-            values.push((value.to_string(), ways));
+            values.push(Listed { text: value.to_string(), number: value.parse().ok(), ways });
         }
         let name = s(p, "flowField").trim();
         if name.is_empty() {
@@ -91,10 +100,9 @@ impl<'a> Flow<'a> {
             ds.field_index(name).ok_or_else(|| ErrorCode::FieldNotFound.message(format!("'{}' has no field named '{name}'", ds.name)))?;
         // In a numeric field "1" and "1.0" are the same value; in text they can be two codes.
         if ds.fields[field].ty != FieldType::Text {
-            for (i, (value, _)) in values.iter().enumerate() {
-                let number = value.parse::<f64>().ok();
-                if number.is_some() && values[..i].iter().any(|(earlier, _)| earlier.parse().ok() == number) {
-                    return Err(format!("{TOOL}: Flow Values lists the number {value} more than once"));
+            for (i, Listed { text, number, .. }) in values.iter().enumerate() {
+                if number.is_some() && values[..i].iter().any(|earlier| earlier.number == *number) {
+                    return Err(format!("{TOOL}: Flow Values lists the number {text} more than once"));
                 }
             }
         }
@@ -127,12 +135,12 @@ impl<'a> Flow<'a> {
             return way_of(value).filter(|&ways| ways != 0);
         }
         // Text is a code as written, since "01" and "1" can be two; a number is its value.
-        let written = self.values.iter().find(|(listed, _)| !text.is_empty() && listed.eq_ignore_ascii_case(text));
+        let written = self.values.iter().find(|listed| !text.is_empty() && listed.text.eq_ignore_ascii_case(text));
         let listed = written.or_else(|| {
             let number = if matches!(value, ValueRef::Text(_)) { None } else { value.as_f64() }?;
-            self.values.iter().find(|(listed, _)| listed.parse() == Ok(number))
+            self.values.iter().find(|listed| listed.number == Some(number))
         });
-        listed.and_then(|&(_, ways)| ways)
+        listed.and_then(|listed| listed.ways)
     }
 }
 
