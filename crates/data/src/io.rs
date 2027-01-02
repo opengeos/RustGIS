@@ -9544,6 +9544,11 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     }
     let lower = |n: &str| n.to_ascii_lowercase();
     let ext_of = |n: &str| Path::new(n).extension().and_then(|e| e.to_str()).map(lower).unwrap_or_default();
+    let member_matches_pick = |member: &str| -> bool {
+        let Some(want) = pick else { return false };
+        let layer_name = Path::new(member).file_stem().and_then(|s| s.to_str()).unwrap_or(member);
+        picks_layer(layer_name, want) || picks_layer(member, want)
+    };
     // Sidecar files by their path without the extension, compared without regard to case.
     let stem = |n: &str| lower(n.get(..n.len().saturating_sub(ext_of(n).len() + 1)).unwrap_or(n));
     // Stems of GrADS descriptors (`.ctl`), so a companion `.dat` beside one isn't inflated as
@@ -9565,6 +9570,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     // inside the zip, and a `.pbf` that isn't an extract (a service's page). A tile set's
     // `z/x/y.pbf` files are left out without a word. Names only.
     let left_inside: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    let left_inside_matches_pick = std::cell::Cell::new(false);
     let cst_names = std::cell::RefCell::new(std::collections::BTreeSet::new());
     // GeoTIFF and other raster members, which a zip's layers don't hold: named, never inflated.
     let geotiffs = std::cell::RefCell::new(Vec::new());
@@ -9596,8 +9602,14 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         }
         if !is_resource_fork(n) {
             if e == "zip" {
+                if member_matches_pick(n) {
+                    left_inside_matches_pick.set(true);
+                }
                 left_inside.borrow_mut().push(format!("{n} (a zip inside the zip: extract it and add it by itself)"));
             } else if e == "pbf" && !lower(n).ends_with(".osm.pbf") && !is_tile_path(n) {
+                if member_matches_pick(n) {
+                    left_inside_matches_pick.set(true);
+                }
                 left_inside.borrow_mut().push(format!("{n} (a .pbf that isn't an OpenStreetMap extract: extract it and add it by itself)"));
             }
         }
@@ -9693,10 +9705,12 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     // Members that couldn't be read are skipped, and said in the first layer's report, with
     // `LossCode::DroppedFeature`.
     let mut skipped: Vec<String> = left_inside.into_inner();
+    let mut left_out_matches_pick = left_inside_matches_pick.get();
     // Past [`MAX_ZIP_LAYERS`], with `LossCode::DroppedOverLimit`: members not read as layers,
     // whose layers aren't known, and layers of members that were read.
     let mut not_read: Vec<String> = Vec::new();
     let mut past_limit: Vec<String> = Vec::new();
+    let mut limited_matches_pick = false;
     // Readmes, licences and version notes, which hold no data: said, but not a loss.
     let mut not_tables: Vec<String> = Vec::new();
     // Shapefiles picked to be read in place but read from the archive, each with why.
@@ -9715,33 +9729,45 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     // When any member of a group exceeds its limit, skip the whole group without consuming budget
     // for the oversized member(s), record every over-limit reason, and defer CRC checks for each
     // in-limit member until we know whether another layer opened (#5515).
-    let skip_over_limit_group =
-        |parts: &[Option<&crate::zip::Entry>], over_limit: &mut Vec<String>, deferred_checks: &mut Vec<crate::zip::Entry>| -> bool {
-            let mut room = inflated.get();
-            let mut any_over = false;
-            let mut fits: Vec<crate::zip::Entry> = Vec::new();
-            for part in parts.iter().flatten() {
-                if let Some(why) = crate::zip::over_limit(part, room) {
-                    over_limit.push(why);
-                    any_over = true;
-                } else {
-                    room -= usize::try_from(part.size).unwrap_or(usize::MAX);
-                    fits.push((*part).clone());
-                }
+    let skip_over_limit_group = |parts: &[Option<&crate::zip::Entry>],
+                                 over_limit: &mut Vec<String>,
+                                 deferred_checks: &mut Vec<crate::zip::Entry>,
+                                 limited_matches_pick: &mut bool|
+     -> bool {
+        let mut room = inflated.get();
+        let mut any_over = false;
+        let mut fits: Vec<crate::zip::Entry> = Vec::new();
+        for part in parts.iter().flatten() {
+            if let Some(why) = crate::zip::over_limit(part, room) {
+                over_limit.push(why);
+                any_over = true;
+            } else {
+                room -= usize::try_from(part.size).unwrap_or(usize::MAX);
+                fits.push((*part).clone());
             }
-            if any_over {
-                deferred_checks.extend(fits);
+        }
+        if any_over {
+            if parts.iter().flatten().any(|part| member_matches_pick(&part.name)) {
+                *limited_matches_pick = true;
             }
-            any_over
-        };
+            deferred_checks.extend(fits);
+        }
+        any_over
+    };
     // KML and KMZ members with ground overlays, which aren't drawn from a zip: each, and how many.
     let mut overlays_left: Vec<(String, usize)> = Vec::new();
     for n in shps {
         if held(&out) >= MAX_ZIP_LAYERS {
+            if member_matches_pick(&n) {
+                limited_matches_pick = true;
+            }
             not_read.push(n.clone());
             // Its `.dbf` goes with it, as a read one's does: it isn't a table of its own.
             if let Some(dbf) = take(&mut entries, &stem(&n), "dbf") {
                 if let Some(why) = crate::zip::over_limit(&dbf, inflated.get()) {
+                    if member_matches_pick(&dbf.name) {
+                        limited_matches_pick = true;
+                    }
                     over_limit.push(why);
                 } else {
                     check(&dbf)?;
@@ -9752,15 +9778,24 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         let base = stem(&n);
         let name = Path::new(&n).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
         let Some(dbf) = take(&mut entries, &base, "dbf") else {
+            if member_matches_pick(&n) {
+                left_out_matches_pick = true;
+            }
             skipped.push(format!("{n} (no .dbf beside it)"));
             continue;
         };
         // Never so: the `.shp` named is this stem's only one, as the names were checked above.
         let Some(shp) = take(&mut entries, &base, "shp") else {
             if let Some(why) = crate::zip::over_limit(&dbf, inflated.get()) {
+                if member_matches_pick(&dbf.name) {
+                    limited_matches_pick = true;
+                }
                 over_limit.push(why);
             } else {
                 check(&dbf)?;
+            }
+            if member_matches_pick(&n) {
+                left_out_matches_pick = true;
             }
             skipped.push(format!("{n} (no .shp beside it)"));
             continue;
@@ -9780,6 +9815,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             &[prj_entry.as_ref(), cpg_entry.as_ref(), shx.as_ref(), Some(&shp), Some(&dbf)],
             &mut over_limit,
             &mut deferred_checks,
+            &mut limited_matches_pick,
         ) {
             continue;
         }
@@ -9855,6 +9891,9 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         // unchecked, as [`read_zip_shapefile`] does.
         let fixed = shx.as_ref().map_or(0, |e| e.size).saturating_add(2 * crate::zip::STREAM_BYTES as u64);
         if fixed > rows.left as u64 {
+            if member_matches_pick(&n) {
+                limited_matches_pick = true;
+            }
             over_limit.push(format!("{n} ({})", rows.refusal(&name)));
             continue;
         }
@@ -9880,6 +9919,9 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         let out_of_order = shx.as_deref().is_some_and(|shx| !shx_in_file_order(shx));
         let held = if out_of_order { shp.size } else { 0 };
         let Some(left) = (rows.left as u64).checked_sub(fixed.saturating_add(held)) else {
+            if member_matches_pick(&n) {
+                limited_matches_pick = true;
+            }
             over_limit.push(format!("{n} ({})", rows.refusal(&name)));
             continue;
         };
@@ -9908,8 +9950,18 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
                 out.push(ZipLayerRead::whole(LayerRead { dataset, report, styles: Vec::new(), group: None }));
             }
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
-            Err(e) if over_budget.get() => over_limit.push(format!("{n} ({e})")),
-            Err(e) => skipped.push(format!("{n} ({e})")),
+            Err(e) if over_budget.get() => {
+                if member_matches_pick(&n) {
+                    limited_matches_pick = true;
+                }
+                over_limit.push(format!("{n} ({e})"));
+            }
+            Err(e) => {
+                if member_matches_pick(&n) {
+                    left_out_matches_pick = true;
+                }
+                skipped.push(format!("{n} ({e})"));
+            }
         }
     }
     // MapInfo files with their .mid.
@@ -9921,6 +9973,9 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             // Its `.mid` goes with it, checked as a read one's is.
             if let Some(mid) = take(&mut entries, &stem(&n), "mid") {
                 if let Some(why) = crate::zip::over_limit(&mid, inflated.get()) {
+                    if member_matches_pick(&mid.name) {
+                        limited_matches_pick = true;
+                    }
                     over_limit.push(why);
                 } else {
                     check(&mid)?;
@@ -9932,7 +9987,12 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         let name = Path::new(&n).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
         let mif_entry = take(&mut entries, &base, "mif");
         let mid_entry = take(&mut entries, &base, "mid");
-        if skip_over_limit_group(&[mif_entry.as_ref(), mid_entry.as_ref()], &mut over_limit, &mut deferred_checks) {
+        if skip_over_limit_group(
+            &[mif_entry.as_ref(), mid_entry.as_ref()],
+            &mut over_limit,
+            &mut deferred_checks,
+            &mut limited_matches_pick,
+        ) {
             continue;
         }
         let mif = mif_entry.map(|e| inflate(&e)).transpose()?.unwrap_or_default();
@@ -9943,7 +10003,12 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
                 out.push(ZipLayerRead::whole(LayerRead { dataset, report, styles: Vec::new(), group: None }));
             }
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
-            Err(e) => skipped.push(format!("{n} ({e})")),
+            Err(e) => {
+                if member_matches_pick(&n) {
+                    left_out_matches_pick = true;
+                }
+                skipped.push(format!("{n} ({e})"));
+            }
         }
     }
     let mut others: Vec<crate::zip::Entry> = entries
@@ -9957,7 +10022,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         let n = entry.name.clone();
         let cpg_entry = if ext_of(&n) == "dbf" { take(&mut entries, &stem(&n), "cpg") } else { None };
         let entry_fits = crate::zip::over_limit(&entry, inflated.get()).is_none();
-        if skip_over_limit_group(&[Some(&entry), cpg_entry.as_ref()], &mut over_limit, &mut deferred_checks) {
+        if skip_over_limit_group(&[Some(&entry), cpg_entry.as_ref()], &mut over_limit, &mut deferred_checks, &mut limited_matches_pick) {
             if entry_fits {
                 over_limit.push(format!("{n} is left out because its .cpg is past the size limit or remaining archive allowance"));
             }
@@ -9965,11 +10030,17 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         }
         if ext_of(&n) == "mid" {
             check(&entry)?;
+            if member_matches_pick(&n) {
+                left_out_matches_pick = true;
+            }
             skipped.push(format!("{n} (no .mif beside it)"));
             continue;
         }
         let leaf = n.rsplit('/').next().unwrap_or(&n);
         if is_delimited_name(leaf) && !is_gzip_text_name(leaf) && entry.size > file_limit {
+            if member_matches_pick(&n) {
+                limited_matches_pick = true;
+            }
             over_limit.push(format!(
                 "{n} is too large: it expands to {}, past the {} a file may expand to",
                 size_said(entry.size, true),
@@ -9990,6 +10061,9 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
                 if readme || note {
                     not_tables.push(said)
                 } else {
+                    if member_matches_pick(&n) {
+                        left_out_matches_pick = true;
+                    }
                     skipped.push(said)
                 }
                 continue;
@@ -9998,6 +10072,9 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         if held(&out) >= MAX_ZIP_LAYERS {
             if let Some(cpg) = cpg_entry {
                 check(&cpg)?;
+            }
+            if member_matches_pick(&n) {
+                limited_matches_pick = true;
             }
             not_read.push(n.clone());
             continue;
@@ -10067,7 +10144,12 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
                     Ok(_) => {}
                     // Overlays that can't even be counted (a KMZ entry too large to expand) are
                     // said too.
-                    Err(e) => skipped.push(format!("{n}'s ground overlays, which couldn't be counted ({e})")),
+                    Err(e) => {
+                        if member_matches_pick(&n) {
+                            left_out_matches_pick = true;
+                        }
+                        skipped.push(format!("{n}'s ground overlays, which couldn't be counted ({e})"));
+                    }
                 }
             }
             vector_read::read_named(ReadInput::bytes(leaf, &b), Mode::ArchiveMember).and_then(|layers| {
@@ -10086,6 +10168,9 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             let result = read_zip_gpkg(leaf, &n, b, room, budget, &mut overflow, pick, &mut unpicked, &mut gpkg_rasters).map(plain);
             out.extend(unpicked.into_iter().map(|name| ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() }));
             for name in overflow {
+                if member_matches_pick(&n) || pick.is_some_and(|want| picks_layer(&name, want)) {
+                    limited_matches_pick = true;
+                }
                 past_limit.push(format!("{n}: {name}"));
             }
             result
@@ -10100,6 +10185,9 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             Ok(layers) => {
                 for mut layer in layers {
                     if held(&out) >= MAX_ZIP_LAYERS {
+                        if member_matches_pick(&n) || pick.is_some_and(|want| picks_layer(&layer.dataset.name, want)) {
+                            limited_matches_pick = true;
+                        }
                         past_limit.push(format!("{n}: {}", layer.dataset.name));
                         continue;
                     }
@@ -10115,7 +10203,12 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             }
             // A run cancelled while a member was read stops the archive, not just that member.
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
-            Err(e) => skipped.push(format!("{n} ({e})")),
+            Err(e) => {
+                if member_matches_pick(&n) {
+                    left_out_matches_pick = true;
+                }
+                skipped.push(format!("{n} ({e})"));
+            }
         }
     }
     // The members no layer used (a `.shx`, `.prj` or `.cpg` without its `.shp`, a `.shp` without
@@ -10123,6 +10216,9 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     for entry in entries.iter().flatten() {
         crate::progress::check()?;
         if let Some(why) = crate::zip::over_limit(entry, inflated.get()) {
+            if member_matches_pick(&entry.name) {
+                limited_matches_pick = true;
+            }
             over_limit.push(why);
             continue;
         }
@@ -10134,6 +10230,9 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         for entry in deferred_checks {
             crate::progress::check()?;
             if let Some(why) = crate::zip::over_limit(&entry, inflated.get()) {
+                if member_matches_pick(&entry.name) {
+                    limited_matches_pick = true;
+                }
                 over_limit.push(why);
             } else {
                 check(&entry)?;
@@ -10183,11 +10282,17 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         })
         .collect();
     let unread_rasters = unread_rasters_said(&geotiffs, &rasters);
+    if geotiffs.iter().any(|g| member_matches_pick(g)) || rasters.iter().any(|(r, _)| member_matches_pick(r)) {
+        left_out_matches_pick = true;
+    }
     if out.is_empty() {
         skipped.extend(unread_rasters.iter().cloned());
         skipped.extend(gpkg_rasters.iter().cloned());
     }
     let geodatabases: Vec<String> = geodatabases.into_inner().into_iter().collect();
+    if geodatabases.iter().any(|g| member_matches_pick(g)) {
+        left_out_matches_pick = true;
+    }
     let geodatabases = (!geodatabases.is_empty()).then(|| {
         let count = geodatabases.len();
         let what = if count == 1 { "File Geodatabase" } else { "File Geodatabases" };
@@ -10257,8 +10362,9 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         && !left_out.is_empty()
     {
         let said = format!("{file_name}: {}", left_out.join("; "));
-        // When the picked layer was found, other unwanted members aren't a loss of that layer (#6561).
-        first.messages_mut().push(if picked {
+        // When the picked layer was found and no omitted member matched the pick, other unwanted
+        // members aren't a loss of that layer (#6561).
+        first.messages_mut().push(if picked && !left_out_matches_pick {
             crate::loss::Note::plain(said)
         } else {
             crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, said)
@@ -10281,7 +10387,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         && !limited.is_empty()
     {
         let said = format!("{file_name}: skipped {}", limited.join("; "));
-        first.messages_mut().push(if picked {
+        first.messages_mut().push(if picked && !limited_matches_pick {
             crate::loss::Note::plain(said)
         } else {
             crate::loss::Note::loss(crate::loss::LossCode::DroppedOverLimit, said)
@@ -18677,6 +18783,63 @@ mod tests {
         let notes = all_notes(&unpicked);
         assert!(notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedOverLimit)), "{notes:?}");
         assert!(notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedFeature)), "{notes:?}");
+
+        // When another omitted member ALSO matches the pick, keep its loss code so --strict still
+        // catches partial selection: (1) picked CSV alongside a skipped Shapefile without a .dbf.
+        let partial_skip =
+            crate::zip::write(&[("roads.csv".into(), b"v\n1\n".to_vec()), ("roads.shp".into(), b"not-a-dbf-pair".to_vec())]).unwrap();
+        let partial_skip_path = dir.path().join("partial_skip.zip");
+        std::fs::write(&partial_skip_path, &partial_skip).unwrap();
+        let partial_skip_file = std::fs::File::open(&partial_skip_path).unwrap();
+        for (label, layers) in [
+            ("skip-bytes", read_zip_layers_picked("partial_skip.zip", &partial_skip, &opts, None, "roads").unwrap()),
+            (
+                "skip-file",
+                read_zip_layers_file_in_place(
+                    &partial_skip_path,
+                    &partial_skip_file,
+                    &opts,
+                    None,
+                    ZipStreamOptions { stream: None, stream_above: u64::MAX, pick: Some("roads") },
+                )
+                .unwrap(),
+            ),
+        ] {
+            let notes = all_notes(&layers);
+            assert!(
+                notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedFeature) && n.text.contains("roads.shp")),
+                "{label}: {notes:?}"
+            );
+        }
+
+        // (2) Second matching layer falls past the 32-layer limit: keep DroppedOverLimit.
+        let mut partial_limit_entries: Vec<(String, Vec<u8>)> = vec![("a/roads.csv".into(), b"v\n1\n".to_vec())];
+        partial_limit_entries.extend((0..31).map(|i| (format!("m/t{i:02}.csv"), b"v\n1\n".to_vec())));
+        partial_limit_entries.push(("z/roads.csv".into(), b"v\n2\n".to_vec()));
+        let partial_limit = crate::zip::write(&partial_limit_entries).unwrap();
+        let partial_limit_path = dir.path().join("partial_limit.zip");
+        std::fs::write(&partial_limit_path, &partial_limit).unwrap();
+        let partial_limit_file = std::fs::File::open(&partial_limit_path).unwrap();
+        for (label, layers) in [
+            ("limit-bytes", read_zip_layers_picked("partial_limit.zip", &partial_limit, &opts, None, "roads").unwrap()),
+            (
+                "limit-file",
+                read_zip_layers_file_in_place(
+                    &partial_limit_path,
+                    &partial_limit_file,
+                    &opts,
+                    None,
+                    ZipStreamOptions { stream: None, stream_above: u64::MAX, pick: Some("roads") },
+                )
+                .unwrap(),
+            ),
+        ] {
+            let notes = all_notes(&layers);
+            assert!(
+                notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedOverLimit) && n.text.contains("z/roads.csv")),
+                "{label}: {notes:?}"
+            );
+        }
     }
 
     #[test]
