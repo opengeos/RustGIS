@@ -1093,12 +1093,11 @@ impl Layer {
         vec![shown]
     }
 
-    /// Drops the credits it was made from once its credit isn't what they join, such as back to its
-    /// file's. While the file isn't read its credit isn't known, and they stay.
+    /// Drops the credits it was made from where its credit isn't known to be what they join, such as
+    /// back to its file's. A raster whose pixels aren't in memory gives no file credit to compare, so
+    /// they go there too: the file's, once read, shows the same text as one credit.
     pub fn drop_stale_credit_sources(&mut self) {
-        let unread =
-            self.credit.is_none() && self.raster.as_ref().is_some_and(|r| r.preview_ok("reading the file's copyright metadata").is_none());
-        if !unread && self.credits_shown().len() < 2 {
+        if self.credits_shown().len() < 2 {
             self.credit_sources.clear();
         }
     }

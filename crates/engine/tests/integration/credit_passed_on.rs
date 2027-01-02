@@ -386,6 +386,15 @@ fn an_output_set_back_to_its_files_credit_holds_no_list() {
     assert_eq!((shown(&s, "Both"), asks(&s)), (None, false));
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!((each(&s, "Both"), asks(&s)), (vec!["Survey".to_string(), "Atlas".to_string()], true));
+    // Nor does a raster whose pixels, and so its file's credit, aren't in memory.
+    let (mut s, names) = years(&[None, None]);
+    credit(&mut s, &names[0], "Survey");
+    credit(&mut s, &names[1], "Atlas");
+    let out = s.run("cube.reduce", &json!({"layers": names, "stat": "mean"})).unwrap();
+    let id = out["layers"][0].as_u64().unwrap() as u32;
+    s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().data = None;
+    s.run("layer.credit", &json!({"layer": id, "credit": null})).unwrap();
+    assert!(s.map().layer(id).unwrap().credit_sources.is_empty());
 }
 
 /// Outside what #5081 names: a trend's rasters have no credit yet, rather than one not followed
