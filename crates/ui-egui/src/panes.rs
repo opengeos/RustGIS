@@ -9280,7 +9280,7 @@ fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Laye
             .on_hover_text(if lines {
                 tl!("In a straight line: the width grows evenly from the smallest value to the largest. By area: the width grows with the square root of the value's place in the range.")
             } else {
-                tl!("By area: a value twice another draws a marker of about twice the area. By radius: twice the size.")
+                tl!("By area uses the square root of the fraction through the value range. By radius increases size evenly from minimum to maximum.")
             })
             .labelled_by(input_label.id);
     });
