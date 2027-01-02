@@ -69,6 +69,16 @@ World Atlas sample, a template or a project dropped on the window would replace 
 - **Don't Save** goes on without saving.
 - **Cancel** (or Escape) goes back to the project.
 
+To close without being asked, turn off **Settings › Autosave › Ask to Save on Exit**.
+Only the Settings checkbox changes this preference in the app. RustGIS then keeps your changes as a
+[recovery copy](#autosave-and-recovery) and offers them back the next time it starts; with autosave
+off, they are lost. Replacing the project still asks, and so does closing when RustGIS can't keep a
+recovery copy: while another copy of it uses the recovery folder, or when the last one couldn't be
+written, the one it makes as it closes included. It also asks while a tool, a download or other
+work is still running, or when Model Designer has changes you haven't saved to the project: the
+recovery copy doesn't hold those. And it asks when it can't read its settings as it closes, or
+when another copy of it has turned the question back on.
+
 Commands don't ask: `project.new`, `project.open` and the rest replace the project as they always
 have when a script, a task, the AI Assistant, the command line or an attached agent runs them.
 The browser app doesn't ask yet; it warns before you leave a page with unsaved changes. On macOS,
@@ -1243,7 +1253,8 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   **Follow the System** where the platform reports its own theme. **Interface Scale** beside it
   sets the whole interface from 80% to 200%.
 - **Autosave**: **Settings › Autosave** sets how often the desktop app keeps a
-  [recovery copy](#autosave-and-recovery) of unsaved work, or turns it off.
+  [recovery copy](#autosave-and-recovery) of unsaved work, or turns it off. **Ask to Save on Exit**
+  beside it sets whether closing RustGIS with unsaved changes asks about them.
 - **Performance**: **Settings › Performance › Threads** sets the most threads one piece of work
   uses in the desktop app: a tool, a raster read, the drawing of a map's tiles. **Automatic** is
   the computer's cores, up to 16; fewer keep cores free for other work, and on a computer with

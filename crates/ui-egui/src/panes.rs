@@ -18656,7 +18656,9 @@ mod install_completion_tests {
                 self.0.borrow_mut().push(project);
             }
             fn clear(&self) {}
-            fn flush_for(&self, _wait: web_time::Duration) {}
+            fn flush_for(&self, _wait: web_time::Duration) -> bool {
+                true
+            }
             fn pending(&self) -> Option<crate::Recovery> {
                 None
             }

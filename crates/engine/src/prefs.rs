@@ -229,6 +229,7 @@ pub const DROPPED_WHEN_OVERTAKEN: &[&str] = &[
     "start_basemap",
     "ask_file_layers",
     "ask_packages_folder",
+    "confirm_unsaved_on_exit",
     "download_datum_grids",
     "sharp_tiles",
     POINT_SCALE_KEY,

@@ -102,12 +102,12 @@ pub trait RecoveryStore {
     }
     /// Removes this run's copy (the work was saved, or replaced, or the app closes cleanly).
     fn clear(&self);
-    /// Waits for queued work to finish with the desktop's clean-exit budget.
-    fn flush(&self) {
-        self.flush_for(DESKTOP_FLUSH_WAIT);
+    /// Waits for queued work to finish with the desktop's clean-exit budget; whether it did.
+    fn flush(&self) -> bool {
+        self.flush_for(DESKTOP_FLUSH_WAIT)
     }
-    /// Waits for queued work to finish, up to the caller's timeout.
-    fn flush_for(&self, timeout: Duration);
+    /// Waits for queued work to finish, up to the caller's timeout; whether it did.
+    fn flush_for(&self, timeout: Duration) -> bool;
     /// The copy an earlier run left that is offered now: the newest of those waiting to be
     /// recovered or discarded (runs that crashed again after Later each leave one).
     fn pending(&self) -> Option<Recovery>;
@@ -189,6 +189,8 @@ pub struct AutosaveState {
     /// The last copy failed in the background: due again at the next interval, unchanged or not.
     /// Kept apart from `written`, so a save still removes the earlier copy the failure left.
     failed: bool,
+    /// The session revision whose copy was written as the app closes without asking.
+    exit_copy: Option<u64>,
     /// When the last copy was submitted (or adopted on desktop).
     last: Option<Instant>,
     /// The copy an earlier run left, while the user hasn't recovered or discarded it.
@@ -225,6 +227,7 @@ impl Default for AutosaveState {
             phone: false,
             written: None,
             failed: false,
+            exit_copy: None,
             last: None,
             offer: None,
             more: 0,
@@ -405,14 +408,10 @@ fn tick_at(app: &mut RustGisApp, ctx: Option<&egui::Context>, now: Instant) {
         app.autosave.wake_set = true;
     }
     if let Some(e) = store.take_error() {
-        // The work is due again, at the next interval.
-        app.autosave.failed = true;
-        if app.autosave.told.as_ref() != Some(&e) {
-            app.autosave.told = Some(e.clone());
-            let text = crate::i18n::fmt("Autosave couldn't keep a recovery copy: {error}", &[("error", &e)]);
-            app.session.notify(text, true);
-        }
+        copy_failed(app, &e);
     }
+    // Borrow the store again after copy_failed took the whole app.
+    let Some(store) = &app.services.recovery else { return };
     let phone = app.autosave.phone;
     if !app.session.dirty() {
         // The observer clears the desktop journal at the command that made the project clean.
@@ -488,6 +487,16 @@ fn tick_at(app: &mut RustGisApp, ctx: Option<&egui::Context>, now: Instant) {
     app.autosave.last = Some(now);
 }
 
+/// The last copy couldn't be written: the work is due again, at the next interval.
+fn copy_failed(app: &mut RustGisApp, error: &str) {
+    app.autosave.failed = true;
+    if app.autosave.told.as_deref() != Some(error) {
+        app.autosave.told = Some(error.to_string());
+        let text = crate::i18n::fmt("Autosave couldn't keep a recovery copy: {error}", &[("error", error)]);
+        app.session.notify(text, true);
+    }
+}
+
 /// Submits any remaining phone edit immediately. If the wait expires, the latest copy may still
 /// be queued or writing. The last complete copy, if any, stays available for the next launch.
 pub(crate) fn finish(app: &mut RustGisApp) {
@@ -509,13 +518,56 @@ pub(crate) fn finish(app: &mut RustGisApp) {
 pub(crate) fn end(app: &mut RustGisApp) {
     if let Some(store) = &app.services.recovery {
         if app.autosave.minutes > 0 && crate::saveprompt::unanswered(app) {
-            store.write(crate::panes::committed_project_snapshot(app), Recovery { quit: true, ..about(app) });
+            if app.autosave.exit_copy != Some(app.session.revision) {
+                store.write(crate::panes::committed_project_snapshot(app), Recovery { quit: true, ..about(app) });
+            }
         } else {
             store.clear();
         }
         store.flush();
     }
     app.autosave.written = None;
+}
+
+/// Writes the copy that a close without asking leaves for the next start, and waits for it: false
+/// when it failed or didn't finish in time, so that closing asks after all. With autosave off there
+/// is no copy to write.
+///
+/// It waits on the UI thread, up to [`DESKTOP_FLUSH_WAIT`]: the shell takes the answer in the frame
+/// that asks to close, and the process, with the writer's thread, ends right after it.
+pub(crate) fn kept_for_exit(app: &mut RustGisApp) -> bool {
+    if app.autosave.minutes == 0 {
+        return true;
+    }
+    let Some(store) = &app.services.recovery else { return false };
+    store.write(crate::panes::committed_project_snapshot(app), Recovery { quit: true, ..about(app) });
+    let finished = store.flush();
+    let error = store.take_error();
+    if let Some(error) = &error {
+        copy_failed(app, error);
+    }
+    let kept = finished && error.is_none();
+    // Closing asks at once from now on, rather than writing and waiting again.
+    app.autosave.failed |= !kept;
+    app.autosave.exit_copy = kept.then_some(app.session.revision);
+    kept
+}
+
+/// Whether autosave is on and couldn't write the last copy: it tries again at the next interval.
+pub(crate) fn last_copy_failed(app: &RustGisApp) -> bool {
+    app.autosave.minutes > 0 && app.autosave.failed
+}
+
+/// As if the last copy hadn't failed, for a test of another module.
+#[cfg(test)]
+pub(crate) fn forget_last_copy(app: &mut RustGisApp) {
+    app.autosave.failed = false;
+}
+
+/// As if the last copy had failed, for a test of another module.
+#[cfg(test)]
+pub(crate) fn fail_last_copy(app: &mut RustGisApp) {
+    app.autosave.failed = true;
 }
 
 /// `ui.autosave`: sets the interval (`minutes`, 0 to 60; `0` is off) and says what autosave
@@ -1859,12 +1911,14 @@ mod folder {
 
         /// Waits for queued work up to the caller's deadline. If the process ends first, the last
         /// complete copy still on disk is offered at the next start.
-        fn flush_for(&self, timeout: Duration) {
+        fn flush_for(&self, timeout: Duration) -> bool {
             let (done, wait) = channel();
             self.send(Job::Flush(done));
-            if wait.recv_timeout(timeout).is_err() {
+            let finished = wait.recv_timeout(timeout).is_ok();
+            if !finished {
                 log::warn!("autosave: the recovery writer did not finish flushing at exit");
             }
+            finished
         }
 
         /// The newest waiting, as [`FolderStore::open`] found them.
@@ -3370,8 +3424,10 @@ mod tests {
         fn clear(&self) {
             self.0.borrow_mut().2 += 1;
         }
-        /// Nothing is in flight.
-        fn flush_for(&self, _: Duration) {}
+        /// Whether no copy is pending: it never waits.
+        fn flush_for(&self, _: Duration) -> bool {
+            !self.1.get().1
+        }
         /// Nothing waits.
         fn pending(&self) -> Option<Recovery> {
             None
@@ -3401,6 +3457,23 @@ mod tests {
         fn copy_pending(&self) -> bool {
             self.1.get().1
         }
+    }
+
+    /// Closing without a question waits once for a copy that takes too long, then asks.
+    #[test]
+    fn a_copy_that_takes_too_long_as_the_app_closes_is_waited_for_once() {
+        let store = Counting::default();
+        let mut app = RustGisApp::new(Session::new(Project::default()))
+            .with_services(Services { recovery: Some(Box::new(store.clone())), ..Default::default() });
+        app.session.mark_unsaved();
+        app.autosave.minutes = 5;
+        app.ui.ask_on_exit = false;
+        store.1.set((false, true));
+        assert!(!super::kept_for_exit(&mut app));
+        assert!(super::last_copy_failed(&app));
+        crate::saveprompt::ask(&mut app, crate::saveprompt::Discard::Quit);
+        assert!(crate::saveprompt::waiting(&app));
+        assert_eq!(store.0.borrow().0, 1, "not written and waited for again");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

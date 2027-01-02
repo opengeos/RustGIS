@@ -100,6 +100,36 @@ fn edit(h: &mut egui_kittest::Harness<'_, RustGisApp>, name: &str) {
     h.state_mut().run("layer.template", json!({"template": "points", "name": name})).unwrap();
 }
 
+/// With Ask to Save on Exit off, what a close leaves unsaved is offered back by the next start;
+/// changes discarded with Don't Save aren't.
+#[test]
+fn work_unsaved_at_a_close_that_did_not_ask_is_offered_back() {
+    let dir = TempDir::new("close_not_asked");
+    let prefs = Prefs::default();
+    let mut h = launch(&dir.0, &prefs);
+    h.state_mut().ui.ask_on_exit = false;
+    edit(&mut h, "Inspections");
+    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    frames(&mut h, 3);
+    assert!(h.query_by_role_and_label(Role::Button, "Don't Save").is_none());
+    h.state_mut().end_autosave();
+    drop(h);
+
+    let mut h = launch(&dir.0, &prefs);
+    frames(&mut h, 2);
+    h.get_by_label("Restore unsaved changes?");
+    h.get_by_role_and_label(Role::Button, "Restore").click();
+    settle(&mut h);
+    assert!(h.state().session.map().layer_by_name("Inspections").is_some());
+    h.state_mut().ui.ask_on_exit = true;
+    quit_without_saving(&mut h);
+    drop(h);
+    assert!(!file(&dir.0, LIVE).exists());
+    let mut h = launch(&dir.0, &prefs);
+    frames(&mut h, 2);
+    assert!(h.query_by_label("Restore unsaved changes?").is_none());
+}
+
 #[test]
 fn unsaved_work_is_kept_and_offered_back_after_a_crash() {
     let dir = TempDir::new("crash");

@@ -6,7 +6,8 @@
 //! Assistant and attached agents. What the user does in the interface goes through
 //! [`RustGisApp::run_by_user`], which asks first. The desktop app asks, and so does a phone's
 //! shell before a project is replaced; the browser warns before its page is left instead, and
-//! saves by downloading, so it doesn't.
+//! saves by downloading, so it doesn't. Quitting doesn't ask with **Ask to Save on Exit** off
+//! ([`EXIT_PREF`], #6280): what is unsaved is left to autosave's recovery copy.
 
 use egui::vec2;
 use serde_json::Value;
@@ -14,6 +15,9 @@ use serde_json::Value;
 use crate::RustGisApp;
 use crate::theme::{Tokens, semibold};
 use rustgis_engine::render::rustgis_tiles::address::Reach;
+
+/// The preference that quitting asks about unsaved changes (`off` doesn't).
+pub(crate) const EXIT_PREF: &str = "confirm_unsaved_on_exit";
 
 /// The commands that replace the open project.
 const REPLACES: &[&str] = &["project.new", "project.sample", "project.open", "project.openText", "project.fromTemplate"];
@@ -35,6 +39,9 @@ pub(crate) struct SavePromptState {
     pub asking: Option<Discard>,
     /// The user chose to quit: the next close request goes through.
     pub closing: bool,
+    /// [`ask`] let a Quit go on without the question, as the user chose: what is unsaved is
+    /// autosave's to keep, whatever the preference says by the time the app ends.
+    unasked: bool,
     /// The project's state when asked ([`rustgis_engine::Session::state`]): Don't Save discards
     /// the changes the user was asked about, not ones an agent made while the dialog showed.
     pub asked: u64,
@@ -245,10 +252,42 @@ fn unsaved_here(app: &RustGisApp) -> bool {
     app.session.dirty() && app.opens_files()
 }
 
+/// Whether closing with unsaved changes asks about them: unless the user turned that off, and
+/// always where nothing would keep them: without a recovery folder (another copy has it, or it can't
+/// be locked), or when autosave couldn't write its last copy there. So too while there is something
+/// that copy doesn't hold: work still running, whose result would be lost, or a model changed in
+/// Model Designer and not saved to the project. The choice is read again here: one that can't be
+/// read now, or that another copy of the app turned back on, asks.
+fn asks_on_exit(app: &RustGisApp) -> bool {
+    let still_off = || app.services.read_pref.as_ref().is_none_or(|read| matches!(read(EXIT_PREF), Ok(Some(v)) if v == "off"));
+    app.ui.ask_on_exit
+        || !still_off()
+        || app.services.recovery.is_none()
+        || crate::autosave::last_copy_failed(app)
+        || app.work_under_way()
+        || app.mb.dirty()
+}
+
+/// Whether the app may close with its unsaved changes without asking: the user turned the question
+/// off, and what autosave keeps of them, if it is on, is written. That is written here, which can
+/// take up to 30 seconds ([`crate::autosave::kept_for_exit`]).
+fn keeps_to_close_unasked(app: &mut RustGisApp) -> bool {
+    !asks_on_exit(app) && crate::autosave::kept_for_exit(app)
+}
+
 /// Shows the dialog for `what`, about the project as it is now. One already showing keeps its
 /// question (the dialog takes the pointer and the keys; a drop that opens a project waits with
 /// the rest of its files). Quitting does replace it, as the user asked for it last.
+///
+/// Quitting goes on at once when the user chose not to be asked then.
 pub(crate) fn ask(app: &mut RustGisApp, what: Discard) {
+    if what == Discard::Quit && keeps_to_close_unasked(app) {
+        app.save_prompt.unasked = true;
+        // A question still showing is no longer the user's to answer.
+        app.save_prompt.asking = None;
+        proceed(app, what);
+        return;
+    }
     if app.save_prompt.asking.is_none() || what == Discard::Quit {
         app.save_prompt.asking = Some(what);
         app.save_prompt.asked = app.session.state();
@@ -321,9 +360,10 @@ pub(crate) fn save_as_ended(app: &mut RustGisApp) {
 
 /// Whether the app ends with unsaved changes the user hasn't agreed to lose: the project has
 /// some, this shell asks, and the dialog wasn't answered with Don't Save (or Save, which leaves
-/// none). Only an end that skipped the close request gets here: macOS's Quit.
+/// none). That is an end that skipped the close request (macOS's Quit), a close of the window that
+/// the setting let through, which never sets `closing`, or a Quit that [`ask`] let through.
 pub(crate) fn unanswered(app: &RustGisApp) -> bool {
-    unsaved_here(app) && !app.save_prompt.closing
+    unsaved_here(app) && (app.save_prompt.unasked || !app.save_prompt.closing)
 }
 
 /// Each frame, before anything draws: a request to close the window (its close button, the
@@ -340,7 +380,10 @@ pub(crate) fn close_requested(app: &mut RustGisApp, ctx: &egui::Context) {
     let awaiting_prompt_picker = app.save_prompt.after_save_picker && app.save_prompt.after_save.is_some();
     let awaiting_save_as = app.save_prompt.save_as_picker && !app.save_prompt.after_save_picker;
     let writing = saving(app) || awaiting_prompt_picker || awaiting_save_as;
-    if !writing && !unsaved_here(app) {
+    let unsaved = unsaved_here(app) || editing_table(app);
+    if !writing && (!unsaved || keeps_to_close_unasked(app)) {
+        // Closing replaces a question still showing, as in [`ask`].
+        app.save_prompt.asking = None;
         return;
     }
     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -355,6 +398,19 @@ pub(crate) fn close_requested(app: &mut RustGisApp, ctx: &egui::Context) {
         return;
     }
     ask(app, Discard::Quit);
+}
+
+/// Whether a table edit has still to land: an unsaved change too, though the project may have none
+/// yet.
+#[cfg(not(target_arch = "wasm32"))]
+fn editing_table(app: &RustGisApp) -> bool {
+    app.opens_files() && crate::readjob::editing_table(app)
+}
+
+/// The browser makes its table edits in place.
+#[cfg(target_arch = "wasm32")]
+fn editing_table(_app: &RustGisApp) -> bool {
+    false
 }
 
 /// A save being written on its thread (the desktop's).
@@ -687,6 +743,168 @@ mod tests {
         assert!(h.state().quit_requested && !asking(&h));
         close_window(&mut h);
         assert!(!close_cancelled(&h), "the window closes");
+    }
+
+    /// With Ask to Save on Exit off (#6280) the window closes at once, whichever way it is asked to,
+    /// while a project still asks before it is replaced; the choice is kept.
+    #[test]
+    fn quitting_does_not_ask_when_told_not_to() {
+        let mut h = launch();
+        let saved = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = saved.clone();
+        h.state_mut().services.save_pref = Some(Box::new(move |k, v| log.lock().unwrap().push((k.to_string(), v.to_string()))));
+        assert!(h.state().ui.ask_on_exit, "asks unless turned off");
+        // No command may turn off the native safeguard on behalf of a script.
+        assert!(h.state_mut().run("ui.askOnExit", json!({"on": false})).is_err());
+        assert!(h.state().ui.ask_on_exit);
+        let dir = folder("unasked");
+        h.state_mut().services.recovery = Some(Box::new(crate::FolderStore::open(&dir).unwrap()));
+        h.state_mut().ui.tab = "Settings".into();
+        h.set_size(vec2(3200.0, 860.0));
+        frames(&mut h, 4);
+        h.get_by_role_and_label(Role::CheckBox, "Ask to Save on Exit").click();
+        frames(&mut h, 3);
+        assert!(!h.state().ui.ask_on_exit);
+        h.state_mut().services.recovery = None;
+        assert_eq!(saved.lock().unwrap().last().cloned(), Some((EXIT_PREF.to_string(), "off".to_string())));
+        edit(&mut h, "Changed");
+        // With no recovery folder nothing would keep the changes: it still asks.
+        close_window(&mut h);
+        assert!(close_cancelled(&h));
+        frames(&mut h, 2);
+        assert!(asking(&h));
+        click(&mut h, "Cancel");
+        h.state_mut().services.recovery = Some(Box::new(crate::FolderStore::open(&dir).unwrap()));
+        // Replacing the project asks as before.
+        h.state_mut().run_by_user("project.new", Value::Null).unwrap();
+        frames(&mut h, 2);
+        assert!(asking(&h));
+        click(&mut h, "Cancel");
+        // It asks too once autosave couldn't write its copy, unless autosave is off.
+        crate::autosave::fail_last_copy(h.state_mut());
+        close_window(&mut h);
+        assert!(close_cancelled(&h));
+        frames(&mut h, 2);
+        assert!(asking(&h));
+        click(&mut h, "Cancel");
+        // And when the copy it makes as it closes can't be written: a folder is in its place.
+        h.state().services.recovery.as_ref().unwrap().clear();
+        h.state().services.recovery.as_ref().unwrap().flush();
+        crate::autosave::forget_last_copy(h.state_mut());
+        let copies = ["autosave.recovery", "autosave.journal-recovery"].map(|name| dir.join(name));
+        for copy in &copies {
+            std::fs::create_dir_all(copy.join("in the way")).unwrap();
+        }
+        close_window(&mut h);
+        assert!(close_cancelled(&h));
+        frames(&mut h, 2);
+        assert!(asking(&h));
+        click(&mut h, "Cancel");
+        for copy in &copies {
+            std::fs::remove_dir_all(copy).unwrap();
+        }
+        crate::autosave::forget_last_copy(h.state_mut());
+        // A question showing about something else goes away with the window.
+        h.state_mut().run_by_user("project.new", Value::Null).unwrap();
+        frames(&mut h, 2);
+        assert!(asking(&h));
+        close_window(&mut h);
+        assert!(!close_cancelled(&h) && !asking(&h), "closes once the copy is written");
+        assert!(copies.iter().any(|copy| copy.is_file()));
+        h.state_mut().autosave.minutes = 0;
+        crate::autosave::fail_last_copy(h.state_mut());
+        close_window(&mut h);
+        assert!(!close_cancelled(&h) && !asking(&h));
+        assert!(unanswered(h.state()), "what is unsaved is left to autosave");
+        // A close that waited for Save As, then cancelled, doesn't ask either, and what is unsaved
+        // is still left to autosave. A question showing goes away here too.
+        h.state_mut().run_by_user("project.new", Value::Null).unwrap();
+        frames(&mut h, 2);
+        assert!(asking(&h));
+        h.state_mut().save_prompt.close_after_save_as = true;
+        save_as_ended(h.state_mut());
+        frames(&mut h, 1);
+        assert!(!asking(&h) && h.state().save_prompt.closing);
+        assert!(unanswered(h.state()));
+        // As the app closes, another copy's choice to ask can still be read: it answers nothing.
+        h.state_mut().ui.ask_on_exit = true;
+        assert!(unanswered(h.state()));
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With autosave and Ask to Save on Exit both off, closing discards the changes only while the
+    /// stored choice still says so: preferences that can't be read, a value that is gone or broken,
+    /// and a choice another copy turned back on all ask.
+    #[test]
+    fn closing_asks_unless_the_stored_choice_is_still_off() {
+        let dir = folder("stored-choice");
+        for (stored, asks) in [
+            (Ok(Some("off")), false),
+            (Ok(Some("on")), true),
+            (Ok(Some("")), true),
+            (Ok(None), true),
+            (Err("could not read preferences"), true),
+        ] {
+            let mut h = launch();
+            h.state_mut().services.recovery = Some(Box::new(crate::FolderStore::open(&dir).unwrap()));
+            h.state_mut().services.read_pref = Some(Box::new(move |key| {
+                assert_eq!(key, EXIT_PREF);
+                stored.map(|v| v.map(str::to_string)).map_err(str::to_string)
+            }));
+            h.state_mut().autosave.minutes = 0;
+            h.state_mut().ui.ask_on_exit = false;
+            edit(&mut h, "Changed");
+            close_window(&mut h);
+            assert_eq!(close_cancelled(&h), asks, "{stored:?}");
+            frames(&mut h, 2);
+            assert_eq!(asking(&h), asks, "{stored:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With Ask to Save on Exit off, closing still asks while there is something the recovery copy
+    /// doesn't hold: a table edit still to land, or a model changed in Model Designer. The edit is
+    /// asked about even in a project with nothing else unsaved, whatever the setting.
+    #[test]
+    fn closing_asks_about_what_the_recovery_copy_does_not_hold() {
+        let dir = folder("not-held");
+        let mut asked = Vec::new();
+        for (ask_on_exit, clean) in [(true, true), (false, true), (false, false)] {
+            let mut h = launch();
+            h.state_mut().services.recovery = Some(Box::new(crate::FolderStore::open(&dir).unwrap()));
+            h.state_mut().ui.ask_on_exit = ask_on_exit;
+            h.state_mut().run("layer.addDataText", json!({"fileName": "ranks.csv", "text": "name,score\na,1\n"})).unwrap();
+            if clean {
+                let file = dir.join("saved.rgis");
+                h.state_mut().run("project.saveAs", json!({"path": file})).unwrap();
+            }
+            assert_eq!(h.state().session.dirty(), !clean);
+            h.state_mut().reads_off_frame = true;
+            h.state_mut().run("edit.setValue", json!({"table": "ranks", "row": 0, "field": "score", "value": 5})).unwrap();
+            assert!(crate::readjob::editing_table(h.state()));
+            // Not a whole frame, which could land the edit first.
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            let mut output = ctx.run_ui(input, |ui| close_requested(h.state_mut(), ui.ctx()));
+            output.textures_delta.clear();
+            asked.push(h.state().save_prompt.asking == Some(Discard::Quit));
+        }
+        let mut h = launch();
+        h.state_mut().services.recovery = Some(Box::new(crate::FolderStore::open(&dir).unwrap()));
+        h.state_mut().ui.ask_on_exit = false;
+        edit(&mut h, "Changed");
+        h.state_mut().run("ui.modelDesigner", Value::Null).unwrap();
+        frames(&mut h, 2);
+        h.state_mut().mb.name = "Survey".into();
+        h.state_mut().mb.saved_as = Some("Draft".into());
+        close_window(&mut h);
+        frames(&mut h, 2);
+        asked.push(asking(&h));
+        assert_eq!(asked, [true; 4], "an edit: asks, clean; off, clean; off, unsaved; then a model");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Save on a project never saved asks where to write it: cancelling that keeps the project
