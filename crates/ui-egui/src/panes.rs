@@ -3484,7 +3484,7 @@ fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         "rgismpk",
                         "rgislyr",
                         "rgislayout",
-                        "rgissetup",
+                        "rgispreset",
                     ]
                     .iter()
                     // SRTM height tiles and DTED.

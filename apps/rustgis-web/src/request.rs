@@ -395,7 +395,7 @@ mod tests {
     fn what_lands_during_the_last_wait_is_still_taken() {
         let run = |lands_at: i32, each: i32| {
             let clock = Cell::new(0);
-            let take = || (clock.get() >= lands_at).then_some("setup");
+            let take = || (clock.get() >= lands_at).then_some("preset");
             let wait = || {
                 clock.set(clock.get() + each);
                 std::future::ready(Ok(()))
@@ -405,9 +405,9 @@ mod tests {
             };
             (landed.unwrap(), clock.get())
         };
-        assert_eq!(run(0, 1), (Some("setup"), 0), "here already: no wait");
-        assert_eq!(run(2, 1), (Some("setup"), 2));
-        assert_eq!(run(3, 1), (Some("setup"), 3), "during the last wait");
+        assert_eq!(run(0, 1), (Some("preset"), 0), "here already: no wait");
+        assert_eq!(run(2, 1), (Some("preset"), 2));
+        assert_eq!(run(3, 1), (Some("preset"), 3), "during the last wait");
         assert_eq!(run(4, 1), (None, 3), "too late");
         assert_eq!(run(90, 60), (None, 60), "a hidden tab's timer: one long wait, not three");
         let failed = poll(std::pin::pin!(landed_within(|| None::<()>, || true, || std::future::ready(Err("no window".to_string())))));

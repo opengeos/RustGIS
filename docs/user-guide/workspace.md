@@ -1196,43 +1196,44 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
 - **Settings › Customize** chooses the ribbon's tabs and groups and the Quick Access Toolbar's
   extra buttons. Settings and Help always remain visible. **Help** opens the user guide and the
   **Diagnostic Monitor** (frame rate, draw time, data size).
-- **Setup**: a setup file (`.rgissetup`) holds how RustGIS looks and starts, so that a class or an
-  office can start alike. **Settings › Setup › Save Setup…** lists what it can hold, a checkbox for
-  each part: the ribbon's tabs and groups, the Quick Access buttons, the open panes and the tab in
-  front; the basemap, projection and extent of new maps, and whether RustGIS starts with the sample
-  or a blank map; the theme, interface scale, language, worldview, measurement units and
-  [extensions](index.md#extensions). **Choose the tabs and groups** there picks the setup's ribbon
-  in a tree, a layer's vector and raster groups alike, without changing yours. It never holds
-  passwords, connections, plugins, recent files or paths. **Open Setup…**, or dropping the file on
-  the window, uses it until RustGIS closes; a double-click on the file, `rustgis lesson1.rgissetup`,
-  or the web app's [`?setup=<address>`](../installation.md) starts RustGIS with it, on the map it
-  asks for (on macOS, a double-click opens it once RustGIS has started, so the map already there
-  stays). Your own settings aren't changed either way, and the open project is left as it is, but
-  for the sample not yet edited, whose borders follow the worldview. New Map and New Project take
-  the setup's projection and extent too, and a project's own coordinate system comes before them.
-  While it is in use, a setting it names that you change is changed in the setup only; any other is
-  saved as yours. Its name at the end of the tab row opens a menu, which is also **Settings › Setup
-  › Setup in Use**: **Keep as My Default** makes its settings your own (the panes and the tab in
-  front last until RustGIS closes, and the projection and extent are then those of Start-up, used as
-  RustGIS starts), **Show Everything** shows every tab and group until you clear it, which brings
-  back the setup's own choice, without what you hid meanwhile, and **Leave This Setup** goes back to
-  your own settings and panes. Opening another setup leaves the one in use first. **Built-in
-  Setups** has two to start with: **Explore a Map** (Home and View) and **Make a Map** (Home, Style,
-  Labeling and Publish). **Always Mine** lists what no setup changes once you tick it, such as
-  larger text or your language: the theme, interface scale, language, worldview and units. It counts
-  from the next setup you open. What a setup names that this version doesn't have, such as a theme
-  file, is skipped with a notice; a setup made by a newer RustGIS isn't opened, and saving never
-  writes over a file with something this version can't use. Hiding is for clarity, not security:
-  every command still runs, and Command Search finds it, saying when the setup hides its button. The
-  command is `ui.setup={"open": "lesson1.rgissetup"}`, `{"save": "lesson1.rgissetup", "name":
-  "Lesson 1", "parts": ["ribbon", "basemap"]}`, `{"everything": true}`, `{"keep": true}`, `{"leave":
-  true}`, `{"builtIn": "explore"}` (or `"make"`) or `{"mine": ["scale", "language"]}`. Beside
-  `"save"`, `"tabs": ["Home", "Style"]` and `"groups": {"Style": ["Drawing"]}` name what the saved
-  ribbon shows, instead of what yours does, and with only one of them nothing of the other kind is
-  hidden; `ui.setup.open`, `ui.setup.save` and `ui.setup.leave` do one of them each. The parts are
-  `ribbon`, `quickAccess`, `panes`, `basemap`, `projection`, `extent`, `start`, `theme`, `scale`,
-  `language`, `worldview`, `units` and `extensions`; without `parts`, all but `scale` (and `start`,
-  while RustGIS starts with a project file).
+- **Application presets**: a preset file (`.rgispreset`) holds how RustGIS looks and starts, so that
+  a class or an office can start alike. **Settings › Presets › Save Preset…** lists what it can
+  hold, a checkbox for each part: the ribbon's tabs and groups, the Quick Access buttons, the open
+  panes and the tab in front; the basemap, projection and extent of new maps, and whether RustGIS
+  starts with the sample or a blank map; the theme, interface scale, language, worldview,
+  measurement units and [extensions](index.md#extensions). **Choose the tabs and groups** there
+  picks the preset's ribbon in a tree, a layer's vector and raster groups alike, without changing
+  yours. It never holds passwords, connections, plugins, recent files or paths. **Open Preset…**, or
+  dropping the file on the window, uses it until RustGIS closes; a double-click on the file,
+  `rustgis lesson1.rgispreset`, or the web app's [`?preset=<address>`](../installation.md) starts
+  RustGIS with it, on the map it asks for (on macOS, a double-click opens it once RustGIS has
+  started, so the map already there stays). Your own settings aren't changed either way, and the
+  open project is left as it is, but for the sample not yet edited, whose borders follow the
+  worldview. New Map and New Project take the preset's projection and extent too, and a project's
+  own coordinate system comes before them. While it is in use, a setting it names that you change is
+  changed in the preset only; any other is saved as yours. Its name at the end of the tab row opens
+  a menu, which is also **Settings › Presets › Preset in Use**: **Keep as My Default** makes its
+  settings your own (the panes and the tab in front last until RustGIS closes, and the projection
+  and extent are then those of Start-up, used as RustGIS starts), **Show Everything** shows every
+  tab and group until you clear it, which brings back the preset's own choice, without what you hid
+  meanwhile, and **Leave This Preset** goes back to your own settings and panes. Opening another
+  preset leaves the one in use first. **Built-in Presets** has two to start with: **Explore a Map**
+  (Home and View) and **Make a Map** (Home, Style, Labeling and Publish). **Always Mine** lists what
+  no preset changes once you tick it, such as larger text or your language: the theme, interface
+  scale, language, worldview and units. It counts from the next preset you open. What a preset names
+  that this version doesn't have, such as a theme file, is skipped with a notice; a preset made by a
+  newer RustGIS isn't opened, and saving never writes over a file with something this version can't
+  use. Hiding is for clarity, not security: every command still runs, and Command Search finds it,
+  saying when the preset hides its button. The command is `ui.preset={"open":
+  "lesson1.rgispreset"}`, `{"save": "lesson1.rgispreset", "name": "Lesson 1", "parts": ["ribbon",
+  "basemap"]}`, `{"everything": true}`, `{"keep": true}`, `{"leave": true}`, `{"builtIn":
+  "explore"}` (or `"make"`) or `{"mine": ["scale", "language"]}`. Beside `"save"`, `"tabs": ["Home",
+  "Style"]` and `"groups": {"Style": ["Drawing"]}` name what the saved ribbon shows, instead of what
+  yours does, and with only one of them nothing of the other kind is hidden; `ui.preset.open`,
+  `ui.preset.save` and `ui.preset.leave` do one of them each. The parts are `ribbon`, `quickAccess`,
+  `panes`, `basemap`, `projection`, `extent`, `start`, `theme`, `scale`, `language`, `worldview`,
+  `units` and `extensions`; without `parts`, all but `scale` (and `start`, while RustGIS starts with
+  a project file).
 - **Plugins**: **Plugins › Plugin Manager** installs, updates and removes [plugins](../plugins.md)
   from the registry at [plugins.rustgis.app](https://plugins.rustgis.app) or from a file.
 - **Language**: **Settings › Language** switches the interface among

@@ -23,11 +23,11 @@ pub struct ExtensionsState {
     /// The choices last written to the setting (or read from it at start).
     saved: Option<extensions::State>,
     /// The setting on disk can't be read, so it isn't written over, though the choices in use came
-    /// from elsewhere (a setup kept over it).
+    /// from elsewhere (a preset kept over it).
     pub(crate) unreadable: bool,
-    /// The setup in use turned the AI Assistant off, not the user: its window isn't drawn, but stays
-    /// the user's choice for when the setup is left.
-    pub(crate) off_by_setup: bool,
+    /// The preset in use turned the AI Assistant off, not the user: its window isn't drawn, but stays
+    /// the user's choice for when the preset is left.
+    pub(crate) off_by_preset: bool,
 }
 
 /// Takes the saved choices (at start).
@@ -38,7 +38,7 @@ pub fn load(app: &mut RustGisApp) {
     app.extensions.unreadable = false;
 }
 
-/// Reads the choices again, as a setup is opened or left: an extension that goes off stops its work.
+/// Reads the choices again, as a preset is opened or left: an extension that goes off stops its work.
 pub(crate) fn reload(app: &mut RustGisApp) {
     let was = app.session.extensions().is_on(extensions::ASSISTANT.id);
     load(app);
@@ -60,11 +60,11 @@ pub(crate) fn hidden(app: &RustGisApp, id: &str) -> bool {
 pub(crate) fn close_panes(app: &mut RustGisApp) {
     if app.session.extensions().is_on(extensions::ASSISTANT.id) {
         // On again: turned off from here on, it is by the user.
-        app.extensions.off_by_setup = false;
+        app.extensions.off_by_preset = false;
         return;
     }
     app.ui.close_right(RightPane::Assistant);
-    if !app.extensions.off_by_setup {
+    if !app.extensions.off_by_preset {
         crate::panewindow::close(app, RightPane::Assistant);
     }
 }

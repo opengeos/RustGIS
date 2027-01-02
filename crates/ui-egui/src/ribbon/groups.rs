@@ -195,7 +195,7 @@ mod tests {
         const ALWAYS: [&str; 12] = [
             "Theme",
             "Customize",
-            "Setup",
+            "Presets",
             "Language",
             "Start-up",
             "Zoom",

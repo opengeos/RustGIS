@@ -115,16 +115,16 @@ mod points;
 mod pointscaleui;
 mod popupmedia;
 mod portalsui;
+mod presets;
 mod problemreport;
 mod profilelayout;
 mod publicationwizard;
 mod readbudgetui;
 mod roadtypes;
 mod scalelistui;
-mod setup;
+pub use presets::{MAX_BYTES as PRESET_MAX_BYTES, file_too_large as preset_file_too_large, is_preset as is_preset_file};
 #[cfg(not(target_arch = "wasm32"))]
 pub use readbudgetui::{read_budget_save_pending, settings_not_read_yet};
-pub use setup::{MAX_BYTES as SETUP_MAX_BYTES, file_too_large as setup_file_too_large, is_setup as is_setup_file};
 #[cfg(not(target_arch = "wasm32"))]
 mod readjob;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -2576,8 +2576,8 @@ pub struct RustGisApp {
     pub plugins: pluginsui::PluginsState,
     /// The Extensions window and the saved extension choices (#1752).
     pub extensions: extensionsui::ExtensionsState,
-    /// The setup in use (#5462).
-    pub setup: setup::SetupState,
+    /// The preset in use (#5462).
+    pub preset: presets::PresetState,
     /// Help › Check for Updates.
     pub update: update::UpdateState,
     pub reports: reportpane::ReportState,
@@ -3035,7 +3035,7 @@ impl RustGisApp {
             time: timebar::TimeBarState::default(),
             plugins: pluginsui::PluginsState::default(),
             extensions: extensionsui::ExtensionsState::default(),
-            setup: setup::SetupState::default(),
+            preset: presets::PresetState::default(),
             update: update::UpdateState::default(),
             reports: reportpane::ReportState::default(),
             docs: docpanes::DocState::default(),
@@ -4241,9 +4241,9 @@ impl RustGisApp {
             pluginsui::received(self, bytes.to_vec(), None);
             return Ok(Value::Null);
         }
-        if setup::is_setup(name) {
+        if presets::is_preset(name) {
             // Said here: what the browser or a phone gives doesn't come through a command.
-            return setup::open_bytes(self, name, bytes).map(|()| Value::Null).inspect_err(|e| self.session.notify(e.clone(), true));
+            return presets::open_bytes(self, name, bytes).map(|()| Value::Null).inspect_err(|e| self.session.notify(e.clone(), true));
         }
         // Project items picked or dropped in the browser.
         let item = [
@@ -5016,9 +5016,9 @@ impl RustGisApp {
 
     /// [`Self::reload_prefs`] of the settings `overtaken`, all from the one read of the
     /// preferences it holds: a later read could fail, which looks like a setting never saved.
-    /// What a setup in use names still comes from it, as in any read of the preferences.
+    /// What a preset in use names still comes from it, as in any read of the preferences.
     pub(crate) fn reload_overtaken(&mut self, overtaken: OvertakenPrefs) {
-        let load_pref = self.services.load_pref.replace(self.setup.over(overtaken.load));
+        let load_pref = self.services.load_pref.replace(self.preset.over(overtaken.load));
         self.reload_prefs(&overtaken.keys);
         self.services.load_pref = load_pref;
     }
@@ -5072,7 +5072,7 @@ impl RustGisApp {
                 }
                 "start_extent" => self.ui.start_extent = load(self, key).and_then(|v| parse_extent(&v)),
                 "start_basemap" => self.ui.start_basemap = load(self, key).and_then(|v| parse_start_basemap(&v)),
-                // Named by a setup (#5462), not dropped by the engine.
+                // Named by a preset (#5462), not dropped by the engine.
                 "worldview" | "worldview_detail" => worldview = true,
                 "measurement_units" => self.read_measurement_units(),
                 "hidden_tabs" => self.read_hidden_tabs(),
@@ -5215,16 +5215,16 @@ impl RustGisApp {
     fn set_new_map_look(&mut self) {
         let (basemap, paper) = self.ui.start_basemap.unwrap_or_else(|| (self.theme_basemap(), None));
         (self.session.new_map_basemap, self.session.new_map_paper) = (Some(basemap), paper);
-        self.session.new_map_view = setup::new_map_view(self);
+        self.session.new_map_view = presets::new_map_view(self);
     }
 
-    /// Opens the setup at the web address `url` (the web app's `?setup=`), given what the address
+    /// Opens the preset at the web address `url` (the web app's `?preset=`), given what the address
     /// answered; one that can't be used is said in a notice. `lang` is the language the link asks for
-    /// itself (`?lang=`), which comes before the setup's. Call it before [`Self::start`], so the app
-    /// starts with the setup's map.
-    pub fn open_setup_link(&mut self, url: &str, fetched: Result<Vec<u8>, String>, lang: Option<i18n::Lang>) {
+    /// itself (`?lang=`), which comes before the preset's. Call it before [`Self::start`], so the app
+    /// starts with the preset's map.
+    pub fn open_preset_link(&mut self, url: &str, fetched: Result<Vec<u8>, String>, lang: Option<i18n::Lang>) {
         i18n::set_current(self.chosen_lang());
-        if let Err(e) = setup::open_link(self, url, fetched) {
+        if let Err(e) = presets::open_link(self, url, fetched) {
             self.session.notify(e, true);
         }
         if let Some(lang) = lang.map(i18n::Lang::code).filter(|l| *l != self.ui.language) {
@@ -9319,10 +9319,10 @@ impl RustGisApp {
                     save("hidden_tabs", &self.ui.hidden_tabs.join(","));
                 }
             }
-            "ui.setup" => return setup::command(self, p),
-            "ui.setup.open" => return setup::command(self, &json!({"open": true})),
-            "ui.setup.save" => return setup::command(self, &json!({"save": true})),
-            "ui.setup.leave" => return setup::command(self, &json!({"leave": true})),
+            "ui.preset" => return presets::command(self, p),
+            "ui.preset.open" => return presets::command(self, &json!({"open": true})),
+            "ui.preset.save" => return presets::command(self, &json!({"save": true})),
+            "ui.preset.leave" => return presets::command(self, &json!({"leave": true})),
             "ui.quickAccess" => {
                 let id = p.get("command").and_then(Value::as_str).ok_or("command is required")?;
                 let id = keymap::current_id(id).to_string();
@@ -12439,7 +12439,7 @@ impl RustGisApp {
         }
         pluginsui::show(self, &ctx);
         extensionsui::show(self, &ctx);
-        setup::show(self, &ctx);
+        presets::show(self, &ctx);
         plugindialog::show(self, &ctx);
         update::show(self, &ctx);
         showme::tick(self, &ctx);

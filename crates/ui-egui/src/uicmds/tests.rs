@@ -51,7 +51,7 @@ fn ui_commands_handle_hostile_params() {
         json!({"tab": "Home", "group": "x".repeat(100_000)}),
         json!({"tab": [], "group": "Add"}),
     ];
-    let bad_setup = [
+    let bad_preset = [
         json!({}),
         Value::Null,
         json!([true]),
@@ -83,7 +83,7 @@ fn ui_commands_handle_hostile_params() {
             "ui.jupyterLab" => &bad_stop[..],
             "ui.customizeRibbon" => &bad_group[..],
             "ui.startup" => &bad_start[..],
-            "ui.setup" => &bad_setup[..],
+            "ui.preset" => &bad_preset[..],
             _ => &common[..],
         };
         let mut app = RustGisApp::new(Session::new(Project::default()));

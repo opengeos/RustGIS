@@ -2212,10 +2212,10 @@ fn search_disabled(app: &RustGisApp, id: &str) -> Option<&'static str> {
     })
 }
 
-/// Where a command's button is, for its row in Command Search; said when the setup in use hides it.
+/// Where a command's button is, for its row in Command Search; said when the preset in use hides it.
 fn found_at(app: &RustGisApp, location: &str) -> String {
-    if crate::setup::hides(app, location) {
-        crate::i18n::fmt("{place} (hidden by the setup)", &[("place", &crate::i18n::location_raw(location))])
+    if crate::presets::hides(app, location) {
+        crate::i18n::fmt("{place} (hidden by the preset)", &[("place", &crate::i18n::location_raw(location))])
     } else {
         crate::i18n::location(location)
     }
@@ -2547,7 +2547,7 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
             if id == "ui.touchInterface" && app.touch.is_none() {
                 continue;
             }
-            if id == "ui.setup.leave" && app.setup.name().is_none() {
+            if id == "ui.preset.leave" && app.preset.name().is_none() {
                 continue;
             }
             if command_matches(id, label, loc, &ql) {

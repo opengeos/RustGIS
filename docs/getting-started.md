@@ -12,7 +12,7 @@ cargo run --release -p rustgis -- --sample    # always opens the World Atlas sam
 cargo run --release -p rustgis -- places.geojson
 cargo run --release -p rustgis -- atlas.rgis   # a saved project
 cargo run --release -p rustgis -- lesson.rgispkg   # a project package, opened unsaved
-cargo run --release -p rustgis -- lesson1.rgissetup   # starts with a setup
+cargo run --release -p rustgis -- lesson1.rgispreset   # starts with a preset
 ```
 
 ## Five minutes with the World Atlas

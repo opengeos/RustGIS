@@ -93,13 +93,13 @@ pub fn start() {
         });
         rustgis_ui_egui::i18n::set_current(asked.unwrap_or_else(rustgis_ui_egui::i18n::system_lang));
         let allow_links = crate::embed::startup_links_allowed(embedded);
-        // `?setup=<url>` is read before the app starts: the map it starts with is the setup's.
+        // `?preset=<url>` is read before the app starts: the map it starts with is the preset's.
         install_fetcher();
-        let setup = match params(&query(), "setup", 1).into_iter().next().filter(|_| allow_links) {
-            // Beside the app on a self-hosted page, its name is enough (`?setup=lesson1.rgissetup`).
+        let preset = match params(&query(), "preset", 1).into_iter().next().filter(|_| allow_links) {
+            // Beside the app on a self-hosted page, its name is enough (`?preset=lesson1.rgispreset`).
             Some(url) => {
                 let url = crate::host_js::resolve(&url);
-                Some((fetch_setup(&url).await, url))
+                Some((fetch_preset(&url).await, url))
             }
             None => None,
         };
@@ -128,8 +128,8 @@ pub fn start() {
                     if let Some(l) = asked {
                         app.ui.language = l.code().to_string();
                     }
-                    if let Some((fetched, url)) = setup {
-                        app.open_setup_link(&url, fetched, asked);
+                    if let Some((fetched, url)) = preset {
+                        app.open_preset_link(&url, fetched, asked);
                     }
                     // Settings › Start-up, unless `?blank`, `?projection=EPSG:3010` (a preset id,
                     // `mercator`, `globe`) or `?extent=minLon,minLat,maxLon,maxLat` says otherwise
@@ -299,18 +299,18 @@ fn install_fetcher() {
     });
 }
 
-/// How long the app waits for the setup its address names before it starts without it, and how
-/// often it looks whether the setup has come.
-const SETUP_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
-const SETUP_LOOK_MS: i32 = 50;
+/// How long the app waits for the preset its address names before it starts without it, and how
+/// often it looks whether the preset has come.
+const PRESET_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const PRESET_LOOK_MS: i32 = 50;
 
-/// The setup at `url`, downloaded as any file is, or why it isn't here.
-async fn fetch_setup(url: &str) -> Result<Vec<u8>, String> {
+/// The preset at `url`, downloaded as any file is, or why it isn't here.
+async fn fetch_preset(url: &str) -> Result<Vec<u8>, String> {
     let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
     let land = slot.clone();
     rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::download_detailed_with_origin(
         url,
-        rustgis_ui_egui::SETUP_MAX_BYTES,
+        rustgis_ui_egui::PRESET_MAX_BYTES,
         Box::new(move |r| {
             let r = r.map(|fetched| fetched.bytes).map_err(|failure| failure.coded_message());
             *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
@@ -318,7 +318,7 @@ async fn fetch_setup(url: &str) -> Result<Vec<u8>, String> {
     );
     let take = || slot.lock().unwrap_or_else(|e| e.into_inner()).take();
     let began = web_time::Instant::now();
-    let landed = crate::request::landed_within(take, || began.elapsed() < SETUP_WAIT, || delay(SETUP_LOOK_MS)).await?;
+    let landed = crate::request::landed_within(take, || began.elapsed() < PRESET_WAIT, || delay(PRESET_LOOK_MS)).await?;
     // Given up on, the download still ends by itself, and nothing reads it.
     landed.unwrap_or_else(|| Err(rustgis_ui_egui::tl!("it took too long to arrive").into()))
 }
@@ -595,7 +595,7 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, data_upload: b
             continue;
         }
         if mark.is_empty()
-            && let Some(text) = rustgis_ui_egui::setup_file_too_large(&name, size)
+            && let Some(text) = rustgis_ui_egui::preset_file_too_large(&name, size)
         {
             notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
             continue;
@@ -1729,8 +1729,8 @@ fn services(
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Colour ramps"), crate::picker::RAMP_EXTS)
             } else if purpose == "layout" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("RustGIS layout"), crate::picker::LAYOUT_EXTS)
-            } else if purpose == "setup" {
-                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("RustGIS setup"), crate::picker::SETUP_EXTS)
+            } else if purpose == "preset" {
+                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("RustGIS preset"), crate::picker::PRESET_EXTS)
             } else if purpose == "plugin" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("RustGIS plugin"), crate::picker::PLUGIN_EXTS)
             } else if delimited.is_some() {

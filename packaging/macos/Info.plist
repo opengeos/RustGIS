@@ -32,9 +32,9 @@
       <key>LSHandlerRank</key><string>Owner</string>
     </dict>
     <dict>
-      <key>CFBundleTypeName</key><string>RustGIS setup</string>
-      <key>CFBundleTypeExtensions</key><array><string>rgissetup</string></array>
-      <key>LSItemContentTypes</key><array><string>org.rustgis.setup</string></array>
+      <key>CFBundleTypeName</key><string>RustGIS preset</string>
+      <key>CFBundleTypeExtensions</key><array><string>rgispreset</string></array>
+      <key>LSItemContentTypes</key><array><string>org.rustgis.preset</string></array>
       <key>CFBundleTypeRole</key><string>Editor</string>
       <key>LSHandlerRank</key><string>Owner</string>
     </dict>
@@ -66,12 +66,12 @@
       </dict>
     </dict>
     <dict>
-      <key>UTTypeIdentifier</key><string>org.rustgis.setup</string>
-      <key>UTTypeDescription</key><string>RustGIS setup</string>
+      <key>UTTypeIdentifier</key><string>org.rustgis.preset</string>
+      <key>UTTypeDescription</key><string>RustGIS preset</string>
       <key>UTTypeConformsTo</key><array><string>public.json</string></array>
       <key>UTTypeTagSpecification</key>
       <dict>
-        <key>public.filename-extension</key><array><string>rgissetup</string></array>
+        <key>public.filename-extension</key><array><string>rgispreset</string></array>
       </dict>
     </dict>
   </array>

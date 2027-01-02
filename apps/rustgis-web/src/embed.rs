@@ -130,7 +130,7 @@ pub fn runnable(command: &str) -> bool {
 }
 
 /// Whether startup query links (`?project=`, `?data=`, `?stac=`, `?style=`, `?tiles=`, `?zarr=`,
-/// `?registry=`, `?setup=`) run on page load: never in `?embed`, which starts blank and receives its
+/// `?registry=`, `?preset=`) run on page load: never in `?embed`, which starts blank and receives its
 /// project through `postMessage`.
 pub const fn startup_links_allowed(embedded: bool) -> bool {
     !embedded
@@ -392,10 +392,10 @@ mod tests {
             "ui.recover",
             "ui.autosave",
             "ui.startup",
-            "ui.setup",
-            "ui.setup.open",
-            "ui.setup.save",
-            "ui.setup.leave",
+            "ui.preset",
+            "ui.preset.open",
+            "ui.preset.save",
+            "ui.preset.leave",
             "ui.jupyterLab",
             "ui.mcpRelay",
             "ui.dialog",

@@ -744,24 +744,24 @@ fn an_arrow_as_an_input_method_starts_composing_stays_in_the_filter_box() {
     }
 }
 
-/// The setup in use has its name on the tab row, with the way back from it.
+/// The preset in use has its name on the tab row, with the way back from it.
 #[test]
-fn the_setup_in_use_is_left_from_the_tab_row() {
+fn the_preset_in_use_is_left_from_the_tab_row() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("lesson.rgissetup");
-    let file = json!({"format": "rustgis-setup", "version": 1, "name": "Lesson 1", "interface": {"tabs": ["Home", "Style"], "groups": {"Style": ["Drawing"]}}});
+    let path = dir.path().join("lesson.rgispreset");
+    let file = json!({"format": "rustgis-preset", "version": 1, "name": "Lesson 1", "interface": {"tabs": ["Home", "Style"], "groups": {"Style": ["Drawing"]}}});
     std::fs::write(&path, file.to_string()).unwrap();
     let mut app = empty_app().with_services(Default::default());
     app.ui.tab = "Settings".into();
     let mut h = harness(app);
     let tab = |h: &Harness, name: &str| h.query_by_role_and_label(egui::accesskit::Role::Button, name).is_some();
     assert!(tab(&h, "Publish"));
-    h.state_mut().run("ui.setup", json!({"open": path})).unwrap();
+    h.state_mut().run("ui.preset", json!({"open": path})).unwrap();
     h.run_steps(4);
     assert!(tab(&h, "Style") && !tab(&h, "Publish"));
 
     let menu = |h: &mut Harness| {
-        h.get_by_label("Setup Lesson 1").click();
+        h.get_by_label("Preset Lesson 1").click();
         h.run_steps(4);
     };
     for shown in [true, false] {
@@ -771,14 +771,14 @@ fn the_setup_in_use_is_left_from_the_tab_row() {
         assert_eq!(tab(&h, "Publish"), shown);
     }
     menu(&mut h);
-    h.get_by_label("Leave This Setup").click();
+    h.get_by_label("Leave This Preset").click();
     h.run_steps(4);
-    assert!(tab(&h, "Publish") && h.query_by_label("Setup Lesson 1").is_none());
+    assert!(tab(&h, "Publish") && h.query_by_label("Preset Lesson 1").is_none());
 }
 
-/// Save Setup's tree of tabs and groups makes the setup's ribbon, and leaves the app's own as it is.
+/// Save Preset's tree of tabs and groups makes the preset's ribbon, and leaves the app's own as it is.
 #[test]
-fn save_setup_writes_the_tabs_and_groups_chosen_there() {
+fn save_preset_writes_the_tabs_and_groups_chosen_there() {
     use egui::accesskit::Role;
     use std::sync::{Arc, Mutex};
     let offered: Arc<Mutex<Vec<Vec<u8>>>> = Default::default();
@@ -791,7 +791,7 @@ fn save_setup_writes_the_tabs_and_groups_chosen_there() {
         ..Default::default()
     });
     let mut h = harness(app);
-    h.state_mut().run("ui.setup", json!({"save": true})).unwrap();
+    h.state_mut().run("ui.preset", json!({"save": true})).unwrap();
     h.run_steps(4);
     h.get_by_label("Choose the tabs and groups").click();
     h.run_steps(30);
@@ -811,9 +811,9 @@ fn save_setup_writes_the_tabs_and_groups_chosen_there() {
     assert!(ui.hidden_tabs.is_empty() && ui.hidden_groups.is_empty(), "the ribbon is as it was");
 }
 
-/// Save Setup lists the parts and writes the ticked ones.
+/// Save Preset lists the parts and writes the ticked ones.
 #[test]
-fn save_setup_writes_the_ticked_parts() {
+fn save_preset_writes_the_ticked_parts() {
     use std::sync::{Arc, Mutex};
     let offered: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Default::default();
     let log = offered.clone();
@@ -826,7 +826,7 @@ fn save_setup_writes_the_ticked_parts() {
     });
     app.ui.tab = "Settings".into();
     let mut h = harness(app);
-    h.state_mut().run("ui.setup", json!({"save": true})).unwrap();
+    h.state_mut().run("ui.preset", json!({"save": true})).unwrap();
     h.run_steps(4);
     h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Language").click();
     h.run_steps(2);
@@ -840,21 +840,21 @@ fn save_setup_writes_the_ticked_parts() {
     assert!(h.query_by_label("Save…").is_none(), "the window closed");
     let offered = offered.lock().unwrap();
     let (name, bytes) = &offered[0];
-    assert_eq!(name, "Setup.rgissetup");
+    assert_eq!(name, "Preset.rgispreset");
     let file: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert!(file["settings"]["language"].is_null() && file["settings"]["scale"].is_null());
     assert_eq!(file["settings"]["units"], "metric");
     assert!(file["interface"]["tabs"].as_array().is_some_and(|t| t.iter().any(|t| t == "Publish")));
 }
 
-/// In the narrowest window the setup's name gives way, not the Project button or the tabs.
+/// In the narrowest window the preset's name gives way, not the Project button or the tabs.
 #[test]
-fn a_long_setup_name_leaves_the_project_button_and_the_tabs_clear() {
+fn a_long_preset_name_leaves_the_project_button_and_the_tabs_clear() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("long.rgissetup");
-    std::fs::write(&path, json!({"format": "rustgis-setup", "version": 1, "name": "W".repeat(60)}).to_string()).unwrap();
+    let path = dir.path().join("long.rgispreset");
+    std::fs::write(&path, json!({"format": "rustgis-preset", "version": 1, "name": "W".repeat(60)}).to_string()).unwrap();
     let mut app = empty_app().with_services(Default::default());
-    app.run("ui.setup", json!({"open": path})).unwrap();
+    app.run("ui.preset", json!({"open": path})).unwrap();
     app.session.tool = Tool::Measure;
     let mut h = harness(app);
     for width in [360.0, 450.0, 600.0, 1366.0] {
@@ -862,38 +862,38 @@ fn a_long_setup_name_leaves_the_project_button_and_the_tabs_clear() {
         h.run_steps(4);
         let project = h.get_by_role_and_label(egui::accesskit::Role::Button, "Project").rect();
         // In the narrowest, with a tool active, there may be no room even for its arrow.
-        let setup = h.query_by_label(&format!("Setup {}", "W".repeat(60))).map(|n| n.rect());
-        assert!(setup.is_some() || width < 600.0, "{width}: not drawn");
-        let Some(setup) = setup else { continue };
-        assert!(setup.left() >= project.right() + 60.0 && setup.right() <= width, "{width}: {setup} over {project}");
+        let preset = h.query_by_label(&format!("Preset {}", "W".repeat(60))).map(|n| n.rect());
+        assert!(preset.is_some() || width < 600.0, "{width}: not drawn");
+        let Some(preset) = preset else { continue };
+        assert!(preset.left() >= project.right() + 60.0 && preset.right() <= width, "{width}: {preset} over {project}");
     }
 }
 
-/// A setup's menu stays in reach where its name doesn't fit on the tab row.
+/// A preset's menu stays in reach where its name doesn't fit on the tab row.
 #[test]
-fn a_setups_menu_is_on_the_settings_tab_in_the_narrowest_window() {
+fn a_presets_menu_is_on_the_settings_tab_in_the_narrowest_window() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("lesson.rgissetup");
-    std::fs::write(&path, json!({"format": "rustgis-setup", "version": 1, "name": "Lesson 1"}).to_string()).unwrap();
+    let path = dir.path().join("lesson.rgispreset");
+    std::fs::write(&path, json!({"format": "rustgis-preset", "version": 1, "name": "Lesson 1"}).to_string()).unwrap();
     let mut app = empty_app().with_services(Default::default());
-    app.run("ui.setup", json!({"open": path})).unwrap();
+    app.run("ui.preset", json!({"open": path})).unwrap();
     app.session.tool = Tool::Measure;
     app.ui.tab = "Settings".into();
     let mut h = harness(app);
     h.set_size(egui::vec2(360.0, 400.0));
     h.run_steps(4);
-    assert!(h.query_by_label("Setup Lesson 1").is_none(), "no room for the name");
-    h.get_by_label_contains("Setup in Use").scroll_to_me();
+    assert!(h.query_by_label("Preset Lesson 1").is_none(), "no room for the name");
+    h.get_by_label_contains("Preset in Use").scroll_to_me();
     h.run_steps(6);
     let mut pick = |item: &str| {
-        h.get_by_label_contains("Setup in Use").click();
+        h.get_by_label_contains("Preset in Use").click();
         h.run_steps(3);
-        assert!(h.query_by_label("Keep as My Default").is_some(), "every action of the setup is here");
+        assert!(h.query_by_label("Keep as My Default").is_some(), "every action of the preset is here");
         h.get_by_label(item).click();
         h.run_steps(3);
         let app = h.state_mut();
-        app.run("ui.setup", json!({})).unwrap()
+        app.run("ui.preset", json!({})).unwrap()
     };
     assert_eq!(pick("Show Everything")["everything"], true);
-    assert!(pick("Leave This Setup")["name"].is_null());
+    assert!(pick("Leave This Preset")["name"].is_null());
 }

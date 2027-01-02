@@ -1334,7 +1334,7 @@ pub struct Session {
     pub new_map_basemap: Option<rustgis_map::Basemap>,
     /// The paper colour new maps get when `new_map_basemap` is the blank one; none is the theme's.
     pub new_map_paper: Option<rustgis_map::Rgba>,
-    /// The projection and longitude/latitude extent New Map and New Project give a map, when a setup
+    /// The projection and longitude/latitude extent New Map and New Project give a map, when a preset
     /// file names them; a project's coordinate system comes before both.
     pub new_map_view: (Option<rustgis_map::Projection>, Option<rustgis_geom::Extent>),
     pub path: Option<PathBuf>,

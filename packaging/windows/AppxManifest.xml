@@ -43,10 +43,10 @@
           </uap:FileTypeAssociation>
         </uap:Extension>
         <uap:Extension Category="windows.fileTypeAssociation">
-          <uap:FileTypeAssociation Name="rgissetup">
-            <uap:DisplayName>RustGIS setup</uap:DisplayName>
+          <uap:FileTypeAssociation Name="rgispreset">
+            <uap:DisplayName>RustGIS preset</uap:DisplayName>
             <uap:SupportedFileTypes>
-              <uap:FileType>.rgissetup</uap:FileType>
+              <uap:FileType>.rgispreset</uap:FileType>
             </uap:SupportedFileTypes>
           </uap:FileTypeAssociation>
         </uap:Extension>
