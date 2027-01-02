@@ -10257,7 +10257,12 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         && !left_out.is_empty()
     {
         let said = format!("{file_name}: {}", left_out.join("; "));
-        first.messages_mut().push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, said));
+        // When the picked layer was found, other unwanted members aren't a loss of that layer (#6561).
+        first.messages_mut().push(if picked {
+            crate::loss::Note::plain(said)
+        } else {
+            crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, said)
+        });
     }
     let mut limited = Vec::new();
     if !over_limit.is_empty() {
@@ -10276,7 +10281,11 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         && !limited.is_empty()
     {
         let said = format!("{file_name}: skipped {}", limited.join("; "));
-        first.messages_mut().push(crate::loss::Note::loss(crate::loss::LossCode::DroppedOverLimit, said));
+        first.messages_mut().push(if picked {
+            crate::loss::Note::plain(said)
+        } else {
+            crate::loss::Note::loss(crate::loss::LossCode::DroppedOverLimit, said)
+        });
     }
     if let Some(first) = out.first_mut()
         && !not_tables.is_empty()
@@ -18603,6 +18612,71 @@ mod tests {
             }
         }
         assert_eq!((read, named), (vec!["b".to_string()], vec!["a".to_string(), "old b".to_string()]));
+    }
+
+    #[test]
+    fn picked_zip_layer_drops_loss_codes_for_unwanted_members() {
+        let mut entries: Vec<(String, Vec<u8>)> = (0..60).map(|i| (format!("t{i:02}.csv"), b"v\n1\n".to_vec())).collect();
+        entries.push(("orphan.mid".into(), b"1\n".to_vec()));
+        entries.push(("extra.gdb/a00000001.gdbtable".into(), b"x".to_vec()));
+        let zip = crate::zip::write(&entries).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("over.zip");
+        std::fs::write(&zip_path, &zip).unwrap();
+
+        let all_notes = |layers: &[ZipLayerRead]| -> Vec<crate::loss::Note> {
+            layers
+                .iter()
+                .flat_map(|layer| match layer {
+                    ZipLayerRead::Whole(l) => l.report.messages.iter().cloned().collect::<Vec<_>>(),
+                    ZipLayerRead::Streamed(l) => l.extra_notes.iter().cloned().collect::<Vec<_>>(),
+                    ZipLayerRead::Unpicked { notes, .. } => notes.iter().cloned().collect::<Vec<_>>(),
+                })
+                .collect()
+        };
+
+        let opts = CsvOptions::default();
+        // Both paths: from bytes (`read_zip_layers_picked`) and from a file (`read_zip_layers_file_in_place`).
+        let from_bytes = read_zip_layers_picked("over.zip", &zip, &opts, None, "t03").unwrap();
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let stream_opts = ZipStreamOptions { stream: None, stream_above: u64::MAX, pick: Some("t03") };
+        let from_file = read_zip_layers_file_in_place(&zip_path, &file, &opts, None, stream_opts).unwrap();
+
+        for (label, layers) in [("bytes", &from_bytes), ("file", &from_file)] {
+            let notes = all_notes(layers);
+            assert!(notes.iter().any(|n| n.text.contains("not read past the 32-layer limit")), "{label}: {notes:?}");
+            assert!(notes.iter().any(|n| n.text.contains("orphan.mid") && n.text.contains("extra.gdb")), "{label}: {notes:?}");
+            assert!(notes.iter().all(|n| n.loss.is_none()), "{label}: picked layer should have no loss codes: {notes:?}");
+        }
+
+        // When the picked layer isn't found, the archive's loss codes stay intact.
+        let missing_bytes = read_zip_layers_picked("over.zip", &zip, &opts, None, "t50").unwrap();
+        let missing_file = read_zip_layers_file_in_place(
+            &zip_path,
+            &file,
+            &opts,
+            None,
+            ZipStreamOptions { stream: None, stream_above: u64::MAX, pick: Some("t50") },
+        )
+        .unwrap();
+        for (label, layers) in [("missing-bytes", &missing_bytes), ("missing-file", &missing_file)] {
+            let notes = all_notes(layers);
+            assert!(notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedOverLimit)), "{label}: {notes:?}");
+            assert!(notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedFeature)), "{label}: {notes:?}");
+        }
+
+        // Without a pick, both loss codes stay intact too.
+        let unpicked = read_zip_layers_file_in_place(
+            &zip_path,
+            &file,
+            &opts,
+            None,
+            ZipStreamOptions { stream: None, stream_above: u64::MAX, pick: None },
+        )
+        .unwrap();
+        let notes = all_notes(&unpicked);
+        assert!(notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedOverLimit)), "{notes:?}");
+        assert!(notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedFeature)), "{notes:?}");
     }
 
     #[test]
