@@ -19,10 +19,10 @@ use serde_json::{Value, json};
 use sha2::Digest;
 
 use super::desktop::{
-    Capabilities, Ended, Exported, Message, Scratch, UNSAVED, UPLOAD_WAIT, WAIT, accepted, at_most, capabilities, catalog_title, connect,
-    dataset_id, dataset_landed, date_fields, dates_note, export, flag, follow, mark_dataset_sent, new_key, next_publish, on_server_dataset,
-    one_line, page, reconcile_newer_dataset, refusal, refused_request, refused_status, refused_why, same_server, saved_with, sent_item,
-    server_key, to_go_ahead, unique_map, valid_key, wrote,
+    Capabilities, Ended, Exported, LayerPublish, Message, Scratch, UNSAVED, UPLOAD_WAIT, WAIT, accepted, at_most, capabilities,
+    catalog_title, connect, dataset_id, dataset_landed, date_fields, dates_note, export, flag, follow, mark_dataset_sent, new_key,
+    next_publish, on_server_dataset, one_line, page, reconcile_newer_dataset, refusal, refused_request, refused_status, refused_why,
+    same_server, saved_with, sent_item, server_key, to_go_ahead, unique_map, valid_key, wrote,
 };
 use super::map::{self, Shows};
 use super::style::{Loss, LossKind};
@@ -1157,18 +1157,6 @@ impl Taken {
     fn id_after(&self, before: Option<String>) -> Option<String> {
         self.dataset.clone().or(before.filter(|_| !self.created))
     }
-
-    fn mark_layer(&self, item: &mut SharedItem) {
-        if self.created {
-            item.path.clear();
-        }
-        if let Some(link) = &self.link {
-            item.path.clone_from(link);
-        }
-        if let Some(r) = item.remote.as_mut() {
-            r.dataset_id = self.id_after(r.dataset_id.take());
-        }
-    }
 }
 
 impl Record {
@@ -1190,7 +1178,8 @@ impl Record {
                 newer.push((d.key.as_str(), landed.project));
                 continue;
             }
-            mark_dataset_sent(s, &self.server, &d.key, &self.project, &self.connection, |i| d.mark_layer(i));
+            let layer = LayerPublish { created: d.created, dataset: d.dataset.as_deref(), link: d.link.as_deref() };
+            mark_dataset_sent(s, &self.server, &d.key, &self.project, &self.connection, layer);
         }
         let item = sent_item(s, self.id, MAP_KIND, &self.server, &self.key)?;
         let r = item.remote.as_mut()?;
@@ -1960,13 +1949,13 @@ pub(super) fn publish_work(s: &Session, p: &Value) -> Result<Work, String> {
                 s.geolens_map_published.insert(record.key.clone(), record.seq);
                 // An item Undo took out can come back, so its records stay.
                 let kept = |key: &str| {
-                    let mut items = s.project.shared.iter().chain(&s.project.removed_shared);
+                    let mut items = s.project.shared.iter().chain(s.project.removed_shared.iter().map(AsRef::as_ref));
                     items.any(|i| i.remote.as_ref().is_some_and(|r| r.dataset_key == key))
                 };
                 s.geolens_map_published.retain(|k, _| kept(k));
                 // By the items, not the maps written: a map only stopped publishes reached has none.
                 s.geolens_map_sent.retain(|k, _| kept(k));
-                let items = s.project.shared.iter().chain(&s.project.removed_shared);
+                let items = s.project.shared.iter().chain(s.project.removed_shared.iter().map(AsRef::as_ref));
                 let used: std::collections::HashSet<(String, String)> = items
                     .filter_map(|i| i.remote.as_ref())
                     .flat_map(|r| {

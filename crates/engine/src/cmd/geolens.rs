@@ -1124,9 +1124,21 @@ mod desktop {
         None
     }
 
-    /// Keeps the newer publisher on items that still hold an older project (for instance after
-    /// reopening a saved project), and fills a missing dataset id or link from an older confirmed
-    /// publish without replacing existing metadata or timestamps.
+    /// What a layer publish supplies. Creating a dataset discards the old id and link
+    /// even when the server hasn't returned replacements.
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct LayerPublish<'a> {
+        pub(super) created: bool,
+        pub(super) dataset: Option<&'a str>,
+        pub(super) link: Option<&'a str>,
+    }
+
+    /// A late result can fill gaps but must keep the newer publisher's metadata.
+    enum Publication<'a> {
+        Sent(LayerPublish<'a>),
+        Reconcile { dataset: Option<&'a str>, link: Option<&'a str> },
+    }
+
     pub(super) fn reconcile_newer_dataset(
         s: &mut Session,
         server: &str,
@@ -1135,74 +1147,98 @@ mod desktop {
         dataset: Option<&str>,
         link: Option<&str>,
     ) {
-        let newer_project = newer.project.as_str();
-        let mut changed = false;
-        for i in s.project.shared.iter_mut().chain(&mut s.project.removed_shared) {
-            let Some(r) = i.remote.as_mut().filter(|r| same_server(&r.server, server)) else { continue };
-            if i.kind == KIND && r.dataset_key == key {
-                // Its connection goes with it, as `mark_dataset_sent` sets them.
-                if r.project != newer_project || r.connection != newer.connection {
-                    (r.project, r.connection) = (newer.project.clone(), newer.connection.clone());
-                    changed = true;
-                }
-                if r.dataset_id.is_none()
-                    && let Some(id) = dataset
-                {
-                    r.dataset_id = Some(id.to_string());
-                    changed = true;
-                }
-                if i.path.is_empty()
-                    && let Some(link) = link
-                {
-                    i.path = link.to_string();
-                    changed = true;
-                }
-            } else if i.kind == super::MAP_KIND {
-                for d in r.datasets.iter_mut().filter(|d| d.sent && d.key == key) {
-                    let want = if r.project == newer_project { "" } else { newer_project };
-                    if d.project != want {
-                        d.project = want.to_string();
-                        changed = true;
-                    }
-                    if d.id.is_none()
-                        && let Some(id) = dataset
-                    {
-                        d.id = Some(id.to_string());
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if changed {
-            s.mark_unsaved();
-        }
+        update_dataset(s, server, key, &newer.project, &newer.connection, Publication::Reconcile { dataset, link });
     }
 
     /// Undo can restore several items for one dataset. All of them need its last publisher,
     /// even when another item sent it or the map sent it without a layer item.
-    pub(super) fn mark_dataset_sent(
-        s: &mut Session,
-        server: &str,
-        key: &str,
-        project: &str,
-        connection: &str,
-        mut mark_layer: impl FnMut(&mut SharedItem),
-    ) {
-        let mut found = false;
-        for i in s.project.shared.iter_mut().chain(&mut s.project.removed_shared) {
-            let Some(r) = i.remote.as_mut().filter(|r| same_server(&r.server, server)) else { continue };
+    pub(super) fn mark_dataset_sent(s: &mut Session, server: &str, key: &str, project: &str, connection: &str, layer: LayerPublish<'_>) {
+        update_dataset(s, server, key, project, connection, Publication::Sent(layer));
+    }
+
+    /// Decide what to write before unsharing a removed item with Undo. A repeated publish
+    /// can match a map without changing any of its (potentially many) dataset records.
+    fn update_dataset(s: &mut Session, server: &str, key: &str, project: &str, connection: &str, publication: Publication<'_>) {
+        enum Edit<'a> {
+            Layer { dataset: Option<Option<&'a str>>, link: Option<&'a str> },
+            Map { publisher: &'a str, missing_id: Option<&'a str> },
+        }
+        // As before, a matching send marks the session unsaved even if no fields
+        // changed. A late result only does so when it repairs an item.
+        let sent = matches!(publication, Publication::Sent(_));
+        let mut dirty = false;
+        let mut edit = |i: &SharedItem| {
+            let r = i.remote.as_ref()?;
+            if !same_server(&r.server, server) {
+                return None;
+            }
             if i.kind == KIND && r.dataset_key == key {
-                (r.project, r.connection) = (project.to_string(), connection.to_string());
-                mark_layer(i);
-                found = true;
-            } else if i.kind == super::MAP_KIND {
-                for d in r.datasets.iter_mut().filter(|d| d.sent && d.key == key) {
-                    d.project = if r.project == project { String::new() } else { project.to_string() };
-                    found = true;
+                let layer = match publication {
+                    Publication::Sent(layer) => layer,
+                    Publication::Reconcile { dataset, link } => LayerPublish {
+                        created: false,
+                        dataset: dataset.filter(|_| r.dataset_id.is_none()),
+                        link: link.filter(|_| i.path.is_empty()),
+                    },
+                };
+                // No edit leaves the current value alone. A create can explicitly clear it.
+                let dataset =
+                    (layer.created || layer.dataset.is_some()).then_some(layer.dataset).filter(|&id| id != r.dataset_id.as_deref());
+                let link = layer.link.or(layer.created.then_some("")).filter(|&path| path != i.path);
+                let changed = r.project != project || r.connection != connection || dataset.is_some() || link.is_some();
+                dirty |= sent || changed;
+                return changed.then_some(Edit::Layer { dataset, link });
+            }
+            if i.kind == super::MAP_KIND {
+                let publisher = if r.project == project { "" } else { project };
+                let missing_id = match publication {
+                    Publication::Sent(_) => None,
+                    Publication::Reconcile { dataset, .. } => dataset,
+                };
+                for d in r.datasets.iter().filter(|d| d.sent && d.key == key) {
+                    let changed = d.project != publisher || (d.id.is_none() && missing_id.is_some());
+                    dirty |= sent || changed;
+                    if changed {
+                        return Some(Edit::Map { publisher, missing_id });
+                    }
                 }
             }
+            None
+        };
+        let apply = |i: &mut SharedItem, change| {
+            let Some(r) = i.remote.as_mut() else { return };
+            match change {
+                Edit::Layer { dataset, link } => {
+                    project.clone_into(&mut r.project);
+                    connection.clone_into(&mut r.connection);
+                    if let Some(id) = dataset {
+                        r.dataset_id = id.map(str::to_owned);
+                    }
+                    if let Some(path) = link {
+                        path.clone_into(&mut i.path);
+                    }
+                }
+                Edit::Map { publisher, missing_id } => {
+                    for d in r.datasets.iter_mut().filter(|d| d.sent && d.key == key) {
+                        publisher.clone_into(&mut d.project);
+                        if d.id.is_none() {
+                            d.id = missing_id.map(str::to_owned);
+                        }
+                    }
+                }
+            }
+        };
+        for item in &mut s.project.shared {
+            if let Some(change) = edit(item) {
+                apply(item, change);
+            }
         }
-        if found {
+        for item in &mut s.project.removed_shared {
+            if let Some(change) = edit(item) {
+                apply(std::sync::Arc::make_mut(item), change);
+            }
+        }
+        if dirty {
             s.mark_unsaved();
         }
     }
@@ -1763,7 +1799,7 @@ mod desktop {
                     (server.clone(), remote.dataset_key.clone(), project.clone(), plan.connection.clone());
                 let then: Then = Box::new(move |s: &mut Session, _: &mut Value| {
                     match dataset_landed(s, &server, &key, seq, (&project, &connection)) {
-                        None => mark_dataset_sent(s, &server, &key, &project, &connection, |_| {}),
+                        None => mark_dataset_sent(s, &server, &key, &project, &connection, LayerPublish::default()),
                         Some(newer) => reconcile_newer_dataset(s, &server, &key, &newer, None, None),
                     }
                     Err(super::unconfirmed(why))
@@ -1866,25 +1902,15 @@ mod desktop {
                 }
                 let replaced = s.opened != opened;
                 // A failed job can still be retried on the server with this key.
+                let confirmed_link = link.as_deref().filter(|_| created || failed.is_none());
                 let newest = match dataset_landed(s, &server, &key, seq, (&project, &connection)) {
                     None => {
-                        mark_dataset_sent(s, &server, &key, &project, &connection, |i| {
-                            if let Some(r) = i.remote.as_mut() {
-                                r.dataset_id = if created { dataset.clone() } else { dataset.clone().or(r.dataset_id.take()) };
-                            }
-                            if created {
-                                i.path = link.clone().unwrap_or_default();
-                            } else if failed.is_none()
-                                && let Some(link) = &link
-                            {
-                                i.path.clone_from(link);
-                            }
-                        });
+                        let layer = LayerPublish { created, dataset: dataset.as_deref(), link: confirmed_link };
+                        mark_dataset_sent(s, &server, &key, &project, &connection, layer);
                         true
                     }
                     Some(newer) => {
-                        let fill_link = link.as_deref().filter(|_| created || failed.is_none());
-                        reconcile_newer_dataset(s, &server, &key, &newer, dataset.as_deref(), fill_link);
+                        reconcile_newer_dataset(s, &server, &key, &newer, dataset.as_deref(), confirmed_link);
                         false
                     }
                 };
@@ -1919,6 +1945,82 @@ mod desktop {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn publishing_only_copies_the_removed_maps_that_sent_the_dataset() {
+            let server = "https://example.test/api";
+            let mut s = Session::new(crate::Project::default());
+            for (id, key, sent) in [(1, "sites", true), (2, "roads", true), (3, "sites", false)] {
+                let item: SharedItem = serde_json::from_value(json!({
+                    "id": id, "kind": crate::cmd::geolens::MAP_KIND, "name": "Area", "source": "Area", "path": "",
+                    "created": 1.0, "updated": 1.0, "bytes": 0,
+                    "remote": {"server": server, "connection": "test", "dataset_key": format!("map-{id}"),
+                        "datasets": [{"key": key, "layer_id": id, "reads": "Point", "layer": "Sites", "sent": sent}]}
+                }))
+                .unwrap();
+                s.project.removed_shared.push(item.into());
+            }
+            let before = s.project.removed_shared.clone();
+            mark_dataset_sent(&mut s, server, "sites", "later", "test", LayerPublish::default());
+            let after = &s.project.removed_shared;
+            assert_eq!(after[0].remote.as_ref().unwrap().datasets[0].project, "later");
+            assert!(before[0].remote.as_ref().unwrap().datasets[0].project.is_empty());
+            for i in [1, 2] {
+                assert_eq!(before[i].remote.as_ref().unwrap().datasets.as_ptr(), after[i].remote.as_ref().unwrap().datasets.as_ptr());
+            }
+            let current = after[0].clone();
+            mark_dataset_sent(&mut s, server, "sites", "later", "test", LayerPublish::default());
+            assert!(std::sync::Arc::ptr_eq(&current, &s.project.removed_shared[0]));
+            let newer = DatasetPublished { seq: 2, project: "later".into(), connection: "test".into() };
+            reconcile_newer_dataset(&mut s, server, "sites", &newer, None, None);
+            assert!(std::sync::Arc::ptr_eq(&current, &s.project.removed_shared[0]));
+            reconcile_newer_dataset(&mut s, server, "sites", &newer, Some("sites-id"), None);
+            assert_eq!(s.project.removed_shared[0].remote.as_ref().unwrap().datasets[0].id.as_deref(), Some("sites-id"));
+            assert!(current.remote.as_ref().unwrap().datasets[0].id.is_none());
+        }
+
+        #[test]
+        fn marking_removed_layer_only_copies_when_its_metadata_changes() {
+            let server = "https://example.test/api";
+            let project = "project";
+            let connection = "test";
+            let link = "https://example.test/items/sites";
+            let mut s = Session::new(crate::Project::default());
+            let item: SharedItem = serde_json::from_value(json!({
+                "id": 1, "kind": KIND, "name": "Sites", "source": "Sites", "path": "",
+                "created": 1.0, "updated": 1.0, "bytes": 0,
+                "remote": {"server": server, "connection": connection, "dataset_key": "sites", "project": "",
+                    "map": "", "layer_id": 1}
+            }))
+            .unwrap();
+            s.project.removed_shared.push(item.into());
+
+            let publish = |s: &mut Session, layer| mark_dataset_sent(s, server, "sites", project, connection, layer);
+            let first = LayerPublish { created: false, dataset: Some("id-1"), link: Some(link) };
+            publish(&mut s, first);
+            let unchanged = s.project.removed_shared[0].clone();
+            publish(&mut s, first);
+            assert!(std::sync::Arc::ptr_eq(&unchanged, &s.project.removed_shared[0]));
+
+            publish(&mut s, LayerPublish { dataset: Some("id-2"), ..Default::default() });
+            let changed = s.project.removed_shared[0].clone();
+            assert_eq!(changed.remote.as_ref().unwrap().dataset_id.as_deref(), Some("id-2"));
+            assert_eq!(changed.path, link);
+            assert_eq!(unchanged.remote.as_ref().unwrap().dataset_id.as_deref(), Some("id-1"));
+
+            let new_link = "https://example.test/items/sites-new";
+            publish(&mut s, LayerPublish { link: Some(new_link), ..Default::default() });
+            let linked = s.project.removed_shared[0].clone();
+            assert_eq!(linked.remote.as_ref().unwrap().dataset_id.as_deref(), Some("id-2"));
+            assert_eq!(linked.path, new_link);
+            assert_eq!(changed.path, link);
+
+            publish(&mut s, LayerPublish { created: true, ..Default::default() });
+            assert_eq!(s.project.removed_shared[0].remote.as_ref().unwrap().dataset_id, None);
+            assert!(s.project.removed_shared[0].path.is_empty());
+            assert_eq!(linked.path, new_link);
+            assert_eq!(linked.remote.as_ref().unwrap().dataset_id.as_deref(), Some("id-2"));
+        }
 
         #[test]
         fn import_warnings_say_what_and_how_much() {

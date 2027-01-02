@@ -49,6 +49,8 @@ use raster_fixture::{dem_b64, dem_tiff_b64, odd_dem_tiff_b64, out_raster, two_cl
 mod checkpoints;
 #[path = "tests/layout_page_noted.rs"]
 mod layout_page_noted;
+#[path = "tests/sharing_removed_memory.rs"]
+mod sharing_removed_memory;
 
 #[path = "tests/additive_blend.rs"]
 mod additive_blend;
