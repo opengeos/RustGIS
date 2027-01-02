@@ -262,7 +262,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
                 Some(cell) => {
                     let (ground, block, model, laid) = read_ground_at(&map, cell, exaggeration)?;
                     let path = || ("path", path.clone().into());
-                    if laid.grid.capped {
+                    if let Some(most) = laid.grid.capped {
                         said.push((
                             Some(rustgis_data::loss::LossCode::ApproximatedResolution),
                             NoticeText::format(
@@ -270,7 +270,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
                                 [
                                     path(),
                                     ("asked", metres(cell).into()),
-                                    ("most", block_ground::MAX_VERTICES.to_string().into()),
+                                    ("most", most.to_string().into()),
                                     ("cell", metres(laid.grid.cell).into()),
                                 ],
                             ),
@@ -627,13 +627,15 @@ fn once_read<T>(read: impl Fn() -> Result<(Ground, T), String>) -> Result<(Groun
         // Built again once a tile has come, or after a moment with none on its way: a lake whose
         // shore was read before its tiles came is read again a second later, with no other news.
         let built = web_time::Instant::now();
-        while rustgis_render::rustgis_tiles::cache::generation() == drawn_at && !wait.saturating_sub(start.elapsed()).is_zero() {
-            let left = wait.saturating_sub(start.elapsed());
-            rustgis_render::rustgis_tiles::cache::wait_for_news_unless(drawn_at, left.min(web_time::Duration::from_secs(30)), cancelled);
-            rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            if built.elapsed() > web_time::Duration::from_millis(1100) {
+        while rustgis_render::rustgis_tiles::cache::generation() == drawn_at {
+            // The wait is for any tile of the app's, so it ends with the second.
+            let moment = web_time::Duration::from_millis(1100).saturating_sub(built.elapsed());
+            let left = wait.saturating_sub(start.elapsed()).min(moment);
+            if left.is_zero() {
                 break;
             }
+            rustgis_render::rustgis_tiles::cache::wait_for_news_unless(drawn_at, left, cancelled);
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
             std::thread::sleep(web_time::Duration::from_millis(15));
         }
     }

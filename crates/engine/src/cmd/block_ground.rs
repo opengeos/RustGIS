@@ -16,6 +16,14 @@ use super::workflows::Input;
 /// The most vertices of a ground: 2000 a side of a square block.
 pub(crate) const MAX_VERTICES: usize = if cfg!(test) { 40_000 } else { 4_000_000 };
 
+/// The bytes the whole export takes for each vertex at the most, as a `.gltf` measured.
+const VERTEX_BYTES: u64 = 500;
+
+/// The most vertices of a ground now: [`MAX_VERTICES`], or what the memory plans for.
+fn most_vertices() -> usize {
+    rustgis_data::memory::planned(MAX_VERTICES / 16, MAX_VERTICES, VERTEX_BYTES)
+}
+
 /// The samples along each side of the part of a ground made at once.
 const PART: usize = if cfg!(test) { 96 } else { 1024 };
 
@@ -26,21 +34,22 @@ pub(super) struct Grid {
     pub(super) ny: usize,
     /// Metres between vertices, along the side where they are further apart.
     pub(super) cell: f64,
-    /// Whether the spacing asked would have passed [`MAX_VERTICES`].
-    pub(super) capped: bool,
+    /// The most vertices it could have, where the spacing asked would have passed them.
+    pub(super) capped: Option<usize>,
 }
 
 impl Grid {
     /// Block `b`'s grid for vertices `cell` metres apart, a map unit being `k` metres: as near as
-    /// whole cells along each side come to it, or coarser where it would pass [`MAX_VERTICES`].
+    /// whole cells along each side come to it, or coarser where it would pass [`most_vertices`].
     pub(super) fn of(b: &terrain::Block, k: f64, cell: f64) -> Grid {
         let (w, h) = ((b.x1 - b.x0) * k, (b.y1 - b.y0) * k);
         let cells = |cell: f64| ((w / cell).round().max(1.0), (h / cell).round().max(1.0));
-        let passes = |(nx, ny): (f64, f64)| (nx + 1.0) * (ny + 1.0) > MAX_VERTICES as f64;
-        let capped = passes(cells(cell));
+        let most = most_vertices();
+        let passes = |(nx, ny): (f64, f64)| (nx + 1.0) * (ny + 1.0) > most as f64;
+        let capped = passes(cells(cell)).then_some(most);
         let mut fitted = cell;
-        if capped {
-            fitted = fitted.max((w * h / MAX_VERTICES as f64).sqrt());
+        if capped.is_some() {
+            fitted = fitted.max((w * h / most as f64).sqrt());
             while passes(cells(fitted)) {
                 fitted *= 1.001;
             }
@@ -284,7 +293,7 @@ fn of_file(input: &Input, full: (u32, u32), b: &terrain::Block, grid: Grid) -> R
 pub(crate) fn by_parts(map: &rustgis_map::Map, name: &str, b: &terrain::Block, (nx, ny): (usize, usize)) -> Result<Vec<f32>, String> {
     let layer = map.layer_by_name(name).ok_or("no such layer")?;
     let full = layer.raster.as_ref().and_then(|r| r.preview_ok("its file's size")?.overview).ok_or("held whole")?;
-    of_file(&dem_file(layer).ok_or("no file")?, full, b, Grid { nx, ny, cell: 0.0, capped: false })
+    of_file(&dem_file(layer).ok_or("no file")?, full, b, Grid { nx, ny, cell: 0.0, capped: None })
 }
 
 /// Where a DEM's grid lies.
@@ -350,7 +359,10 @@ impl Place<'_> {
         };
         // Beside the seam of a DEM round the Earth, its heights are between cells of both ends.
         let seam = self.dem.full_turn_width().is_some() && (lo[0] < 1.0 || hi[0] > f64::from(w) - 1.0);
-        Some((if seam { (0, w) } else { span(lo[0], hi[0], w)? }, span(lo[1], hi[1], h)?))
+        // A part over the seam has its columns at both ends of the grid, those nearest them perhaps
+        // between two of the points looked at.
+        let over = self.dem.transformer().is_geographic() && hi[0] - lo[0] > f64::from(w) / 2.0;
+        Some((if seam || over { (0, w) } else { span(lo[0], hi[0], w)? }, span(lo[1], hi[1], h)?))
     }
 }
 
@@ -384,6 +396,50 @@ impl File<'_> {
             self.add(samples, i..s.end, t, means)
         } else {
             Err(format!("{}: a part of its file doesn't fit in memory", self.reading.layer()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustgis_data::raster::{ColorHint, Crs};
+
+    /// A part as long as the app reads, over the seam of a DEM stored from 0 to 360°, and of one
+    /// that stops short of it: every sample on the DEM is in the columns read, though the points
+    /// looked at pass over those beside the seam.
+    #[test]
+    fn a_part_over_the_seam_reads_every_column_its_samples_are_in() {
+        let walls = rustgis_map::Rgba([0; 4]);
+        for w in [2880, 2800] {
+            let degrees = 0.125;
+            let transform = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: degrees, pixel_height: -degrees };
+            let values = vec![vec![1.0; w as usize * 16]];
+            let dem = Raster::new("dem", w, 16, values, transform, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+            let place = Place { dem: &dem, transform, size: (w, 16) };
+            for before in [98.5, 103.5, 108.5] {
+                let at = |cell: f64, lat: f64| rustgis_geom::lonlat_to_merc(Coord::new(cell * degrees, lat));
+                let (a, b) = (at(-before, -0.9), at(1023.0 - before, 0.9));
+                let b = terrain::Block {
+                    x0: a.x,
+                    y0: a.y,
+                    x1: b.x,
+                    y1: b.y,
+                    base: 0.0,
+                    settled: true,
+                    walls,
+                    circle: None,
+                    outline: None,
+                    without_height: 0.0,
+                };
+                let samples = Samples { b: &b, grid: Grid { nx: 1023, ny: 7, cell: 0.0, capped: None }, across: 1, down: 1 };
+                let ((from, to), _) = place.under(&samples, &(0..1024), &(0..8)).unwrap();
+                for s in 0..1024 {
+                    let (x, _) = place.pixel(samples.at(s, 3)).unwrap();
+                    let on = (0.0..f64::from(w)).contains(&x);
+                    assert!(!on || (f64::from(from)..f64::from(to)).contains(&x), "{w} columns, sample {s} at {x}: {from} to {to} read");
+                }
+            }
         }
     }
 }
