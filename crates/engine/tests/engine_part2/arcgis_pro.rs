@@ -549,17 +549,37 @@ fn arcgis_fields_alias_hidden_and_format() {
 }
 
 #[test]
+fn arcgis_annotation_only_keeps_the_reason_it_could_not_open() {
+    let f = Folder::new("annotation-only");
+    let mut annotation = layer();
+    annotation["type"] = json!("CIMAnnotationLayer");
+    let mut s = new_session(Project::default());
+    let maps = s.project.maps.len();
+    let out = s.run(ID, &params(&f, annotation.clone())).unwrap_err();
+    assert!(out.contains("annotation needs a named File Geodatabase feature class"), "{out}");
+    annotation["featureTable"]["dataConnection"] = json!({
+        "type":"CIMStandardDataConnection", "workspaceFactory":"FileGDB",
+        "workspaceConnectionString":"DATABASE=missing.gdb", "dataset":"Base_Anno"
+    });
+    let out = s.run(ID, &params(&f, annotation)).unwrap_err();
+    assert!(out.contains("error.file-not-found"), "{out}");
+    assert_eq!(s.project.maps.len(), maps);
+}
+
+#[test]
 fn arcgis_unused_settings_and_omitted_layers() {
     let f = Folder::new("omissions");
     let mut l = layer();
     l["scaleSymbols"] = json!(true);
     l["selectable"] = json!(false);
     l["featureTable"]["studyAreaSpatialRel"] = json!("Intersects");
-    let mut doc = json!({"type":"CIMMapDocument","mapDefinition":{"type":"CIMMap","name":"Site","timeDisplay":{"type":"CIMMapTimeDisplay","timeValue":{"type":"TimeExtent","empty":false}},"spatialReference":{"wkid":4326,"WKT":"WGS84","XOrigin":-180,"XYTolerance":0.01,"HighPrecision":true},"layers":["CIMPATH=map/towns.json","base","anno"]},"layerDefinitions":[l,{"type":"CIMTiledServiceLayer","name":"Base","uRI":"base"},{"type":"CIMAnnotationLayer","name":"Street names","uRI":"anno"}]});
+    // Omitted layers come first so the test detects an early return that skips Towns.
+    let mut doc = json!({"type":"CIMMapDocument","mapDefinition":{"type":"CIMMap","name":"Site","timeDisplay":{"type":"CIMMapTimeDisplay","timeValue":{"type":"TimeExtent","empty":false}},"spatialReference":{"wkid":4326,"WKT":"WGS84","XOrigin":-180,"XYTolerance":0.01,"HighPrecision":true},"layers":["anno","base","CIMPATH=map/towns.json"]},"layerDefinitions":[l,{"type":"CIMTiledServiceLayer","name":"Base","uRI":"base"},{"type":"CIMAnnotationLayer","name":"Street names","uRI":"anno"}]});
     let mut s = new_session(Project::default());
     let out = s.run(ID, &json!({"dir":f.0,"text":doc.to_string()})).unwrap();
     let notes = out["notes"].as_array().unwrap();
     assert_eq!(notes.len(), 2, "{out}");
+    assert_eq!(s.map().layer_by_name("Towns").unwrap().dataset.features.len(), 1);
     for name in ["Base", "Street names"] {
         assert!(notes.iter().any(|n| n["layer"] == name && n["loss"] == "dropped.arcgis-layer"));
     }

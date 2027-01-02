@@ -9,6 +9,8 @@ use base64::Engine;
 use rustgis_map::{cim, qgis::Report};
 use serde_json::Value;
 
+pub(super) mod annotation;
+
 pub(crate) const ID: &str = "project.importArcgisPro";
 pub(super) const LABEL: &str = "Import ArcGIS Pro Layers";
 
@@ -79,6 +81,14 @@ pub(super) fn notify(s: &mut Session, report: &Report) {
     }
     for (code, count, names) in groups.into_values() {
         let template = match (code, count) {
+            (LossCode::DroppedArcgisAnnotation, 1) => "The import left out 1 annotation in {names}.",
+            (LossCode::DroppedArcgisAnnotation, _) => "The import left out {count} annotations in {names}.",
+            (LossCode::ApproximatedArcgisAnnotation, 1) => {
+                "The import drew 1 annotation at its footprint centre with fallback text styling in {names}."
+            }
+            (LossCode::ApproximatedArcgisAnnotation, _) => {
+                "The import drew {count} annotations at their footprint centres with fallback text styling in {names}."
+            }
             (LossCode::DroppedArcgisPopup, 1) => "The import skipped 1 pop-up in {names}.",
             (LossCode::DroppedArcgisPopup, _) => "The import skipped {count} pop-ups in {names}.",
             (LossCode::DroppedArcgisLayer, 1) => "The import could not read 1 layer or data source in {names}.",
@@ -114,16 +124,16 @@ pub(super) fn notify(s: &mut Session, report: &Report) {
 /// Distinguish a missing file geodatabase from an existing directory
 /// without a readable table. Recheck only after a failed open and under
 /// the same path guard. Do not echo connection strings in diagnostics.
-pub(super) fn source_failure(layer: &rustgis_map::qgis::ProjectLayer) -> &'static str {
+pub(super) fn missing_source(layer: &rustgis_map::qgis::ProjectLayer) -> Option<&'static str> {
     if let rustgis_map::qgis::Source::File { path, .. } = &layer.source
         && rustgis_data::source::is_gdb_name(path)
     {
         let path = std::path::Path::new(path);
         if rustgis_data::open_guard::check(path).is_ok() && matches!(path.try_exists(), Ok(false)) {
-            return rustgis_data::error::ErrorCode::FileNotFound.spec().id;
+            return Some(rustgis_data::error::ErrorCode::FileNotFound.spec().id);
         }
     }
-    "dataConnection"
+    None
 }
 
 /// Apply display metadata to imported columns and report settings the destination cannot hold.

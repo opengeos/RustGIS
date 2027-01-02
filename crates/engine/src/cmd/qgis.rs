@@ -384,8 +384,11 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
         let tiles = s.map().tiles.len();
         // The tiles a web tile layer landed on the map as, when it is one.
         let mut landed_on = None;
+        let arcgis_annotation = arcgis && layer.kind == "arcgis-annotation";
         let mut result = rustgis_data::progress::without_counting(|| {
-            if layer.kind == "annotation" {
+            if arcgis_annotation {
+                super::arcgis_pro::annotation::add(s, layer, &mut report).map(|name| Some((name, None)))
+            } else if layer.kind == "annotation" {
                 add_annotations(s, layer, crs, canvas.as_ref(), dir.as_deref(), &mut pictures, &mut report)
                     .map(|(name, d)| Some((name, Some(d))))
             } else {
@@ -403,10 +406,12 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
             arcgis && !matches!(result, Ok(Some(_))) && s.map().layers.len() == before.len() && tables_imported == tables_before;
         if needs_placeholder {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            if result.is_err() {
-                report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisLayer, super::arcgis_pro::source_failure(layer));
+            if let Err(error) = &result {
+                let detail =
+                    super::arcgis_pro::missing_source(layer).unwrap_or(if arcgis_annotation { error.as_str() } else { "dataConnection" });
+                report.lost(&layer.name, NoteKind::Skipped, LossCode::DroppedArcgisLayer, detail);
             }
-            result = super::arcgis_pro::placeholder(s, layer).map(|name| Some((name, None)));
+            result = if arcgis_annotation { Ok(None) } else { super::arcgis_pro::placeholder(s, layer).map(|name| Some((name, None))) };
         }
         match result {
             Ok(Some((name, d))) => {
@@ -467,7 +472,7 @@ pub(super) fn import_document(s: &mut Session, p: &Value, arcgis: bool) -> CmdRe
     if arcgis {
         super::arcgis_pro::notify(s, &report);
         if added.is_empty() && tables_imported == 0 {
-            return Err("No ArcGIS Pro layer could be opened".into());
+            return Err(rustgis_map::cim::no_layers_error(&report));
         }
     } else if !report.notes.is_empty() {
         let left = report.notes.iter().filter(|n| n.kind == NoteKind::Skipped).count();
