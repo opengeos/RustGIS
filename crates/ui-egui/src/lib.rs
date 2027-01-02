@@ -498,8 +498,7 @@ pub(crate) fn add_data_extensions() -> Vec<&'static str> {
     // Every raster format RustGIS reads natively, including png, jpg/jpeg, tif/tiff, asc, GRIB,
     // elevation tiles, and on desktop GrADS `.ctl` descriptors read by path with their data file (#3888).
     for &ext in rustgis_engine::data::raster::READ_EXTENSIONS {
-        #[cfg(target_arch = "wasm32")]
-        if ext == "ctl" {
+        if cfg!(target_arch = "wasm32") && ext == "ctl" {
             continue;
         }
         push_unique(&[ext]);
@@ -530,8 +529,7 @@ mod add_data_extensions_tests {
         let exts = add_data_extensions();
         assert!(exts.contains(&"png"), "add_data_extensions() should include \"png\"");
         for &ext in rustgis_engine::data::raster::READ_EXTENSIONS {
-            #[cfg(target_arch = "wasm32")]
-            if ext == "ctl" {
+            if cfg!(target_arch = "wasm32") && ext == "ctl" {
                 continue;
             }
             assert!(exts.contains(&ext), "add_data_extensions() is missing raster::READ_EXTENSIONS entry \"{ext}\"");
