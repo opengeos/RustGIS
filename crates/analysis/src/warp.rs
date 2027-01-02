@@ -330,8 +330,8 @@ impl Sampler<'_> {
 /// `r` (in the full image's pixels, when `r` is an overview of it) and whose map coordinates are
 /// in `o.points_crs`. The grid covers the warped image's footprint. A colour or grey byte raster
 /// with neither alpha nor no-data gets an alpha band (opaque at its pixel type's largest value), so
-/// the cells outside the image are see-through. Geographic output cells are square in degrees. Without `o.cell`, a grid past the
-/// limit for one raster is made with wider cells, and the output's `lost` says so.
+/// the cells outside the image are see-through. Geographic output cells are square in degrees.
+/// Without `o.cell`, a grid past the limit for one raster is made with wider cells, and the output's `lost` says so.
 pub fn warp(r: &Raster, fit: &Fit, o: &Options) -> Result<Raster, String> {
     warp_holding(r, fit, o).map(|(out, _)| out)
 }

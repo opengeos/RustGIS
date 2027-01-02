@@ -4812,8 +4812,9 @@ fn clip_notes(
 /// the cells outside its source (`rustgis_analysis::warp`): in a raster with alpha they are
 /// see-through, 0 in every band, and a three-band colour raster with neither alpha nor no-data gains an alpha
 /// band for them (opaque at its pixel type's largest value, as the renderer reads it), so an 8-bit image
-/// stays 8-bit (#1731). Otherwise they are its no-data, or -3.4e38 when it has none. Its corner is `corner` when given (found on the whole grid a part of
-/// a file was read from, as a clip of all of it places it), else the window's on `r`.
+/// stays 8-bit (#1731). Otherwise they are its no-data, or -3.4e38 when it has none. Its corner is
+/// `corner` when given (found on the whole grid a part of a file was read from, as a clip of all of
+/// it places it), else the window's on `r`.
 fn clip_window(
     r: &Raster,
     cols: std::ops::Range<u32>,
