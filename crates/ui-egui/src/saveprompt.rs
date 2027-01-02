@@ -431,12 +431,14 @@ pub(crate) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     app.save_prompt.asking = None;
     // The shell closes the window, or the replaced project draws, on the next frame.
     ctx.request_repaint();
+    // A model that can't be saved is left on its canvas, in view, and nothing goes on without it.
+    let saved = !matches!(answer, Answer::Save) || crate::modeldesigner::save_unsaved(app);
+    let answer = if saved { answer } else { Answer::Cancel };
     match answer {
-        Answer::Save if crate::modeldesigner::save_unsaved(app) => save_then(app, what),
+        Answer::Save => save_then(app, what),
         Answer::DontSave => proceed(app, what),
-        // Cancel cancels a close asked while a save writes as well. So does a model that can't be
-        // saved: it is left on its canvas, in view, and nothing goes on without it.
-        Answer::Save | Answer::Cancel => {
+        // Cancel cancels a close asked while a save writes as well.
+        Answer::Cancel => {
             app.save_prompt.after_save = None;
             app.save_prompt.after_save_picker = false;
         }
@@ -778,17 +780,40 @@ mod tests {
         let graph = h.state().mb.graph.clone();
         h.state_mut().run("project.saveAs", json!({"path": dir.join("atlas.rgis")})).unwrap();
         h.state_mut().mb.active = false;
+        // Asked from the Project tab, which covers the window until the answer.
+        h.state_mut().ui.backstage = true;
         h.state_mut().run_by_user("project.new", Value::Null).unwrap();
         frames(&mut h, 2);
-        assert!(asking(&h));
+        assert!(asking(&h) && h.query_by_role_and_label(Role::Button, "+ Input").is_none());
         let mark = h.state().session.notice_mark();
         // A close that waits for a save under way is given up with it, as Cancel does.
         h.state_mut().save_prompt.after_save = Some(Discard::Quit);
         click(&mut h, "Save");
         assert_eq!(h.state().save_prompt.after_save, None);
+        assert!(h.query_by_role_and_label(Role::Button, "+ Input").is_some(), "Model Designer is what shows");
         assert!(!asking(&h) && h.state().mb.shown() && h.state().mb.dirty() && h.state().mb.graph == graph);
         assert_eq!(h.state().session.project.name, "atlas");
         assert!(h.state().session.notices_since(mark).iter().any(|n| n.error && n.text.contains("already exists")), "said why");
+        // So does a new model named as another, which Save would put in its place; with no name it is
+        // asked about by the one it gets.
+        h.state_mut().mb.saved_as = None;
+        let stored = h.state().session.project.models.clone();
+        for (typed, shown) in [("taken", "The model taken"), ("", "The model Model")] {
+            h.state_mut().mb.name = typed.into();
+            h.state_mut().mb.active = false;
+            h.state_mut().run_by_user("project.new", Value::Null).unwrap();
+            frames(&mut h, 2);
+            assert!(h.query_by_label_contains(shown).is_some(), "{shown}");
+            if typed.is_empty() {
+                click(&mut h, "Cancel");
+                continue;
+            }
+            let mark = h.state().session.notice_mark();
+            click(&mut h, "Save");
+            assert!(h.state().mb.shown() && h.state().mb.graph == graph && h.state().session.project.name == "atlas");
+            assert!(h.state().session.project.models == stored, "the model of that name is as it was");
+            assert!(h.state().session.notices_since(mark).iter().any(|n| n.error && n.text.contains("already has a model")), "said why");
+        }
         h.state_mut().run_by_user("project.new", Value::Null).unwrap();
         frames(&mut h, 2);
         click(&mut h, "Don't Save");

@@ -481,20 +481,32 @@ pub(crate) fn unsaved(app: &RustGisApp) -> bool {
     app.mb.open && app.mb.project == app.session.project_starts && app.mb.dirty()
 }
 
-/// The model's name, as a question about it says it.
+/// The name the canvas is saved under, for a question about it.
 pub(crate) fn shown_name(app: &RustGisApp) -> String {
     let name = app.mb.name.trim();
-    if name.is_empty() { tl_raw!("Untitled model").to_string() } else { name.to_string() }
+    if name.is_empty() { untitled(app) } else { name.to_string() }
 }
 
 /// Saves the canvas to the project when it has changes the project doesn't hold. When that fails, which
-/// is said, Model Designer comes into view for the model to be put right.
+/// is said, Model Designer comes into view for the model to be put right. A new model named as another
+/// of the project isn't saved over it, as a renamed one isn't.
 pub(crate) fn save_unsaved(app: &mut RustGisApp) -> bool {
-    let saved = !unsaved(app) || save(app);
-    if !saved {
-        show_view(app);
+    if !unsaved(app) {
+        return true;
     }
-    saved
+    let name = shown_name(app);
+    let taken = app.mb.saved_as.is_none() && app.session.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(&name));
+    if taken {
+        let why = crate::i18n::fmt("The project already has a model named {name}: give this one another name.", &[("name", &name)]);
+        app.mb.log(why.clone(), LogKind::Error);
+        app.session.notify(why, true);
+    } else if save(app) {
+        return true;
+    }
+    // The Project tab, where a replacement may have been asked for, would cover it.
+    app.ui.backstage = false;
+    show_view(app);
+    false
 }
 
 /// Copies the canvas as script lines (`model.script`), saying why when it can't.

@@ -60,9 +60,11 @@ refused, naming what it needs, rather than opened without it; one of a newer for
 you to update RustGIS.
 
 A `•` after the project's name in the title bar means it has unsaved changes. Undoing or redoing
-back to the state you last saved clears it. Before the desktop app discards unsaved changes, it
-asks **Save changes to…?** That happens when you quit or close the window, and when New, Open, the
-World Atlas sample, a template or a project dropped on the window would replace the project:
+back to the state you last saved clears it. It doesn't show for a model changed in Model Designer,
+which has a mark of its own there until it is saved to the project. Before the desktop app
+discards unsaved changes, it asks **Save changes to…?** That happens when you quit or close the
+window, and when New, Open, the World Atlas sample, a template or a project dropped on the window
+would replace the project:
 
 - **Save** saves first and then goes on. A project that was never saved asks where to write it.
   If you cancel that, or the save fails, nothing is discarded.
