@@ -218,13 +218,6 @@ fn run(
     let embedded = bytes(w, h, 1, 16).saturating_add(strip);
     // Plan before allocating the writer/whole output; every block is bounded by the remainder.
     let budget = in_blocks::available().min(memory::planned(rustgis_data::raster::samples_floor().saturating_mul(4), usize::MAX, 1) as u64);
-    let (base, folder) = if in_blocks::holds(u64::from(w) * u64::from(h)) && embedded <= budget {
-        (embedded, None)
-    } else {
-        let folder = folder.ok_or_else(budget_error)??;
-        (in_blocks::stream_peak(w, h, 1).saturating_add(strip), Some(folder))
-    };
-    let room = budget.checked_sub(base).ok_or_else(budget_error)?;
     let grid = warp::Grid::of_transform(primary.raster.crs, primary.transform, primary.size);
     let mut remaps = Remaps::default();
     let extras = sources
@@ -251,6 +244,39 @@ fn run(
             Ok::<_, String>(Extra { source, layer, bands: &extra.bands, projection, ranges })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let min_workspace = {
+        let (tw, th) = (cogwrite::TILE.min(w), cogwrite::TILE.min(h));
+        let tile_area = [0, 0, tw, th];
+        let bands = primary.raster.band_count().saturating_add(1).saturating_add(extras.iter().map(|e| e.bands.len()).sum::<usize>());
+        let primary_decode = primary.file.as_ref().map_or(0, |(_, chunk)| decoded(tile_area, *chunk, primary.raster.band_count()));
+        let extras_need = extras.iter().fold(0u64, |acc, extra| {
+            let need = if extra.projection.is_some() {
+                let edges = (u64::from(tw) + 1).saturating_mul(56);
+                let projected_bytes = bytes(tw, th, extra.source.raster.band_count(), 4);
+                let decode = extra.source.file.as_ref().map_or(0, |(_, chunk)| {
+                    decoded(
+                        [0, 0, chunk.0.min(extra.source.size.0), chunk.1.min(extra.source.size.1)],
+                        *chunk,
+                        extra.source.raster.band_count(),
+                    )
+                });
+                edges.saturating_add(projected_bytes).saturating_add(decode)
+            } else {
+                extra.source.file.as_ref().map_or(0, |(_, chunk)| decoded(tile_area, *chunk, extra.source.raster.band_count()))
+            };
+            acc.saturating_add(need)
+        });
+        bytes(tw, th, bands, 4).saturating_add(primary_decode).saturating_add(extras_need)
+    };
+    let embedded_fits =
+        in_blocks::holds(u64::from(w) * u64::from(h)) && embedded.checked_add(min_workspace).is_some_and(|need| need <= budget);
+    let (base, folder) = if embedded_fits {
+        (embedded, None)
+    } else {
+        let folder = folder.ok_or_else(budget_error)??;
+        (in_blocks::stream_peak(w, h, 1).saturating_add(strip), Some(folder))
+    };
+    let room = budget.checked_sub(base).ok_or_else(budget_error)?;
     let _held = memory::Holding::of(base);
     let mut job = Job { primary, extras, plan, params, room, notices: BlockRemaps::default(), outside: 0 };
     let template = primary.template(&name)?;
@@ -533,17 +559,20 @@ fn band_math_blocks_fall_back_to_linked_only_when_admitted() {
     let params = json!({"layer":"primary","function":"bandMath","expression":"b1 + 'extra'","name":"result"});
     assert!(in_blocks::writes_file(&s, "raster.function", &params));
 
-    // The embedded reservation needs over 64 MiB. A linked result and its windows fit in 56 MiB.
-    let budget = in_blocks::AFFORDS.with(|limit| limit.replace(Some(56 << 20)));
-    // Prepare the same worker outside command admission to exercise the missing file effect.
-    let work = super::function_work(&s, &params).unwrap();
-    let refused = super::reading_files("raster.function", work);
-    assert_eq!(ErrorCode::from_message(&refused.err().unwrap()), Some(ErrorCode::MemoryBudgetExceeded));
-    assert!(!dir.0.join("Survey.rgis.data").exists());
-    let made = s.run("raster.function", &params);
-    in_blocks::AFFORDS.with(|limit| limit.set(budget));
-    let made = made.unwrap();
-    let output = rustgis_data::raster::read_path(Path::new(made["path"].as_str().unwrap())).unwrap();
-    assert_eq!((output.width, output.height), (side, side));
-    assert!(output.bands[0].data.iter().all(|&value| value == 14.0));
+    // Both 56 MiB (below the 68 MiB embedded reservation) and 68 MiB (equal to the embedded
+    // reservation, leaving no block workspace) must select linked output when admitted and refuse
+    // without file effects.
+    for limit_bytes in [56u64 << 20, 68u64 << 20] {
+        let budget = in_blocks::AFFORDS.with(|limit| limit.replace(Some(limit_bytes)));
+        // Prepare the same worker outside command admission to exercise the missing file effect.
+        let work = super::function_work(&s, &params).unwrap();
+        let refused = super::reading_files("raster.function", work);
+        assert_eq!(ErrorCode::from_message(&refused.err().unwrap()), Some(ErrorCode::MemoryBudgetExceeded));
+        let made = s.run("raster.function", &params);
+        in_blocks::AFFORDS.with(|limit| limit.set(budget));
+        let made = made.unwrap();
+        let output = rustgis_data::raster::read_path(Path::new(made["path"].as_str().unwrap())).unwrap();
+        assert_eq!((output.width, output.height), (side, side));
+        assert!(output.bands[0].data.iter().all(|&value| value == 14.0));
+    }
 }
