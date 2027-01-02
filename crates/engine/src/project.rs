@@ -17,8 +17,8 @@ pub mod capability_list;
 #[path = "project_label_losses.rs"]
 pub(crate) mod label_losses;
 pub(crate) use capabilities::{
-    group_file_within, layer_file_within, layout_file_within, map_file_within, model_capabilities, style_file_items, style_file_within,
-    task_capabilities,
+    group_file_within, layer_file_within, layout_file_within, map_file_within, model_capabilities, ramp_file_within, style_file_items,
+    style_file_within, task_capabilities,
 };
 #[cfg(test)]
 pub(crate) use capabilities::{layer_file_bytes, map_file_bytes};
@@ -91,6 +91,9 @@ pub const CAPABILITIES: &[&str] = &capability_list::NAMES;
 pub(crate) const BLEND_TONES: &str = "blend-tones";
 /// A raster coloured at fixed values (#4002).
 pub(crate) const RASTER_COLOR_STOPS: &str = "raster-color-stops";
+/// A color ramp of the project's list that keeps its file's values (`CustomRamp::values`, #4002): an
+/// older reader would save the ramp again without them.
+pub(crate) const RAMP_VALUES: &str = "ramp-values";
 /// A layer whose features blend with each other (`Layer::feature_blend`, #2521): an older reader
 /// would draw them over one another and save the project again without it.
 pub(crate) const FEATURE_BLEND: &str = "feature-blend";

@@ -3312,7 +3312,7 @@ fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     }
                 });
             }
-            let ramps: Vec<Ramp> = app.session.project.ramps.iter().map(|r| Ramp::Custom(Box::new(r.clone()))).collect();
+            let ramps: Vec<Ramp> = app.session.project.ramps.iter().map(Ramp::custom).collect();
             if !ramps.is_empty() {
                 egui::CollapsingHeader::new(egui::RichText::new(tl!("Color Ramps")).font(semibold(12.5))).default_open(true).show(
                     ui,
@@ -6925,7 +6925,7 @@ fn ramp_picker_with(app: &mut RustGisApp, ui: &mut Ui, cur: &Ramp, t: &Tokens, i
         });
     };
     // One collapsible list per group; the current scheme's group starts open.
-    let custom: Vec<Ramp> = app.session.project.ramps.iter().map(|r| Ramp::Custom(Box::new(r.clone()))).collect();
+    let custom: Vec<Ramp> = app.session.project.ramps.iter().map(Ramp::custom).collect();
     for g in RampGroup::ALL {
         let ramps: Vec<Ramp> = match g {
             RampGroup::Custom => custom.clone(),

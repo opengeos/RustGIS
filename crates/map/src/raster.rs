@@ -4188,6 +4188,8 @@ impl TryFrom<StopsFile> for RasterStops {
     }
 }
 
+const NOT_OPAQUE: &str = "a stop's colour must be opaque";
+
 impl RasterStops {
     pub const COUNT: std::ops::RangeInclusive<usize> = 2..=64;
 
@@ -4202,9 +4204,57 @@ impl RasterStops {
             return Err(format!("stops must be in ascending order of value: {a} comes before {b}"));
         }
         if at.iter().any(|(_, c)| c.a() != 255) {
-            return Err("a stop's colour must be opaque".into());
+            return Err(NOT_OPAQUE.into());
         }
         Ok(RasterStops { at, stepped })
+    }
+
+    /// The stops at the values a ramp kept from its file ([`crate::color::CustomRamp::values`]).
+    /// Where two colours share a value, a hard edge, stops can only hold each colour up to the next:
+    /// `stepped`, and a ramp that also blends between two values is refused.
+    pub fn from_ramp(ramp: &crate::color::CustomRamp) -> Result<RasterStops, String> {
+        let name = ramp.name();
+        if ramp.values().is_empty() {
+            return Err(Self::ramp_without_values(name));
+        }
+        // Every colour, as the next step drops one between two others at the same value.
+        if ramp.stops().iter().any(|(_, c)| c.a() != 255) {
+            return Err(format!("the color ramp '{name}': {NOT_OPAQUE}"));
+        }
+        // Each value once, with the colour that ends at it and the one that starts at it.
+        let mut at: Vec<(f64, Rgba, Rgba)> = Vec::with_capacity(ramp.values().len());
+        for (v, (_, c)) in ramp.values().iter().zip(ramp.stops()) {
+            match at.last_mut() {
+                Some((last, _, starts)) if *last == *v => *starts = *c,
+                _ => at.push((*v, *c, *c)),
+            }
+        }
+        let stepped = at.iter().any(|(_, ends, starts)| ends != starts);
+        let blends = at.array_windows().any(|[(_, _, a), (_, b, _)]| a != b);
+        if at.first().is_some_and(|(_, ends, starts)| ends != starts) {
+            return Err(format!(
+                "the color ramp '{name}' changes color at once at its first value: a raster's stops have one color from there down"
+            ));
+        }
+        if stepped && blends {
+            return Err(format!(
+                "the color ramp '{name}' both blends between values and changes color at once at some: a raster's stops do one or the other"
+            ));
+        }
+        // The last colour of a stepped ramp starts at the value before the last.
+        if stepped && at.last().is_some_and(|(_, ends, starts)| ends == starts) {
+            at.pop();
+        }
+        let at = at.into_iter().map(|(v, _, starts)| (v, starts)).collect();
+        RasterStops::new(at, stepped).map_err(|e| format!("the color ramp '{name}': {e}"))
+    }
+
+    /// Why the ramp `name` can't give its values.
+    pub fn ramp_without_values(name: &str) -> String {
+        format!(
+            "the color ramp '{name}' has no values of its own: a ramp keeps them when added from a GDAL or GMT file of 2 to {max} colors at values in the data's units",
+            max = crate::color::MAX_RAMP_STOPS
+        )
     }
 
     /// Refuses a list of `n` stops that is too short or too long ([`Self::COUNT`]).

@@ -10,7 +10,7 @@ use rustgis_data::loss::Note;
 use rustgis_data::raster::grads;
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType};
 use rustgis_map::color::RampKind;
-use rustgis_map::palette::{RampFormat, read_ramps};
+use rustgis_map::palette::{RampFormat, read_ramps_and_loss};
 use rustgis_map::{Layer, Map, Ramp};
 use serde_json::{Value, json};
 
@@ -205,7 +205,7 @@ pub fn commands() -> Vec<C> {
             if format.unwrap_or_else(|| RampFormat::detect(file, &text)) == RampFormat::Json {
                 crate::project::check_format(text.trim_start_matches('\u{feff}'), "colour ramp file")?;
             }
-            let ramps = read_ramps(&text, file, format, ps(p, "name"), kind)?;
+            let (ramps, values_lost) = read_ramps_and_loss(&text, file, format, ps(p, "name"), kind)?;
             if let Some(r) = ramps.iter().find(|r| Ramp::from_name(r.name()).is_some()) {
                 return Err(format!("'{}' is the name of a built-in colour scheme; rename the ramp", r.name()));
             }
@@ -219,10 +219,20 @@ pub fn commands() -> Vec<C> {
                 s.project.ramps.retain(|t| !t.name().eq_ignore_ascii_case(r.name()));
                 s.project.ramps.push(r);
             }
+            if values_lost {
+                // From a GDAL or GMT file, which holds one ramp, or a QGIS raster style.
+                s.notify_loss(
+                    rustgis_data::loss::LossCode::DroppedRampValues,
+                    crate::notice_text::NoticeText::format(
+                        "{name}: the file's colors were added, without the values it ties them to: they can't be kept, so \"stopsFromRamp\" can't draw a raster at them",
+                        [("name", names.join(", ").into())],
+                    ),
+                );
+            }
             Ok(json!({"added": names}))
         }).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .params(
-            r#"{"path"?: "*.rgisramp|*.xml|*.qml|*.txt|*.cpt", "text"?: file contents, "data"?: base64 file, "file"?: file name for "text" or "data", "format"?: "rgisramp"|"qgis"|"gdal"|"cpt", "name"?: name for a single ramp, "kind"?: "sequential"|"diverging"|"qualitative"}"#,
+            r#"{"path"?: "*.rgisramp|*.xml|*.qml|*.txt|*.cpt" (a GDAL .txt's or GMT .cpt's ramp keeps the file's values, for raster.symbology's stopsFromRamp), "text"?: file contents, "data"?: base64 file, "file"?: file name for "text" or "data", "format"?: "rgisramp"|"qgis"|"gdal"|"cpt", "name"?: name for a single ramp, "kind"?: "sequential"|"diverging"|"qualitative"}"#,
         ),
         C::new("ramp.remove", "Delete Color Ramp", "Browser", |s, p| {
             let name = ps(p, "name").ok_or("name is required")?;
@@ -2900,7 +2910,7 @@ fn item_output_within(
             if s.project.ramps.is_empty() {
                 return Err("the project has no custom colour ramps; add some with Add Color Ramp File".into());
             }
-            ("ramps".to_string(), out.json(&s.project.ramps)?)
+            ("ramps".to_string(), crate::project::ramp_file_within(&s.project.ramps, out)?)
         }
         "template" => {
             s.project.ensure_imports_complete()?;

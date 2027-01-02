@@ -98,10 +98,18 @@ pub struct CustomRamp {
     name: String,
     kind: RampKind,
     stops: Vec<(f64, Rgba)>,
+    /// The value each stop has in the palette file it was read from (#4002), in the stops' order;
+    /// empty for a ramp without them. A raster can take them as its own stops; the ramp itself is
+    /// drawn from the positions.
+    values: Vec<f64>,
 }
 
+/// Stop positions closer than this are the same.
+const SAME_POS: f64 = 1e-9;
+
 /// A custom ramp as files hold it: `stops` are colours (`"#RRGGBB"` or `"#RRGGBBAA"`), evenly
-/// spaced, or `{"pos": 0..1, "color": "#…"}` for uneven spacing.
+/// spaced, or `{"pos": 0..1, "color": "#…"}` for uneven spacing, with a `"value"` too when the ramp
+/// keeps its file's.
 #[derive(Serialize, Deserialize)]
 struct CustomRampFile {
     name: String,
@@ -114,33 +122,46 @@ struct CustomRampFile {
 #[serde(untagged)]
 enum StopFile {
     Color(String),
-    At { pos: f64, color: String },
+    At {
+        pos: f64,
+        color: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<f64>,
+    },
 }
 
 impl TryFrom<CustomRampFile> for CustomRamp {
     type Error = String;
     fn try_from(f: CustomRampFile) -> Result<Self, String> {
         let mut stops = Vec::with_capacity(f.stops.len().min(MAX_RAMP_STOPS));
+        let mut values = Vec::new();
         for s in f.stops.iter().take(MAX_RAMP_STOPS + 1) {
-            let (pos, color) = match s {
-                StopFile::Color(c) => (None, c),
-                StopFile::At { pos, color } => (Some(*pos), color),
+            let (pos, color, value) = match s {
+                StopFile::Color(c) => (None, c, None),
+                StopFile::At { pos, color, value } => (Some(*pos), color, *value),
             };
+            values.extend(value);
             let c = Rgba::from_hex(color).ok_or_else(|| format!("'{color}' is not a colour (#RRGGBB or #RRGGBBAA)"))?;
             stops.push((pos, c));
         }
-        CustomRamp::new(&f.name, f.kind, stops)
+        CustomRamp::new(&f.name, f.kind, stops)?.with_values(values)
     }
 }
 
 impl From<CustomRamp> for CustomRampFile {
     fn from(r: CustomRamp) -> Self {
         let n = r.stops.len();
-        let even = r.stops.iter().enumerate().all(|(i, (p, _))| (p - i as f64 / (n - 1).max(1) as f64).abs() < 1e-9);
+        let even =
+            r.values.is_empty() && r.stops.iter().enumerate().all(|(i, (p, _))| (p - i as f64 / (n - 1).max(1) as f64).abs() < SAME_POS);
         let stops = r
             .stops
             .into_iter()
-            .map(|(pos, c)| if even { StopFile::Color(c.hex()) } else { StopFile::At { pos, color: c.hex() } })
+            .enumerate()
+            .map(
+                |(i, (pos, c))| {
+                    if even { StopFile::Color(c.hex()) } else { StopFile::At { pos, color: c.hex(), value: r.values.get(i).copied() } }
+                },
+            )
             .collect();
         CustomRampFile { name: r.name, kind: r.kind, stops }
     }
@@ -191,7 +212,35 @@ impl CustomRamp {
         if stops.windows(2).any(|w| matches!(w, [a, b] if b.0 < a.0)) {
             return Err(format!("{name}: stop positions must go up from 0 to 1"));
         }
-        Ok(CustomRamp { name, kind, stops })
+        Ok(CustomRamp { name, kind, stops, values: Vec::new() })
+    }
+
+    /// The ramp keeping `values`, one for each stop, finite and never going down; none for a ramp
+    /// without them.
+    pub fn with_values(mut self, values: Vec<f64>) -> Result<CustomRamp, String> {
+        let name = &self.name;
+        if !values.is_empty() && values.len() != self.stops.len() {
+            return Err(format!("{name}: every stop of a color ramp has a value, or none has"));
+        }
+        if values.iter().any(|v| !v.is_finite()) || !values.is_sorted() {
+            return Err(format!("{name}: the values of a color ramp's stops must be numbers that go up"));
+        }
+        self.values = values;
+        Ok(self)
+    }
+
+    /// Whether `other` is this ramp as it is drawn, whatever values they keep. Evenly spaced stops
+    /// are saved without their positions, so those can differ by a rounding once read again.
+    pub fn draws_as(&self, other: &CustomRamp) -> bool {
+        self.name == other.name
+            && self.kind == other.kind
+            && self.stops.len() == other.stops.len()
+            && self.stops.iter().zip(&other.stops).all(|((p, c), (q, d))| (p - q).abs() < SAME_POS && c == d)
+    }
+
+    /// The value of each stop in the file the ramp was read from, or empty.
+    pub fn values(&self) -> &[f64] {
+        &self.values
     }
 
     pub fn name(&self) -> &str {
@@ -393,6 +442,12 @@ pub enum Ramp {
 }
 
 impl Ramp {
+    /// A project's ramp as a layer draws it: its own copy, without the values of the ramp's file
+    /// ([`CustomRamp::values`]), which only the project's list keeps.
+    pub fn custom(ramp: &CustomRamp) -> Ramp {
+        Ramp::Custom(Box::new(CustomRamp { values: Vec::new(), ..ramp.clone() }))
+    }
+
     pub const ALL: [Ramp; 24] = [
         Ramp::Ember,
         Ramp::Lagoon,

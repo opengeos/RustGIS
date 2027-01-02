@@ -76,8 +76,10 @@ fn set_bytes<K>(values: &std::collections::BTreeSet<K>) -> usize {
 }
 
 fn custom_ramp_buffers(ramp: &rustgis_map::color::CustomRamp) -> usize {
-    // The public views expose lengths, which are what a cloned name and stop list allocate.
-    block(ramp.name().len()).saturating_add(block(std::mem::size_of_val(ramp.stops())))
+    // The public views expose lengths, which are what a cloned name, stop list and values allocate.
+    block(ramp.name().len())
+        .saturating_add(block(std::mem::size_of_val(ramp.stops())))
+        .saturating_add(block(std::mem::size_of_val(ramp.values())))
 }
 
 fn labeling_buffers(labels: &rustgis_map::Labeling) -> usize {
@@ -1218,6 +1220,7 @@ mod tests {
         let text = || "x".repeat(len);
         let ramp = || {
             let mut ramp = CustomRamp::new("Ramp", Default::default(), vec![(None, Rgba([0, 0, 0, 255])); 256]).unwrap();
+            ramp = ramp.with_values(vec![0.0; 256]).unwrap();
             *ramp.name_mut() = text();
             ramp
         };
@@ -1234,7 +1237,7 @@ mod tests {
                 }
                 "ramps" => {
                     project.ramps.push(ramp());
-                    (1, 256 * size_of::<(f64, Rgba)>())
+                    (1, 256 * (size_of::<(f64, Rgba)>() + size_of::<f64>()))
                 }
                 "workspaces" => {
                     project.workspaces.push(Workspace {

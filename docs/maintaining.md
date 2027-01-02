@@ -84,11 +84,11 @@ same files. New and changed code follows these rules; not every existing reader 
   binding's `params` need a capability (using an object envelope `{"requires", "bindings"}` in
   preferences so older builds expecting a plain array refuse instead of misinterpreting them), and
   refuse unknown capabilities on load (#2642). A presentation (`.rgispres`) or notebook
-  (`.rgisnb`) saved on its own has the header only when it needs a capability; a notebook saved as
-  `.ipynb` has none, and none is checked when it is read. Reports, bookmarks, colour ramps and
-  locators hold nothing that needs one yet, so they are written without a header, but their readers
-  refuse one they don't know. A deep learning package has its version in
-  `package.json`. A release reads
+  (`.rgisnb`) saved on its own has the header only when it needs a capability, and so does a colour
+  ramp file, its list then under `ramps`; a notebook saved as `.ipynb` has none, and none is checked
+  when it is read. Reports, bookmarks and locators hold nothing that needs one yet, so they are
+  written without a header, but their readers refuse one they don't know. A deep learning package has
+  its version in `package.json`. A release reads
   `.rgis` format 2 before any writes it (`READ_FORMAT` and `CAPABILITIES` in
   `crates/engine/src/project.rs`), so what is added to format 2 after that comes with a capability
   name, [added where it is read](#capabilities).

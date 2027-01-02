@@ -287,3 +287,159 @@ fn a_project_with_stops_says_what_it_requires_and_opens_alike() {
     let layer = opened.map().layers.iter().find(|l| l.raster.is_some()).unwrap();
     assert_eq!(stops(&opened, layer.id), Some((vec![200.0, 1000.0, 2700.0], true)));
 }
+
+/// A hypsometric palette as GDAL writes one: its colours blend between its own elevations.
+const RELIEF: &str = "200 78 122 82\n756 201 199 160\n900.5 250 248 242\nnv 0 0 0 0\n";
+
+fn with_relief() -> (Session, u32) {
+    let (mut s, id) = with_dem();
+    s.run("ramp.add", &json!({"text": RELIEF, "file": "relief.txt"})).unwrap();
+    (s, id)
+}
+
+/// `stopsFromRamp` draws a palette file's colours at the file's own values, whatever the stretch,
+/// with the ramp given or the layer's own; a file whose colours change at once gives stepped stops.
+#[test]
+fn a_palette_files_values_colour_a_raster() {
+    for kind in ["stretch", "shadedRelief"] {
+        let (mut s, id) = with_relief();
+        s.run("raster.symbology", &json!({"layer": id, "type": kind, "ramp": "relief", "stopsFromRamp": true})).unwrap();
+        s.run("raster.stretch", &json!({"layer": id, "type": "minMax"})).unwrap();
+        assert_eq!(stops(&s, id), Some((vec![200.0, 756.0, 900.5], false)), "{kind}");
+        let own = style(&s, id).renderer.stops().unwrap().clone();
+        assert_eq!(own.color(756.0).hex(), "#C9C7A0");
+        // The ramp itself waits under them, in a copy without the values, so a layer saves as before.
+        let ramp = style(&s, id).renderer.ramp().unwrap();
+        assert_eq!(ramp, s.ramp("relief").unwrap());
+        assert!(!serde_json::to_string(&ramp).unwrap().contains("value"), "{ramp:?}");
+        // Chosen as a ramp alone it is spread over the stretch, as ever, until its values are asked for.
+        s.run("raster.symbology", &json!({"layer": id, "type": kind, "ramp": "relief", "stopsFromRamp": false})).unwrap();
+        assert_eq!(stops(&s, id), None);
+        s.run("raster.symbology", &json!({"layer": id, "type": kind, "stopsFromRamp": true, "stepped": true})).unwrap();
+        assert_eq!(stops(&s, id), Some((vec![200.0, 756.0, 900.5], true)));
+    }
+    let (mut s, id) = with_dem();
+    let steps = "200 78/122/82 756 78/122/82\n756 201/199/160 900 201/199/160\n";
+    s.run("ramp.add", &json!({"text": steps, "file": "steps.cpt"})).unwrap();
+    s.run("raster.symbology", &json!({"layer": id, "ramp": "steps", "stopsFromRamp": true})).unwrap();
+    assert_eq!(stops(&s, id), Some((vec![200.0, 756.0], true)));
+}
+
+/// What can't be drawn at a ramp's own values is refused, saying why, with the layer as it was.
+#[test]
+fn stops_from_a_ramp_without_values_are_refused() {
+    let (mut s, id) = with_relief();
+    s.run("ramp.add", &json!({"text": "0% 0 0 0\n100% 255 255 255", "file": "percent.txt"})).unwrap();
+    s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "ramp": "Viridis"})).unwrap();
+    let was = style(&s, id).clone();
+    for (p, why) in [
+        (json!({"ramp": "percent"}), "'percent' has no values of its own"),
+        (json!({"ramp": "Terrain"}), "'Terrain' has no values of its own"),
+        (json!({}), "'Viridis' has no values of its own"),
+        (json!({"ramp": "nowhere"}), "'nowhere'"),
+        (json!({"ramp": "relief", "stops": two()}), "not both"),
+        (json!({"ramp": "relief", "type": "classify"}), "Stretch or a Shaded Relief"),
+        (json!({"ramp": "relief", "stopsFromRamp": "yes"}), "true or false"),
+        (json!({"ramp": "relief", "type": "shadedRelief", "grey": true}), "grey"),
+    ] {
+        let mut given = json!({"layer": id, "type": "stretch", "stopsFromRamp": true});
+        given.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+        let refused = s.run("raster.symbology", &given).unwrap_err();
+        assert!(refused.contains(why), "{p}: {refused}");
+        assert_eq!(style(&s, id), &was, "{p}");
+    }
+    let unknown = s.run("raster.symbology", &json!({"layer": "nowhere", "stopsFromRamp": true})).unwrap_err();
+    assert!(unknown.contains("nowhere"), "{unknown}");
+    // The layer's own ramp, replaced in the project by another of its name, isn't taken for it.
+    s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "ramp": "relief"})).unwrap();
+    s.run("ramp.add", &json!({"text": "0 0 0 0\n9 255 255 255\n", "file": "relief.txt"})).unwrap();
+    let replaced = s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "stopsFromRamp": true})).unwrap_err();
+    assert!(replaced.contains("isn't the one the layer has"), "{replaced}");
+    s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "ramp": "relief", "stopsFromRamp": true})).unwrap();
+    assert_eq!(stops(&s, id), Some((vec![0.0, 9.0], false)));
+    // One with the same colours and spacing is taken, at the values it has now.
+    s.run("ramp.add", &json!({"text": "100 0 0 0\n109 255 255 255\n", "file": "relief.txt"})).unwrap();
+    s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "stopsFromRamp": true})).unwrap();
+    assert_eq!(stops(&s, id), Some((vec![100.0, 109.0], false)));
+    // Gone from the project, it isn't said never to have had values.
+    s.run("ramp.remove", &json!({"name": "relief"})).unwrap();
+    let gone = s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "stopsFromRamp": true})).unwrap_err();
+    assert!(gone.contains("'relief' isn't in the project any more"), "{gone}");
+}
+
+/// The layer's own ramp is known again in a reopened project: its evenly spaced copy is saved without
+/// positions, which come back a rounding away from the ones the project's list has.
+#[test]
+fn a_reopened_layers_own_ramp_still_gives_its_values() {
+    let (mut s, id) = with_dem();
+    s.run("ramp.add", &json!({"text": "0.1 0 0 0\n0.2 9 9 9\n0.3 99 99 99\n", "file": "index.txt"})).unwrap();
+    s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "ramp": "index"})).unwrap();
+    let text = serde_json::to_string(&s.project).unwrap();
+    s.project = rustgis_engine::Project::from_json(&text).unwrap();
+    assert_ne!(style(&s, id).renderer.ramp(), s.ramp("index").ok(), "the positions differ by a rounding");
+    s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "stopsFromRamp": true})).unwrap();
+    assert_eq!(stops(&s, id), Some((vec![0.1, 0.2, 0.3], false)));
+}
+
+/// A palette file's values that a ramp can't keep are said when it is added, not only when they are
+/// asked for.
+#[test]
+fn a_palette_added_without_its_values_says_so() {
+    let (mut s, id) = with_relief();
+    let said = |s: &Session| s.notices.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedRampValues)).count();
+    s.run("ramp.add", &json!({"text": "0% 0 0 0\n100% 255 255 255", "file": "percent.txt"})).unwrap();
+    assert_eq!(said(&s), 0, "nothing lost");
+    s.run("ramp.add", &json!({"text": "INTERPOLATION:DISCRETE\n100,255,0,0,255,a\n200,0,255,0,255,b\n", "file": "classes.txt"})).unwrap();
+    assert_eq!(said(&s), 1);
+    assert!(s.notices.last().unwrap().text.starts_with("classes: the file's colors were added, without the values"));
+    let qgis = include_str!("../../../map/testdata/qgis/generated/qml/raster-singlebandpseudocolor-interpolated.qml");
+    s.run("ramp.add", &json!({"text": qgis, "file": "dem.qml"})).unwrap();
+    assert_eq!(said(&s), 2);
+    // A cyclic palette would be drawn in its last colour past its end, where GMT starts it again.
+    s.run("ramp.add", &json!({"text": "# CYCLIC\n0 red 300 blue\n300 blue 600 red\n", "file": "aspect.cpt"})).unwrap();
+    assert_eq!(said(&s), 3);
+    let refused = s.run("raster.symbology", &json!({"layer": id, "ramp": "aspect", "stopsFromRamp": true})).unwrap_err();
+    assert!(refused.contains("'aspect' has no values of its own"), "{refused}");
+}
+
+/// A project requires `ramp-values` while a ramp of its list keeps a file's values, and no longer
+/// once that ramp is removed, though a layer is still coloured at them. A ramp file has a header for
+/// the same reason only.
+#[test]
+fn only_a_ramp_that_keeps_values_is_required_by_a_project_or_a_ramp_file() {
+    let requires = |s: &Session| {
+        let saved: Value = serde_json::from_str(&serde_json::to_string(&s.project).unwrap()).unwrap();
+        saved["requires"].as_array().is_some_and(|r| r.contains(&json!("ramp-values")))
+    };
+    let (mut s, id) = with_dem();
+    s.run("ramp.add", &json!({"text": "0% 0 0 0\n100% 255 255 255", "file": "percent.txt"})).unwrap();
+    assert!(!requires(&s), "a ramp without values");
+    let dir = std::env::temp_dir().join(format!("rustgis-ramp-values-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |n: &str| dir.join(n).display().to_string();
+    s.run("ramp.save", &json!({"path": path("bare.rgisramp")})).unwrap();
+    assert!(std::fs::read_to_string(path("bare.rgisramp")).unwrap().starts_with('['), "the bare list, as before");
+
+    s.run("ramp.add", &json!({"text": RELIEF, "file": "relief.txt"})).unwrap();
+    s.run("raster.symbology", &json!({"layer": id, "ramp": "relief", "stopsFromRamp": true})).unwrap();
+    assert!(requires(&s));
+    let text = serde_json::to_string(&s.project).unwrap();
+    assert_eq!(rustgis_engine::Project::from_json(&text).unwrap().ramps, s.project.ramps);
+    s.run("ramp.save", &json!({"path": path("valued.rgisramp")})).unwrap();
+    let saved = std::fs::read_to_string(path("valued.rgisramp")).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&saved).unwrap()["requires"], json!(["ramp-values"]));
+    let (mut other, _) = with_dem();
+    other.run("ramp.add", &json!({"path": path("valued.rgisramp")})).unwrap();
+    assert_eq!(other.project.ramps, s.project.ramps);
+    let newer = saved.replace("ramp-values", "from-the-future");
+    assert!(other.run("ramp.add", &json!({"text": newer})).unwrap_err().contains("from-the-future"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    s.run("ramp.remove", &json!({"name": "relief"})).unwrap();
+    assert!(!requires(&s), "nothing left that an older version would lose");
+    assert_eq!(stops(&s, id), Some((vec![200.0, 756.0, 900.5], false)), "the layer keeps its stops");
+
+    let fixture = include_str!("../../../../schema/fixtures/ramp_values.rgis");
+    let opened = rustgis_engine::Project::from_json(fixture).unwrap();
+    assert_eq!(opened.ramps[0].values(), [0.0, 756.0, 2700.0]);
+}

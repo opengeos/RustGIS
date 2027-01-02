@@ -2316,6 +2316,17 @@ box for each colour). The Symbology pane keeps a layer's stops and says it has t
 by the command only. A relief preset saved with stops replaces the layer's, and that is said too. A
 project with stops needs `raster-color-stops`: an older RustGIS refuses it rather than draw the ramp.
 
+With `"stopsFromRamp": true` in place of `"stops"`, the values come from a GDAL or GMT palette file
+added with `ramp.add`: those of the `"ramp"` given, or else of the layer's own ramp, as in
+`{"layer": "DEM", "type": "shadedRelief", "ramp": "relief", "stopsFromRamp": true}`. A file whose
+colours each stay the same up to the next value gives stepped stops, unless `"stepped"` says
+otherwise; the value where its last colour ends isn't kept as a stop. A ramp is refused when it has no
+values of its own or more than 64 of them, has transparent colours, changes colour at once at its
+first value, or blends between some values and changes at once at others. The values are those the project's
+ramp has now, as a layer's own copy of its ramp keeps none. The layer's own ramp is refused when the
+project no longer has one of that name, or has one with other colours or spacing: give it as `"ramp"`
+to use the new one.
+
 **Curve** (`raster.curve`) gives a raster layer a tone curve: points that map the tones it draws
 (0 to 255) to new ones, so you can lift the darkest shadows without greying the lit slopes, or
 steepen only the mid-tones. It acts on the layer's final colours, after its symbology (Shaded

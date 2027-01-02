@@ -5999,8 +5999,7 @@ fn heat_map_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, heat: &rustgis_
             }
         });
     }
-    let custom: Vec<rustgis_engine::map::Ramp> =
-        app.session.project.ramps.iter().map(|r| rustgis_engine::map::Ramp::Custom(Box::new(r.clone()))).collect();
+    let custom: Vec<rustgis_engine::map::Ramp> = app.session.project.ramps.iter().map(rustgis_engine::map::Ramp::custom).collect();
     let current = if matches!(heat.ramp, rustgis_engine::map::Ramp::Custom(_)) {
         heat.ramp.label().to_string()
     } else {

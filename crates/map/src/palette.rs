@@ -3,7 +3,7 @@
 //! palettes, all read into [`CustomRamp`]s.
 //!
 //! The other formats tie colours to data values; a ramp keeps their relative spacing, from the
-//! lowest value (0) to the highest (1).
+//! lowest value (0) to the highest (1), and, from a GDAL or GMT file, the values beside it (#4002).
 
 use roxmltree::{Node, ParsingOptions};
 use serde_json::Value;
@@ -72,6 +72,18 @@ pub fn read_ramps(
     name: Option<&str>,
     kind: Option<RampKind>,
 ) -> Result<Vec<CustomRamp>, String> {
+    read_ramps_and_loss(text, file, format, name, kind).map(|(ramps, _)| ramps)
+}
+
+/// [`read_ramps`], and whether the file had values in the data's units that its ramp couldn't keep
+/// (#4002), for the caller to say.
+pub fn read_ramps_and_loss(
+    text: &str,
+    file: Option<&str>,
+    format: Option<RampFormat>,
+    name: Option<&str>,
+    kind: Option<RampKind>,
+) -> Result<(Vec<CustomRamp>, bool), String> {
     let text = text.trim_start_matches('\u{feff}');
     let stem = file
         .map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f))
@@ -79,11 +91,15 @@ pub fn read_ramps(
         .filter(|s| !s.trim().is_empty());
     let fallback = name.filter(|n| !n.trim().is_empty()).or(stem).unwrap_or("Imported ramp");
     let format = format.unwrap_or_else(|| RampFormat::detect(file, text));
-    let mut ramps = match format {
-        RampFormat::Json => read_json(text)?,
+    let valued = |v: Valued| {
+        let data = v.numbers != Numbers::Relative;
+        valued_ramp(fallback, v).map(|r| (data && r.values().is_empty(), vec![r]))
+    };
+    let (lost, mut ramps) = match format {
+        RampFormat::Json => (false, read_json(text)?),
         RampFormat::Qgis => read_qgis(text, fallback)?,
-        RampFormat::Gdal => vec![ramp(fallback, RampKind::Sequential, read_gdal(text)?)?],
-        RampFormat::Cpt => vec![ramp(fallback, RampKind::Sequential, read_cpt(text)?)?],
+        RampFormat::Gdal => valued(read_gdal(text)?)?,
+        RampFormat::Cpt => valued(read_cpt(text)?)?,
     };
     if ramps.is_empty() {
         return Err("the file has no colour ramps".into());
@@ -105,10 +121,10 @@ pub fn read_ramps(
     if let Some(k) = kind {
         ramps = ramps
             .into_iter()
-            .map(|r| CustomRamp::new(r.name(), k, r.stops().iter().map(|&(p, c)| (Some(p), c)).collect()))
+            .map(|r| CustomRamp::new(r.name(), k, r.stops().iter().map(|&(p, c)| (Some(p), c)).collect())?.with_values(r.values().to_vec()))
             .collect::<Result<_, _>>()?;
     }
-    Ok(ramps)
+    Ok((ramps, lost))
 }
 
 fn read_json(text: &str) -> Result<Vec<CustomRamp>, String> {
@@ -116,16 +132,18 @@ fn read_json(text: &str) -> Result<Vec<CustomRamp>, String> {
     match serde_json::from_str::<Value>(text).map_err(bad)? {
         Value::Array(a) if a.len() > MAX_RAMPS => Err(format!("a colour ramp file holds at most {MAX_RAMPS} ramps")),
         v @ Value::Array(_) => serde_json::from_value(v).map_err(bad),
+        // With a header, the list is under `ramps` (#4002).
+        Value::Object(mut file) if file.contains_key("ramps") => match file.remove("ramps") {
+            Some(Value::Array(a)) if a.len() > MAX_RAMPS => Err(format!("a colour ramp file holds at most {MAX_RAMPS} ramps")),
+            ramps => serde_json::from_value(ramps.unwrap_or_default()).map_err(bad),
+        },
         v => serde_json::from_value(v).map(|r| vec![r]).map_err(bad),
     }
 }
 
-/// A ramp from stops at any positions: they are scaled to 0..=1 (a stable sort keeps hard
-/// edges in order) and, past [`MAX_RAMP_STOPS`], resampled evenly.
+/// A ramp from stops at any positions: they are [`sort`]ed, scaled to 0..=1 and, past [`MAX_RAMP_STOPS`], resampled evenly.
 fn ramp(name: &str, kind: RampKind, mut stops: Vec<(f64, Rgba)>) -> Result<CustomRamp, String> {
-    stops.retain(|s| s.0.is_finite());
-    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
-    stops.dedup();
+    sort(&mut stops);
     let (Some(lo), Some(hi)) = (stops.first().map(|s| s.0), stops.last().map(|s| s.0)) else {
         return Err(format!("{name}: the file has no colours"));
     };
@@ -151,6 +169,44 @@ fn ramp(name: &str, kind: RampKind, mut stops: Vec<(f64, Rgba)>) -> Result<Custo
     CustomRamp::new(name, kind, stops.into_iter().map(|(p, c)| (Some(p), c)).collect())
 }
 
+/// The colours of a file that ties them to numbers.
+struct Valued {
+    stops: Vec<(f64, Rgba)>,
+    numbers: Numbers,
+}
+
+/// What a file's numbers are.
+#[derive(Clone, Copy, PartialEq)]
+enum Numbers {
+    /// Values in the data's units, each where its colour stands.
+    Own,
+    /// Values in the data's units that a raster's stops would draw otherwise: the bounds of classes,
+    /// the only values a colour is drawn at, or those of a palette that starts again past its ends.
+    Apart,
+    /// Percentages, or numbers to spread over the data.
+    Relative,
+}
+
+/// The ramp of a GDAL or GMT file, which keeps its values beside the positions [`ramp`] gives them
+/// (#4002), when they are its own and every one still has its stop.
+fn valued_ramp(name: &str, Valued { stops, numbers }: Valued) -> Result<CustomRamp, String> {
+    let ramp = ramp(name, RampKind::Sequential, stops.clone())?;
+    // One that is no number (a QGIS class up to `inf`) has no place among a raster's stops.
+    let own = numbers == Numbers::Own && stops.iter().all(|s| s.0.is_finite());
+    let mut stops = stops;
+    sort(&mut stops);
+    let values: Vec<f64> = stops.iter().map(|s| s.0).collect();
+    let spread = values.first() < values.last();
+    if own && spread && values.len() == ramp.stops().len() { ramp.with_values(values) } else { Ok(ramp) }
+}
+
+/// Stops by value, without repeated ones: a stable sort keeps hard edges in order.
+fn sort(stops: &mut Vec<(f64, Rgba)>) {
+    stops.retain(|s| s.0.is_finite());
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    stops.dedup();
+}
+
 /// The colour at `t` of stops sorted by position.
 fn sample(stops: &[(f64, Rgba)], t: f64) -> Rgba {
     let Some(&(_, mut c)) = stops.first() else { return Rgba::rgb(128, 128, 128) };
@@ -167,7 +223,8 @@ fn sample(stops: &[(f64, Rgba)], t: f64) -> Rgba {
 
 // --- QGIS -------------------------------------------------------------------------------
 
-fn read_qgis(text: &str, fallback: &str) -> Result<Vec<CustomRamp>, String> {
+/// The ramps of a QGIS style, and whether it has a raster's colour map, whose values they don't keep.
+fn read_qgis(text: &str, fallback: &str) -> Result<(bool, Vec<CustomRamp>), String> {
     // QGIS writes a bare `<!DOCTYPE qgis_style>`; drop it rather than allow DTDs.
     let text = strip_doctype(text);
     let opts = ParsingOptions { allow_dtd: false, nodes_limit: MAX_LINES as u32, ..ParsingOptions::default() };
@@ -191,15 +248,18 @@ fn read_qgis(text: &str, fallback: &str) -> Result<Vec<CustomRamp>, String> {
             Err(e) => return Err(e),
         }
     }
+    let shader = doc.descendants().find(|n| n.has_tag_name("colorrampshader"));
+    let stops: Vec<(f64, Rgba)> = shader
+        .iter()
+        .flat_map(Node::children)
+        .filter(|n| n.has_tag_name("item"))
+        .filter_map(|n| Some((n.attribute("value")?.trim().parse().ok()?, qgis_color(n.attribute("color")?)?)))
+        .collect();
+    let valued = !stops.is_empty();
     // A raster layer style without a ramp element: its colour map.
     if ramps.is_empty()
-        && let Some(shader) = doc.descendants().find(|n| n.has_tag_name("colorrampshader"))
+        && let Some(shader) = shader
     {
-        let stops: Vec<(f64, Rgba)> = shader
-            .children()
-            .filter(|n| n.has_tag_name("item"))
-            .filter_map(|n| Some((n.attribute("value")?.trim().parse().ok()?, qgis_color(n.attribute("color")?)?)))
-            .collect();
         let discrete = shader.attribute("colorRampType") == Some("DISCRETE");
         let stops = if discrete { stepped_values(stops) } else { stops };
         ramps.push(ramp(fallback, RampKind::Sequential, stops)?);
@@ -207,7 +267,7 @@ fn read_qgis(text: &str, fallback: &str) -> Result<Vec<CustomRamp>, String> {
     if ramps.is_empty() && !skipped.is_empty() {
         return Err(format!("RustGIS reads QGIS gradient and preset colour ramps, not {}", skipped.join(", ")));
     }
-    Ok(ramps)
+    Ok((valued, ramps))
 }
 
 /// The text without a `<!DOCTYPE …>` that has no internal subset.
@@ -326,13 +386,19 @@ fn stepped_values(mut stops: Vec<(f64, Rgba)>) -> Vec<(f64, Rgba)> {
 
 /// `value R G B [A]` lines (or a colour name instead of numbers), separated by spaces, tabs,
 /// commas or colons; values may be percentages; `nv` (no data) lines are skipped. QGIS colour
-/// map exports (`value,R,G,B,A,label`) read the same way.
-fn read_gdal(text: &str) -> Result<Vec<(f64, Rgba)>, String> {
+/// map exports (`value,R,G,B,A,label`) read the same way, though in a discrete or exact one a value
+/// isn't where its colour starts, so it isn't the ramp's own to keep.
+fn read_gdal(text: &str) -> Result<Valued, String> {
     let mut stops = Vec::new();
     let mut percent = None;
+    let mut blended = true;
     for (n, line) in text.lines().take(MAX_LINES).enumerate() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.to_ascii_uppercase().starts_with("INTERPOLATION") {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(how) = line.to_ascii_uppercase().strip_prefix("INTERPOLATION") {
+            blended &= how.trim_start_matches([':', ' ']) == "INTERPOLATED";
             continue;
         }
         let t: Vec<&str> = line.split([' ', '\t', ',', ':']).filter(|t| !t.is_empty()).collect();
@@ -362,7 +428,12 @@ fn read_gdal(text: &str) -> Result<Vec<(f64, Rgba)>, String> {
         stops.push((0.0, stops.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map_or(Rgba::TRANSPARENT, |s| s.1)));
         stops.push((1.0, stops.iter().max_by(|a, b| a.0.total_cmp(&b.0)).map_or(Rgba::TRANSPARENT, |s| s.1)));
     }
-    Ok(stops)
+    let numbers = match (percent, blended) {
+        (Some(true), _) => Numbers::Relative,
+        (_, true) => Numbers::Own,
+        (_, false) => Numbers::Apart,
+    };
+    Ok(Valued { stops, numbers })
 }
 
 /// The colour names GDAL knows (its whole list), and the X11 grey levels GMT palettes use
@@ -420,16 +491,30 @@ fn looks_like_cpt(text: &str) -> bool {
 }
 
 /// `z0 color0 z1 color1` lines: a colour is `r/g/b`, `r g b`, `#RRGGBB`, a grey level, a name,
-/// `h-s-v`, or `c/m/y/k`. Background, foreground and no-data (`B`, `F`, `N`) lines are skipped.
-fn read_cpt(text: &str) -> Result<Vec<(f64, Rgba)>, String> {
-    let mut hsv = false;
+/// `h-s-v`, or `c/m/y/k`. Background, foreground and no-data (`B`, `F`, `N`) lines are skipped. In
+/// a file with a `RANGE` or a hinge in its comments the numbers are relative: GMT spreads them over
+/// that range, or the data's, on each side of the hinge. In a file marked `CYCLIC` they are the
+/// data's, but GMT starts the palette again past its ends. A `COLOR_MODEL` of HSV says how the file's
+/// triplets are written; only when it is `hsv` or `+HSV` does GMT also blend by hue, saturation and
+/// value, so the file's lines have the stops that takes ([`hsv_between`]).
+fn read_cpt(text: &str) -> Result<Valued, String> {
+    let (mut hsv, mut by_hue) = (false, false);
+    let mut numbers = Numbers::Own;
     let mut stops = Vec::new();
     for (n, line) in text.lines().take(MAX_LINES).enumerate() {
         let l = line.trim();
-        if let Some(c) = l.strip_prefix('#') {
-            let c = c.to_ascii_uppercase();
+        if let Some(written) = l.strip_prefix('#') {
+            let c = written.to_ascii_uppercase();
+            let key = c.trim_start_matches('#').split('=').next().unwrap_or("").trim();
+            if matches!(key, "RANGE" | "HINGE" | "SOFT_HINGE" | "HARD_HINGE") {
+                numbers = Numbers::Relative;
+            } else if numbers == Numbers::Own && written.contains("CYCLIC") {
+                numbers = Numbers::Apart;
+            }
             if let Some((_, m)) = c.split_once("COLOR_MODEL") {
                 hsv = m.contains("HSV");
+                let model = written.get(c.len() - m.len()..).unwrap_or("");
+                by_hue = model.contains("+HSV") || model.contains("hsv");
                 if m.contains("CMYK") {
                     return Err("RustGIS reads RGB and HSV GMT palettes, not CMYK ones".into());
                 }
@@ -441,16 +526,24 @@ fn read_cpt(text: &str) -> Result<Vec<(f64, Rgba)>, String> {
         }
         let [(z0, c0), (z1, c1)] = cpt_line(l, hsv).ok_or_else(|| format!("line {}: '{l}' is not a GMT palette line", n + 1))?;
         stops.push((z0, c0));
+        if let Some(ends) = by_hue.then(|| cpt_hsv(l, [c0, c1])).flatten() {
+            hsv_between(&mut stops, [z0, z1], ends, 0);
+        }
         stops.push((z1, c1));
     }
-    Ok(stops)
+    Ok(Valued { stops, numbers })
+}
+
+/// A palette line's columns, and how many of them each colour takes.
+fn cpt_columns(line: &str) -> (Vec<&str>, usize) {
+    // An annotation (`; label`) and the L/U/B flag after the colours don't matter.
+    let t: Vec<&str> = line.split(';').next().unwrap_or("").split_whitespace().collect();
+    let width = if t.len() >= 8 && t.iter().take(8).all(|x| x.parse::<f64>().is_ok()) { 3 } else { 1 };
+    (t, width)
 }
 
 fn cpt_line(line: &str, hsv: bool) -> Option<[(f64, Rgba); 2]> {
-    // An annotation (`; label`) and the L/U/B flag after the colours don't matter.
-    let line = line.split(';').next().unwrap_or("");
-    let t: Vec<&str> = line.split_whitespace().collect();
-    let width = if t.len() >= 8 && t.iter().take(8).all(|x| x.parse::<f64>().is_ok()) { 3 } else { 1 };
+    let (t, width) = cpt_columns(line);
     let z0: f64 = t.first()?.parse().ok()?;
     let c0 = cpt_color(t.get(1..1 + width)?, hsv)?;
     let z1: f64 = t.get(1 + width)?.parse().ok()?;
@@ -489,6 +582,61 @@ fn cpt_color(t: &[&str], hsv: bool) -> Option<Rgba> {
     }
 }
 
+/// The two colours of an HSV palette's line as hue, saturation and value: as written, where a hue may
+/// be past a turn, or worked out from `colors` for a name, a hex colour or a grey level.
+fn cpt_hsv(line: &str, colors: [Rgba; 2]) -> Option<[[f64; 3]; 2]> {
+    let (t, width) = cpt_columns(line);
+    let read = |t: &[&str]| -> Option<[f64; 3]> {
+        let parts: Vec<&str> = match t {
+            [c] if c.contains('/') => c.split('/').collect(),
+            [c] => c.split('-').collect(),
+            _ => t.to_vec(),
+        };
+        let v = parts.iter().map(|p| p.trim().parse().ok().filter(|x: &f64| x.is_finite())).collect::<Option<Vec<f64>>>()?;
+        <[f64; 3]>::try_from(v).ok()
+    };
+    let [c0, c1] = colors;
+    let mut a = read(t.get(1..1 + width)?).unwrap_or_else(|| to_hsv(c0));
+    let mut b = read(t.get(2 + width..2 + 2 * width)?).unwrap_or_else(|| to_hsv(c1));
+    // A grey or black has no hue of its own: it takes the other end's, so no other hues come between.
+    let hueless = |[_, s, v]: [f64; 3]| s <= 0.0 || v <= 0.0;
+    if hueless(a) {
+        a[0] = b[0];
+    } else if hueless(b) {
+        b[0] = a[0];
+    }
+    Some([a, b])
+}
+
+/// The most stops [`hsv_between`] adds to, far more than a ramp keeps.
+const MAX_HSV_STOPS: usize = 16 * MAX_RAMP_STOPS;
+
+/// Adds the stops between two HSV colours at `z` that a ramp, which blends red, green and blue, needs
+/// to follow their blend to within 2 of 255: at the hues where it turns (every 60 degrees), then half-way.
+fn hsv_between(stops: &mut Vec<(f64, Rgba)>, z: [f64; 2], ends: [[f64; 3]; 2], depth: u8) {
+    let [[h0, s0, v0], [h1, s1, v1]] = ends;
+    let mix = |t: f64| [h0 + (h1 - h0) * t, s0 + (s1 - s0) * t, v0 + (v1 - v0) * t];
+    let (Some(a), Some(b)) = (from_triplet(&mix(0.0), true), from_triplet(&mix(1.0), true)) else { return };
+    let off = |t: f64| {
+        from_triplet(&mix(t), true).is_some_and(|c| {
+            let line = a.lerp(b, t);
+            [(c.r(), line.r()), (c.g(), line.g()), (c.b(), line.b())].iter().any(|(x, y)| x.abs_diff(*y) > 2)
+        })
+    };
+    if z[0] >= z[1] || depth >= 8 || stops.len() >= MAX_HSV_STOPS || !(1..16).any(|i| off(f64::from(i) / 16.0)) {
+        return;
+    }
+    // The turn nearest the middle, else the middle.
+    let turn = (((h0 + h1) / 2.0 / 60.0).round() * 60.0 - h0) / (h1 - h0);
+    let t = if turn > 1e-6 && turn < 1.0 - 1e-6 { turn } else { 0.5 };
+    let (at, mid) = (z[0] + (z[1] - z[0]) * t, mix(t));
+    hsv_between(stops, [z[0], at], [ends[0], mid], depth + 1);
+    if let Some(c) = from_triplet(&mid, true) {
+        stops.push((at, c));
+    }
+    hsv_between(stops, [at, z[1]], [mid, ends[1]], depth + 1);
+}
+
 /// An `r g b` (0..255) or `h s v` (0..360, 0..1, 0..1) triplet.
 fn from_triplet(v: &[f64], hsv: bool) -> Option<Rgba> {
     let [a, b, c] = v else { return None };
@@ -509,6 +657,24 @@ fn from_triplet(v: &[f64], hsv: bool) -> Option<Rgba> {
         _ => (v, m, m + x * (1.0 - f)),
     };
     Some(Rgba::rgb(byte(r), byte(g), byte(b)))
+}
+
+/// A colour's hue (0..360, 0 for a grey), saturation and value (0..1).
+fn to_hsv(c: Rgba) -> [f64; 3] {
+    let [r, g, b] = [c.r(), c.g(), c.b()].map(|x| f64::from(x) / 255.0);
+    let v = r.max(g).max(b);
+    let x = v - r.min(g).min(b);
+    if x <= 0.0 {
+        return [0.0, 0.0, v];
+    }
+    let sixths = if v == r {
+        ((g - b) / x).rem_euclid(6.0)
+    } else if v == g {
+        (b - r) / x + 2.0
+    } else {
+        (r - g) / x + 4.0
+    };
+    [sixths * 60.0, x / v, v]
 }
 
 fn s_clamp(x: f64) -> f64 {
@@ -619,6 +785,12 @@ mod tests {
         );
         let r = read(&items, Some("dem.qml")).unwrap();
         assert_eq!(hexes(&r[0]), ["#000000", "#FFFFFF"]);
+        // Its values aren't kept, whether the colours come from its items or its ramp: a loss to say.
+        // A style without a colour map has none.
+        let lost = |text: &str| read_ramps_and_loss(text, Some("dem.qml"), None, None, None).unwrap().1;
+        assert_eq!([qml, &items, xml].map(lost), [true, true, false]);
+        let no_items = qml.replace("<item ", "<other ");
+        assert!(!lost(&no_items));
         assert!(read("<qgis_style><colorramps>", None).is_err());
     }
 
@@ -655,7 +827,7 @@ mod tests {
         assert_eq!(r[0].stops()[4].1, Rgba::rgb(204, 204, 204), "GMT's X11 grey levels, as in its globe palette");
         assert!(read("0 gray101 1 white\n", Some("a.cpt")).is_err());
         let r = read("# COLOR_MODEL = HSV\n0 0-1-1 1 120-1-1\n1 240 1 1 2 0 0 1\n", Some("h.cpt")).unwrap();
-        assert_eq!(hexes(&r[0]), ["#FF0000", "#00FF00", "#0000FF", "#FFFFFF"]);
+        assert_eq!(hexes(&r[0]), ["#FF0000", "#00FF00", "#0000FF", "#FFFFFF"], "written as HSV, blended as RGB");
         let r = read("0 0/0/0/100 1 0/0/0/0\n", Some("k.cpt")).unwrap();
         assert_eq!(hexes(&r[0]), ["#000000", "#FFFFFF"]);
         assert!(read("# COLOR_MODEL = CMYK\n0 0/0/0/0 1 0/0/0/0\n", Some("k.cpt")).is_err());
@@ -663,6 +835,150 @@ mod tests {
         // Many segments are resampled down to the most stops a ramp keeps.
         let many: String = (0..400).map(|i| format!("{i} {} {} {}/0/0\n", i % 256, i + 1, (i + 1) % 256)).collect();
         assert_eq!(read(&many, Some("m.cpt")).unwrap()[0].stops().len(), MAX_RAMP_STOPS);
+    }
+
+    /// A GDAL or GMT file's values stay beside the positions, in its own units, through the ramp
+    /// file and a change of kind (#4002); numbers that aren't the data's are not kept.
+    #[test]
+    fn gdal_and_gmt_ramps_keep_their_values() {
+        let gdal = &read("756 201 199 160\n0 78 122 82\n2700 250 248 242\n", Some("relief.txt")).unwrap()[0];
+        assert_eq!(gdal.values(), [0.0, 756.0, 2700.0]);
+        assert_eq!(gdal.stops()[1], (0.28, Rgba::rgb(201, 199, 160)));
+        let text = serde_json::to_string(gdal).unwrap();
+        assert!(text.contains(r##"{"pos":0.28,"color":"#C9C7A0","value":756.0}"##), "{text}");
+        assert_eq!(&read(&text, Some("relief.rgisramp")).unwrap()[0], gdal);
+        assert_eq!(&read(&format!(r#"{{"format": 2, "requires": ["ramp-values"], "ramps": [{text}]}}"#), None).unwrap()[0], gdal);
+        let kind = read_ramps("0 red\n9 blue", Some("a.txt"), None, None, Some(RampKind::Diverging)).unwrap();
+        assert_eq!((kind[0].kind(), kind[0].values()), (RampKind::Diverging, &[0.0, 9.0][..]));
+        // Evenly spaced, the stops are still written with their values.
+        assert_eq!(serde_json::from_str::<CustomRamp>(&serde_json::to_string(&kind[0]).unwrap()).unwrap(), kind[0]);
+        let gmt = &read("0 10/20/30 200 10/20/30\n200 40/50/60 1500 40/50/60\n", Some("steps.cpt")).unwrap()[0];
+        assert_eq!(gmt.values(), [0.0, 200.0, 200.0, 1500.0]);
+
+        let many: String = (0..300).map(|i| format!("{i} {} 0 0\n", i % 256)).collect();
+        // Values of the data that it can't keep are a loss to say; numbers of another kind aren't.
+        for (none, file, loss) in [
+            ("0% 0 0 0\n100% 255 255 255\n", "percent.txt", false),
+            ("5 1 2 3\n", "one.txt", true),
+            ("5 1 1 1\n5 2 2 2\n", "one-value.txt", true),
+            (&many, "resampled.txt", true),
+            ("#\tRANGE = -8000/8000\n-1 0/0/0 1 9/9/9\n", "range.cpt", false),
+            ("INTERPOLATION:DISCRETE\n100,255,0,0,255,a\n200,0,255,0,255,b\n", "discrete.txt", true),
+            ("INTERPOLATION:EXACT\n100,255,0,0,255,a\n200,0,255,0,255,b\n", "exact.txt", true),
+            ("100 1 1 1\n200 2 2 2\ninf 3 3 3\n", "endless.txt", true),
+            ("# HARD_HINGE\n-1 0/0/0 1 9/9/9\n", "hinge.cpt", false),
+            // GMT starts it again past its ends, where a raster's stops hold the end colours.
+            ("# CYCLIC\n0 red 180 blue\n180 blue 360 red\n", "cyclic.cpt", true),
+            ("# CYCLIC\n# RANGE = 0/360\n0 red 1 blue\n", "cyclic-range.cpt", false),
+            ("# RANGE = 0/360\n# CYCLIC\n0 red 1 blue\n", "range-cyclic.cpt", false),
+        ] {
+            let (ramps, lost) = read_ramps_and_loss(none, Some(file), None, None, None).unwrap();
+            assert_eq!((ramps[0].values(), lost), (&[0.0; 0][..], loss), "{file}");
+        }
+        for (clean, file) in [("0 1 1 1\n9 2 2 2\n", "a.txt"), ("0 0/0/0 9 9/9/9\n", "a.cpt"), (&text, "relief.rgisramp")] {
+            assert!(!read_ramps_and_loss(clean, Some(file), None, None, None).unwrap().1, "{file}");
+        }
+        let qgis = "# QGIS Generated Color Map Export File\nINTERPOLATION:INTERPOLATED\n100,255,0,0,255,a\n200,0,255,0,255,b\n";
+        assert_eq!(read(qgis, Some("qgis.txt")).unwrap()[0].values(), [100.0, 200.0]);
+        // Words in a comment that aren't GMT's own keys change nothing.
+        for comment in ["Range of hills = high", "a cyclic palette"] {
+            assert_eq!(read(&format!("# {comment}\n0 0/0/0 9 9/9/9\n"), Some("a.cpt")).unwrap()[0].values(), [0.0, 9.0], "{comment}");
+        }
+        for bad in [
+            r##"{"name": "some", "stops": [{"pos": 0, "color": "#000000", "value": 1}, "#ffffff"]}"##,
+            r##"{"name": "down", "stops": [{"pos": 0, "color": "#000000", "value": 2}, {"pos": 1, "color": "#ffffff", "value": 1}]}"##,
+        ] {
+            assert!(read(bad, None).is_err(), "{bad}");
+        }
+    }
+
+    /// GMT blends a palette of the `hsv` model by hue, so a line from magenta to red goes through blue
+    /// and green: the ramp has the stops for it, at their own values. Lines of one colour stay
+    /// hard-edged.
+    #[test]
+    fn an_hsv_palette_is_blended_by_hue() {
+        let ramp = |text: &str| read(&format!("# COLOR_MODEL = hsv\n{text}"), Some("h.cpt")).unwrap().remove(0);
+        let rainbow = ramp("0 300-1-1 1500 0-1-1\n");
+        assert_eq!(hexes(&rainbow), ["#FF00FF", "#0000FF", "#00FFFF", "#00FF00", "#FFFF00", "#FF0000"]);
+        assert_eq!(rainbow.values(), [0.0, 300.0, 600.0, 900.0, 1200.0, 1500.0]);
+        assert_eq!(hexes(&ramp("0 300/1/1 1500 0/1/1\n")), hexes(&rainbow));
+        // Saturation and value change with the hue: still GMT's colour all along, within a rounding.
+        let (from, to) = ([210.0, 0.2, 0.9], [20.0, 1.0, 0.3]);
+        let mixed = ramp("0 210-0.2-0.9 1 20-1-0.3\n");
+        for i in 0..=200 {
+            let t = f64::from(i) / 200.0;
+            let hsv: Vec<f64> = from.iter().zip(to).map(|(a, b)| a + (b - a) * t).collect();
+            let (want, got) = (from_triplet(&hsv, true).unwrap(), sample(mixed.stops(), t));
+            assert!(
+                want.r().abs_diff(got.r()).max(want.g().abs_diff(got.g())).max(want.b().abs_diff(got.b())) <= 4,
+                "{t}: {want:?} {got:?}"
+            );
+        }
+        assert_eq!(ramp("0 120-1-1 200 120-1-1\n200 240-1-1 500 240-1-1\n").values(), [0.0, 200.0, 200.0, 500.0]);
+        assert_eq!(hexes(&ramp("0 0-1-1 1 0-0-1\n")), ["#FF0000", "#FFFFFF"], "one hue needs no more");
+        // Without the model, RGB blends it, and a hostile hue only ends the splitting.
+        assert_eq!(read("0 300-1-1 1500 0-1-1\n", Some("h.cpt")).unwrap()[0].stops().len(), 2);
+        for hue in ["1e300", "-1e9", "nan", "inf"] {
+            let _ = read(&format!("# COLOR_MODEL = hsv\n{}", format!("0 0/1/1 1 {hue}/1/1\n").repeat(5000)), Some("h.cpt"));
+        }
+    }
+
+    /// `HSV` alone says how the colours are written, and GMT blends them in RGB; `hsv` and `+HSV` blend
+    /// them by hue as well, however each is written.
+    #[test]
+    fn only_some_hsv_palettes_are_blended_by_hue() {
+        let ramp = |model: &str, line: &str| read(&format!("{model}\n{line}\n"), Some("h.cpt")).unwrap().remove(0);
+        let rainbow = ["#FF00FF", "#0000FF", "#00FFFF", "#00FF00", "#FFFF00", "#FF0000"];
+        for model in ["# COLOR_MODEL = hsv", "#COLOR_MODEL=hsv", "# COLOR_MODEL = +HSV"] {
+            // By name is how GMT's own rainbow.cpt has it.
+            for line in
+                ["0 magenta 1 red", "0 300-1-1 1 0-1-1", "0 #FF00FF 1 #FF0000", "0 magenta 1 0-1-1", "0 300-1-1 1 red", "0 300 1 1 1 0 1 1"]
+            {
+                assert_eq!(hexes(&ramp(model, line)), rainbow, "{model} {line}");
+            }
+        }
+        for model in ["# COLOR_MODEL = HSV", "# COLOR_MODEL = RGB", "# the hsv of a comment"] {
+            for line in ["0 magenta 1 red", "0 300-1-1 1 0-1-1"] {
+                assert_eq!(hexes(&ramp(model, line)), ["#FF00FF", "#FF0000"], "{model} {line}");
+            }
+        }
+        assert_eq!(hexes(&ramp("# COLOR_MODEL = HSV", "0 0-1-1 1 240-1-1")), ["#FF0000", "#0000FF"]);
+        // A hue past a turn is kept as written, and a grey or white has none to go through.
+        assert_eq!(hexes(&ramp("# COLOR_MODEL = hsv", "0 0-1-1 1 360-1-1")).len(), 7, "once around");
+        for white in ["white", "#FFFFFF", "255", "gray100"] {
+            assert_eq!(hexes(&ramp("# COLOR_MODEL = hsv", &format!("0 blue 1 {white}"))), ["#0000FF", "#FFFFFF"], "{white}");
+        }
+        for c in ["#000000", "#808080", "#FF0000", "#00FF00", "#0000FF", "#FF0080", "#123456", "#C9C7A0", "#4E7A52", "#F05A28"] {
+            let c = Rgba::from_hex(c).unwrap();
+            assert_eq!(from_triplet(&to_hsv(c), true), Some(c));
+        }
+    }
+
+    /// A raster's stops at a ramp's own values: blended, or stepped where the colours change at
+    /// once; what stops can't hold is refused, never approximated.
+    #[test]
+    fn stops_from_a_ramps_values() {
+        use crate::raster::RasterStops;
+        let stops = |text: &str, file: &str| RasterStops::from_ramp(&read(text, Some(file)).unwrap()[0]);
+        let (a, b, c) = (Rgba::rgb(1, 1, 1), Rgba::rgb(2, 2, 2), Rgba::rgb(3, 3, 3));
+        assert_eq!(stops("0 1 1 1\n756 2 2 2\n", "a.txt"), RasterStops::new(vec![(0.0, a), (756.0, b)], false));
+        let steps = "0 1/1/1 200 1/1/1\n200 2/2/2 500 2/2/2\n500 3/3/3 900 3/3/3\n";
+        assert_eq!(stops(steps, "a.cpt"), RasterStops::new(vec![(0.0, a), (200.0, b), (500.0, c)], true));
+        // A colour that only starts at the last value is kept.
+        assert_eq!(stops("0 1 1 1\n200 1 1 1\n200 2 2 2\n", "a.txt"), RasterStops::new(vec![(0.0, a), (200.0, b)], true));
+        let many: String = (0..65).map(|i| format!("{i} {i} 0 0\n")).collect();
+        for (bad, why) in [
+            ("0 1 1 1\n200 2 2 2\n200 3 3 3\n900 3 3 3\n", "blends"),
+            ("0 1 1 1\n0 2 2 2\n900 2 2 2\n", "first value"),
+            (&many, "not 65"),
+            ("0 1 1 1 0\n9 2 2 2 255\n", "opaque"),
+            // One that is never drawn, between two others at its value.
+            ("0 1 1 1\n5 1 1 1\n5 3 3 3 0\n5 2 2 2\n9 2 2 2\n", "opaque"),
+            ("0% 1 1 1\n100% 2 2 2\n", "no values of its own"),
+        ] {
+            let refused = stops(bad, "mine.txt").unwrap_err();
+            assert!(refused.contains(why) && refused.contains("'mine'"), "{refused}");
+        }
     }
 
     #[test]
