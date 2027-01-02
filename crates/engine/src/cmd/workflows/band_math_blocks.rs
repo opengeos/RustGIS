@@ -270,15 +270,7 @@ fn run(
     };
     let embedded_fits =
         in_blocks::holds(u64::from(w) * u64::from(h)) && embedded.checked_add(min_workspace).is_some_and(|need| need <= budget);
-    let (base, folder) = if embedded_fits {
-        (embedded, None)
-    } else {
-        let folder = folder.ok_or_else(budget_error)??;
-        (in_blocks::stream_peak(w, h, 1).saturating_add(strip), Some(folder))
-    };
-    let room = budget.checked_sub(base).ok_or_else(budget_error)?;
-    let _held = memory::Holding::of(base);
-    let mut job = Job { primary, extras, plan, params, room, notices: BlockRemaps::default(), outside: 0 };
+    let mut job = Job { primary, extras, plan, params, room: 0, notices: BlockRemaps::default(), outside: 0 };
     let template = primary.template(&name)?;
     let notes = || {
         let reads: Vec<_> = std::iter::once(primary).chain(sources).filter(|s| s.file.is_some()).map(|s| s.note.borrow().clone()).collect();
@@ -286,35 +278,73 @@ fn run(
         let (plain, losses) = gp::tiled_read_said(&reads, "its");
         plain.into_iter().map(Note::plain).chain(losses.into_iter().map(|loss| Note::loss(loss.code, loss.text))).collect::<Vec<_>>()
     };
-    let made = if let Some(folder) = folder {
+    let embedded_made = if embedded_fits {
+        let before: Vec<_> = std::iter::once(primary).chain(sources).map(|s| s.note.borrow().clone()).collect();
+        let attempt = (|| -> Result<Made, DataError> {
+            let room = budget.checked_sub(embedded).ok_or_else(|| DataError::of_conversion(budget_error()))?;
+            let _held = memory::Holding::of(embedded);
+            job.room = room;
+            let mut output = filled(w as usize, h as usize, rasterops::NODATA)?;
+            job.strips(|y, strip| {
+                let start = y as usize * w as usize;
+                let dest = output.get_mut(start..start + strip.len()).ok_or_else(invalid_window)?;
+                dest.copy_from_slice(strip);
+                Ok(())
+            })?;
+            let output = Raster::new(
+                &name,
+                w,
+                h,
+                vec![output],
+                primary.transform,
+                primary.raster.crs,
+                template.nodata,
+                template.color.clone(),
+                "Float32",
+            )?;
+            let notes = notes();
+            made_then(
+                output,
+                None,
+                Some(Box::new(move |s, _| {
+                    for note in notes {
+                        s.say(note);
+                    }
+                })),
+            )
+            .map_err(DataError::of_conversion)
+        })();
+        match attempt {
+            Ok(made) => Some(made),
+            Err(e) if ErrorCode::from_message(&e.to_string()) == Some(ErrorCode::MemoryBudgetExceeded) && folder.is_some() => {
+                // Any block whose actual source window exceeds the remaining embedded room falls
+                // back cleanly to linked output when file output is admitted.
+                for (source, note) in std::iter::once(primary).chain(sources).zip(before) {
+                    *source.note.borrow_mut() = note;
+                }
+                job.notices = BlockRemaps::default();
+                job.outside = 0;
+                None
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    } else {
+        None
+    };
+    let made = if let Some(made) = embedded_made {
+        made
+    } else {
+        let folder = folder.ok_or_else(budget_error)??;
+        let base = in_blocks::stream_peak(w, h, 1).saturating_add(strip);
+        let room = budget.checked_sub(base).ok_or_else(budget_error)?;
+        let _held = memory::Holding::of(base);
+        job.room = room;
         let (dest, staged, (_, overview)) = in_blocks::write_new(&folder, &name, |sink| {
             let mut writer = in_blocks::stream(&template, w, h, cogwrite::Samples::Floats, sink)?;
             job.strips(|_, strip| control::uncounted(|| writer.put_bands(&[strip])))?;
             writer.finish()
         })?;
         in_blocks::file_layer(name, &dest, staged, overview, "calculated in blocks at full resolution", notes())?
-    } else {
-        let mut output = filled(w as usize, h as usize, rasterops::NODATA).map_err(|e| e.to_string())?;
-        job.strips(|y, strip| {
-            let start = y as usize * w as usize;
-            let dest = output.get_mut(start..start + strip.len()).ok_or_else(invalid_window)?;
-            dest.copy_from_slice(strip);
-            Ok(())
-        })
-        .map_err(|e| e.to_string())?;
-        let output =
-            Raster::new(&name, w, h, vec![output], primary.transform, primary.raster.crs, template.nodata, template.color, "Float32")
-                .map_err(|e| e.to_string())?;
-        let notes = notes();
-        made_then(
-            output,
-            None,
-            Some(Box::new(move |s, _| {
-                for note in notes {
-                    s.say(note);
-                }
-            })),
-        )?
     };
     if job.outside > 0 {
         let layers = job.extras.iter().filter(|e| e.projection.is_some()).map(|e| e.layer).collect::<Vec<_>>().join(" or ");
@@ -575,4 +605,36 @@ fn band_math_blocks_fall_back_to_linked_only_when_admitted() {
         assert_eq!((output.width, output.height), (side, side));
         assert!(output.bands[0].data.iter().all(|&value| value == 14.0));
     }
+
+    // With two overview-backed TIFFs offset by a quarter pixel and bilinear resampling, an 85 MiB
+    // budget passes the upfront embedded check (~12 MiB estimate + 68 MiB embedded) while the
+    // actual halo spans four source tiles (~24 MiB). Falling back to linked output succeeds.
+    let offset_path = dir.0.join("offset.tif");
+    let offset_grid = GeoTransform { origin_x: 10.0 - 0.000025, origin_y: 46.0 + 0.000025, pixel_width: 0.0001, pixel_height: -0.0001 };
+    let offset_raster = Raster::new(
+        "offset",
+        side,
+        side,
+        vec![vec![5.0; (side * side) as usize]],
+        offset_grid,
+        Crs::LonLat,
+        None,
+        ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
+    cogwrite::write_file(&offset_raster, 0, &offset_path).unwrap();
+    let held = crate::cmd::raster::HELD_WHOLE.with(|limit| limit.replace(Some(1_100_000)));
+    let added = s.run("layer.addData", &json!({"path":offset_path,"name":"offset"}));
+    crate::cmd::raster::HELD_WHOLE.with(|limit| limit.set(held));
+    added.unwrap();
+    let params =
+        json!({"layer":"primary","function":"bandMath","expression":"b1 + 'offset'","resampling":"bilinear","name":"result_offset"});
+    let budget = in_blocks::AFFORDS.with(|limit| limit.replace(Some(85u64 << 20)));
+    let made = s.run("raster.function", &params);
+    in_blocks::AFFORDS.with(|limit| limit.set(budget));
+    let made = made.unwrap();
+    let output = rustgis_data::raster::read_path(Path::new(made["path"].as_str().unwrap())).unwrap();
+    assert_eq!((output.width, output.height), (side, side));
+    assert_eq!(output.value(0, 10, 10), Some(12.0));
 }
