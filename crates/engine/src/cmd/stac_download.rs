@@ -162,8 +162,8 @@ mod desktop {
         }
     }
 
-    /// The files and folders one run made, taken away again unless it finishes: a cancelled export
-    /// leaves nothing behind.
+    /// On cancellation or failure, cleanup is best effort. Keep claimed downloads and
+    /// leave the file in place if ownership or exclusive access cannot be established.
     #[derive(Default)]
     struct Made {
         files: Vec<PathBuf>,
@@ -173,10 +173,8 @@ mod desktop {
 
     impl Drop for Made {
         fn drop(&mut self) {
-            // A file another run reused, which its list may name, is left (#4795); once the runs
-            // using it are taken back too, the last one removes it.
             for file in &self.files {
-                claims::remove_unheld(file);
+                claims::finish(file, true);
             }
             // Only an empty folder is removed.
             for folder in &self.folders {
@@ -191,6 +189,8 @@ mod desktop {
     /// reused is never removed by a cleanup, though every run that used it is taken back.
     mod claims {
         use std::collections::HashMap;
+        use std::fs;
+        use std::io::ErrorKind;
         use std::path::{Path, PathBuf};
         use std::sync::{Mutex, MutexGuard};
 
@@ -204,7 +204,16 @@ mod desktop {
             live: usize,
             /// A finished run's list may name it: it stays.
             kept: bool,
+            /// Even a maker on a volume without locks owns the local name until it finishes.
+            maker: Option<Maker>,
         }
+
+        enum Maker {
+            Reserved(Pending),
+            Unlocked,
+        }
+
+        type Lock = fn(&fs::File) -> Result<(), fs::TryLockError>;
 
         static CLAIMED: Mutex<Option<HashMap<PathBuf, Hold>>> = Mutex::new(None);
 
@@ -224,26 +233,359 @@ mod desktop {
                 .unwrap_or_else(|| path.to_path_buf())
         }
 
-        /// Removes `file`, which a run taken back made, unless a run holds it. A held file stays: even
-        /// when the runs holding it are taken back too, nothing is removed that a run other than its
-        /// maker may have listed, at the cost of a file left behind. The claims stay locked from the
-        /// look to the removal, so none is taken between.
-        pub(super) fn remove_unheld(file: &Path) {
-            let mut held = held();
-            match held.as_mut().and_then(|map| map.get_mut(&key(file))) {
-                Some(_) => {}
-                None => {
-                    let _ = std::fs::remove_file(file);
+        /// A temporary claim beside a newly published asset (#4694). Each publisher makes its
+        /// own before linking the file, so a competing or interrupted one doesn't reserve the
+        /// asset name. Only the publisher that wins the link can take the asset back.
+        struct Pending {
+            dir: PathBuf,
+            /// Unique to this publication, including when recovering a previous slot.
+            ticket: [u8; 24],
+            /// Held only until publication, then reacquired briefly to finish.
+            lease: Option<fs::File>,
+            /// A list may name this path via a different marker.
+            protected: bool,
+        }
+
+        impl Pending {
+            const OWNER: &[u8] = b"RustGIS stac.download v1\n";
+
+            /// Bound the directory work during both recovery and retirement.
+            const MAX_ENTRIES: usize = 1024;
+
+            /// Bound the lookups per asset, independent of the number of files in the folder.
+            fn paths(asset: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+                (0..8).map(|slot| {
+                    let mut name = std::ffi::OsString::from(".");
+                    name.push(asset.file_name().unwrap_or_default());
+                    name.push(format!(".rustgis-download-{slot}"));
+                    asset.with_file_name(name)
+                })
+            }
+
+            /// The lease serializes publication, recovery and retirement. Once linked, the
+            /// ticket identifies the maker without an open handle per downloaded asset.
+            fn reserve(asset: &Path, lock: Lock) -> std::io::Result<Option<Self>> {
+                use std::io::Write;
+                let mut ticket = [0; 24];
+                ticket[..8].copy_from_slice(b"RGISv2: ");
+                getrandom::fill(&mut ticket[8..]).map_err(|e| std::io::Error::other(e.to_string()))?;
+                for path in Self::paths(asset) {
+                    match fs::create_dir(&path) {
+                        Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                        result => result?,
+                    }
+                    let lease = path.join("publishing");
+                    let mut file = fs::File::create_new(&lease).inspect_err(|_| {
+                        let _ = fs::remove_dir(&path);
+                    })?;
+                    let owner = path.join("owner");
+                    if let Err(error) = lock(&file) {
+                        drop(file);
+                        fs::remove_file(lease)?;
+                        fs::remove_dir(path)?;
+                        // A volume without locks can still publish. Without proof of exclusive
+                        // access we must leave the completed file in place on cancellation.
+                        return match error {
+                            fs::TryLockError::Error(_) => Ok(None),
+                            fs::TryLockError::WouldBlock => Err(ErrorKind::WouldBlock.into()),
+                        };
+                    }
+                    let init = (|| {
+                        file.write_all(&ticket)?;
+                        let mut f = fs::File::create_new(&owner)?;
+                        f.write_all(Self::OWNER).inspect_err(|_| {
+                            let _ = fs::remove_file(&owner);
+                        })
+                    })();
+                    if let Err(e) = init {
+                        drop(file);
+                        let _ = fs::remove_file(lease);
+                        let _ = fs::remove_dir(path);
+                        return Err(e);
+                    }
+                    return Ok(Some(Self { dir: path, ticket, lease: Some(file), protected: false }));
+                }
+                // A missing asset frees its slot for recovery. Changing the ticket
+                // prevents even a live former maker from taking back its replacement.
+                // Keep any reuse claims in force for cancellation.
+                for path in Self::paths(asset) {
+                    if path.symlink_metadata().is_ok_and(|m| m.is_dir())
+                        && let Some((mut file, _)) = Self::publication_lock(&path)
+                        && Self::owner(&path, false).is_ok_and(|owner| owner.is_some())
+                        && matches!(asset.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
+                        && Self::recoverable(&path).unwrap_or(false)
+                    {
+                        use std::io::Seek;
+                        file.rewind()?;
+                        file.write_all(&ticket)?;
+                        return Ok(Some(Self { dir: path, ticket, lease: Some(file), protected: false }));
+                    }
+                }
+                if asset.symlink_metadata().is_ok() {
+                    return Err(ErrorKind::AlreadyExists.into());
+                }
+                Err(std::io::Error::other("no free download marker for this asset"))
+            }
+
+            /// Check the handle after taking the lock. The slot may have been retired and
+            /// recreated after open. Old, empty reservations have no ticket.
+            fn publication_lock(dir: &Path) -> Option<(fs::File, [u8; 24])> {
+                use std::io::Read;
+                let lease = dir.join("publishing");
+                if !lease.symlink_metadata().ok()?.is_file() {
+                    return None;
+                }
+                let mut file = pin(&lease, true).ok()?;
+                file.try_lock().ok()?;
+                if !still_here(&file, &lease) {
+                    return None;
+                }
+                let mut ticket = [0; 24];
+                match file.metadata().ok()?.len() {
+                    0 => {}
+                    24 => {
+                        file.read_exact(&mut ticket).ok()?;
+                        if !ticket.starts_with(b"RGISv2: ") {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+                Some((file, ticket))
+            }
+
+            /// With the publication lock held, accept only our two files and empty claims.
+            /// Unfamiliar contents or an unreadable entry rule out recovery.
+            fn recoverable(dir: &Path) -> std::io::Result<bool> {
+                for (i, entry) in fs::read_dir(dir)?.enumerate() {
+                    if i >= Self::MAX_ENTRIES {
+                        return Ok(false);
+                    }
+                    let entry = entry?;
+                    match entry.file_name().to_str() {
+                        Some("owner" | "publishing") => continue,
+                        Some(name)
+                            if Reuses::is_claim(name) && entry.file_type()?.is_dir() && fs::read_dir(entry.path())?.next().is_none() => {}
+                        _ => return Ok(false),
+                    }
+                }
+                Ok(true)
+            }
+
+            fn unused(dir: &Path) -> bool {
+                fs::read_dir(dir).is_ok_and(|mut entries| {
+                    entries.all(|entry| entry.is_ok_and(|e| matches!(e.file_name().to_str(), Some("owner" | "publishing"))))
+                })
+            }
+
+            fn publish(staged: &Path, asset: &Path, lock: Lock) -> std::io::Result<Maker> {
+                let pending = Self::reserve(asset, lock)?;
+                // A previous maker in another slot may still cancel after its asset was
+                // deleted. Protect the replacement before linking it. On a lost race these
+                // temporary claims go away and the winner is claimed as an ordinary reuse.
+                let mut older = Self::protect(asset, pending.as_ref())?;
+                if let Err(e) = fs::hard_link(staged, asset) {
+                    // Keep the rename fallback on file systems without links, only for an absent entry.
+                    if e.kind() == ErrorKind::AlreadyExists
+                        || !matches!(asset.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
+                    {
+                        return Err(e);
+                    }
+                    fs::rename(staged, asset)?;
+                }
+                older.claims.clear();
+                let Some(mut pending) = pending else { return Ok(Maker::Unlocked) };
+                pending.protected = older.protected;
+                drop(pending.lease.take());
+                Ok(Maker::Reserved(pending))
+            }
+
+            fn owner(dir: &Path, exclusive: bool) -> std::io::Result<Option<fs::File>> {
+                use std::io::Read;
+                let path = dir.join("owner");
+                if !dir.symlink_metadata()?.is_dir() || !path.symlink_metadata()?.is_file() {
+                    return Ok(None);
+                }
+                // Exclusive locks on NFS need a writable file. Reusers only take shared locks.
+                let mut file = fs::OpenOptions::new().read(true).write(exclusive).open(path)?;
+                let mut bytes = Vec::new();
+                file.by_ref().take(Self::OWNER.len() as u64 + 1).read_to_end(&mut bytes)?;
+                Ok((bytes == Self::OWNER).then_some(file))
+            }
+
+            /// A maker can finish between any two calls here. Once its marker is gone, only
+            /// the asset matters: the caller checks it again before reporting a reuse.
+            fn protect(asset: &Path, local: Option<&Self>) -> std::io::Result<Reuses> {
+                let mut reuses = Reuses::default();
+                for dir in Self::paths(asset) {
+                    if local.is_some_and(|p| p.dir == dir) {
+                        continue;
+                    }
+                    match reuses.take(&dir, local.is_some()) {
+                        // macOS can also return EINVAL when a successful maker moves the
+                        // directory during claim creation. Ignore only a vanished marker.
+                        Err(e)
+                            if e.kind() == ErrorKind::NotFound
+                                || matches!(dir.symlink_metadata(), Err(gone) if gone.kind() == ErrorKind::NotFound) =>
+                        {
+                            continue;
+                        }
+                        result => result?,
+                    }
+                }
+                Ok(reuses)
+            }
+
+            /// A previous maker must never remove a new maker's file or retire its marker.
+            fn lock_ours(&mut self) -> Option<fs::File> {
+                if let Some(file) = self.lease.take() {
+                    return Some(file);
+                }
+                let (file, ticket) = Self::publication_lock(&self.dir)?;
+                (ticket == self.ticket).then_some(file)
+            }
+
+            fn cancel(mut self, asset: &Path) {
+                if self.protected {
+                    return;
+                }
+                let Some(file) = self.lock_ours() else { return };
+                self.lease = Some(file);
+                let Ok(Some(owner)) = Self::owner(&self.dir, true) else { return };
+                if owner.try_lock().is_ok() && Self::unused(&self.dir) {
+                    let _ = fs::remove_file(asset);
                 }
             }
         }
 
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                let Some(file) = self.lock_ours() else { return };
+                // Keep the ticket until the whole directory moves. An extra byte blocks recovery
+                // while the Windows handle is closed. Reusing a slot then could move a live maker.
+                let retiring = self.ticket.len() as u64 + 1;
+                if !Self::owner(&self.dir, false).is_ok_and(|o| o.is_some()) || file.set_len(retiring).is_err() {
+                    return;
+                }
+                drop(file);
+                let id: String = self.ticket.iter().skip(8).map(|b| format!("{b:02x}")).collect();
+                let done = self.dir.with_file_name(format!(".rustgis-download-{id}.done"));
+                if matches!(done.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound) && fs::rename(&self.dir, &done).is_ok() {
+                    let _ = fs::remove_file(done.join("publishing"));
+                    let _ = fs::remove_file(done.join("owner"));
+                    // A reuser may have started creating its empty claim just before the
+                    // rename. Check once more for a late arrival, within the same entry budget.
+                    let mut left = Self::MAX_ENTRIES;
+                    for _ in 0..2 {
+                        let Ok(entries) = fs::read_dir(&done) else { break };
+                        for entry in entries.take(left) {
+                            left -= 1;
+                            if let Ok(entry) = entry
+                                && entry.file_name().to_str().is_some_and(Reuses::is_claim)
+                            {
+                                let _ = fs::remove_dir(entry.path());
+                            }
+                        }
+                        if !matches!(fs::remove_dir(&done), Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty) || left == 0 {
+                            break;
+                        }
+                    }
+                } else {
+                    // A failed rename must leave an idle slot. Only this retiring maker can
+                    // release it. Keep every existing claim and refuse an unfamiliar ticket.
+                    use std::io::Read;
+                    let path = self.dir.join("publishing");
+                    let mut ticket = [0; 24];
+                    if path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == retiring)
+                        && let Ok(mut file) = pin(&path, true)
+                        && file.read_exact(&mut ticket).is_ok()
+                        && ticket == self.ticket
+                        && still_here(&file, &path)
+                    {
+                        let _ = file.set_len(0);
+                    }
+                }
+            }
+        }
+
+        /// Each reuser withdraws just its own claims on failure. A successful run leaves
+        /// them until the maker finishes, even when the reuser's process exits first.
+        #[derive(Default)]
+        struct Reuses {
+            claims: Vec<PathBuf>,
+            protected: bool,
+        }
+
+        impl Reuses {
+            fn is_claim(name: &str) -> bool {
+                name.strip_prefix("keep-").is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            }
+
+            fn take(&mut self, dir: &Path, replacing: bool) -> std::io::Result<()> {
+                let Some(owner) = Pending::owner(dir, false)? else { return Ok(()) };
+                // Even an abandoned slot can have a claim from a completed list.
+                // Inspect it before making our own temporary claim.
+                if replacing && !Pending::unused(dir) {
+                    self.protected = true;
+                }
+                // Only old, empty leases without a live lock are known to be abandoned.
+                if dir.join("publishing").symlink_metadata().is_ok_and(|m| m.len() == 0)
+                    && Pending::publication_lock(dir).is_some_and(|(_, ticket)| ticket == [0; 24])
+                {
+                    return Ok(());
+                }
+                owner.try_lock_shared().map_err(|e| match e {
+                    std::fs::TryLockError::WouldBlock => std::io::Error::other("a download is being cancelled: try again"),
+                    std::fs::TryLockError::Error(e) => e,
+                })?;
+                let mut id = [0; 16];
+                getrandom::fill(&mut id).map_err(|e| std::io::Error::other(e.to_string()))?;
+                let keep = dir.join(format!("keep-{:032x}", u128::from_le_bytes(id)));
+                fs::create_dir(&keep)?;
+                self.claims.push(keep);
+                Ok(())
+            }
+        }
+
+        impl Drop for Reuses {
+            fn drop(&mut self) {
+                for claim in &self.claims {
+                    if claim.parent().is_some_and(|dir| dir.symlink_metadata().is_ok_and(|m| m.is_dir())) {
+                        let _ = fs::remove_dir(claim);
+                    }
+                }
+            }
+        }
+
+        /// Local claims and duplicate items stay under the same lock. A second process claims
+        /// the file on disk instead, so even a finished list in that process is protected.
+        pub(super) fn finish(file: &Path, cancelled: bool) {
+            let mut held = held();
+            let key = key(file);
+            let map = held.get_or_insert_with(HashMap::new);
+            if let Some(h) = map.get_mut(&key)
+                && (h.kept || h.live > 0)
+            {
+                h.maker = None;
+                return;
+            }
+            let maker = map.remove(&key).and_then(|h| h.maker);
+            // Only a reservation lets us check other processes' claims before deleting.
+            if cancelled && let Some(Maker::Reserved(pending)) = maker {
+                pending.cancel(file);
+            }
+        }
+
         /// A run's use of a file already there.
-        pub(super) struct Claim(Option<(PathBuf, u64)>);
+        pub(super) struct Claim {
+            local: Option<(PathBuf, u64)>,
+            other_processes: Reuses,
+        }
 
         impl Claim {
-            /// Claims `path` when it is a file there now; `None` when it isn't.
-            pub(super) fn take(path: &Path) -> Option<Claim> {
+            /// Claims the file at this path, if present. A busy cancellation or a
+            /// failure to secure a stable claim returns a retryable error.
+            pub(super) fn take(path: &Path) -> Result<Option<Claim>, String> {
                 take_locked(&mut held(), path)
             }
 
@@ -251,7 +593,8 @@ mod desktop {
             /// now, even when it is not the one claimed: it was deleted and made again meanwhile, and
             /// the list names the path.
             pub(super) fn keep(mut self) {
-                let Some((path, id)) = self.0.take() else { return };
+                self.other_processes.claims.clear();
+                let Some((path, id)) = self.local.take() else { return };
                 let mut held = held();
                 let map = held.get_or_insert_with(HashMap::new);
                 match map.get_mut(&path) {
@@ -274,20 +617,70 @@ mod desktop {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         }
 
-        /// [`Claim::take`] with the claims already locked.
-        fn take_locked(held: &mut Option<HashMap<PathBuf, Hold>>, path: &Path) -> Option<Claim> {
-            if !path.is_file() {
-                // A claim on a file since deleted is stale: what is made there next is its maker's.
-                if let Some(map) = held.as_mut() {
-                    map.remove(&key(path));
-                }
-                return None;
+        /// Keep the file open across the marker scan. Windows denies delete and rename
+        /// until the handle closes. On Unix the open file keeps its inode from being reused.
+        fn pin(path: &Path, write: bool) -> std::io::Result<fs::File> {
+            let mut options = fs::OpenOptions::new();
+            options.read(true).write(write);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // FILE_SHARE_READ | FILE_SHARE_WRITE
+                options.share_mode(3);
             }
-            let key = key(path);
-            let hold =
-                held.get_or_insert_with(HashMap::new).entry(key.clone()).or_insert_with(|| Hold { id: next_id(), ..Hold::default() });
-            hold.live += 1;
-            Some(Claim(Some((key, hold.id))))
+            options.open(path)
+        }
+
+        fn still_here(file: &fs::File, path: &Path) -> bool {
+            let (Ok(open), Ok(now)) = (file.metadata(), path.metadata()) else { return false };
+            if !open.is_file() || !now.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                open.dev() == now.dev() && open.ino() == now.ino()
+            }
+            #[cfg(not(unix))]
+            {
+                cfg!(windows)
+            }
+        }
+
+        /// [`Claim::take`] with the claims already locked.
+        fn take_locked(held: &mut Option<HashMap<PathBuf, Hold>>, path: &Path) -> Result<Option<Claim>, String> {
+            if !path.is_file() {
+                // Forget stale claims, but a missing or inaccessible file cannot release a live
+                // maker's marker. Only the maker may decide whether to take its file back.
+                if let Some(map) = held.as_mut() {
+                    let key = key(path);
+                    if map.get(&key).is_some_and(|h| h.maker.is_none()) {
+                        map.remove(&key);
+                    }
+                }
+                return Ok(None);
+            }
+            // If another process replaced the file during the scan, release these
+            // claims and try once more against the replacement's own markers.
+            for _ in 0..2 {
+                let file = match pin(path, false) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(format!("{}: cannot check the download: {e}", path.display())),
+                };
+                let key = key(path);
+                let map = held.get_or_insert_with(HashMap::new);
+                // Another process can recover even our local maker's slot after external
+                // deletion. Scan every slot when reusing the file now at this path.
+                let reuses = Pending::protect(path, None).map_err(|e| format!("{}: cannot keep the download: {e}", path.display()))?;
+                if !still_here(&file, path) {
+                    continue;
+                }
+                let hold = map.entry(key.clone()).or_insert_with(|| Hold { id: next_id(), ..Hold::default() });
+                hold.live += 1;
+                return Ok(Some(Claim { local: Some((key, hold.id)), other_processes: reuses }));
+            }
+            Err(format!("{} changed during the download: try again", path.display()))
         }
 
         /// What putting a downloaded file in its place came to.
@@ -305,38 +698,49 @@ mod desktop {
         /// in the moment between the look and the rename is not guarded against. A file
         /// there is claimed as a reused one is, and `staged` removed.
         pub(super) fn publish(staged: &Path, path: &Path) -> Result<Published, String> {
+            publish_with(staged, path, fs::File::try_lock)
+        }
+
+        pub(super) fn publish_with(staged: &Path, path: &Path, lock: Lock) -> Result<Published, String> {
             let mut held = held();
-            let there = path.symlink_metadata().is_ok();
-            let linked = if there { Err(std::io::ErrorKind::AlreadyExists.into()) } else { std::fs::hard_link(staged, path) };
-            match linked {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(staged);
-                    return Ok(Published::Made);
+            let attempt = match path.symlink_metadata() {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    // A live maker still finishes by path. Never replace its hold.
+                    if held.as_ref().and_then(|map| map.get(&key(path))).is_some_and(|h| h.maker.is_some()) {
+                        Err(std::io::Error::other("another download still owns this name: retry when it finishes"))
+                    } else {
+                        Pending::publish(staged, path, lock)
+                    }
                 }
-                // A file system without links: renamed, the look above having found nothing there.
-                Err(e) if !there && e.kind() != std::io::ErrorKind::AlreadyExists => {
-                    return std::fs::rename(staged, path).map(|()| Published::Made).map_err(|e| {
-                        let _ = std::fs::remove_file(staged);
-                        format!("{}: {e}", path.display())
-                    });
+                Err(e) => Err(e),
+                Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+            };
+            let _ = fs::remove_file(staged);
+            match attempt {
+                Ok(maker) => {
+                    // A reuser may already have kept this path while we were fetching.
+                    let hold =
+                        held.get_or_insert_with(HashMap::new).entry(key(path)).or_insert_with(|| Hold { id: next_id(), ..Hold::default() });
+                    hold.maker = Some(maker);
+                    Ok(Published::Made)
                 }
-                _ => {}
-            }
-            let _ = std::fs::remove_file(staged);
-            match take_locked(&mut held, path) {
-                Some(claim) => Ok(Published::Reused(claim)),
-                None => Err(format!("{} already exists and is not a regular file", path.display())),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => take_locked(&mut held, path)?
+                    .map(Published::Reused)
+                    .ok_or_else(|| format!("{} is busy or isn't a regular file", path.display())),
+                Err(e) => Err(format!("{}: {e}", path.display())),
             }
         }
 
         impl Drop for Claim {
             fn drop(&mut self) {
-                let Some((path, id)) = self.0.take() else { return };
+                let Some((path, id)) = self.local.take() else { return };
                 let mut held = held();
+                // While locked: a maker cancelled next must not find a claim nobody holds any more.
+                self.other_processes = Reuses::default();
                 let Some(map) = held.as_mut() else { return };
                 if let Some(hold) = map.get_mut(&path).filter(|hold| hold.id == id) {
                     hold.live = hold.live.saturating_sub(1);
-                    if hold.live == 0 && !hold.kept {
+                    if hold.live == 0 && !hold.kept && hold.maker.is_none() {
                         map.remove(&path);
                     }
                 }
@@ -572,7 +976,9 @@ mod desktop {
             }
         }
         // Finished: what it made stays, and what it reused stays claimed.
-        made.files.clear();
+        for file in made.files.drain(..) {
+            claims::finish(&file, false);
+        }
         made.folders.clear();
         kept.into_iter().for_each(|(_, claim)| claim.keep());
         let mut notes = Notes::new();
@@ -748,7 +1154,7 @@ mod desktop {
         let (name, cut) = file_name(&item.id, &href, &media);
         let path = folder.join(&name);
         let entry = list_entry(&item, &key, &media, &name);
-        if let Some(claim) = claims::Claim::take(&path) {
+        if let Some(claim) = claims::Claim::take(&path).map_err(fail)? {
             return Ok((path, Some(claim), cut, entry));
         }
         // Refuse a dangling symlink or directory rather than writing through or removing it on cancel.
@@ -2129,29 +2535,41 @@ mod desktop {
         fn a_file_another_run_reused_stays_when_its_maker_is_taken_back() {
             let dir = Folder::new("claims");
             let (mine, theirs) = (dir.0.join("mine.tif"), dir.0.join("theirs.tif"));
-            std::fs::write(&mine, "a").unwrap();
-            std::fs::write(&theirs, "b").unwrap();
-            let claim = claims::Claim::take(&theirs).unwrap();
-            assert!(claims::Claim::take(&dir.0.join("absent.tif")).is_none());
+            let publish = |path: &Path, text: &str| {
+                let staged = dir.0.join("asset.part");
+                std::fs::write(&staged, text).unwrap();
+                assert!(matches!(claims::publish(&staged, path), Ok(claims::Published::Made)));
+            };
+            publish(&mine, "a");
+            publish(&theirs, "b");
+            let claim = claims::Claim::take(&theirs).unwrap().unwrap();
+            assert!(claims::Claim::take(&dir.0.join("absent.tif")).unwrap().is_none());
             drop(Made { files: vec![mine.clone(), theirs.clone()], folders: Vec::new() });
             assert!(!mine.exists() && theirs.exists(), "the claimed file stays");
-            // A claim given up (its run taken back too) lets the next take-back remove it.
+            drop(claim);
+            // A second cleanup no longer has the maker's marker and must leave the file alone.
+            claims::finish(&theirs, true);
+            assert!(theirs.exists());
+            std::fs::remove_file(&theirs).unwrap();
+            // A claim given up before the maker cancels lets that maker take its file back.
+            publish(&theirs, "b");
+            let claim = claims::Claim::take(&theirs).unwrap().unwrap();
             drop(claim);
             drop(Made { files: vec![theirs.clone()], folders: Vec::new() });
             assert!(!theirs.exists());
             // A claim kept on a file since deleted is forgotten: a file made there next is its maker's.
             std::fs::write(&theirs, "b").unwrap();
-            claims::Claim::take(&theirs).unwrap().keep();
+            claims::Claim::take(&theirs).unwrap().unwrap().keep();
             std::fs::remove_file(&theirs).unwrap();
-            assert!(claims::Claim::take(&theirs).is_none());
-            std::fs::write(&theirs, "c").unwrap();
+            assert!(claims::Claim::take(&theirs).unwrap().is_none());
+            publish(&theirs, "c");
             drop(Made { files: vec![theirs.clone()], folders: Vec::new() });
             assert!(!theirs.exists());
             // Its maker taken back, then the run that reused it: it stays, as a run other than its
             // maker may have listed it, and nothing here is removed through a path it didn't make.
             let orphaned = dir.0.join("orphaned.tif");
-            std::fs::write(&orphaned, "o").unwrap();
-            let reused = claims::Claim::take(&orphaned).unwrap();
+            publish(&orphaned, "o");
+            let reused = claims::Claim::take(&orphaned).unwrap().unwrap();
             drop(Made { files: vec![orphaned.clone()], folders: Vec::new() });
             drop(reused);
             assert!(orphaned.exists());
@@ -2160,21 +2578,21 @@ mod desktop {
             // leaves what C's finished list names.
             let again = dir.0.join("again.tif");
             std::fs::write(&again, "1").unwrap();
-            let a = claims::Claim::take(&again).unwrap();
+            let a = claims::Claim::take(&again).unwrap().unwrap();
             std::fs::remove_file(&again).unwrap();
-            assert!(claims::Claim::take(&again).is_none());
-            std::fs::write(&again, "2").unwrap();
-            let c = claims::Claim::take(&again).unwrap();
+            assert!(claims::Claim::take(&again).unwrap().is_none());
+            publish(&again, "2");
+            let c = claims::Claim::take(&again).unwrap().unwrap();
             drop(a);
             c.keep();
             drop(Made { files: vec![again.clone()], folders: Vec::new() });
             assert!(again.exists(), "named by a finished run's list");
             // One file reached by two spellings of its folder is one claim.
             let spelled = dir.0.join("spelled.tif");
-            std::fs::write(&spelled, "s").unwrap();
+            publish(&spelled, "s");
             std::fs::create_dir_all(dir.0.join("sub")).unwrap();
             let other = dir.0.join("sub").join("..").join("spelled.tif");
-            let (one, two) = (claims::Claim::take(&spelled).unwrap(), claims::Claim::take(&other).unwrap());
+            let (one, two) = (claims::Claim::take(&spelled).unwrap().unwrap(), claims::Claim::take(&other).unwrap().unwrap());
             two.keep();
             drop(Made { files: vec![spelled.clone()], folders: Vec::new() });
             drop(one);
@@ -2189,21 +2607,397 @@ mod desktop {
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "one");
             assert!(!first.exists() && !second.exists());
             drop(reused);
+            claims::finish(&target, false);
             // A run that kept a claim on a file deleted and made again protects the new one.
             let renewed = dir.0.join("renewed.tif");
             std::fs::write(&renewed, "1").unwrap();
-            let b = claims::Claim::take(&renewed).unwrap();
+            let b = claims::Claim::take(&renewed).unwrap().unwrap();
             std::fs::remove_file(&renewed).unwrap();
-            assert!(claims::Claim::take(&renewed).is_none());
-            std::fs::write(&renewed, "2").unwrap();
+            assert!(claims::Claim::take(&renewed).unwrap().is_none());
+            publish(&renewed, "2");
             b.keep();
             drop(Made { files: vec![renewed.clone()], folders: Vec::new() });
             assert!(renewed.exists(), "named by B's finished list");
             // One kept (its run finished) stays claimed.
-            std::fs::write(&theirs, "b").unwrap();
-            claims::Claim::take(&theirs).unwrap().keep();
+            publish(&theirs, "b");
+            claims::Claim::take(&theirs).unwrap().unwrap().keep();
             drop(Made { files: vec![theirs.clone()], folders: Vec::new() });
             assert!(theirs.exists());
+        }
+
+        /// Claims on an existing file keep naming the path after an external removal and replacement
+        /// published during another fetch, even when the missing path was never taken again.
+        #[test]
+        fn cancelling_a_replacement_preserves_local_kept_and_live_claims_after_external_removal() {
+            let dir = Folder::new("local-claims-replacement");
+            for keep in [false, true] {
+                let asset = dir.0.join(if keep { "kept.tif" } else { "live.tif" });
+                let staged = dir.0.join("tile.part");
+                std::fs::write(&asset, "existing").unwrap();
+                let claim = claims::Claim::take(&asset).unwrap().unwrap();
+                let _live = if keep {
+                    claim.keep();
+                    None
+                } else {
+                    Some(claim)
+                };
+
+                // A fetch started before the reuse. The maker never saw a missing file
+                // through Claim::take, which would have forgotten the old claim.
+                std::fs::write(&staged, "replacement").unwrap();
+                std::fs::remove_file(&asset).unwrap();
+                assert!(matches!(claims::publish(&staged, &asset), Ok(claims::Published::Made)));
+                claims::finish(&asset, true);
+                assert_eq!(std::fs::read(&asset).unwrap(), b"replacement");
+            }
+        }
+
+        /// An idle v1 marker can still carry a kept path claim while a replacement uses another slot.
+        #[test]
+        fn cancelling_a_replacement_preserves_an_idle_claim_in_another_slot() {
+            let dir = Folder::new("idle-claim-replacement");
+            let asset = dir.0.join("tile.tif");
+            let staged = dir.0.join("tile.part");
+            let idle = dir.0.join(".tile.tif.rustgis-download-0");
+
+            std::fs::create_dir(&idle).unwrap();
+            std::fs::write(idle.join("owner"), b"RustGIS stac.download v1\n").unwrap();
+            std::fs::File::create_new(idle.join("publishing")).unwrap();
+            std::fs::create_dir(idle.join("keep-0123456789abcdef0123456789abcdef")).unwrap();
+
+            // Slot zero is idle but claimed; publication has a free slot available for the replacement.
+            std::fs::write(&staged, "replacement").unwrap();
+            assert!(matches!(claims::publish(&staged, &asset), Ok(claims::Published::Made)));
+            claims::finish(&asset, true);
+
+            assert_eq!(std::fs::read(&asset).unwrap(), b"replacement");
+        }
+
+        /// Hundreds of completed publications stay available until cancellation retires each claim.
+        #[test]
+        fn five_hundred_retained_downloads_publish_and_cancel() {
+            let dir = Folder::new("many-retained-downloads");
+            let staged = dir.0.join("asset.part");
+            let mut assets = Vec::with_capacity(500);
+
+            for i in 0..500 {
+                let asset = dir.0.join(format!("asset-{i}.tif"));
+                std::fs::write(&staged, format!("download-{i}")).unwrap();
+                assert!(matches!(claims::publish(&staged, &asset), Ok(claims::Published::Made)), "asset {i}");
+                assets.push(asset);
+            }
+
+            for asset in &assets {
+                claims::finish(asset, true);
+                assert!(!asset.exists(), "cancelled asset remained: {}", asset.display());
+            }
+            assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0, "temporary claim entries remained");
+        }
+
+        #[test]
+        fn an_interrupted_or_competing_publisher_does_not_reserve_the_asset_name() {
+            let dir = Folder::new("other-publisher");
+            let path = dir.0.join("tile.tif");
+            let marker = dir.0.join(".tile.tif.rustgis-download-0");
+            std::fs::create_dir(&marker).unwrap();
+            std::fs::create_dir(marker.join("pending")).unwrap();
+            std::fs::write(marker.join("owner"), "unrelated").unwrap();
+            let staged = dir.0.join("maker.part");
+            std::fs::write(&staged, "download").unwrap();
+            assert!(matches!(claims::publish(&staged, &path), Ok(claims::Published::Made)));
+            claims::finish(&path, false);
+            claims::Claim::take(&path).unwrap().unwrap().keep();
+            assert_eq!(std::fs::read_dir(&marker).unwrap().count(), 2);
+            assert_eq!(std::fs::read_to_string(marker.join("owner")).unwrap(), "unrelated");
+            assert_eq!(std::fs::read_dir(marker.join("pending")).unwrap().count(), 0);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "download");
+        }
+
+        /// Another process can recover a live maker's slot once its file is deleted. A reuse here then
+        /// puts its claim in that slot, so the other process's cancellation leaves the file.
+        #[test]
+        fn a_reuse_claim_follows_a_recovered_slot_even_with_a_local_maker() {
+            use std::io::BufRead;
+            const CHILD: &str = "RUSTGIS_STAC_RECOVERED_SLOT_CHILD_DIR";
+            if let Some(path) = std::env::var_os(CHILD) {
+                let dir = PathBuf::from(path);
+                let (asset, staged) = (dir.join("tile.tif"), dir.join("child.part"));
+                std::fs::write(&staged, "replacement").unwrap();
+                assert!(matches!(claims::publish(&staged, &asset), Ok(claims::Published::Made)));
+                println!("\npublished");
+                // The parent closes this pipe once it has kept the file.
+                std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+                claims::finish(&asset, true);
+                return;
+            }
+
+            let dir = Folder::new("recovered-local-slot");
+            let asset = dir.0.join("tile.tif");
+            let staged = dir.0.join("tile.part");
+            std::fs::write(&staged, "first").unwrap();
+            assert!(matches!(claims::publish(&staged, &asset), Ok(claims::Published::Made)));
+            let slot = |i: usize| dir.0.join(format!(".tile.tif.rustgis-download-{i}"));
+            // No slot is free, so the child recovers the first idle one: this process's.
+            for i in 1..8 {
+                std::fs::create_dir(slot(i)).unwrap();
+                std::fs::copy(slot(0).join("owner"), slot(i).join("owner")).unwrap();
+                std::fs::File::create_new(slot(i).join("publishing")).unwrap();
+            }
+            let ticket = std::fs::read(slot(0).join("publishing")).unwrap();
+            std::fs::remove_file(&asset).unwrap();
+
+            let test = "cmd::stac_download::desktop::tests::a_reuse_claim_follows_a_recovered_slot_even_with_a_local_maker";
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, &dir.0)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+            assert!(lines.any(|line| line.unwrap() == "published"), "the child published nothing");
+            assert_ne!(std::fs::read(slot(0).join("publishing")).unwrap(), ticket, "the child took another slot");
+            claims::Claim::take(&asset).unwrap().unwrap().keep();
+            drop(child.stdin.take());
+            lines.for_each(drop);
+            assert!(child.wait().unwrap().success());
+            assert_eq!(std::fs::read(&asset).unwrap(), b"replacement");
+        }
+
+        #[test]
+        fn a_folder_without_locks_can_keep_downloads_but_a_busy_lock_still_refuses() {
+            use std::fs::TryLockError;
+            let dir = Folder::new("no-locks");
+            let asset = dir.0.join("tile.tif");
+            let staged = dir.0.join("tile.part");
+            std::fs::write(&staged, "busy").unwrap();
+            assert!(claims::publish_with(&staged, &asset, |_| Err(TryLockError::WouldBlock)).is_err());
+            assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+            std::fs::write(&staged, "download").unwrap();
+            let published = claims::publish_with(&staged, &asset, |_| Err(TryLockError::Error(std::io::ErrorKind::Unsupported.into())));
+            assert!(matches!(published, Ok(claims::Published::Made)));
+            claims::finish(&asset, true);
+            assert_eq!(std::fs::read(&asset).unwrap(), b"download", "without a lock cancellation cannot safely delete the asset");
+            assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn blocked_cleanup_names_leave_the_download_slots_reusable() {
+            let dir = Folder::new("blocked-cleanup");
+            let asset = dir.0.join("tile.tif");
+            let staged = dir.0.join("tile.part");
+            for slot in 0..8 {
+                std::fs::write(&staged, "download").unwrap();
+                assert!(matches!(claims::publish(&staged, &asset), Ok(claims::Published::Made)));
+                let lease = dir.0.join(format!(".tile.tif.rustgis-download-{slot}/publishing"));
+                let ticket = std::fs::read(&lease).unwrap();
+                let id: String = ticket.iter().skip(8).map(|b| format!("{b:02x}")).collect();
+                let occupied = dir.0.join(format!(".rustgis-download-{id}.done"));
+                std::fs::write(&occupied, "unrelated").unwrap();
+                claims::finish(&asset, true);
+                assert!(!asset.exists());
+                assert_eq!(std::fs::read(&occupied).unwrap(), b"unrelated");
+                assert_eq!(std::fs::metadata(lease).unwrap().len(), 0);
+            }
+            std::fs::write(&staged, "retry").unwrap();
+            assert!(matches!(claims::publish(&staged, &asset), Ok(claims::Published::Made)));
+            claims::finish(&asset, true);
+            assert!(!asset.exists());
+        }
+
+        #[test]
+        fn cancellation_retires_the_marker_as_well_as_the_unclaimed_asset() {
+            let dir = Folder::new("cancel-marker");
+            let asset = dir.0.join("tile.tif");
+            let staged = dir.0.join("tile.part");
+            std::fs::write(&staged, "download").unwrap();
+            assert!(matches!(claims::publish(&staged, &asset), Ok(claims::Published::Made)));
+            claims::finish(&asset, true);
+            assert!(!asset.exists());
+            assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+        }
+
+        /// A process can exit between reserving a name and linking its completed download.
+        #[test]
+        fn abandoned_reservations_do_not_block_a_fresh_download() {
+            let dir = Folder::new("abandoned");
+            let path = dir.0.join("tile.tif");
+            let staged = dir.0.join("maker.part");
+            let mut locks = Vec::new();
+            for slot in 0..8 {
+                let marker = dir.0.join(format!(".tile.tif.rustgis-download-{slot}"));
+                std::fs::create_dir(&marker).unwrap();
+                let owner = marker.join("owner");
+                std::fs::write(&owner, b"RustGIS stac.download v1\n").unwrap();
+                let file = std::fs::File::create_new(marker.join("publishing")).unwrap();
+                file.try_lock().unwrap();
+                locks.push(file);
+            }
+            std::fs::write(&staged, "busy").unwrap();
+            assert!(claims::publish(&staged, &path).is_err());
+            assert!(!path.exists());
+            drop(locks);
+            std::fs::write(&staged, "download").unwrap();
+            assert!(matches!(claims::publish(&staged, &path), Ok(claims::Published::Made)));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "download");
+            claims::finish(&path, true);
+            assert!(!path.exists());
+        }
+
+        #[test]
+        fn an_idle_marker_with_reuse_claims_can_publish_again_without_discarding_them() {
+            let dir = Folder::new("idle-claims");
+            let path = dir.0.join("tile.tif");
+            let staged = dir.0.join("asset.part");
+            let mut locks = Vec::new();
+            for slot in 0..8 {
+                let marker = dir.0.join(format!(".tile.tif.rustgis-download-{slot}"));
+                std::fs::create_dir(&marker).unwrap();
+                std::fs::write(marker.join("owner"), b"RustGIS stac.download v1\n").unwrap();
+                let lease = std::fs::File::create_new(marker.join("publishing")).unwrap();
+                lease.try_lock().unwrap();
+                std::fs::create_dir(marker.join(format!("keep-{slot:032x}"))).unwrap();
+                locks.push(lease);
+            }
+            std::fs::write(&staged, "busy").unwrap();
+            assert!(claims::publish(&staged, &path).is_err());
+            // One maker exits. An unfamiliar entry still prevents taking over its slot.
+            drop(locks.pop());
+            let marker = dir.0.join(".tile.tif.rustgis-download-7");
+            let unknown = marker.join("keep-unrelated");
+            std::fs::create_dir(&unknown).unwrap();
+            std::fs::write(&staged, "unknown").unwrap();
+            assert!(claims::publish(&staged, &path).is_err());
+            std::fs::remove_dir(unknown).unwrap();
+
+            std::fs::write(&staged, "replacement").unwrap();
+            assert!(matches!(claims::publish(&staged, &path), Ok(claims::Published::Made)));
+            claims::finish(&path, true);
+            assert_eq!(std::fs::read(&path).unwrap(), b"replacement", "a finished list may still name this asset");
+            assert!(!marker.exists());
+        }
+
+        /// Only a live removal can prevent reuse. A file left by an interrupted cancellation
+        /// must not keep a later download from claiming this asset.
+        #[test]
+        fn an_interrupted_cancellation_allows_reuse_after_the_lock_is_released() {
+            let dir = Folder::new("interrupted-cancel");
+            let path = dir.0.join("tile.tif");
+            let marker = dir.0.join(".tile.tif.rustgis-download-0");
+            std::fs::write(&path, "download").unwrap();
+            std::fs::create_dir(&marker).unwrap();
+            std::fs::write(marker.join("owner"), b"RustGIS stac.download v1\n").unwrap();
+            let removing = std::fs::File::open(marker.join("owner")).unwrap();
+            removing.try_lock().unwrap();
+            std::fs::File::create_new(marker.join("claim")).unwrap();
+            assert!(claims::Claim::take(&path).is_err());
+            drop(removing);
+            claims::Claim::take(&path).unwrap().unwrap().keep();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "download");
+        }
+
+        #[test]
+        fn a_live_makers_hold_is_not_replaced_after_an_external_deletion() {
+            let dir = Folder::new("live-maker");
+            let path = dir.0.join("tile.tif");
+            let staged = dir.0.join("asset.part");
+            std::fs::write(&staged, "first").unwrap();
+            assert!(matches!(claims::publish(&staged, &path), Ok(claims::Published::Made)));
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&staged, "second").unwrap();
+            assert!(claims::publish(&staged, &path).is_err());
+            assert!(!path.exists() && !staged.exists());
+            claims::finish(&path, true);
+            std::fs::write(&staged, "retry").unwrap();
+            assert!(matches!(claims::publish(&staged, &path), Ok(claims::Published::Made)));
+            claims::finish(&path, false);
+            assert_eq!(std::fs::read(&path).unwrap(), b"retry");
+        }
+
+        #[test]
+        fn cancelling_a_deleted_download_preserves_its_replacement_in_another_process() {
+            const CHILD: &str = "RUSTGIS_STAC_REPLACEMENT_CHILD_DIR";
+            if let Some(dir) = std::env::var_os(CHILD) {
+                let dir = PathBuf::from(dir);
+                let staged = dir.join("second.part");
+                for name in ["free.tif", "full.tif"] {
+                    let path = dir.join(name);
+                    std::fs::write(&staged, "replacement").unwrap();
+                    assert!(matches!(claims::publish(&staged, &path), Ok(claims::Published::Made)));
+                    claims::finish(&path, false);
+                }
+                return;
+            }
+            let dir = Folder::new("replacement");
+            let staged = dir.0.join("first.part");
+            for name in ["free.tif", "full.tif"] {
+                let path = dir.0.join(name);
+                std::fs::write(&staged, "first").unwrap();
+                assert!(matches!(claims::publish(&staged, &path), Ok(claims::Published::Made)));
+                std::fs::remove_file(path).unwrap();
+            }
+            // Force recovery for the second asset. Slot zero still belongs to this process.
+            for slot in 1..8 {
+                let marker = dir.0.join(format!(".full.tif.rustgis-download-{slot}"));
+                std::fs::create_dir(&marker).unwrap();
+                std::fs::write(marker.join("owner"), b"RustGIS stac.download v1\n").unwrap();
+                std::fs::File::create_new(marker.join("publishing")).unwrap();
+            }
+            let test = "cmd::stac_download::desktop::tests::cancelling_a_deleted_download_preserves_its_replacement_in_another_process";
+            let child =
+                std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", test]).env(CHILD, &dir.0).output().unwrap();
+            assert!(child.status.success(), "{child:?}");
+            for name in ["free.tif", "full.tif"] {
+                let path = dir.0.join(name);
+                claims::finish(&path, true);
+                assert_eq!(std::fs::read(path).unwrap(), b"replacement");
+            }
+        }
+
+        /// A completed reuse in another process keeps both kinds of claim across maker cancellation.
+        #[test]
+        fn an_asset_reused_in_another_process_survives_maker_cancellation() {
+            const CHILD: &str = "RUSTGIS_STAC_CLAIM_REUSE_CHILD_DIR";
+            if let Some(path) = std::env::var_os(CHILD) {
+                let dir = PathBuf::from(path);
+                let existing = claims::Claim::take(&dir.join("existing.tif")).unwrap().unwrap();
+                // Withdraw one reuse entirely and give up a duplicate claim on a listed file.
+                drop(claims::Claim::take(&dir.join("withdrawn.tif")).unwrap().unwrap());
+                drop(claims::Claim::take(&dir.join("existing.tif")).unwrap().unwrap());
+                let staged = dir.join("child.part");
+                std::fs::File::create_new(&staged).unwrap();
+                let Ok(claims::Published::Reused(late)) = claims::publish(&staged, &dir.join("late.tif")) else {
+                    panic!("the asset published during the fetch should be reused")
+                };
+                let entries = vec![entry("existing", "existing.tif"), entry("late", "late.tif")];
+                write_list(&dir, "list.json", &[], entries, None).unwrap();
+                existing.keep();
+                late.keep();
+                return;
+            }
+
+            let dir = Folder::new("cross-process");
+            let mut made = Made::default();
+            for name in ["existing.tif", "late.tif", "unshared.tif", "withdrawn.tif"] {
+                let staged = dir.0.join("maker.part");
+                let path = dir.0.join(name);
+                std::fs::write(&staged, name).unwrap();
+                assert!(matches!(claims::publish(&staged, &path), Ok(claims::Published::Made)));
+                made.files.push(path);
+            }
+            let test = "cmd::stac_download::desktop::tests::an_asset_reused_in_another_process_survives_maker_cancellation";
+            let child =
+                std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", test]).env(CHILD, &dir.0).output().unwrap();
+            assert!(child.status.success(), "{child:?}");
+            let list: Value = serde_json::from_slice(&std::fs::read(dir.0.join("list.json")).unwrap()).unwrap();
+            drop(made);
+            assert!(!dir.0.join("unshared.tif").exists());
+            assert!(!dir.0.join("withdrawn.tif").exists());
+            for (i, name) in ["existing.tif", "late.tif"].iter().enumerate() {
+                assert_eq!(list["features"][i]["assets"]["data"]["href"], *name);
+                assert_eq!(std::fs::read_to_string(dir.0.join(name)).as_deref().ok(), Some(*name), "{name} was removed");
+            }
+            assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 3, "only the list and its two assets stay");
         }
 
         /// Direct `list_entry` coverage for cases an HTTP fixture cannot produce: an item with no
