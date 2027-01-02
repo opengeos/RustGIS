@@ -1555,12 +1555,18 @@ const LAYER_KEYS: [&str; 11] =
 /// read the first layer with a shared name, whichever of them was picked (#6402). A layer given by
 /// its id, and a polygon given by its corners, have no name to share.
 pub(crate) fn check_named_layers(map: &rustgis_engine::map::Map, p: &Value) -> Result<(), String> {
+    check_layer_keys(map, p)?;
+    // Suitability names a raster in each of its criteria: the one level the command reads.
+    p["criteria"].as_array().into_iter().flatten().try_for_each(|c| check_layer_keys(map, c))
+}
+
+/// [`check_named_layers`] for the keys of one object, not for the criteria in it.
+fn check_layer_keys(map: &rustgis_engine::map::Map, p: &Value) -> Result<(), String> {
     for named in LAYER_KEYS.iter().filter_map(|key| p.get(*key)) {
         let names = named.as_array().map_or(std::slice::from_ref(named), Vec::as_slice);
         names.iter().filter_map(Value::as_str).try_for_each(|name| check_unique_name(map, name))?;
     }
-    // Suitability names a raster in each of its criteria.
-    p["criteria"].as_array().into_iter().flatten().try_for_each(|c| check_named_layers(map, c))
+    Ok(())
 }
 
 /// The raster layer the Georeference section currently works on: the recorded owner when set,
@@ -4736,6 +4742,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             if ui.button(tl!("Create Hosted Imagery…")).clicked() {
                 match check_unique_name(app.session.map(), &app.workflow.layer) {
                     Ok(()) => {
+                        app.workflow.error = None;
                         let _ = app.run("ui.saveItem", json!({"kind": "hostedImagery", "layer": app.workflow.layer}));
                     }
                     Err(e) => app.workflow.error = Some(e),
@@ -6730,6 +6737,7 @@ mod tests {
             ("mensuration", Some("m_area"), "Finish Polygon"),
             ("reality", None, "Export Mesh (OBJ)…"),
             ("trend", None, "Run"),
+            ("hosted", None, "Create Hosted Imagery…"),
         ] {
             let mut app = RustGisApp::with_sample();
             let (_, b) = two_rasters(&mut app);
@@ -6756,6 +6764,13 @@ mod tests {
             let w = &h.state().workflow;
             assert_eq!(w.error.as_deref(), Some("More than one layer is named scan A: rename one first"), "{section}");
             assert_eq!(w.pick.as_ref().map(|p| p.points.len()), purpose.map(|_| 3), "{section}");
+            if section == "hosted" {
+                // The name its own again: the next press leaves no old refusal on screen.
+                rename(h.state_mut(), b, "scan B");
+                h.get_by_label(button).click();
+                h.run();
+                assert_eq!(h.state().workflow.error, None);
+            }
         }
     }
 

@@ -1051,6 +1051,7 @@ fn summarise(app: &mut RustGisApp, ui: &mut Ui) {
                 app.ws.message = Some((e, true));
                 return;
             }
+            app.ws.message = None;
             match rustgis_engine::cmd::zarr::reduce_start(&app.session, &p) {
                 Ok(job) => {
                     let id = app.session.download_started();
