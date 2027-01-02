@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 mod arc_grid;
 mod arcgis_pro;
 mod block_cell;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../../../../tests/support/busy_server.rs"]
+mod busy_server;
 mod city_model_group;
 mod elevation_tiles;
 #[cfg(not(target_arch = "wasm32"))]
@@ -52,6 +55,8 @@ mod scene_export_fixture;
 mod scene_losses;
 mod service_discovery;
 mod service_feature_reads;
+#[cfg(not(target_arch = "wasm32"))]
+mod service_waits;
 #[cfg(not(target_arch = "wasm32"))]
 mod sources_own;
 #[path = "../common/symbology_dem.rs"]

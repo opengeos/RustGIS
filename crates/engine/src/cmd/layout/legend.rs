@@ -1122,7 +1122,7 @@ pub(in crate::cmd::layout) const CLASS_LABELS_SHAPE: &str =
     r#"classLabels is an object of layer names and their classes' labels: {"<layer>": {"<class label>": "<text>" | null} | null}"#;
 
 /// The most class names a refusal lists.
-const CLASSES_SAID: usize = 10;
+pub(in crate::cmd::layout) const CLASSES_SAID: usize = 10;
 
 /// What a legend is given for its layers' classes: each layer, as the map spells it, with each class
 /// and what it gets (`None`: what the legend holds for it goes), or `None` for all of the layer's.
@@ -1147,9 +1147,9 @@ pub(in crate::cmd::layout) struct GivenDetail {
 }
 
 /// How a key that gives something to a legend's classes by name is refused.
-struct ByClass {
+pub(in crate::cmd::layout) struct ByClass {
     key: &'static str,
-    shape: &'static str,
+    pub(in crate::cmd::layout) shape: &'static str,
     /// Of more classes than a legend holds.
     too_many: &'static str,
     /// Of a layer without classes, after its name.
@@ -1163,9 +1163,9 @@ const CLASS_LABELS: ByClass = ByClass {
     no_classes: "has no classes to rename; give its name in labels",
 };
 
-const CLASS_DETAILS: ByClass = ByClass {
+pub(in crate::cmd::layout) const CLASS_DETAILS: ByClass = ByClass {
     key: "classDetails",
-    shape: r#"classDetails is an object of layer names and their classes' details: {"<layer>": {"<class label>": {"code"?: "<text>", "title"?: "<text>", "text"?: "<text>"} | null} | null}"#,
+    shape: r#"classDetails is an object of layer names and their classes' details: {"<layer>": {"<class label>": {"code"?: "<text>", "title"?: "<text>", "text"?: "<text>"} | null} | null}, or of the fields to read them from: {"<layer>": {"code"?: "<field>", "title"?: "<field>", "text"?: "<field>"}}"#,
     too_many: "a legend can give details to at most",
     no_classes: "has no classes to give details",
 };
@@ -1197,7 +1197,8 @@ pub(in crate::cmd::layout) fn legend_class_labels(
 
 /// A legend's `classDetails` from `p` (#5196), as [`given_by_class`] reads them: a class's code,
 /// title and text, each within its limit; a blank or `null` one clears that one alone, while `{}` or
-/// `null` takes off all the class holds; another key is an error.
+/// `null` takes off all the class holds; another key is an error. Those a command reads from fields
+/// are put in `p` first ([`read_class_details`]).
 pub(in crate::cmd::layout) fn legend_class_details(
     input: &impl crate::cmd::InputSource,
     (l, frame): (&Layout, u32),
@@ -1297,7 +1298,7 @@ fn given_by_class<T>(
 }
 
 /// The labels of the class rows the layers named `name` (any case) give a legend.
-fn class_rows(map: &Map, name: &str) -> Vec<String> {
+pub(in crate::cmd::layout) fn class_rows(map: &Map, name: &str) -> Vec<String> {
     map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name)).flat_map(crate::render::layout::class_row_labels).collect()
 }
 
@@ -1440,7 +1441,7 @@ fn given_patch(map: &Map, name: &str, v: &serde_json::Map<String, Value>) -> Res
 /// object of class labels and patches (or `null`) is a patch for each class, matched by the label
 /// the layer shows for it, as `classLabels` names them. A class the layer doesn't list (unless the
 /// legend, whose patches are `kept`, already gives it one), a layer the map hasn't, a web layer, or a
-/// layer named twice is an error. A layer drawn as a heat map takes no patch; `null` and `{}` still
+/// layer named twice is an error. A layer drawn as a heat map or bins takes no patch; `null` and `{}` still
 /// take its kept ones away.
 pub(in crate::cmd::layout) fn legend_patches(
     input: &impl crate::cmd::InputSource,
@@ -1464,16 +1465,16 @@ pub(in crate::cmd::layout) fn legend_patches(
         }
         // A `null` or `{}`, which gives back a symbol.
         let resets = |v: &Value| v.is_null() || v.as_object().is_some_and(serde_json::Map::is_empty);
-        // Whether every layer of that name is drawn as a heat map.
-        let heat = map.layer_by_name(name).is_some()
-            && map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name)).all(|l| l.heat_map().is_some());
+        // The layer a colour bar stands for, when every layer of that name is drawn as a heat map or bins.
+        let named = || map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name));
+        let bar = named().next().filter(|_| named().all(rustgis_map::Layer::bins_points));
         let entry = match patch {
             Value::Null => GivenLayerPatch::Clear,
             Value::Object(o) if o.is_empty() => GivenLayerPatch::Clear,
-            // A heat map lists no classes: classes' resets take away the patches the legend keeps
+            // A colour bar lists no classes: classes' resets take away the patches the legend keeps
             // for them, and leave a patch for the whole layer.
             Value::Object(o)
-                if heat
+                if bar.is_some()
                     && o.values().all(resets)
                     && (o.values().any(Value::is_object) || o.keys().any(|k| !LegendPatch::KEYS.contains(&k.as_str()))) =>
             {
@@ -1486,8 +1487,8 @@ pub(in crate::cmd::layout) fn legend_patches(
                 if map.layer_by_name(name).is_none() {
                     return Err(format!("'{name}' shows its service's legend picture, which takes no patch"));
                 }
-                if heat && !o.values().all(resets) {
-                    return Err(format!("'{name}' is drawn as a heat map: its colour bar takes no patch"));
+                if let Some(l) = bar.filter(|_| !o.values().all(resets)) {
+                    return Err(format!("'{name}' is {}: its colour bar takes no patch", crate::cmd::diagram::aggregated_as(l)));
                 }
                 // Classes, unless only `null`s for a patch's own keys, which give the layer's
                 // patch nothing (a class named as a key takes an object).

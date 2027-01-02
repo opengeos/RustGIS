@@ -336,7 +336,8 @@ RustGIS included only part of the data because it is past a size limit.
 **Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, sharing a web map, web layer viewer, web scene or locator, or publishing to GeoLens a layer with more than 500 field aliases, or with an alias or a name longer than 500 characters; opening a project with more layouts than are held; importing a QGIS project or style with label rules past the first 64 (or past 256 read or nested more than 32 deep), diagram categories past the first 16, annotations past the first 100,000, or print layouts or pages past the 200 layouts an import makes; opening a project, or importing a map, layer or style file, with label classes past the 64 a layer holds; opening a project or importing a layout file with more layout elements than are held; importing the maps of a project that holds more than are taken; opening a project, or importing a map, layer or style file, whose label expressions (in the Default class and the named classes that are kept) are longer than 10,000 characters or are written as a list of more than four entries; adding a feature service layer whose server sends only its first features (its record limit) or one page of them, or whose pages reach RustGIS's own limit on rows, linked pages or memory; running Simulation with a field that asks for more than 100,000 points in a polygon, or where its random tries run out, which polygons that fill little of their extent use up fastest.
 
 Opening a project or importing a map, layer, group or style also reports line strokes past the
-16 held in each stack, including class-specific stacks.
+16 held in each stack, including class-specific stacks, and values chosen for a legend of sizes past the
+6 it draws (they stay in the file).
 
 **What to do:** Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it. In Simulation, lower the rate or count, simulate fewer polygons at a time, or split multi-part and thin polygons first.
 
@@ -1028,7 +1029,7 @@ A field name was changed to fit the format it was written to, or prefixed with a
 
 Text, or a list a file gave, was cut short to fit a format or a limit.
 
-**Where you see it:** exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names; Paste Layers and Add Layer File; opening a project or importing a layout file with texts or lists in a layout past their limits; opening a project, or importing a map, layer or style file, with label class names longer than a class name holds; exporting a layout or report with a legend that lists more than fits its box.
+**Where you see it:** exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names; Paste Layers and Add Layer File; opening a project or importing a layout file with texts or lists in a layout past their limits; opening a project, or importing a map, layer or style file, with label class names longer than a class name holds; exporting a layout or report with a legend that lists more than fits its box; reading a legend's class details (`classDetails`) from fields whose values are past a code's, title's or text's limit.
 
 **What to do:** Shorten the text, name or list in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage. Make a legend's box larger, or give the legend a fit.
 
@@ -1342,7 +1343,7 @@ Repair Geometry, Set Geometry and Merge Features use it when a new vertex is pla
 
 Curves, circles, rotated boxes or edges that follow the Earth's curve were read, drawn or written as straight segments.
 
-**Where you see it:** reading GML or File Geodatabase data, or a GeoParquet file with curved edges; the Buffer tool; exporting circles and rotated boxes drawn in the session.
+**Where you see it:** reading GML, File Geodatabase, GeoPackage or FlatGeobuf data, or a GeoParquet file with curved edges; the Buffer tool; exporting circles and rotated boxes drawn in the session.
 
 **What to do:** Keep the source file where exact curves matter: RustGIS draws curves as straight segments.
 
@@ -1369,6 +1370,14 @@ The map drew a sample of the features in view.
 **Where you see it:** drawing a layer with more features in view than the map can draw.
 
 **What to do:** Zoom in to see all features.
+
+### `approximated.first-feature` { #approximated.first-feature }
+
+One value was taken for a group of features that have several: the first one's.
+
+**Where you see it:** reading a legend's class details (`classDetails`) from fields, for a class whose features have different codes, titles or texts.
+
+**What to do:** Filter the layer so that the feature meant is the first, make the group's values agree, or give the value yourself, class by class for a legend's `classDetails`.
 
 ### `approximated.grouping` { #approximated.grouping }
 
@@ -1444,9 +1453,9 @@ Marks of an imported style were put nearer than QGIS puts them: a point's or a m
 
 ### `approximated.resolution` { #approximated.resolution }
 
-A page, or a map frame on it, was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser), and a map, on its own or in a frame, at most 8,192 a side; or a block model's ground was laid out at a coarser spacing than asked, because it holds at most 4 million points.
+A page, or a map frame on it, was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser), and a map, on its own or in a frame, at most 8,192 a side; or a block model's ground was laid out at a coarser spacing than asked, because it holds at most 4 million points, or at a finer one than the elevation tiles read give heights for.
 
-**Where you see it:** exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser), or a map frame on it would (one that fills an A3 page at 600 dpi, or an A1 page at 300 dpi); or a PDF of the map (`share.exportMap` to a `.pdf`, Print Map) of a view wider or taller than about 2,620 points at 300 dpi, or a PNG or GeoTIFF of one exported with `"fit": true`; or a block diagram with a `"cell"` (`map.exportBlock`) finer than 4 million points over the block allow, whose notice gives the spacing used. A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are. When only a map frame passes them, that frame is drawn at the lower dpi and the rest of the page as asked.
+**Where you see it:** exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser), or a map frame on it would (one that fills an A3 page at 600 dpi, or an A1 page at 300 dpi); or a PDF of the map (`share.exportMap` to a `.pdf`, Print Map) of a view wider or taller than about 2,620 points at 300 dpi, or a PNG or GeoTIFF of one exported with `"fit": true`; or a block diagram with a `"cell"` (`map.exportBlock`) finer than 4 million points over the block allow, whose notice gives the spacing used, or finer than the pixels of elevation tiles at zoom 15, the deepest read, whose notice gives their size. A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are. When only a map frame passes them, that frame is drawn at the lower dpi and the rest of the page as asked.
 
 **What to do:** Export a smaller page, or a smaller block, to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back.
 
@@ -1473,6 +1482,14 @@ A raster warped onto its control points was made on a coarser grid than its pixe
 **Where you see it:** `raster.georeference` with a `transform` and no `cellSize` (the Georeference section's Apply and Generate Result), and opening a project whose fitted scan was saved with no `cellSize`, when the warped picture would pass the limit for one raster. The limit follows the computer's free memory, counting what a warp still under way holds. The notice gives the grid and how much wider its cells are.
 
 **What to do:** Crop the file to the part you need, add it, and place the control points on it again; a computer with more free memory keeps more of its resolution.
+
+### `approximated.block-ground` { #approximated.block-ground }
+
+Part of a block model's ground stands at 0 m, or at a coarser tile's height, because no height was read for it.
+
+**Where you see it:** exporting a block diagram (`map.exportBlock`) whose box reaches past the DEM or over its no-data cells, where the notice gives how many of the ground's points have no height (a point in a lake with a level of its own has one); or over elevation tiles still on their way after the minute the export waits for them.
+
+**What to do:** Keep the block's box inside the DEM, or fill the DEM's gaps first. Where elevation tiles were still on their way, export again once the map has drawn them.
 
 ### `approximated.terrain-tiles` { #approximated.terrain-tiles }
 

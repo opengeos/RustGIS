@@ -1215,6 +1215,7 @@ fn warp_plan(
     // What the session reads is never what is written: the layer's own file (the warp reads it, and a fit made again would read
     // the warp), another layer's or table's source, the open project. Said before anything is warped, ahead and here alike.
     super::exports::not_own_source(s, path.as_deref())?;
+    super::exports::no_old_sidecar(path.as_deref())?;
     Ok((plan, path, new_layer, notes))
 }
 
@@ -1309,20 +1310,8 @@ pub(crate) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
                 warped.crs_used = rustgis_data::raster::crs::take_used();
                 warped.crs_converted = rustgis_data::raster::crs::take_approximated();
                 if let (Some(path), WarpOut::Raster(out)) = (&path, &warped.out) {
-                    let mut all_band_type = None;
-                    let written = if cog {
-                        super::raster::write_cog_staged(out, 0, path, super::raster::RESULT_BAND)
-                    } else {
-                        super::raster::plain_bytes(out, path, super::raster::plain_room()).and_then(|(bytes, kind)| {
-                            all_band_type = kind;
-                            super::raster::write_plain_staged(out, 0, kind.is_some(), path, super::raster::RESULT_BAND, Some(&bytes))
-                        })
-                    };
-                    match written {
-                        Ok((wrote, file)) => {
-                            let cog = wrote.answer.get("cog").cloned().unwrap_or(Value::Null);
-                            warped.written = Some(Staged { file, notes: wrote.notes, cog, all_band_type });
-                        }
+                    match stage_warp(out, path, cog) {
+                        Ok(file) => warped.written = Some(file),
                         Err(e) => done = Err(e),
                     }
                 }
@@ -1371,6 +1360,21 @@ fn refuse_fitted(s: &Session, p: &Value, layer: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Writes a warp's file beside its place, on the thread it was made on: [`warp_to_fit`] puts it there.
+fn stage_warp(out: &Raster, path: &str, cog: bool) -> Result<Staged, String> {
+    use super::raster::{RESULT_BAND, plain_bytes, plain_room, write_cog_staged, write_plain_staged};
+    let mut all_band_type = None;
+    let (wrote, file) = if cog {
+        write_cog_staged(out, 0, path, RESULT_BAND)?
+    } else {
+        let (bytes, kind) = plain_bytes(out, path, plain_room())?;
+        all_band_type = kind;
+        write_plain_staged(out, 0, kind.is_some(), path, RESULT_BAND, Some(&bytes))?
+    };
+    let cog = wrote.answer.get("cog").cloned().unwrap_or(Value::Null);
+    Ok(Staged { file, notes: wrote.notes, cog, all_band_type })
 }
 
 /// `raster.georeference` with a transform: fits the control points and warps the raster onto a
@@ -1431,22 +1435,21 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
         // The plan makes no layer for a kept scan.
         (WarpOut::Layer(_), None) if keep => return Err("the warp was made for a layer; ask again".into()),
         (WarpOut::Raster(out), Some(path)) => {
-            let (details, all_band_type) = match written {
-                // A warp made ahead wrote its file beside its place: put there now, the source being the one it was made from.
-                // As the inline write does: the file renamed into place, with what its writer said joined to a failure.
-                Some(Staged { file, notes, cog, all_band_type }) => {
-                    let said: Vec<String> = notes.texts().map(str::to_string).collect();
-                    file.commit().map_err(|e| {
-                        let error = super::exports::io_error(&e, path);
-                        if said.is_empty() { error } else { format!("{error} ({})", said.join("; ")) }
-                    })?;
-                    for note in notes {
-                        s.say_written(note);
-                    }
-                    (cog, all_band_type)
-                }
-                None => super::raster::write_and_report(s, &out, path, cog)?,
+            // A warp made ahead wrote its file beside its place, the source being the one it was made from; one made here
+            // writes it now. Either is put in place the same way, with what its writer said joined to a failure.
+            let Staged { file, notes, cog: details, all_band_type } = match written {
+                Some(staged) => staged,
+                None => stage_warp(&out, path, cog)?,
             };
+            let said: Vec<String> = notes.texts().map(str::to_string).collect();
+            let with_said = |error: String| if said.is_empty() { error } else { format!("{error} ({})", said.join("; ")) };
+            // Again now that it is written: a sidecar can appear while the warp runs.
+            #[cfg(not(target_arch = "wasm32"))]
+            super::exports::refuse_sidecar(file.destination(), true).map_err(with_said)?;
+            file.commit().map_err(|e| with_said(super::exports::io_error(&e, path)))?;
+            for note in notes {
+                s.say_written(note);
+            }
             info["cog"] = details;
             if all_band_type == Some(raster::PixelType::Float32) && out.data_type != "Float32" {
                 report_float_warp(s, path, &out);
@@ -1483,6 +1486,10 @@ fn project_raster(s: &mut Session, p: &Value) -> CmdResult {
     super::workflows::made_or_ran(s, p, "raster.project")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "project_blocks.rs"]
+mod project_blocks;
+
 /// What `raster.project` reads of the session (the raster, shared, and the grid as its parameters
 /// give it), and the work that sizes the grid, projects the raster, writes the GeoTIFF to `path`
 /// when given and makes the layer; its notices are said once the layer is added.
@@ -1497,9 +1504,25 @@ pub(crate) fn project_work(s: &Session, p: &Value) -> Result<super::workflows::W
     // Before the grid, which has notices to give.
     let path = tif_path(p)?;
     super::exports::not_own_source(s, path.as_deref())?;
+    super::exports::no_old_sidecar(path.as_deref())?;
     let out_name = name(p, format!("{} projected", r.name))?;
     let (spec, notes) = grid_spec(s, p, r.crs)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let streaming = super::in_blocks::project_candidate(&input(s, p)?).map(|reading| {
+        let allowed = reading.refused_in_script(s);
+        let folder = if path.is_none() { super::in_blocks::results_folder(s).map(Some) } else { Ok(None) };
+        (reading, allowed, folder)
+    });
+
     Ok(Box::new(move || {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((reading, allowed, folder)) = streaming
+            && let Some(chunk) = super::in_blocks::project_read(&reading).map_err(|e| with_notes(e, &notes))?
+        {
+            allowed?;
+            return project_blocks::run(&reading, chunk, spec, notes, method, out_name, path, folder?);
+        }
+
         let mut notes = notes;
         // Kept apart from the other notes: their texts are translated where they are shown.
         let mut losses = Vec::new();
@@ -1688,6 +1711,7 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
     };
     let path = tif_path(p)?;
     super::exports::not_own_source(s, path.as_deref())?;
+    super::exports::no_old_sidecar(path.as_deref())?;
     let out_name = name(p, format!("{ln} raster"))?;
     let selection = l.selection.clone();
     let query = l.definition_query.clone();
@@ -2208,6 +2232,15 @@ impl GridSpec {
     /// size taken without a cellSize (`None`: a cellSize is required); it is asked only when one of
     /// them is missing.
     fn finish(self, notes: &mut Notes, natural: impl FnOnce(Crs) -> Result<([f64; 4], Option<f64>), String>) -> Result<warp::Grid, String> {
+        self.finish_on(notes, natural, warp::Grid::snapped)
+    }
+
+    fn finish_on(
+        self,
+        notes: &mut Notes,
+        natural: impl FnOnce(Crs) -> Result<([f64; 4], Option<f64>), String>,
+        snap: impl FnOnce(Crs, [f64; 4], (f64, f64), (f64, f64)) -> Result<warp::Grid, String>,
+    ) -> Result<warp::Grid, String> {
         match self {
             GridSpec::Fixed(g) => Ok(g),
             GridSpec::Build { crs, cell, origin, bounds } => {
@@ -2222,7 +2255,7 @@ impl GridSpec {
                         (b.unwrap_or(footprint), cell)
                     }
                 };
-                warp::Grid::snapped(crs, bounds, cell, origin)
+                snap(crs, bounds, cell, origin)
             }
         }
     }
@@ -3441,10 +3474,40 @@ fn process(s: &mut Session, p: &Value) -> CmdResult {
     super::workflows::made_or_ran(s, p, "raster.process")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "clip_blocks.rs"]
+mod clip_blocks;
+
+/// Whether an extent clip may need a results file. Planning uses the displayed grid alone
+/// and pads the window before scaling it to the full grid. Execution checks the admitted
+/// effect before writing, in case the exact window or available memory differs.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn clip_may_write(reading: &super::in_blocks::Reading, p: &Value) -> bool {
+    if clip_polygon(p).is_some() {
+        return true;
+    }
+    let Some(extent) = p.get("extent").and_then(Value::as_array) else { return true };
+    let bounds: Vec<_> = extent.iter().filter_map(Value::as_f64).collect();
+    let [x0, y0, x1, y1] = bounds.as_slice() else { return true };
+    let r = reading.held();
+    let Ok((cols, rows)) = extent_window(r, &Extent::new(*x0, *y0, *x1, *y1)) else { return true };
+    let (w, h) = reading.full();
+    let scale = |size: usize, held: u32, full: u32| {
+        (size as u64 + 2).saturating_mul(u64::from(full)).div_ceil(u64::from(held.max(1))).min(u64::from(full))
+    };
+    let samples = scale(cols.len(), r.width, w).saturating_mul(scale(rows.len(), r.height, h)).saturating_mul(r.band_count() as u64);
+    let limit = rustgis_data::raster::max_samples();
+    #[cfg(test)]
+    let limit = super::gp::PART_SAMPLES.with(std::cell::Cell::get).unwrap_or(limit);
+    samples.saturating_mul(2) > limit as u64 || !super::in_blocks::affordable(samples.saturating_mul(12))
+}
+
 /// What a clip or resample reads of the session (the raster, and the polygons or extent it is
 /// clipped to), and the work that makes it.
 pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::Work, String> {
     let r = input(s, p)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let tiled_clip = (ps(p, "operation") == Some("clip")).then(|| clip_blocks::Clip::plan(s, &r)).flatten();
     match ps(p, "operation").ok_or("operation is required")? {
         "clip" if p.get("polygon").is_some_and(|v| !v.is_null()) => {
             // Before the mask, which places the polygons on the raster's coordinates.
@@ -3528,45 +3591,47 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
                     log::warn!("{pl}: {} feature(s) failed polygon validation during clipping", failed_features.len());
                 }
                 let skipped = failed_features.len();
-                let r = r.read()?;
+                #[cfg(not(target_arch = "wasm32"))]
+                let (r, source) = clip_source(r, tiled_clip)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(source) = source {
+                    let mut failed = Vec::new();
+                    let placed = source.polygon(held, &polygons, &mut failed).map_err(|e| format!("{pl}: {e}"))?;
+                    let Some(placed) = placed else {
+                        return Err(no_clip_cells(r.held(), &pl, failed.len()));
+                    };
+                    source.check_scan(placed.window())?;
+                    let window = placed.covered_window()?.ok_or_else(|| no_clip_cells(r.held(), &pl, failed.len()))?;
+                    let (extra, then) = clip_notes(&pl, skipped, failed.len(), query_notice);
+                    return match source.read_clip(&r, &window, Some(&placed), &out)? {
+                        Some(clipped) => super::workflows::made_then(clipped, extra, then),
+                        None => source.write(out, window, Some(&placed), extra, then),
+                    };
+                }
+                // Only the part of a file read in place under the polygons is read (#2865).
+                let mut input = match polygon_part(&r, held, &polygons).map_err(|e| format!("{pl}: {e}"))? {
+                    Some((part, share)) => r.read_part(part, share)?,
+                    None => r.read()?,
+                };
                 let mut failed_parts = Vec::new();
-                let (cols, rows, mask) = rasterops::polygon_mask_in(&r, held, &polygons, &mut failed_parts)
-                    .map_err(|e| format!("{pl}: {e}"))?
-                    .ok_or_else(|| {
-                        format!("no cell of {} falls inside {pl} ({} polygon part(s) failed raster projection)", r.name, failed_parts.len())
-                    })?;
-                let clipped = clip_window(&r, cols, rows, Some(&mask), None, out)?;
+                let mut found = polygon_window(&input, held, &polygons, &mut failed_parts).map_err(|e| format!("{pl}: {e}"))?;
+                // A part that doesn't hold all of the polygons' window: the whole file, as before.
+                if matches!(found, Some((None, _))) {
+                    drop(input);
+                    input = r.read()?;
+                    failed_parts.clear();
+                    found = polygon_window(&input, held, &polygons, &mut failed_parts).map_err(|e| format!("{pl}: {e}"))?;
+                }
+                let Some((Some((cols, rows, corner)), mask)) = found else {
+                    return Err(no_clip_cells(&input, &pl, failed_parts.len()));
+                };
+                input.used();
+                let clipped = clip_window(&input, cols, rows, Some(&mask), corner, out)?;
+                // The part goes before the clip is written as a file.
+                drop(input);
                 // Each a loss with its code: said as a notice once the clip is added, and kept in the
                 // answer's `messages` for a script.
-                let mut notes = Vec::new();
-                if skipped > 0 {
-                    notes.push(rustgis_data::loss::Note::loss(
-                        rustgis_data::loss::LossCode::DroppedFeature,
-                        format!("{pl}: skipped {skipped} feature(s) with invalid polygon geometry"),
-                    ));
-                }
-                if !failed_parts.is_empty() {
-                    notes.push(rustgis_data::loss::Note::loss(
-                        rustgis_data::loss::LossCode::DroppedGeometry,
-                        format!(
-                            "{pl}: skipped {} polygon part(s) that could not be projected onto the raster grid; valid parts were retained",
-                            failed_parts.len()
-                        ),
-                    ));
-                }
-                let messages: Vec<String> =
-                    query_notice.iter().map(crate::notice_text::NoticeText::english).chain(notes.iter().map(|n| n.text.clone())).collect();
-                let extra = (!messages.is_empty()).then(|| json!({"messages": messages}));
-                let then: Option<super::workflows::Then> = extra.is_some().then(|| {
-                    Box::new(move |s: &mut Session, _: &mut Value| {
-                        if let Some(notice) = query_notice {
-                            s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
-                        }
-                        for note in notes {
-                            s.say(note);
-                        }
-                    }) as super::workflows::Then
-                });
+                let (extra, then) = clip_notes(&pl, skipped, failed_parts.len(), query_notice);
                 super::workflows::made_then(clipped, extra, then)
             }))
         }
@@ -3598,6 +3663,16 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
             let part = extent_part(r.held(), &e);
             let out = name(p, format!("{}_clip", r.held().name))?;
             Ok(Box::new(move || {
+                #[cfg(not(target_arch = "wasm32"))]
+                let (r, source) = clip_source(r, tiled_clip)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(source) = source {
+                    let window = source.extent(&e)?;
+                    return match source.read_clip(&r, &window, None, &out)? {
+                        Some(clipped) => super::workflows::made(clipped, None),
+                        None => source.write(out, window, None, None, None),
+                    };
+                }
                 // A third of what a run holds: the part, its clip, and the clip's file at once.
                 let input = match part {
                     Some(part) => r.read_part(part, 3)?,
@@ -4070,13 +4145,74 @@ fn part_window(r: &super::workflows::Read, e: &Extent) -> Result<Option<PartWind
     // Only the desktop reads a part of a file.
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(place) = r.place() {
-        let ((c, row), (gt, w, h)) = (place.at, place.grid);
+        let (gt, w, h) = place.grid;
         let (cols, rows) = grid_window(r, &gt, (w, h), place.bounds, e)?;
-        let inside = cols.start >= c && rows.start >= row && cols.end <= c + r.width && rows.end <= row + r.height;
-        let corner = gt.to_world(f64::from(cols.start), f64::from(rows.start));
-        return Ok(inside.then(|| (cols.start - c..cols.end - c, rows.start - row..rows.end - row, Some(corner))));
+        return Ok(onto_part(r, place, cols, rows));
     }
     extent_window(r, e).map(|(cols, rows)| Some((cols, rows, None)))
+}
+
+/// A window found on the whole grid `r`, a part of a file, was read from, moved onto the part in
+/// whole pixels, with its corner on that grid: `None` when the part doesn't hold all of it.
+#[cfg(not(target_arch = "wasm32"))]
+fn onto_part(r: &Raster, place: &super::workflows::Place, cols: std::ops::Range<u32>, rows: std::ops::Range<u32>) -> Option<PartWindow> {
+    let (c, row) = place.at;
+    let inside = cols.start >= c && rows.start >= row && cols.end <= c + r.width && rows.end <= row + r.height;
+    let corner = place.grid.0.to_world(f64::from(cols.start), f64::from(rows.start));
+    inside.then(|| (cols.start - c..cols.end - c, rows.start - row..rows.end - row, Some(corner)))
+}
+
+/// The cells of `r` inside `polygons` (in `from`) and their window, as [`part_window`] gives an
+/// extent's: a part of a file's found on the whole grid it was read from, so they are the cells a
+/// whole read finds. A part that doesn't hold all of the polygons' window gives no window, and no
+/// mask is made: on the whole grid it could be far larger than the part. `None` when no cell's
+/// centre is inside.
+pub(crate) fn polygon_window(
+    r: &super::workflows::Read,
+    from: Crs,
+    polygons: &[Vec<Vec<Coord>>],
+    failed_parts: &mut Vec<usize>,
+) -> Result<Option<(Option<PartWindow>, Vec<bool>)>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(place) = r.place() {
+        let (gt, w, h) = &place.grid;
+        let Some(placed) = rasterops::place_polygons(r, (gt, (*w, *h)), from, polygons, failed_parts)? else { return Ok(None) };
+        let (cols, rows) = placed.window();
+        if onto_part(r, place, cols, rows).is_none() {
+            return Ok(Some((None, Vec::new())));
+        }
+        return Ok(placed.mask()?.map(|(cols, rows, mask)| (onto_part(r, place, cols, rows), mask)));
+    }
+    let Some(placed) = rasterops::place_polygons(r, (&r.transform, (r.width, r.height)), from, polygons, failed_parts)? else {
+        return Ok(None);
+    };
+    Ok(placed.mask()?.map(|(cols, rows, mask)| (Some((cols, rows, None)), mask)))
+}
+
+/// The part of a layer's file under `polygons` (in `from`), for one read in place: their window on
+/// the overview the layer holds, a pixel of it wider each way, as the overview's pixels can lie a
+/// little off the file's. With the share of what a run holds to read it within: a third, as a clip
+/// by extent, when the part is at most a third of the raster, so that it fits at the level the
+/// whole file would be read at; else all of it, as the whole file is, so it is never read coarser
+/// than that. `None` for a layer held whole, or when none reaches it.
+pub(crate) fn polygon_part(
+    input: &super::workflows::Input,
+    from: Crs,
+    polygons: &[Vec<Vec<Coord>>],
+) -> Result<Option<(rustgis_data::raster::Part, usize)>, String> {
+    if !input.reads_local_file() {
+        return Ok(None);
+    }
+    let r = input.held();
+    let placed = rasterops::place_polygons(r, (&r.transform, (r.width, r.height)), from, polygons, &mut Vec::new())?;
+    Ok(placed.and_then(|placed| {
+        let (cols, rows) = placed.window();
+        let wider = |v: std::ops::Range<u32>| (v.start.saturating_sub(1), v.end.saturating_add(1));
+        // Two pixels more each way: the part is read out to whole pixels.
+        let area = (cols.len() as u64 + 4) * (rows.len() as u64 + 4);
+        let share = if area * 3 <= u64::from(r.width) * u64::from(r.height) { 3 } else { 1 };
+        Some((rustgis_data::raster::Part::pixels(wider(cols), wider(rows), (r.width, r.height))?, share))
+    }))
 }
 
 /// A window of a raster's columns and rows, and its corner when found on another grid
@@ -4469,6 +4605,7 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
     let given = name(p, String::new())?;
     let path = ps(p, "path").map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
     super::exports::not_own_source(s, path.as_deref())?;
+    super::exports::no_old_sidecar(path.as_deref())?;
     let overlap = mosaic_operator(p)?;
     let mut tiles = Tiles { max: raster::max_samples() as i64, overlap, rs: Vec::new(), places: Vec::new(), from: (0, 0), to: (0, 0) };
     // What the work takes, from the first file on, up to an input that is neither a file nor a
@@ -4611,6 +4748,63 @@ fn mosaic_matches(first: &Raster, r: &Raster) -> Result<(), String> {
         return Err(format!("{} has a transparency band and {} doesn't: use rasters with matching band roles", with.name, without.name));
     }
     Ok(())
+}
+
+/// Opens a tiled clip source or uses the held overview for a TIFF without tiled reads.
+#[cfg(not(target_arch = "wasm32"))]
+fn clip_source(
+    input: super::workflows::Input,
+    tiled: Option<clip_blocks::Clip>,
+) -> Result<(super::workflows::Input, Option<clip_blocks::Source>), String> {
+    let Some(tiled) = tiled else {
+        return Ok((if input.holds_local_tiff_overview() { input.use_held_overview()? } else { input }, None));
+    };
+    match tiled.open()? {
+        Some(source) => Ok((input, Some(source))),
+        None => Ok((input.use_held_overview()?, None)),
+    }
+}
+
+fn no_clip_cells(raster: &Raster, polygon: &str, failed: usize) -> String {
+    format!("no cell of {} falls inside {polygon} ({failed} polygon part(s) failed raster projection)", raster.name)
+}
+
+fn clip_notes(
+    pl: &str,
+    skipped: usize,
+    failed_parts: usize,
+    query_notice: Option<crate::notice_text::NoticeText>,
+) -> (Option<Value>, Option<super::workflows::Then>) {
+    let mut notes = Vec::new();
+    if skipped > 0 {
+        notes.push(rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedFeature,
+            format!("{pl}: skipped {skipped} feature(s) with invalid polygon geometry"),
+        ));
+    }
+    if failed_parts > 0 {
+        notes.push(rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedGeometry,
+            format!(
+                "{pl}: skipped {} polygon part(s) that could not be projected onto the raster grid; valid parts were retained",
+                failed_parts
+            ),
+        ));
+    }
+    let messages: Vec<String> =
+        query_notice.iter().map(crate::notice_text::NoticeText::english).chain(notes.iter().map(|n| n.text.clone())).collect();
+    let extra = (!messages.is_empty()).then(|| json!({"messages": messages}));
+    let then: Option<super::workflows::Then> = extra.is_some().then(|| {
+        Box::new(move |s: &mut Session, _: &mut Value| {
+            if let Some(notice) = query_notice {
+                s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+            }
+            for note in notes {
+                s.say(note);
+            }
+        }) as super::workflows::Then
+    });
+    (extra, then)
 }
 
 /// The cells of `r` in a column and row window, as a new raster on the same grid. With a mask

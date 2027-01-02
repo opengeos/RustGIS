@@ -265,7 +265,8 @@ fn of_file(input: &Input, full: (u32, u32), b: &terrain::Block, grid: Grid) -> R
     let (layer, path) = input.file().ok_or("the DEM has no file")?;
     let reading = super::in_blocks::Reading::of(input, layer, path, full);
     let place = Place { dem: input.held(), transform: reading.grid()?, size: full };
-    let file = File { place, reading: &reading, rounded: std::cell::Cell::new(0) };
+    let said = super::gp::ReadNote::rounded(reading.layer(), 0);
+    let file = File { place, reading: &reading, said: std::cell::RefCell::new(said) };
     let samples = Samples::of(b, grid, file.place.middle(), |m| file.place.on(m));
     let mut means = Means::of(grid);
     // A file in strips is decoded its whole width at a time: parts as wide as the ground, where
@@ -273,7 +274,7 @@ fn of_file(input: &Input, full: (u32, u32), b: &terrain::Block, grid: Grid) -> R
     let strips = file.reading.chunk().is_some_and(|(w, _)| w >= full.0) && file.reading.part_fits(full.0, PART as u32);
     let size = if strips { (samples.size().0, PART / 4) } else { (PART, PART) };
     in_parts(&samples, size, |s, t| file.add(&samples, s, t, &mut means))?;
-    super::workflows::rounded_in_run(file.reading.layer(), file.rounded.get());
+    super::workflows::note_in_run(file.said.into_inner());
     Ok(means.heights())
 }
 
@@ -305,7 +306,8 @@ impl Place<'_> {
     }
 
     /// Where a map point falls on the grid, in its cells, as [`Raster::wrap_col`] brings a
-    /// longitude a turn away onto it; `None` where its system has no such place.
+    /// longitude a turn away onto it, but by the file's own columns, which the overview held has
+    /// fewer of; `None` where its system has no such place.
     fn pixel(&self, m: Coord) -> Option<(f64, f64)> {
         let to = self.dem.transformer();
         let (x, y) = self.transform.to_pixel(to.from_merc(m)?);
@@ -357,8 +359,8 @@ impl Place<'_> {
 struct File<'a> {
     place: Place<'a>,
     reading: &'a super::in_blocks::Reading,
-    /// How many values were rounded as the parts were read, those in two parts counted twice.
-    rounded: std::cell::Cell<u64>,
+    /// What reading the parts took from their values, those in two parts counted twice.
+    said: std::cell::RefCell<super::gp::ReadNote>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -368,8 +370,8 @@ impl File<'_> {
     fn add(&self, samples: &Samples, s: Range<usize>, t: Range<usize>, means: &mut Means) -> Result<(), String> {
         let Some((cols, rows)) = self.place.under(samples, &s, &t) else { return Ok(()) };
         if self.reading.part_fits(cols.1 - cols.0, rows.1 - rows.0) {
-            let (part, _count, _) = self.reading.part(cols, rows)?;
-            self.rounded.set(self.rounded.get().saturating_add(part.raster.rounded.iter().sum()));
+            let (part, _count, lost) = self.reading.window([cols.0, rows.0, cols.1, rows.1])?;
+            self.said.borrow_mut().add_part(&part.raster, lost, true);
             means.add(samples, &s, &t, &read(&part.raster, samples, &s, &t)?);
             return Ok(());
         }

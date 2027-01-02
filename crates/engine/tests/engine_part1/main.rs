@@ -14,14 +14,18 @@ mod map_view_commands;
 mod vector_style_commands;
 
 mod area_selection;
+mod check_colors;
 mod class_alpha;
+mod clear_form_text;
 mod elevation_tiles;
+mod gpkg_not_whole;
 mod gradient_expressions;
 mod heights_edits;
 mod label_lock_pictures;
 mod labels_convert;
 mod layer_credit;
 mod layer_order;
+mod legend_values;
 mod map_credits;
 mod message_runs;
 #[path = "../../../../tests/support/ogc_server.rs"]

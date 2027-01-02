@@ -6,6 +6,7 @@ pub mod antimeridian;
 pub mod arcgis_style;
 pub mod camera;
 pub mod cim;
+mod class_firsts;
 pub mod color;
 pub mod content;
 pub mod curve;
@@ -13,6 +14,8 @@ pub mod design;
 pub mod diagram;
 pub mod effects;
 pub mod exclusions;
+mod field_reads;
+pub use field_reads::FieldRead;
 pub mod fills;
 pub mod generalize;
 pub mod geolibre;
@@ -48,6 +51,7 @@ pub mod slots;
 pub mod source;
 pub mod texture_light;
 pub mod themes;
+pub use class_firsts::{ClassFirst, ClassFirsts};
 pub use slots::{LayerRole, Slot, SlotPos, TileRole};
 pub use themes::MapTheme;
 pub mod symbol_by;
@@ -2076,14 +2080,7 @@ impl Layer {
             labels && self.labels.enabled && class.visible && scale.is_none_or(at) && distance.is_none_or(away)
         };
         for class in self.labels.in_order().filter(|class| drawn(class)) {
-            texts.extend([
-                class.where_.as_deref(),
-                class.by.text.as_deref(),
-                class.by.size.as_deref(),
-                class.by.color.as_deref(),
-                class.by.angle.as_deref(),
-                class.priority.as_deref(),
-            ]);
+            texts.extend(class.expressions().map(Some));
         }
         texts.into_iter().flatten().collect()
     }
@@ -3408,8 +3405,18 @@ impl Layer {
         (entries, count.total)
     }
 
+    /// The values chosen for the layer's legend of sizes (#3388), of its Proportional Symbols or else
+    /// of [`Layer::size_by`] where it applies; empty when the legend draws its own.
+    pub fn legend_values(&self) -> &[f64] {
+        match (&self.renderer, &self.size_by) {
+            (Renderer::Proportional { legend_values, .. }, _) => legend_values,
+            (_, Some(by)) if symbol_by::SizeBy::applies_to(self) => &by.legend_values,
+            _ => &[],
+        }
+    }
+
     /// A legend's colour classes with the sizes of [`Layer::size_by`] after them, where it applies:
-    /// the smallest, middle and largest value, drawn as the first class is. No size rows for a field
+    /// the values chosen for it, else the smallest, middle and largest, drawn as the first class is. No size rows for a field
     /// the layer doesn't have, which the map can't size by either, under a Size expression, or while
     /// its points are aggregated (bins or a heat map), drawn instead of them. Proportional Symbols'
     /// own rows carry the layer's marks at each size. A line layer's rows show its widths (none

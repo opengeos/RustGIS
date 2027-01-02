@@ -233,6 +233,8 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (styles.iter().any(|s| keeps_class_order(&s.renderer)), UNIQUE_KEEP_ORDER),
         // And its heading (#2549): an older reader would apply the style without it.
         (styles.iter().any(|s| has_heading(&s.renderer)), super::UNIQUE_HEADING),
+        // And the values its legend of sizes draws (#3388): an older reader would apply the style without them.
+        (styles.iter().any(|s| lists_legend_values(&s.renderer)), super::SIZE_LEGEND_VALUES),
         // And its classes switched off: an older reader would apply the style with them grouped.
         (styles.iter().any(|s| s.renderer.has_off()), super::CLASSES_OFF),
         // And its classes' fill levels: an older reader would apply the style without them.
@@ -991,6 +993,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-headings", command_uses_legend_headings),
     ("layout-legend-class-titles", command_uses_legend_class_titles),
     ("layout-legend-class-texts", command_uses_legend_class_texts),
+    ("layout-legend-class-fields", command_uses_legend_class_fields),
     ("layout-legend-patches", command_uses_legend_patches),
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
@@ -1050,6 +1053,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::LINE_ARROWS, command_draws_arrows),
     (super::LINE_GRADIENTS, command_fades_lines),
     (super::LINE_GRADIENT_EXPRESSIONS, command_fades_by_expression),
+    (super::SIZE_LEGEND_VALUES, command_chooses_legend_values),
     ("layer-glow", command_casts_glow),
     ("layer-joins", command_joins),
     (super::MAP_THEMES, command_uses_themes),
@@ -1585,6 +1589,27 @@ fn command_fades_by_expression(id: &str, params: &Value) -> bool {
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_fades_by_expression)),
         _ => false,
     }
+}
+
+/// A saved step choosing the values a legend of sizes draws (#3388): an older reader would leave
+/// them out. Null or an empty list asks for the legend's own, which it draws.
+fn command_chooses_legend_values(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.symbology" | "layer.sizeBy" => params.get("legendValues").and_then(Value::as_array).is_some_and(|v| !v.is_empty()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_chooses_legend_values)),
+        _ => false,
+    }
+}
+
+/// Whether a layer saves values chosen for its legend of sizes: those drawn now, and those of a size
+/// by field kept unused.
+fn chooses_legend_values(layer: &Layer) -> bool {
+    lists_legend_values(&layer.renderer) || layer.size_by.as_ref().is_some_and(|by| !by.legend_values.is_empty())
+}
+
+/// Whether Proportional Symbols, a layer's or a saved style's, keep values chosen for their legend.
+fn lists_legend_values(renderer: &rustgis_map::Renderer) -> bool {
+    matches!(renderer, rustgis_map::Renderer::Proportional { legend_values, .. } if !legend_values.is_empty())
 }
 
 /// A saved `layer.shadow` step, whatever it sets (a shadow or none): an older reader has no such
@@ -2210,6 +2235,17 @@ fn command_uses_legend_class_texts(id: &str, params: &Value) -> bool {
     match id {
         "layout.addElement" | "layout.update" => has_class_detail(params, |d| d.get("text").is_some()),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_class_texts)),
+        _ => false,
+    }
+}
+
+/// A layout command that reads the details of a layer's classes from its fields (#5196), each named by
+/// a text: a reader that knows only the details given class by class refuses it. The legend it makes
+/// holds what it read as those, and asks for no more than them.
+fn command_uses_legend_class_fields(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => has_class_detail(params, Value::is_string),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_class_fields)),
         _ => false,
     }
 }
@@ -4964,6 +5000,12 @@ fn has_parquet_geometry_column(layer: &Layer) -> bool {
     })
 }
 
+/// Whether a layer lists rows whose GeoPackage holds curves, or parts that weren't loaded. Without the
+/// list, an older reader lets a merge or a cut delete them on the next save.
+fn gpkg_not_whole(layer: &Layer) -> bool {
+    layer.gpkg.as_ref().and_then(|edit| edit.not_whole.as_ref()).is_some_and(|keys| !keys.is_empty())
+}
+
 /// The capabilities a layer needs, in [`map_capabilities`]'s order.
 fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
     [
@@ -5003,6 +5045,9 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.glow.is_some(), "layer-glow"),
         // Joins (#4161): an older reader would drop them and save the project without.
         (!layer.joins.is_empty(), "layer-joins"),
+        // Rows whose GeoPackage holds more than the layer does (#6170): an older reader would merge or
+        // cut their segments and save over the only copy of their curves.
+        (gpkg_not_whole(layer), super::GPKG_NOT_WHOLE),
         // Its own tone (#5200): an older reader would draw it in its own colours and save it so.
         (layer.tone.is_some(), "layer-tone"),
         // Only inside or outside a polygon layer's shapes: an older reader would tone it whole.
@@ -5035,6 +5080,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.has_stroke_gradients(), super::LINE_GRADIENTS),
         // A gradient's colours by expression (#2524): an older reader would draw the stroke's own.
         (layer.symbol_by.sets_gradient(), super::LINE_GRADIENT_EXPRESSIONS),
+        // The values its legend of sizes draws (#3388): an older reader would list its own.
+        (chooses_legend_values(layer), super::SIZE_LEGEND_VALUES),
         (label_guide(layer), "label-guide"),
         (label_weight(layer), "label-weight"),
         (label_obstacle(layer), "label-obstacles"),
@@ -5101,10 +5148,11 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut classes_off = false;
     let mut fill_levels = false;
     let mut arrows = false;
-    let (mut gradients, mut gradient_expressions) = (false, false);
+    let (mut gradients, mut gradient_expressions, mut legend_values) = (false, false, false);
     let mut centre_outline = false;
     let (mut shadow, mut glow, mut tone, mut tone_mask) = (false, false, false, false);
     let mut joins = false;
+    let mut not_whole = false;
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
         (false, false, false, false, false, false, false, false);
     let mut obstructing = false;
@@ -5263,6 +5311,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         shadow |= map.layers.iter().any(|layer| layer.shadow.is_some());
         glow |= map.layers.iter().any(|layer| layer.glow.is_some());
         joins |= map.layers.iter().any(|layer| !layer.joins.is_empty());
+        not_whole |= map.layers.iter().any(gpkg_not_whole);
         tone |= map.layers.iter().any(|layer| layer.tone.is_some()) || map.tiles.iter().any(|t| t.tone.is_some());
         tone_mask |= map.layers.iter().map(|l| &l.tone).chain(map.tiles.iter().map(|t| &t.tone)).flatten().any(|t| t.mask.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
@@ -5280,6 +5329,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         arrows |= map.layers.iter().any(Layer::draws_arrows);
         gradients |= map.layers.iter().any(Layer::has_stroke_gradients);
         gradient_expressions |= map.layers.iter().any(|layer| layer.symbol_by.sets_gradient());
+        legend_values |= map.layers.iter().any(chooses_legend_values);
         shared |= shares_embedded_files(map);
         legends |= map.tiles.iter().any(|tile| {
             tile.legends.iter().any(|legend| rustgis_data::login_address::inner(&legend.url).len() > rustgis_map::tiles::MAX_LEGEND_URL)
@@ -5328,6 +5378,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (shadow, "layer-shadow"),
         (glow, "layer-glow"),
         (joins, "layer-joins"),
+        (not_whole, super::GPKG_NOT_WHOLE),
         (tone, "layer-tone"),
         (tone_mask, "layer-tone-mask"),
         (credit, "layer-credit"),
@@ -5345,6 +5396,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (arrows, super::LINE_ARROWS),
         (gradients, super::LINE_GRADIENTS),
         (gradient_expressions, super::LINE_GRADIENT_EXPRESSIONS),
+        (legend_values, super::SIZE_LEGEND_VALUES),
         (guided, "label-guide"),
         (weighed, "label-weight"),
         (obstructing, "label-obstacles"),
@@ -7570,6 +7622,7 @@ mod tests {
                 "layout.update",
                 json!({"element": 1, "classDetails": {"a": {"x": {"text": "T"}}}}),
             ),
+            (&["layout-legend-class-fields"], "layout.update", json!({"element": 1, "classDetails": {"a": {"title": "NAME"}}})),
             (&["layout-legend-patches"], "layout.update", json!({"element": 1, "patches": {"a": {"fill": "#8C8C8C"}}})),
             (&["layout-legend-patches"], "layout.update", json!({"element": 1, "patches": {"a": {"x": {"outline": "#FFFFFF"}}}})),
             (&["layout-legend-counts"], "layout.update", json!({"element": 1, "showCounts": true})),
@@ -7973,6 +8026,11 @@ mod tests {
             // And its colours by expression; one removed asks for nothing.
             (&["line-gradient-expressions"], "layer.symbolBy", json!({"gradientTo": "'red'"})),
             (&[], "layer.symbolBy", json!({"stroke": "'red'", "gradientFrom": null, "gradientTo": " "})),
+            // The values a legend of sizes draws (#3388); null and none ask for the legend's own.
+            (&["size-legend-values"], "layer.symbology", json!({"type": "proportional", "field": "pop", "legendValues": [1e6, 5e6]})),
+            (&["size-legend-values"], "layer.sizeBy", json!({"field": "pop", "legendValues": [10]})),
+            (&[], "layer.sizeBy", json!({"field": "pop", "legendValues": null})),
+            (&[], "layer.symbology", json!({"type": "proportional", "field": "pop", "legendValues": []})),
             // A Z factor adjusted to the scale (#4000): only "adjusted", on a Shaded Relief, in a
             // step or a recorded preset; none, null and another renderer are what an older reader runs.
             (&["shaded-relief-z-scaling"], "raster.symbology", json!({"type": "shadedRelief", "zScaling": "adjusted"})),
@@ -8448,8 +8506,9 @@ mod tests {
         // The fixtures reach each layout capability this RustGIS reads (#3253 follow-up), not
         // a list kept by hand: one added to `CAPABILITIES` with no fixture fails here. A capability
         // only a command asks for, never a saved layout, is named in `ONLY_FOR_COMMANDS`.
-        const ONLY_FOR_COMMANDS: [&str; 8] = [
+        const ONLY_FOR_COMMANDS: [&str; 9] = [
             "layout-legend-class-texts",
+            "layout-legend-class-fields",
             "layout-publication-language",
             "layout-publication-scale",
             "layout-publication-locator-map",

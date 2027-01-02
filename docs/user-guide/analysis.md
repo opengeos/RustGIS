@@ -2868,13 +2868,13 @@ project (New, Open, the sample, a template, or the same one again), from the app
 assistant or an agent, starts the pane blank: the script, its results, the count and the Details
 window go with the old project, and the find bar closes, forgetting what was in it. A script that
 opens a project itself stays, with its results, as the new project's Run #1. On the desktop, a
-script's tools, models, batches, routes and simulations, with selections, layer renames and
-definition queries, the environment, the projection and spectral zones between them, are worked out
-in the background first, so the map and the rest of the window stay in use: the status bar shows
-**Run Script** and **Cancel**, and the results say **Running…** until the run is added. From the
+script's tools, models, batches, routes, simulations and STAC searches, with selections, layer
+renames and definition queries, the environment, the projection and spectral zones between them, are
+worked out in the background first, so the map and the rest of the window stay in use: the status bar
+shows **Run Script** and **Cancel**, and the results say **Running…** until the run is added. From the
 first line of any other kind (an edit, Add Data, a save, an export, a style or a zoom, a plugin
-tool, a tool that writes a file) the rest runs as a script always has, holding the
-window until it finishes. A tool whose inputs change meanwhile runs again as the
+tool, a tool that writes a file, a STAC search that sends a saved login) the rest runs as a script
+always has, holding the window until it finishes. A tool whose inputs change meanwhile runs again as the
 results are added, as in a model's run. It colours the commands as you type, in both
 themes: `#` comments in green italics, the command id, and the JSON's strings, numbers and
 `true`/`false`/`null`; an id no command has, or one that can't run in a script (`ui.*`, `script.*`,
@@ -3093,6 +3093,12 @@ gives an error and leaves the
 original steps intact. References to a step that is not earlier in the model, or has no layer
 output, also stop graph conversion before data can be dropped. Larger models can still run as
 steps or be shared as a web tool.
+
+Among the tools whose connections are ready, a graph runs the one furthest to the left first. Where
+a step changes a layer already on the map (the Select tools, Trace Network's selection, Calculate
+Geometry Attributes), the conversion and **Arrange** keep it in order with the other steps that read
+that layer, so a tool placed after a selection still takes the selected features. Steps that share
+no such layer may change places.
 
 In a multi-layer step, use `["%1", "Countries"]` to combine the first output with Countries.
 The text list `"%1;Countries"` names two layers literally. For tools that accept files on an
@@ -3382,8 +3388,8 @@ commands described here aren't on the tab or part of the extension, and run whet
   Trend Analysis, or the inputs of a model): `{"layer": "ndvi", "crs": 31983, "cellSize": 100,
   "extent": "Study area", "resampling": "average", "path": "ndvi_100m.tif"}`. It has no pane yet:
   run it from the Script pane, the AI Assistant, the command line or Python. The result is a new
-  layer (`name`, by default the layer's name with "projected"), and with `path` a cloud-optimised
-  GeoTIFF too.
+  layer (`name`, by default the layer's name with "projected"). With `path` it also writes a
+  GeoTIFF, using the cloud-optimised layout when the result is made in memory.
   - **Exactness:** `nearest`, `bilinear` and `cubic` transform some cells of each row exactly and
     interpolate the others, checking along the way that the two agree to about 0.0005 of a pixel of
     the raster (gdalwarp allows 0.125 by default). A cell whose centre lies that near the edge of a
@@ -3426,9 +3432,13 @@ commands described here aren't on the tab or part of the extension, and run whet
     or Córrego Alegre, a few metres from the IBGE's grid shifts), not the transformation for the
     pair that drawing and tools in a projected system use ([Coordinate Systems and
     Accuracy](coordinates.md#transformations-between-systems)).
-  - The result has to fit in memory (120 million values, cells times bands, or more on a computer
-    with more memory; 32 million in the web app): a grid past that is refused, naming the limit. A raster read from its overview is
-    projected at that resolution, and the result says so.
+  - A local tiled GeoTIFF read in place is projected from its full-resolution pixels in blocks.
+    The result is a tiled GeoTIFF with overviews, at `path` if supplied or in the project's results
+    folder. In the desktop app, run Project Raster as a standalone command outside a script or
+    model so you can see its progress and cancel it. If the output's tile rows exceed the memory
+    budget, choose a coarser cell size or a smaller extent. If a source window exceeds the budget,
+    choose a finer cell size or clip the source first. Other inputs still require the result to
+    fit in memory. If one is projected from an overview, the result says which resolution it used.
 - **Polygons to Raster** (`raster.rasterize`) burns a polygon layer onto a grid, so soil,
   geology or land-use units line up cell for cell with rasters put on that grid by Project Raster:
   `{"layer": "Soils", "field": "unit", "grid": "ndvi_100m", "path": "soils_100m.tif"}`. It has no
@@ -3935,8 +3945,10 @@ Zonal Statistics uses the selected polygon features when the layer has a selecti
 original geometries and fields, and reports features with missing or rejected polygon parts.
 If any polygon part fails validation, the feature receives count 0 and null
 statistics. If a part subsequently fails projection onto the raster grid, it is omitted and reported;
-statistics cover the remaining valid parts. Large
-overlapping zones each require a separate pass over their raster window.
+statistics cover the remaining valid parts. On the desktop, Zonal Statistics reads a local tiled
+GeoTIFF held at an overview in bounded blocks at full resolution. Each zone reads its own raster
+window, so overlapping zones may read the same pixels. A striped TIFF uses the held overview and
+the result reports its resolution.
 
 **Process** (`raster.process`, Analyze › Raster) clips a raster to the view, to a box, or to a
 polygon layer's selected or all polygons, with the cells outside them no-data, or resamples it.
@@ -3958,7 +3970,12 @@ only when the chosen layer has a selection, and sends the choice explicitly. Cli
 Statistics share polygon transformation rules so a failed hole cannot silently enlarge the sampled
 area. A malformed ring or a failed projection rejects its complete polygon part in all raster masking
 operations. Clipping skips invalid features and reports their count in the command result;
-its output bounds cover the valid polygons only.
+its output bounds cover the valid polygons only. A clip of a local tiled GeoTIFF held at an
+overview reads the clipped window at full resolution. If it exceeds the memory budget for a
+single read, the clip streams to a tiled GeoTIFF in the project's results folder. A striped TIFF
+uses the held overview and the result reports its resolution. If a desktop script reaches
+these full-resolution reads on the window thread, run the clip or statistics on its own so it
+can run in the background.
 
 An empty band field or `bands: ""` selects band 1. The pane disables calculation when raster
 data is unavailable, shows the available band range for invalid band input, and indicates when
