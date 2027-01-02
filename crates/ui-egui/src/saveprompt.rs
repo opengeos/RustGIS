@@ -256,9 +256,12 @@ fn unsaved_here(app: &RustGisApp) -> bool {
 /// always where nothing would keep them: without a recovery folder (another copy has it, or it can't
 /// be locked), or when autosave couldn't write its last copy there. So too while there is something
 /// that copy doesn't hold: work still running, whose result would be lost, or a model changed in
-/// Model Designer and not saved to the project.
+/// Model Designer and not saved to the project. The choice is read again here: one that can't be
+/// read now, or that another copy of the app turned back on, asks.
 fn asks_on_exit(app: &RustGisApp) -> bool {
+    let still_off = || app.services.read_pref.as_ref().is_none_or(|read| matches!(read(EXIT_PREF), Ok(Some(v)) if v == "off"));
     app.ui.ask_on_exit
+        || !still_off()
         || app.services.recovery.is_none()
         || crate::autosave::last_copy_failed(app)
         || app.work_under_way()
@@ -827,6 +830,36 @@ mod tests {
         h.state_mut().ui.ask_on_exit = true;
         assert!(unanswered(h.state()));
         drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With autosave and Ask to Save on Exit both off, closing discards the changes only while the
+    /// stored choice still says so: preferences that can't be read, a value that is gone or broken,
+    /// and a choice another copy turned back on all ask.
+    #[test]
+    fn closing_asks_unless_the_stored_choice_is_still_off() {
+        let dir = folder("stored-choice");
+        for (stored, asks) in [
+            (Ok(Some("off")), false),
+            (Ok(Some("on")), true),
+            (Ok(Some("")), true),
+            (Ok(None), true),
+            (Err("could not read preferences"), true),
+        ] {
+            let mut h = launch();
+            h.state_mut().services.recovery = Some(Box::new(crate::FolderStore::open(&dir).unwrap()));
+            h.state_mut().services.read_pref = Some(Box::new(move |key| {
+                assert_eq!(key, EXIT_PREF);
+                stored.map(|v| v.map(str::to_string)).map_err(str::to_string)
+            }));
+            h.state_mut().autosave.minutes = 0;
+            h.state_mut().ui.ask_on_exit = false;
+            edit(&mut h, "Changed");
+            close_window(&mut h);
+            assert_eq!(close_cancelled(&h), asks, "{stored:?}");
+            frames(&mut h, 2);
+            assert_eq!(asking(&h), asks, "{stored:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

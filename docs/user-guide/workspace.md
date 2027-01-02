@@ -76,7 +76,8 @@ off, they are lost. Replacing the project still asks, and so does closing when R
 recovery copy: while another copy of it uses the recovery folder, or when the last one couldn't be
 written, the one it makes as it closes included. It also asks while a tool, a download or other
 work is still running, or when Model Designer has changes you haven't saved to the project: the
-recovery copy doesn't hold those.
+recovery copy doesn't hold those. And it asks when it can't read its settings as it closes, or
+when another copy of it has turned the question back on.
 
 Commands don't ask: `project.new`, `project.open` and the rest replace the project as they always
 have when a script, a task, the AI Assistant, the command line or an attached agent runs them.
