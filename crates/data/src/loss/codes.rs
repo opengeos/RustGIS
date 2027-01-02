@@ -1081,6 +1081,13 @@ loss_codes! {
         "Switch the map to a flat projection to see the raster turned, or set its rotation to 0.",
         "a map on the globe, or an export or layout map frame of one, with a raster layer turned by **Rotation** or `raster.rotation`. One notice counts the layers and names them.",
     ),
+    ApproximatedResampleExtent => (
+        "approximated.resample-extent",
+        Approximated,
+        "A factor-based raster resample kept partial edge blocks, so the result's regular grid extends past the source extent.",
+        "Choose a factor dividing both raster dimensions, or project to a grid with the desired extent.",
+        "`raster.process` with the `resample` operation when either input dimension is not a multiple of the effective factor. The notice gives the extension in source columns and rows. Only existing source pixels contribute to the edge means.",
+    ),
     ApproximatedWarpGrid => (
         "approximated.warp-grid",
         Approximated,

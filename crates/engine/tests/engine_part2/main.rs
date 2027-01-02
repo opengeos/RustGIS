@@ -757,9 +757,9 @@ fn a_resample_factor_that_is_not_a_whole_number_from_2_to_64_is_refused() {
         (None, (50, 50, 2.0)),
         (Some(Value::Null), (50, 50, 2.0)),
         (Some(json!(2)), (50, 50, 2.0)),
-        (Some(json!(3.0)), (33, 33, 3.0)),
-        (Some(json!(" 3 ")), (33, 33, 3.0)),
-        (Some(json!(64)), (1, 1, 64.0)),
+        (Some(json!(3.0)), (34, 34, 3.0)),
+        (Some(json!(" 3 ")), (34, 34, 3.0)),
+        (Some(json!(64)), (2, 2, 64.0)),
     ];
     for (i, (factor, want)) in taken.into_iter().enumerate() {
         let name = format!("r{i}");

@@ -118,7 +118,7 @@ pub fn commands() -> Vec<C> {
         ),
         C::new("raster.process", "Process", "Analyze › Raster", process).inputs(process_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Process", process_work)
-            .params(r#"{"layer": raster name|id, "operation": "clip"|"resample", "extent"?: [minLon, minLat, maxLon, maxLat] (clip; the view when omitted), "polygon"?: polygon layer (clip to its selected or all polygons, less those its definition query hides; cells outside become no-data, or see-through in a raster with alpha or a three-band colour one without no-data), "selectedOnly"?: bool (clip to selected polygons when true, all when false), "factor"?: a whole number from 2 to 64 (resample: factor × factor pixels become one; one above the raster's smaller side in pixels is taken as that side; default 2; for another cell size use raster.project with cellSize), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
+            .params(r#"{"layer": raster name|id, "operation": "clip"|"resample", "extent"?: [minLon, minLat, maxLon, maxLat] (clip; the view when omitted), "polygon"?: polygon layer (clip to its selected or all polygons, less those its definition query hides; cells outside become no-data, or see-through in a raster with alpha or a three-band colour one without no-data), "selectedOnly"?: bool (clip to selected polygons when true, all when false), "factor"?: a whole number from 2 to 64 (resample: average factor × factor pixels and partial edge blocks; one above the raster's smaller side in pixels is taken as that side; default 2; for another cell size use raster.project with cellSize), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
         C::new("raster.mosaic", "Mosaic Rasters", "Analyze › Raster", raster_mosaic).inputs(mosaic_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).stays_in_project(mosaic_stays_in_project)
             .raster("Mosaic Rasters", mosaic_rasters_work)
             .params(
@@ -3699,8 +3699,7 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
             }))
         }
         "resample" => {
-            // Never coarser than the raster itself; trailing columns and rows short of a full
-            // block are left out.
+            // Never coarser than the raster itself; include partial blocks on the edges.
             r.held().require_coordinates_coded()?;
             let factor = resample_factor(p)?;
             let out = name(p, format!("{}_resampled", r.held().name))?;
@@ -3810,9 +3809,10 @@ fn resample_block(k: u32, chunk: Option<(u32, u32)>, fits: impl Fn(u32, u32) -> 
 /// A resample by `factor` of `r` read whole (the finest level of a file read in place that
 /// fits), called `out`: each output pixel the mean of the valid pixels of the block it covers.
 fn resample_whole(r: &super::workflows::Input, factor: u32, out: String) -> Result<super::workflows::Made, String> {
+    let layer = r.layer_name();
     let r = r.read()?;
     let k = factor.min(r.width.min(r.height)).max(1);
-    let (w, h) = ((r.width / k).max(1), (r.height / k).max(1));
+    let (w, h) = (r.width.div_ceil(k).max(1), r.height.div_ceil(k).max(1));
     // Each output pixel is the mean of the valid pixels it covers; one covering none
     // takes the result's no-data value (the raster's, else the one cells with no value
     // take).
@@ -3841,7 +3841,7 @@ fn resample_whole(r: &super::workflows::Input, factor: u32, out: String) -> Resu
         GeoTransform { pixel_width: r.transform.pixel_width * k as f64, pixel_height: r.transform.pixel_height * k as f64, ..r.transform };
     let nodata = r.nodata.or(Some(NODATA as f64));
     let color = if matches!(r.color, ColorHint::Palette(_)) { ColorHint::Gray } else { r.color.clone() };
-    let mut out = Raster::new(out, w, h, bands, gt, r.crs, nodata, color, r.data_type.clone()).map_err(|e| e.to_string())?;
+    let mut out = Raster::new(out, w, h, bands, gt, r.crs, nodata, color, resample_data_type(&r)).map_err(|e| e.to_string())?;
     out.white_is_zero = r.white_is_zero;
     out.sample_bits = r.sample_bits;
     // A block's mean is of the same band, so it keeps the input's band identity.
@@ -3850,7 +3850,8 @@ fn resample_whole(r: &super::workflows::Input, factor: u32, out: String) -> Resu
     });
     // The blocks average values rounded when the file was read, some or all of them.
     out.keep_rounded_mark(&r);
-    let notes: Vec<rustgis_data::loss::Note> = resample_palette_note(&r, &r.name).into_iter().collect();
+    let notes: Vec<rustgis_data::loss::Note> =
+        resample_palette_note(&r, layer).into_iter().chain(resample_extent_note(layer, (r.width, r.height), k)).collect();
     let then: super::workflows::Then = Box::new(move |s: &mut Session, _: &mut Value| {
         for note in notes {
             s.say(note);
@@ -3884,10 +3885,33 @@ fn resample_palette_note(r: &Raster, layer: &str) -> Option<rustgis_data::loss::
     })
 }
 
+/// The regular grid of a resample includes any partial edge cells, so its extent may grow.
+fn resample_extent_note(layer: &str, full: (u32, u32), k: u32) -> Option<rustgis_data::loss::Note> {
+    let (dx, dy) = ((k - full.0 % k) % k, (k - full.1 % k) % k);
+    let unit = |n: u32, singular: &str| if n == 1 { format!("1 {singular}") } else { format!("{n} {singular}s") };
+    let growth = match (dx, dy) {
+        (0, 0) => return None,
+        (dx, 0) => unit(dx, "source column"),
+        (0, dy) => unit(dy, "source row"),
+        (dx, dy) => format!("{} and {}", unit(dx, "source column"), unit(dy, "source row")),
+    };
+    Some(rustgis_data::loss::Note::loss(
+        rustgis_data::loss::LossCode::ApproximatedResampleExtent,
+        format!("{layer}: partial edge blocks averaged; the result extends by {growth} past the original extent"),
+    ))
+}
+
+/// Numeric means are floats, even if the original values are integers. Keep the source type
+/// only where byte RGB stretch or alpha scaling depends on it.
+fn resample_data_type(r: &Raster) -> &str {
+    let byte_rgb = matches!(r.color, ColorHint::Rgb { .. }) && r.band_count() >= 3 && r.data_type == "UInt8";
+    if byte_rgb || r.color.alpha(r.band_count()).is_some() { &r.data_type } else { "Float32" }
+}
+
 /// A resample by `k` of a large file read in place, made a block at a time from the file at its
 /// full size ([`super::in_blocks::Reading::each_block`]): each output pixel the mean of the valid
-/// pixels of the `k` × `k` it covers, as a whole raster's resample makes it, its trailing columns
-/// and rows short of a full block left out. Blocks are whole multiples of `k` each way, so no
+/// pixels of the `k` × `k` it covers (including partial edge cells), as a whole raster's resample
+/// makes it. Blocks are whole multiples of `k` except at the edges, so no
 /// output pixel spans two. Its memory ([`resample_need`]) is planned by the caller, which reads
 /// the file as before when the computer can't give it.
 #[cfg(not(target_arch = "wasm32"))]
@@ -3899,19 +3923,20 @@ fn resample_in_blocks(
     size: (u32, u32),
 ) -> Result<super::workflows::Made, String> {
     let (fw, fh) = reading.full();
-    let (w, h) = ((fw / k).max(1), (fh / k).max(1));
+    let (w, h) = (fw.div_ceil(k).max(1), fh.div_ceil(k).max(1));
     let need = resample_need(w, h, reading.held().band_count(), folder.is_none(), size, k);
     let _held = rustgis_data::memory::Holding::of(need);
     let note = |rounded: u64| {
         let mut notes = super::gp::tiled_read_notes(&[super::gp::ReadNote::rounded(reading.layer(), rounded)], "its");
         notes.extend(resample_palette_note(reading.held(), reading.layer()));
+        notes.extend(resample_extent_note(reading.layer(), (fw, fh), k));
         notes
     };
     let Some(folder) = folder else {
         let mut res: Vec<Vec<f32>> = Vec::new();
         let mut first: Option<Raster> = None;
         let mut marks: Vec<bool> = Vec::new();
-        let rounded = reading.each_block::<String>((0, w * k), (0, h * k), size, |cols, rows, read| {
+        let rounded = reading.each_block::<String>((0, fw), (0, fh), size, |cols, rows, read| {
             let r = &read.raster;
             if res.is_empty() {
                 res = (0..r.band_count())
@@ -3922,7 +3947,7 @@ fn resample_in_blocks(
             marks.iter_mut().enumerate().for_each(|(b, m)| *m |= r.band_rounded(b));
             let (ox0, oy0) = (cols.0 / k, rows.0 / k);
             for (means, dst) in block_means(read, k, cols, rows)?.iter().zip(res.iter_mut()) {
-                let ow = ((cols.1 - cols.0) / k) as usize;
+                let ow = (cols.1 - cols.0).div_ceil(k) as usize;
                 for (row, line) in means.chunks(ow.max(1)).enumerate() {
                     let at = (oy0 as usize + row) * w as usize + ox0 as usize;
                     let d = dst
@@ -3961,7 +3986,7 @@ fn resample_in_blocks(
         let (mut sink, mut stream, mut row) = (Some(sink), None, Vec::new());
         let mut marks: Vec<bool> = Vec::new();
         let rounded = reading
-            .each_block::<super::in_blocks::BlockError>((0, w * k), (0, h * k), size, |cols, rows, read| {
+            .each_block::<super::in_blocks::BlockError>((0, fw), (0, fh), size, |cols, rows, read| {
                 marks.resize(read.raster.band_count(), false);
                 marks.iter_mut().enumerate().for_each(|(b, m)| *m |= read.raster.band_rounded(b));
                 if stream.is_none() {
@@ -3976,7 +4001,7 @@ fn resample_in_blocks(
                     row = (0..t.band_count()).map(|_| rasterops::new_band(w as usize, oh as usize, empty)).collect::<Result<_, _>>()?;
                 }
                 let ox0 = (cols.0 / k) as usize;
-                let ow = ((cols.1 - cols.0) / k) as usize;
+                let ow = (cols.1 - cols.0).div_ceil(k) as usize;
                 for (means, dst) in block_means(read, k, cols, rows)?.iter().zip(row.iter_mut()) {
                     for (y, line) in means.chunks(ow.max(1)).enumerate() {
                         let at = y * w as usize + ox0;
@@ -3987,8 +4012,8 @@ fn resample_in_blocks(
                     }
                 }
                 // A row of blocks done: its rows of the result written.
-                if cols.1 == w * k {
-                    let n = ((rows.1 - rows.0) / k) as usize * w as usize;
+                if cols.1 == fw {
+                    let n = (rows.1 - rows.0).div_ceil(k) as usize * w as usize;
                     let rows: Vec<&[f32]> = row.iter().map(|b| b.get(..n.min(row_len)).unwrap_or_default()).collect();
                     stream.as_mut().map_or(Ok(()), |s: &mut raster::cogwrite::TileStream<_>| {
                         s.put_bands(&rows).map_err(super::in_blocks::BlockError::Data)
@@ -4022,7 +4047,7 @@ fn resample_in_blocks(
 }
 
 /// The means of a block of a resample by `k` (`read`, holding columns `cols` and rows `rows` of
-/// the full image, whole multiples of `k`), a band each: each output pixel the mean of the valid
+/// the full image, whole multiples of `k` except at the edges), a band each: each output pixel the mean of the valid
 /// pixels of the `k` × `k` it covers, row by row, as a whole raster's resample makes it, and one
 /// covering none the result's no-data value ([`resample_empty`]).
 #[cfg(not(target_arch = "wasm32"))]
@@ -4030,7 +4055,7 @@ fn block_means(read: &rustgis_data::raster::PartRead, k: u32, cols: (u32, u32), 
     let r = &read.raster;
     let (empty, alpha) = (resample_empty(r), alpha_band(r));
     let (ax, ay) = read.at;
-    let (ox0, ox1, oy0, oy1) = (cols.0 / k, cols.1 / k, rows.0 / k, rows.1 / k);
+    let (ox0, ox1, oy0, oy1) = (cols.0 / k, cols.1.div_ceil(k), rows.0 / k, rows.1.div_ceil(k));
     let ow = (ox1 - ox0) as usize;
     (0..r.band_count())
         .map(|b| {
@@ -4041,7 +4066,9 @@ fn block_means(read: &rustgis_data::raster::PartRead, k: u32, cols: (u32, u32), 
                 || (),
                 |_, i| {
                     let (ox, oy) = (ox0 + (i % ow.max(1)) as u32, oy0 + (i / ow.max(1)) as u32);
-                    let cells = (0..k).flat_map(|dy| (0..k).map(move |dx| ((oy * k + dy - ay) * r.width + (ox * k + dx - ax)) as usize));
+                    let (x0, y0) = (ox * k, oy * k);
+                    let cells = (y0..y0.saturating_add(k).min(rows.1))
+                        .flat_map(|y| (x0..x0.saturating_add(k).min(cols.1)).map(move |x| ((y - ay) * r.width + (x - ax)) as usize));
                     resample_mean(r, b, alpha, cells, empty)
                 },
             )
@@ -4102,7 +4129,7 @@ fn resampled_as(read: &rustgis_data::raster::PartRead, k: u32, out: &str) -> Res
     let gt = GeoTransform { pixel_width: grid.pixel_width * f64::from(k), pixel_height: grid.pixel_height * f64::from(k), ..grid };
     let nodata = r.nodata.or(Some(NODATA as f64));
     let color = if matches!(r.color, ColorHint::Palette(_)) { ColorHint::Gray } else { r.color.clone() };
-    let mut t = Raster::new(out.to_string(), 1, 1, vec![vec![0.0]; r.band_count()], gt, r.crs, nodata, color, r.data_type.clone())
+    let mut t = Raster::new(out.to_string(), 1, 1, vec![vec![0.0]; r.band_count()], gt, r.crs, nodata, color, resample_data_type(r))
         .map_err(|e| e.to_string())?;
     t.bands.iter_mut().zip(&r.bands).for_each(|(o, i)| {
         o.copy_identity_from(i);

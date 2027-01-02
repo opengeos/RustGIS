@@ -5,6 +5,68 @@ use crate::common::{new_session, world};
 use rustgis_engine::{Project, Session};
 use serde_json::{Value, json};
 
+/// An average of integer elevations has fractional values and must use the same default
+/// interpolation before and after a GeoTIFF round trip.
+#[test]
+fn resampled_integer_elevations_are_float_before_and_after_export() {
+    use base64::Engine;
+    use rustgis_data::raster::{ColorHint, Crs, ExportOptions, GeoTransform, PixelType, Raster, geotiff};
+    let gt = GeoTransform { origin_x: 109.0, origin_y: 27.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let r = Raster::new(
+        "dem",
+        4,
+        4,
+        vec![vec![1.0, 2.0, 10.0, 11.0, 1.0, 2.0, 10.0, 11.0, 20.0, 21.0, 30.0, 31.0, 20.0, 21.0, 30.0, 31.0]],
+        gt,
+        Crs::LonLat,
+        Some(-9999.0),
+        ColorHint::Gray,
+        "Int16",
+    )
+    .unwrap();
+    let (bytes, _) = geotiff::write_as(&r, 0, ExportOptions { data_type: Some(PixelType::Int16), nodata: None }).unwrap();
+    let mut s = new_session(Project::default());
+    let add = |s: &mut Session, file: &str, bytes: Vec<u8>| {
+        s.run("layer.addDataBytes", &json!({"fileName": file, "data": base64::engine::general_purpose::STANDARD.encode(bytes)})).unwrap();
+    };
+    let raster =
+        |s: &Session, name: &str| s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()?.preview_ok("test fixture").cloned()).unwrap();
+    add(&mut s, "dem.tif", bytes);
+    assert_eq!(raster(&s, "dem").data_type, "Int16");
+    let mark = s.notice_mark();
+    s.run("raster.process", &json!({"layer": "dem", "operation": "resample", "factor": 2, "name": "coarse"})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedResampleExtent)));
+    let coarse = raster(&s, "coarse");
+    assert_eq!(coarse.data_type, "Float32");
+    assert_eq!(coarse.bands[0].data, [1.5, 10.5, 20.5, 30.5]);
+    add(&mut s, "reopened.tif", geotiff::write_all(&coarse).unwrap());
+    assert_eq!(raster(&s, "reopened").data_type, "Float32");
+    for (source, out) in [("coarse", "first"), ("reopened", "second")] {
+        s.run("raster.function", &json!({"layer": "dem", "function": "bandMath", "expression": format!("'{source}'"), "name": out}))
+            .unwrap();
+    }
+    let (first, second) = (raster(&s, "first"), raster(&s, "second"));
+    assert_eq!(first.bands[0].data, second.bands[0].data);
+    assert_eq!(first.bands[0].data[1], 3.75, "bilinear, not nearest");
+    // 16-bit opaque RGB does not depend on byte stretch or alpha scaling, so its means are Float32 too.
+    let rgb16 = Raster::new(
+        "rgb16",
+        4,
+        4,
+        vec![[1.0, 2.0, 1.0, 2.0].repeat(4); 3],
+        gt,
+        Crs::LonLat,
+        None,
+        ColorHint::Rgb { alpha: false },
+        "UInt16",
+    )
+    .unwrap();
+    let (rgb_bytes, _) = geotiff::write_all_as(&rgb16, ExportOptions { data_type: Some(PixelType::UInt16), nodata: None }).unwrap();
+    add(&mut s, "rgb16.tif", rgb_bytes);
+    s.run("raster.process", &json!({"layer": "rgb16", "operation": "resample", "factor": 2, "name": "rgb16_coarse"})).unwrap();
+    assert_eq!(raster(&s, "rgb16_coarse").data_type, "Float32");
+}
+
 /// Metadata limits are reported from downloads, mosaics and warped files, with the files checked.
 #[test]
 fn raster_export_paths_report_band_class_and_credit_changes() {

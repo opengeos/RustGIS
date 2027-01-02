@@ -1492,6 +1492,14 @@ A raster layer with a rotation set (Style, Rotation) was drawn without it on the
 
 **What to do:** Switch the map to a flat projection to see the raster turned, or set its rotation to 0.
 
+### `approximated.resample-extent` { #approximated.resample-extent }
+
+A factor-based raster resample kept partial edge blocks, so the result's regular grid extends past the source extent.
+
+**Where you see it:** `raster.process` with the `resample` operation when either input dimension is not a multiple of the effective factor. The notice gives the extension in source columns and rows. Only existing source pixels contribute to the edge means.
+
+**What to do:** Choose a factor dividing both raster dimensions, or project to a grid with the desired extent.
+
 ### `approximated.warp-grid` { #approximated.warp-grid }
 
 A raster warped onto its control points was made on a coarser grid than its pixels, because the warped picture would hold more samples than this computer's limit for one raster.
