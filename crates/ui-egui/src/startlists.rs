@@ -7,6 +7,7 @@
 use crate::sourcespane::{BUSY_RETRY, Retry, read_pref};
 use crate::{RustGisApp, Services, backstage, crsexplorer, crspicker};
 use rustgis_engine::cmd::relief_presets::same;
+use rustgis_engine::data::loss::{LossCode, Note};
 use serde_json::{Map, Value};
 
 #[derive(Default)]
@@ -68,6 +69,7 @@ pub(crate) fn load(app: &mut RustGisApp) {
         Ok(stored) => {
             let projects = stored.projects.as_deref().unwrap_or_default();
             app.ui.recent_projects = backstage::projects_from_pref(projects);
+            app.ui.recent_projects_unread = backstage::projects_unread(projects, &app.ui.recent_projects);
             app.ui.recent_crs = crspicker::from_pref(stored.recent_crs.as_deref().unwrap_or_default());
             app.ui.favorite_crs = crspicker::from_pref(stored.favorite_crs.as_deref().unwrap_or_default());
             app.read_layout_arrangements(stored.arrangements.as_deref());
@@ -103,7 +105,9 @@ pub(crate) fn retry(app: &mut RustGisApp) -> Option<std::time::Duration> {
 fn merge(app: &mut RustGisApp, stored: &Stored) {
     let state = std::mem::take(&mut app.ui.start_lists);
 
-    let kept = backstage::projects_from_pref(stored.projects.as_deref().unwrap_or_default());
+    let projects = stored.projects.as_deref().unwrap_or_default();
+    let kept = backstage::projects_from_pref(projects);
+    app.ui.recent_projects_unread = backstage::projects_unread(projects, &kept);
     let added = std::mem::replace(&mut app.ui.recent_projects, kept.clone());
     for path in added.iter().rev() {
         backstage::remember_project(&mut app.ui.recent_projects, path);
@@ -146,10 +150,10 @@ fn merge(app: &mut RustGisApp, stored: &Stored) {
         app.read_layout_favourite(stored.favourite.as_deref());
     }
     if !left_out.is_empty() {
-        app.session.warn(crate::i18n::fmt(
-            "Arrangements of publication layouts saved while the settings couldn't be read aren't kept, as their name is taken or {limit} are saved already: {names}. Save them again under another name, or remove one first.",
-            &[("names", &left_out.join(", ")), ("limit", &most.to_string())],
-        ));
+        app.session.say(Note::loss(LossCode::DroppedSetting, crate::i18n::fmt(
+            "Arrangements of publication layouts saved while the settings couldn't be read that aren't kept: {count}, as their name is taken or {limit} are saved already ({names}). Save them again under another name, or remove one first.",
+            &[("count", &left_out.len().to_string()), ("names", &left_out.join(", ")), ("limit", &most.to_string())],
+        )));
     }
 
     let added = std::mem::take(&mut app.session.relief_presets);
@@ -158,10 +162,10 @@ fn merge(app: &mut RustGisApp, stored: &Stored) {
     let (presets, left_out) = add_named(app.session.relief_presets.clone(), &app.session.relief_presets_unread, &added, most);
     app.session.relief_presets = presets;
     if !left_out.is_empty() {
-        app.session.warn(crate::i18n::fmt(
-            "Relief presets saved while the settings couldn't be read aren't kept, as their name is taken or {limit} are saved already: {names}. Save them again under another name, or remove one first.",
-            &[("names", &left_out.join(", ")), ("limit", &most.to_string())],
-        ));
+        app.session.say(Note::loss(LossCode::DroppedSetting, crate::i18n::fmt(
+            "Relief presets saved while the settings couldn't be read that aren't kept: {count}, as their name is taken or {limit} are saved already ({names}). Save them again under another name, or remove one first.",
+            &[("count", &left_out.len().to_string()), ("names", &left_out.join(", ")), ("limit", &most.to_string())],
+        )));
     }
 }
 
@@ -176,10 +180,10 @@ fn add_named(
 ) -> (Map<String, Value>, Vec<String>) {
     let mut left_out = Vec::new();
     for (name, value) in added {
-        match kept.iter().chain(passed).find(|(stored, _)| same(stored, name)) {
+        match kept.iter().find(|(stored, _)| same(stored, name)) {
             // The same one, saved again.
             Some((_, stored)) if stored == value => {}
-            None if kept.len() < most => {
+            None if kept.len() < most && !passed.keys().any(|stored| same(stored, name)) => {
                 kept.insert(name.clone(), value.clone());
             }
             _ => left_out.push(name.clone()),
@@ -210,9 +214,12 @@ pub(crate) fn save_at_exit(app: &mut RustGisApp) {
     if added {
         let why = "the saved ones couldn't be read";
         log::warn!("some settings changed in this session weren't saved: {why}");
-        app.session.warn(crate::i18n::fmt(
-            "Some settings changed in this session weren't saved as RustGIS closed: {why}.",
-            &[("why", crate::tl_raw!("the saved ones couldn't be read"))],
+        app.session.say(Note::loss(
+            LossCode::DroppedSetting,
+            crate::i18n::fmt(
+                "Some settings changed in this session weren't saved as RustGIS closed: {why}.",
+                &[("why", crate::tl_raw!("the saved ones couldn't be read"))],
+            ),
         ));
     }
 }
@@ -380,8 +387,10 @@ mod tests {
     fn names_taken_and_full_lists_keep_what_is_stored() {
         use rustgis_engine::cmd::{layout::MAX_SAVED_ARRANGEMENTS, relief_presets::MAX_SAVED};
         let all = |n: usize, value: &Value| Value::Object((0..n).map(|i| (format!("s{i:02}"), value.clone())).collect()).to_string();
-        let said = |app: &RustGisApp, name: &str| {
-            app.session.notices.iter().filter(|n| n.text.contains("aren't kept") && n.text.contains(name)).count()
+        let said = |app: &RustGisApp, count: usize, name: &str| {
+            let count = format!("aren't kept: {count},");
+            let lost = app.session.notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedSetting));
+            lost.filter(|n| n.text.contains(&count) && n.text.contains(name)).count()
         };
 
         // Full lists.
@@ -399,7 +408,7 @@ mod tests {
         frame(&mut app);
         assert_eq!(app.session.layout_arrangements.len(), MAX_SAVED_ARRANGEMENTS);
         assert_eq!(app.session.relief_presets.len(), MAX_SAVED);
-        assert_eq!((said(&app, "Poster"), said(&app, "Jura")), (1, 1));
+        assert_eq!((said(&app, 1, "Poster"), said(&app, 1, "Jura")), (1, 1));
         assert_eq!(app.session.layout_favourite, corners("top-right", "top-left"));
         for key in [crate::LAYOUT_ARRANGEMENTS_PREF, crate::RELIEF_PRESETS_PREF] {
             assert_eq!(file.get(key), before[key], "{key}");
@@ -416,7 +425,7 @@ mod tests {
         app.session.relief_presets.insert("Newer".into(), json!({"altitude": 60}));
         file.unreadable.set(false);
         frame(&mut app);
-        assert_eq!((said(&app, "mine"), said(&app, "alps"), said(&app, "Newer")), (1, 1, 2));
+        assert_eq!((said(&app, 2, "mine"), said(&app, 2, "alps"), said(&app, 2, "Newer")), (1, 1, 2));
         for key in [crate::LAYOUT_ARRANGEMENTS_PREF, crate::RELIEF_PRESETS_PREF] {
             assert_eq!(file.get(key), before[key], "{key}");
         }
@@ -428,7 +437,20 @@ mod tests {
         app.run("layout.arrangement", json!({"save": "Mine", "arrangement": corners("top-left", "top-right")})).unwrap();
         file.unreadable.set(false);
         frame(&mut app);
-        assert_eq!(said(&app, ""), 0);
+        assert!(app.session.notices.iter().all(|n| n.loss().is_none()), "nothing lost");
+
+        // The very same one, but stored past the limit, so it can't be used.
+        let file = File::stored();
+        file.stored
+            .borrow_mut()
+            .insert(crate::LAYOUT_ARRANGEMENTS_PREF.into(), all(MAX_SAVED_ARRANGEMENTS + 1, &corners("top-left", "top-right")));
+        file.unreadable.set(true);
+        let mut app = file.start();
+        let last = format!("s{MAX_SAVED_ARRANGEMENTS}");
+        app.run("layout.arrangement", json!({"save": last, "arrangement": corners("top-left", "top-right"), "favourite": last})).unwrap();
+        file.unreadable.set(false);
+        frame(&mut app);
+        assert_eq!((said(&app, 1, &last), &app.session.layout_favourite), (1, &corners("top-left", "top-right")));
     }
 
     /// With nothing added, the lists are only read.
@@ -444,6 +466,34 @@ mod tests {
         assert_eq!(app.ui.recent_projects, ["/old/a.rgis", "/old/b.rgis"]);
         assert!(app.session.layout_arrangements.contains_key("Mine") && app.session.relief_presets.contains_key("Alps"));
         assert_eq!((file.saves.get(), &*file.stored.borrow()), (0, &before));
+        assert!(app.session.notices.iter().all(|n| n.loss().is_none()), "nothing lost");
+    }
+
+    /// Recent projects this version can't list (past its ten, or a kind of file it doesn't know) stay
+    /// in the preference, read at the start or later, until one is opened and so listed.
+    #[test]
+    fn recent_projects_this_version_cant_list_are_kept() {
+        for late in [false, true] {
+            let old: Vec<String> = (0..12).map(|i| format!("/old/{i:02}.rgis")).collect();
+            let file = File::stored();
+            file.stored.borrow_mut().insert(backstage::RECENT_PREF.into(), format!("/old/a.newer\n{}", old.join("\n")));
+            file.unreadable.set(late);
+            let mut app = file.start();
+            let add = |app: &mut RustGisApp, path: &str| {
+                assert!(backstage::remember_project(&mut app.ui.recent_projects, path));
+                app.save_recent_projects();
+            };
+            add(&mut app, "/new/c.rgis");
+            file.unreadable.set(false);
+            frame(&mut app);
+            let lines = |first: &[&str], rest: &[&str]| {
+                let old = old.iter().map(String::as_str).take(10 - first.len());
+                first.iter().copied().chain(old).chain(rest.iter().copied()).collect::<Vec<_>>().join("\n")
+            };
+            assert_eq!(file.get(backstage::RECENT_PREF), lines(&["/new/c.rgis"], &["/old/a.newer", "/old/10.rgis", "/old/11.rgis"]));
+            add(&mut app, "/old/11.rgis");
+            assert_eq!(file.get(backstage::RECENT_PREF), lines(&["/old/11.rgis", "/new/c.rgis"], &["/old/a.newer", "/old/10.rgis"]));
+        }
     }
 
     /// Recent coordinate systems cleared before they could be read don't come back.
@@ -464,7 +514,10 @@ mod tests {
     #[test]
     fn lists_still_unread_at_exit_are_tried_once_more() {
         let wait = std::time::Duration::ZERO;
-        let said = |app: &RustGisApp| app.session.notices.iter().any(|n| n.text.contains("weren't saved as RustGIS closed"));
+        let said = |app: &RustGisApp| {
+            let lost = |n: &rustgis_engine::Notice| n.loss() == Some(LossCode::DroppedSetting);
+            app.session.notices.iter().any(|n| lost(n) && n.text.contains("weren't saved as RustGIS closed"))
+        };
         let file = File::stored();
         file.unreadable.set(true);
         let mut app = file.start();

@@ -1700,6 +1700,8 @@ pub struct UiState {
     /// The projects last opened or saved on this computer, newest first, for the Project › Start
     /// page's Recent Projects (the desktop app).
     pub recent_projects: Vec<String>,
+    /// The lines of their preference this version can't use, saved again as they were.
+    recent_projects_unread: Vec<String>,
     /// Start-up preference: the projection the first map starts in (a [`Projection`] code);
     /// empty for Web Mercator.
     ///
@@ -2134,6 +2136,7 @@ impl Default for UiState {
             folder_asks: Vec::new(),
             last_project: None,
             recent_projects: Vec::new(),
+            recent_projects_unread: Vec::new(),
             start_projection: String::new(),
             start_projection_input: String::new(),
             graticule_crs_input: String::new(),
