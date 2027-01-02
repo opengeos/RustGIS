@@ -6645,6 +6645,10 @@ impl RustGisApp {
         if open_layout(self) != layout_before {
             self.layout.selected = None;
         }
+        if r.is_ok() && matches!(id, "edit.undo" | "edit.redo") {
+            let layout = self.session.active_layout.and_then(|i| self.session.project.layouts.get(i));
+            self.layout.kept_by_undo(layout, self.session.history_moves());
+        }
         // A project this command opened: a layout element's selection and the text typed into its
         // fields stay with the old one.
         layoutview::follow_project(self);
@@ -9449,7 +9453,8 @@ impl RustGisApp {
             "ui.magnifier" => self.map.magnifier = p.get("on").and_then(Value::as_bool).unwrap_or(!self.map.magnifier),
             "ui.layoutSelect" => {
                 // An id, or a name, of an element of the open layout (names resolve as `layout.*` resolves them, #4398); null, or no `element`, selects nothing.
-                self.layout.selected = match p.get("element") {
+                // A refused call leaves the selection, and the picks beside it, as they were.
+                let next = match p.get("element") {
                     None | Some(Value::Null) => None,
                     Some(v) => {
                         let layout = self.session.active_layout.and_then(|i| self.session.project.layouts.get(i));
@@ -9466,7 +9471,8 @@ impl RustGisApp {
                             }
                         }
                     }
-                }
+                };
+                self.layout.select(next);
             }
             "ui.layoutPolygonText" => {
                 let page = self

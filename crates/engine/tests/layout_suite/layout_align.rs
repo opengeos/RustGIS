@@ -117,6 +117,23 @@ fn distribute_by_centres_takes_the_row_ends_by_centre() {
 }
 
 #[test]
+fn a_turned_element_lines_up_with_another_by_its_turned_box() {
+    let mut s = world();
+    let id = boxes(&mut s, &[(10.0, 0.0, 20.0, 10.0), (50.0, 40.0, 100.0, 10.0)]);
+    s.run("layout.update", &json!({"element": id[1], "rotation": 90.0})).unwrap();
+    let turned = |s: &Session| lay(s).element(u32::try_from(id[1]).unwrap()).unwrap().bounds();
+    // Turned a quarter, its 100 × 10 box takes up 10 × 100 about the same centre (100, 45): x 95 to 105.
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(near(turned(&s).0, 95.0) && near(turned(&s).2, 10.0));
+    s.run("layout.align", &json!({"elements": id, "to": "left"})).unwrap();
+    assert!(near(turned(&s).0, 10.0), "its turned box, not its stored one, lines up with the first box's left edge: {:?}", turned(&s));
+    s.run("layout.align", &json!({"elements": id, "to": "right"})).unwrap();
+    // The right edge of the two: the first box's 30 or the turned one's 20, whichever reaches further.
+    let e = lay(&s).element(u32::try_from(id[1]).unwrap()).unwrap().bounds();
+    assert!(near(e.0 + e.2, 30.0), "{e:?}");
+}
+
+#[test]
 fn a_call_that_moves_nothing_is_no_step_to_undo() {
     let mut s = world();
     let id = boxes(&mut s, &[(10.0, 0.0, 10.0, 10.0), (10.0, 20.0, 10.0, 10.0)]);

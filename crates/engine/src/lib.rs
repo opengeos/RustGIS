@@ -1732,6 +1732,8 @@ pub struct Session {
     /// Edits and history moves the user made, which an agent doesn't restore a checkpoint over
     /// (#4884).
     user_steps: u64,
+    /// See [`Session::history_moves`].
+    history_moves: u64,
     /// The layers saved to a GeoPackage or PostGIS, or reloaded/repaired from their source, in
     /// order: restoring a checkpoint names those changed since it, in the project or not.
     pub(crate) database_saves: Vec<String>,
@@ -2656,6 +2658,7 @@ impl Session {
             journal_command_caller: None,
             restorable: 0,
             user_steps: 0,
+            history_moves: 0,
             database_saves: Vec::new(),
             restores: 0,
             archive_restores: 0,
@@ -6437,6 +6440,13 @@ impl Session {
         }
     }
 
+    /// How many times Undo, Redo or a restored checkpoint has put another project in place, inside
+    /// a script's or a model's run too. Such a step gives a removed element's id back to the next
+    /// one added, so ids kept from before it may name something else.
+    pub fn history_moves(&self) -> u64 {
+        self.history_moves
+    }
+
     /// Puts `p` in the project's place, for Undo, Redo or a restored checkpoint, keeping what a
     /// swap doesn't take back. Returns the project swapped out, the views open in it, its trust,
     /// its constructions, and its pending S3 choices.
@@ -6449,6 +6459,7 @@ impl Session {
         s3_pending: Vec<s3_connections::PendingS3>,
         mut files: Option<&mut ProjectFiles>,
     ) -> (Project, OpenViews, (policy::Trust, policy::Trust, policy::Trust), construction::Cache, Vec<s3_connections::PendingS3>) {
+        self.history_moves = self.history_moves.wrapping_add(1);
         let (open, was) = (self.open_layout_name(), self.open_views());
         let cur = std::mem::replace(&mut self.project, p);
         let old_constructions = std::mem::replace(&mut self.constructions, constructions);

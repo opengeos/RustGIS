@@ -1583,8 +1583,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   element over or under every other, and **Bring Forward** and **Send Backward** move it one
   place, to put a legend over a map frame, say. A locked element keeps its place. From a command:
   `layout.arrange={"element":4,"to":"front"}` (`front`, `forward`, `backward` or `back`).
-- **Align and distribute** (from a command for now; the layout view selects one element at a
-  time): `layout.align={"elements":[4,5,6],"to":"left"}` lines the elements up with the left edge
+- **Align and distribute**: in the layout view, **Shift+click** picks elements beside the selected
+  one, drawn with a lighter dashed outline; **Align** and **Distribute** are in the element's
+  right-click menu (opened on one of the picked elements it makes that one the selected element and
+  keeps the rest picked), and under the Format pane's
+  drawing-order buttons. A single element lines up with the page; Distribute needs three. Delete,
+  Duplicate, the Format pane, the handles and the arrow keys still act on the selected element
+  alone, and a click without Shift, or selecting another element, drops the picks. From a command:
+  `layout.align={"elements":[4,5,6],"to":"left"}` lines the elements up with the left edge
   of the box they take up together (`left`, `centerH`, `right`, `top`, `middle` or `bottom`), or
   with the page's edge with `"relativeTo":"page"`, which also takes a single element.
   `layout.distribute={"elements":[4,5,6],"axis":"horizontal"}` keeps the first along the axis where

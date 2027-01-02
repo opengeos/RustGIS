@@ -13,6 +13,8 @@ use serde_json::json;
 
 mod actions;
 #[cfg(test)]
+mod align_tests;
+#[cfg(test)]
 mod anchor_tests;
 mod anchored;
 #[cfg(test)]
@@ -22,6 +24,7 @@ mod format;
 mod frame_shape_tests;
 mod handles;
 mod interact;
+mod picked;
 mod polygon_flow;
 #[cfg(test)]
 mod refused_tests;
@@ -231,6 +234,13 @@ pub struct LayoutView {
     /// The zoom and pan of the project's other layouts opened so far, by name.
     views: std::collections::HashMap<String, (f32, egui::Vec2)>,
     pub selected: Option<u32>,
+    /// The other elements picked with Shift+click, beside `selected` (see [`picked`]), and the
+    /// element they were picked with: they count only while it is still the selected one.
+    also: Vec<u32>,
+    also_for: Option<u32>,
+    also_in: Option<u64>,
+    /// The session's `history_moves` the picks are good for.
+    also_at: u64,
     /// The selection the Format pane last opened for, by layout and element (ids are per layout):
     /// a new one opens it again, so closing the pane keeps the selection without the pane coming
     /// back by itself.
@@ -332,6 +342,13 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
         app.layout.worker.said_failures.clear();
     }
     app.layout.project = Some(opened);
+    // An undo inside a script or an agent's run, with what it added since: the picks' ids may be
+    // other elements'. The user's own Undo has already said which of them stay (`kept_by_undo`).
+    let moves = app.session.history_moves();
+    if app.layout.also_at != moves {
+        app.layout.also_at = moves;
+        app.layout.forget_picks();
+    }
     // A page view stays with its layout: one removed or renamed leaves none for a new layout
     // given that name, and comes back fitted to the page if that's undone.
     let layouts = &app.session.project.layouts;
@@ -466,7 +483,7 @@ impl LayoutView {
 
     pub(crate) fn draw_text(&mut self, page: u64) {
         self.cancel_tool();
-        self.selected = None;
+        self.select(None);
         self.flow = Some(polygon_flow::Draft::new(page));
     }
 
@@ -648,6 +665,8 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     if app.layout.selected.is_some_and(|id| layout.element(id).is_none()) {
         app.layout.selected = None;
     }
+    // The picks beside the selected element go with whatever selected another one.
+    app.layout.keep(&layout);
     // Selecting an element shows its properties in the Format pane (#516). The pane is drawn
     // before the page, so it shows them from the next frame. In the layout's window the pane is
     // always there, beside the sheet: the main window's right pane stays as it is.
@@ -861,6 +880,11 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         // Turned as the element being dragged is.
         let rot = placed.element(dragged).map_or(0.0, |e| e.rotation());
         painter.add(egui::Shape::closed_line(turned_corners(page, s, r, rot).to_vec(), Stroke::new(1.5, accent)));
+    }
+    // The elements picked beside the selected one, outlined lighter and with no handles.
+    for e in app.layout.picked(&layout).into_iter().skip(1).filter_map(|id| placed.element(id)) {
+        let [lt, rt, rb, lb] = turned_corners(page, s, (e.x, e.y, e.w, e.h), e.rotation());
+        painter.extend(egui::Shape::dashed_line(&[lt, rt, rb, lb, lt], Stroke::new(1.0, accent.gamma_multiply(0.7)), 3.0, 3.0));
     }
     if !polygon_flow::active(&app.layout, &layout)
         && let Some(e) = app.layout.selected.and_then(|id| placed.element(id))

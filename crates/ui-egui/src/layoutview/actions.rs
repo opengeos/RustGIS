@@ -1,4 +1,4 @@
-//! Duplicate, Delete and Arrange, from the Format pane and the element's menu.
+//! Duplicate, Delete, Arrange, Align and Distribute, from the Format pane and the element's menu.
 
 use crate::RustGisApp;
 use egui::Ui;
@@ -7,7 +7,8 @@ use serde_json::json;
 
 /// Duplicate and Delete, under the properties: a locked element can be copied (the copy isn't
 /// locked) but not deleted, nor a frame with a locked surround. Then the drawing order: Bring to
-/// Front, Bring Forward, Send Backward, Send to Back.
+/// Front, Bring Forward, Send Backward, Send to Back. Then Align and Distribute, of the picked
+/// elements or of the selected one with the page.
 pub(super) fn element_actions(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li: usize, id: u32) {
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -32,6 +33,58 @@ pub(super) fn element_actions(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout
             }
         }
     });
+    // Line up with the others picked with Shift+click, or with the page when this is the only one.
+    let n = app.layout.picked(layout).len();
+    ui.horizontal_wrapped(|ui| {
+        for (to, label) in ALIGN {
+            if ui.button(tl!(label)).on_hover_text(align_tip(n)).clicked() {
+                align_elements(app, layout, li, to);
+            }
+        }
+        for (axis, label) in DISTRIBUTE {
+            let button = ui.add_enabled(n >= 3, egui::Button::new(tl!(label)));
+            if button.on_hover_text(tl!(DISTRIBUTE_TIP)).on_disabled_hover_text(tl!(DISTRIBUTE_TIP)).clicked() {
+                distribute_elements(app, layout, li, axis);
+            }
+        }
+    });
+}
+
+/// The six ways `layout.align` lines elements up, each with the label of its row.
+const ALIGN: [(&str, &str); 6] = [
+    ("left", "Align Left"),
+    ("centerH", "Align Center"),
+    ("right", "Align Right"),
+    ("top", "Align Top"),
+    ("middle", "Align Middle"),
+    ("bottom", "Align Bottom"),
+];
+
+/// The two ways `layout.distribute` spaces them.
+const DISTRIBUTE: [(&str, &str); 2] = [("horizontal", "Distribute Horizontally"), ("vertical", "Distribute Vertically")];
+
+const DISTRIBUTE_TIP: &str = "Space three or more picked elements evenly (Shift+click picks them)";
+
+/// What an align row does, for its tooltip: with the others picked, or with the page.
+fn align_tip(n: usize) -> String {
+    if n >= 2 {
+        tl!("Line up the picked elements").to_string()
+    } else {
+        tl!("Line this element up with the page; Shift+click picks others to line up together").to_string()
+    }
+}
+
+/// Lines up the picked elements (the selected one when it is alone, with the page).
+fn align_elements(app: &mut RustGisApp, layout: &Layout, li: usize, to: &str) {
+    let ids = app.layout.picked(layout);
+    let relative = if ids.len() < 2 { "page" } else { "selection" };
+    let _ = app.run("layout.align", json!({"layout": li, "elements": ids, "to": to, "relativeTo": relative}));
+}
+
+/// Spaces the picked elements evenly along an axis.
+fn distribute_elements(app: &mut RustGisApp, layout: &Layout, li: usize, axis: &str) {
+    let ids = app.layout.picked(layout);
+    let _ = app.run("layout.distribute", json!({"layout": li, "elements": ids, "axis": axis}));
 }
 
 /// Copies an element and selects the copy (the Format pane's Duplicate and the right-click menu's).
@@ -80,7 +133,7 @@ fn arrange_tip(to: Arrange) -> &'static str {
 /// element can be duplicated but not deleted, and an arrange step it can't take is greyed. Each
 /// row runs the command the pane's button runs, so one Undo takes it back.
 pub(super) fn element_menu(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li: usize, id: u32) {
-    use crate::widgets::{menu_row, shortcut_text};
+    use crate::widgets::{menu_row, shortcut_text, submenu_row};
     let duplicate = shortcut_text(ui.ctx(), app, "layout.duplicateElement");
     if menu_row(ui, "", tl!("Duplicate"), &duplicate, true).on_hover_text(tl!("Copy this element")).clicked() {
         duplicate_element(app, li, id);
@@ -99,6 +152,26 @@ pub(super) fn element_menu(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, l
             ui.close();
         }
     }
+    // Align and distribute: the picked elements together, or this one with the page.
+    ui.separator();
+    let n = app.layout.picked(layout).len();
+    submenu_row(ui, "", tl!("Align"), |ui| {
+        for (to, label) in ALIGN {
+            if menu_row(ui, "", tl!(label), "", true).on_hover_text(align_tip(n)).clicked() {
+                align_elements(app, layout, li, to);
+                ui.close();
+            }
+        }
+    });
+    submenu_row(ui, "", tl!("Distribute"), |ui| {
+        for (axis, label) in DISTRIBUTE {
+            let row = menu_row(ui, "", tl!(label), "", n >= 3);
+            if row.on_hover_text(tl!(DISTRIBUTE_TIP)).on_disabled_hover_text(tl!(DISTRIBUTE_TIP)).clicked() {
+                distribute_elements(app, layout, li, axis);
+                ui.close();
+            }
+        }
+    });
     if layout.element(id).is_some_and(|e| matches!(e.kind, ElementKind::MapFrame { .. })) {
         ui.separator();
         // As double-clicking the frame does: its map follows the map view.
