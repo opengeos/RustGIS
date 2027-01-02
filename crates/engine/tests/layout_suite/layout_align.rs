@@ -239,7 +239,8 @@ fn a_text_whose_ink_the_move_takes_past_the_page_is_said() {
     assert_eq!(told(&s, mark), 1, "{:?}", s.notices);
     // One that stays says nothing again, whatever else the call moves.
     let mark = s.notice_mark();
-    s.run("layout.align", &json!({"elements": [long, id[0]], "to": "right"})).unwrap();
+    let r = s.run("layout.align", &json!({"elements": [long, id[0]], "to": "right"})).unwrap();
+    assert_eq!((r["moved"].as_array().unwrap().len(), &r["moved"][0]["element"]), (1, &json!(id[0])));
     assert_eq!(told(&s, mark), 0, "{:?}", s.notices);
 }
 
