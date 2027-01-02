@@ -197,19 +197,19 @@ impl Draft {
     }
 
     fn apply(&mut self, app: &mut RustGisApp, set: Vec<(u64, Value)>) {
-        say_shared_names(app, &set);
         let (done, ranges): (Vec<u64>, Vec<Value>) = set.into_iter().unzip();
         let count = done.len().to_string();
         match app.run("map.setScaleRanges", json!({"ranges": ranges})) {
             Ok(_) => {
                 self.error = None;
+                say_shared_names(app, &ranges);
                 // The rows left unticked keep what is typed in them.
                 for instance in &done {
                     if let Some(edit) = self.rows.get_mut(instance) {
                         (edit.min, edit.max) = Default::default();
                     }
                 }
-                app.session.notify(crate::i18n::fmt("Set the visibility range of {n} layers", &[("n", &count)]), false);
+                app.session.notify(crate::i18n::fmt("Visibility ranges set: {n}", &[("n", &count)]), false);
             }
             Err(why) => self.error = Some(why),
         }
@@ -218,11 +218,11 @@ impl Draft {
 
 /// A step being recorded names a layer by its id where another layer shares its name: said, once a
 /// recording for each name, as for the other commands that do.
-fn say_shared_names(app: &mut RustGisApp, set: &[(u64, Value)]) {
+fn say_shared_names(app: &mut RustGisApp, ranges: &[Value]) {
     if app.ws.recording.is_none() {
         return;
     }
-    for (_, range) in set {
+    for range in ranges {
         // None where the range gives its layer by name: no other layer shares it.
         if let Some((name, true)) = RustGisApp::layer_named_in(app.session.map(), range) {
             app.say_shared_name(name);
@@ -269,7 +269,7 @@ fn content(app: &mut RustGisApp, draft: &mut Draft, ui: &mut egui::Ui) {
                 for (cell, now, head, key) in [(&mut edit.min, r.min, 1, "min"), (&mut edit.max, r.max, 2, "max")] {
                     let mut text = cell.text.clone().unwrap_or_else(|| shown(now));
                     let id = egui::Id::unique(("scale_range", r.instance, key));
-                    let mut r = ui.add(
+                    let mut field = ui.add(
                         egui::TextEdit::singleline(&mut text)
                             .id(id)
                             .desired_width(WIDE)
@@ -277,14 +277,19 @@ fn content(app: &mut RustGisApp, draft: &mut Draft, ui: &mut egui::Ui) {
                             .hint_text(tl!("<None>")),
                     );
                     for name in [Some(&tick.id), heads.get(head)].into_iter().flatten() {
-                        r = r.labelled_by(*name);
+                        field = field.labelled_by(*name);
                     }
-                    if r.changed() {
+                    if field.changed() {
                         // Back at the layer's own scale, it follows the layer again.
                         let own = text.trim() == shown(now);
                         *cell = if own { Cell::default() } else { Cell { text: Some(text), typed: true } };
                         edit.skip = false;
                         typed = true;
+                    }
+                    // Or at it in another spelling (`50k`), told once the box is left: while it is
+                    // typed, 500000 passes through 50000.
+                    if field.lost_focus() && cell.change(now) == Ok(None) {
+                        *cell = Cell::default();
                     }
                 }
                 // Apply, pressed in this same frame, sets what the boxes now show.
@@ -553,7 +558,12 @@ mod tests {
     /// What was typed and taken back isn't a change waiting for Apply: the box follows the layer again.
     #[test]
     fn a_box_put_back_follows_the_layer() {
-        let mut h = harness(towns(&["Town"]));
+        let mut app = towns(&["Town"]);
+        app.run("layer.scaleRange", json!({"layer": "Cities", "min": 50_000})).unwrap();
+        let mut h = harness(app);
+        // In another spelling too, told once the box is left.
+        write(&mut h, "Cities Out Beyond", "25k");
+        write(&mut h, "Cities Out Beyond", "50k");
         for layer in ["Town Out Beyond", "Countries Out Beyond"] {
             write(&mut h, layer, "1:9,000");
             write(&mut h, layer, "");
@@ -561,6 +571,9 @@ mod tests {
         h.state_mut().run("layer.scaleRange", json!({"layer": "Countries", "min": 50_000_000})).unwrap();
         h.run_steps(2);
         assert_eq!((text(&h, "Countries Out Beyond").as_str(), tick(&h, "Countries")), ("1:50,000,000", (false, false)));
+        h.state_mut().run("layer.scaleRange", json!({"layer": "Cities", "min": 75_000})).unwrap();
+        h.run_steps(2);
+        assert_eq!((text(&h, "Cities Out Beyond").as_str(), tick(&h, "Cities")), ("1:75,000", (false, false)));
         suggest(&mut h);
         until_suggested(&mut h);
         assert_eq!((text(&h, "Town Out Beyond").as_str(), tick(&h, "Town")), ("1:10,000", (true, true)));
