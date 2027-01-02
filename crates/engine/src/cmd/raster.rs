@@ -5908,6 +5908,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod plain_files {
         use super::*;
+        use crate::tests::temp_dir;
 
         fn bands() -> Raster {
             Raster::new(
@@ -5996,14 +5997,18 @@ mod tests {
         fn all_band_encoding_errors_keep_the_destination() {
             let mut r = bands();
             r.transform.pixel_height = 1.0;
-            let path = "south-up.tif";
+            let dir = temp_dir::Dir::new("south-up");
+            let path = dir.0.join("south-up.tif");
+            let text = path.display().to_string();
+            std::fs::write(&path, b"earlier").unwrap();
+            let check = |error: String| {
+                assert!(error.contains(&text) && error.contains("north-up"), "{error}");
+                assert_eq!(std::fs::read(&path).unwrap(), b"earlier");
+                assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1, "no partial output");
+            };
+            check(write_plain_staged(&r, 0, true, &text, RESULT_BAND, None).map(|_| ()).unwrap_err());
             let options = Some(raster::ExportOptions { data_type: Some(raster::PixelType::UInt16), nodata: None });
-            let staged = write_plain_staged(&r, 0, true, path, RESULT_BAND, None).map(|_| ());
-            let typed = export_pixels(&r, 0, true, false, options, path, None).map(|_| ());
-            for result in [staged, typed] {
-                let error = result.unwrap_err();
-                assert!(error.contains(path) && error.contains("north-up"), "{error}");
-            }
+            check(export_pixels(&r, 0, true, false, options, &text, None).map(|_| ()).unwrap_err());
         }
 
         #[test]
