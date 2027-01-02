@@ -1042,9 +1042,9 @@ loss_codes! {
     ApproximatedResolution => (
         "approximated.resolution",
         Approximated,
-        "A page, or a map frame on it, was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser), and a map, on its own or in a frame, at most 8,192 a side; or a block model's ground was laid out at a coarser spacing than asked, because it holds at most 4 million points.",
+        "A page, or a map frame on it, was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser), and a map, on its own or in a frame, at most 8,192 a side; or a block model's ground was laid out at a coarser spacing than asked, because it holds at most 4 million points, or at a finer one than the elevation tiles read give heights for.",
         "Export a smaller page, or a smaller block, to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back.",
-        "exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser), or a map frame on it would (one that fills an A3 page at 600 dpi, or an A1 page at 300 dpi); or a PDF of the map (`share.exportMap` to a `.pdf`, Print Map) of a view wider or taller than about 2,620 points at 300 dpi, or a PNG or GeoTIFF of one exported with `\"fit\": true`; or a block diagram with a `\"cell\"` (`map.exportBlock`) finer than 4 million points over the block allow, whose notice gives the spacing used. A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are. When only a map frame passes them, that frame is drawn at the lower dpi and the rest of the page as asked.",
+        "exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser), or a map frame on it would (one that fills an A3 page at 600 dpi, or an A1 page at 300 dpi); or a PDF of the map (`share.exportMap` to a `.pdf`, Print Map) of a view wider or taller than about 2,620 points at 300 dpi, or a PNG or GeoTIFF of one exported with `\"fit\": true`; or a block diagram with a `\"cell\"` (`map.exportBlock`) finer than 4 million points over the block allow, whose notice gives the spacing used, or finer than the pixels of elevation tiles at zoom 15, the deepest read, whose notice gives their size. A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are. When only a map frame passes them, that frame is drawn at the lower dpi and the rest of the page as asked.",
     ),
     ApproximatedScanTurn => (
         "approximated.scan-turn",
@@ -1066,6 +1066,13 @@ loss_codes! {
         "A raster warped onto its control points was made on a coarser grid than its pixels, because the warped picture would hold more samples than this computer's limit for one raster.",
         "Crop the file to the part you need, add it, and place the control points on it again; a computer with more free memory keeps more of its resolution.",
         "`raster.georeference` with a `transform` and no `cellSize` (the Georeference section's Apply and Generate Result), and opening a project whose fitted scan was saved with no `cellSize`, when the warped picture would pass the limit for one raster. The limit follows the computer's free memory, counting what a warp still under way holds. The notice gives the grid and how much wider its cells are.",
+    ),
+    ApproximatedBlockGround => (
+        "approximated.block-ground",
+        Approximated,
+        "Part of a block model's ground stands at 0 m, or at a coarser tile's height, because no height was read for it.",
+        "Keep the block's box inside the DEM, or fill the DEM's gaps first. Where elevation tiles were still on their way, export again once the map has drawn them.",
+        "exporting a block diagram (`map.exportBlock`) whose box reaches past the DEM or over its no-data cells, where the notice gives how many of the ground's points have no height (a point in a lake with a level of its own has one); or over elevation tiles still on their way after the minute the export waits for them.",
     ),
     ApproximatedTerrainTiles => (
         "approximated.terrain-tiles",

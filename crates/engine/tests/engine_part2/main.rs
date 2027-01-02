@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 mod arc_grid;
 mod arcgis_pro;
+mod block_cell;
 mod city_model_group;
 mod elevation_tiles;
 #[cfg(not(target_arch = "wasm32"))]

@@ -71,10 +71,12 @@ impl<'a> Samples<'a> {
         for Coord { x, y } in corners.into_iter().chain(known) {
             let Some(p) = pixel(Coord::new(x, y)) else { continue };
             // The elevation's cells in a step to either side, the fewer of the two: a step over
-            // 180° can land a whole turn away.
+            // 180° can land a whole turn away. One that leaves the elevation's grid both ways, a
+            // step much wider than the DEM, is counted from the first of its halves that doesn't.
             let step = |dx: f64, dy: f64| {
-                let cells = |s: f64| pixel(Coord::new(x + s * dx, y + s * dy)).map(|q| (q.0 - p.0).hypot(q.1 - p.1));
-                [cells(1.0), cells(-1.0)].into_iter().flatten().filter(|n| n.is_finite()).reduce(f64::min).unwrap_or(0.0)
+                let cells = |s: f64| pixel(Coord::new(x + s * dx, y + s * dy)).map(|q| (q.0 - p.0).hypot(q.1 - p.1) / s.abs());
+                let either = |s: f64| [cells(s), cells(-s)].into_iter().flatten().filter(|n| n.is_finite()).reduce(f64::min);
+                (0..32).find_map(|halved| either(0.5f64.powi(halved))).unwrap_or(0.0)
             };
             (across, down) = (across.max(step(cx, 0.0)), down.max(step(0.0, cy)));
         }
@@ -262,7 +264,8 @@ fn of_raster(dem: &Raster, b: &terrain::Block, grid: Grid) -> Result<Vec<f32>, S
 fn of_file(input: &Input, full: (u32, u32), b: &terrain::Block, grid: Grid) -> Result<Vec<f32>, String> {
     let (layer, path) = input.file().ok_or("the DEM has no file")?;
     let reading = super::in_blocks::Reading::of(input, layer, path, full);
-    let file = File { place: Place { dem: input.held(), transform: reading.grid()?, size: full }, reading: &reading };
+    let place = Place { dem: input.held(), transform: reading.grid()?, size: full };
+    let file = File { place, reading: &reading, rounded: std::cell::Cell::new(0) };
     let samples = Samples::of(b, grid, file.place.middle(), |m| file.place.on(m));
     let mut means = Means::of(grid);
     // A file in strips is decoded its whole width at a time: parts as wide as the ground, where
@@ -270,6 +273,7 @@ fn of_file(input: &Input, full: (u32, u32), b: &terrain::Block, grid: Grid) -> R
     let strips = file.reading.chunk().is_some_and(|(w, _)| w >= full.0) && file.reading.part_fits(full.0, PART as u32);
     let size = if strips { (samples.size().0, PART / 4) } else { (PART, PART) };
     in_parts(&samples, size, |s, t| file.add(&samples, s, t, &mut means))?;
+    super::workflows::rounded_in_run(file.reading.layer(), file.rounded.get());
     Ok(means.heights())
 }
 
@@ -353,6 +357,8 @@ impl Place<'_> {
 struct File<'a> {
     place: Place<'a>,
     reading: &'a super::in_blocks::Reading,
+    /// How many values were rounded as the parts were read, those in two parts counted twice.
+    rounded: std::cell::Cell<u64>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -363,6 +369,7 @@ impl File<'_> {
         let Some((cols, rows)) = self.place.under(samples, &s, &t) else { return Ok(()) };
         if self.reading.part_fits(cols.1 - cols.0, rows.1 - rows.0) {
             let (part, _count, _) = self.reading.part(cols, rows)?;
+            self.rounded.set(self.rounded.get().saturating_add(part.raster.rounded.iter().sum()));
             means.add(samples, &s, &t, &read(&part.raster, samples, &s, &t)?);
             return Ok(());
         }

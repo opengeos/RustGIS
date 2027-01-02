@@ -20,6 +20,11 @@ const TEXTURE_RANGE: (f64, f64) = (256.0, rustgis_render::MAX_SIDE as f64);
 
 /// How long elevation tiles are waited for before the model is written with what has come.
 const TILE_WAIT: web_time::Duration = web_time::Duration::from_secs(60);
+#[cfg(test)]
+thread_local! {
+    /// [`TILE_WAIT`] in a test whose tiles never come.
+    pub(crate) static TILE_WAIT_IN_TEST: std::cell::Cell<Option<web_time::Duration>> = const { std::cell::Cell::new(None) };
+}
 
 /// A mesh of the model: positions, normals, texture coordinates (the ground's), triangles.
 #[derive(Default)]
@@ -288,6 +293,20 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
                             ),
                         ));
                     }
+                    if let Some((zoom, pixel)) = laid.tiles {
+                        said.push((
+                            Some(rustgis_data::loss::LossCode::ApproximatedResolution),
+                            NoticeText::format(
+                                "{path}: points every {cell} m are finer than the elevation tiles: zoom {zoom}, the deepest read, has a height every {pixel} m here, so those between are interpolated",
+                                [
+                                    path(),
+                                    ("cell", metres(laid.grid.cell).into()),
+                                    ("zoom", zoom.to_string().into()),
+                                    ("pixel", metres(pixel).into()),
+                                ],
+                            ),
+                        ));
+                    }
                     if let Some((failed, asked, zoom)) = ground.tiles_failed() {
                         said.push((
                             Some(rustgis_data::loss::LossCode::ApproximatedTerrainTiles),
@@ -415,13 +434,22 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
                 ));
             }
             if missing > 0 {
-                notes.push((
-                    warn,
-                    format!("{path}: {} point(s) of the ground have no height and stand at 0, as the map draws them", missing),
+                said.push((
+                    Some(rustgis_data::loss::LossCode::ApproximatedBlockGround),
+                    NoticeText::format(
+                        "{path}: {missing} point(s) of the ground have no height and stand at 0, as the map draws them",
+                        [("path", path.clone().into()), ("missing", missing.to_string().into())],
+                    ),
                 ));
             }
             if pending {
-                notes.push((warn, format!("{path}: elevation tiles were still on their way, so part of the ground is coarser or at 0: export again once the map has drawn them")));
+                said.push((
+                    Some(rustgis_data::loss::LossCode::ApproximatedBlockGround),
+                    NoticeText::format(
+                        "{path}: elevation tiles were still on their way, so part of the ground is coarser or at 0: export again once the map has drawn them",
+                        [("path", path.clone().into())],
+                    ),
+                ));
             }
             if night {
                 said.push((
@@ -529,6 +557,9 @@ fn read_ground(map: &rustgis_map::Map, texture: f64) -> Result<(Ground, terrain:
 struct Laid {
     grid: Grid,
     coarser: Option<Coarser>,
+    /// The zoom of the elevation tiles read and their pixels' size in metres, where the spacing is
+    /// finer than the deepest one read.
+    tiles: Option<(u8, f64)>,
     notes: Vec<rustgis_data::loss::Note>,
 }
 
@@ -536,7 +567,7 @@ struct Laid {
 /// elevation over the cell round it, a water body's at the level the map draws it at; the base as far
 /// below the lowest of them as the block asks.
 fn read_ground_at(map: &rustgis_map::Map, cell: f64, exaggeration: f64) -> Result<(Ground, terrain::Block, Model, Laid), String> {
-    let (ground, (mut block, grid)) = once_read(|| {
+    let (ground, (mut block, grid, tiles)) = once_read(|| {
         let ground = Ground::of(map, &map.camera).ok_or(NO_GROUND)?;
         let block = ground.block(map).ok_or(NO_BOX)?;
         let (w, h) = (block.x1 - block.x0, block.y1 - block.y0);
@@ -544,9 +575,10 @@ fn read_ground_at(map: &rustgis_map::Map, cell: f64, exaggeration: f64) -> Resul
         let grid = Grid::of(&block, k, cell);
         let (dx, dy) = (w / grid.nx as f64, h / grid.ny as f64);
         let ground = Ground::at_spacing(map, &map.camera, dx.max(dy)).ok_or(NO_GROUND)?;
+        let tiles = ground.coarser_than(dx.max(dy)).map(|(zoom, pixel)| (zoom, pixel * k));
         ground.ask_for([block.x0 - dx / 2.0, block.y0 - dy / 2.0, block.x1 + dx / 2.0, block.y1 + dy / 2.0]);
         let block = ground.block(map).ok_or(NO_BOX)?;
-        Ok((ground, (block, grid)))
+        Ok((ground, (block, grid, tiles)))
     })?;
     let terrain = map.view.terrain.as_ref().ok_or(NO_GROUND)?;
     let (heights, notes, coarser) = match &terrain.source {
@@ -565,7 +597,7 @@ fn read_ground_at(map: &rustgis_map::Map, cell: f64, exaggeration: f64) -> Resul
     block.base = block.base.min(f64::from(lowest) - depth);
     let model = meshed(&ground, &block, cells, points, missing)?;
     let pending = ground.pending();
-    Ok((ground, block, Model { pending, ..model }, Laid { grid, coarser, notes }))
+    Ok((ground, block, Model { pending, ..model }, Laid { grid, coarser, tiles, notes }))
 }
 
 /// A length in metres as a notice says it.
@@ -581,10 +613,13 @@ fn metres(m: f64) -> String {
 /// for its tiles) until none is on its way, or for [`TILE_WAIT`].
 fn once_read<T>(read: impl Fn() -> Result<(Ground, T), String>) -> Result<(Ground, T), String> {
     let start = web_time::Instant::now();
+    let wait = TILE_WAIT;
+    #[cfg(test)]
+    let wait = TILE_WAIT_IN_TEST.with(std::cell::Cell::get).unwrap_or(wait);
     loop {
         let drawn_at = rustgis_render::rustgis_tiles::cache::generation();
         let (ground, made) = read()?;
-        let left = TILE_WAIT.saturating_sub(start.elapsed());
+        let left = wait.saturating_sub(start.elapsed());
         let cancelled = || rustgis_data::progress::check().is_err();
         if !ground.pending() || left.is_zero() || cfg!(target_arch = "wasm32") {
             return Ok((ground, made));
@@ -592,8 +627,8 @@ fn once_read<T>(read: impl Fn() -> Result<(Ground, T), String>) -> Result<(Groun
         // Built again once a tile has come, or after a moment with none on its way: a lake whose
         // shore was read before its tiles came is read again a second later, with no other news.
         let built = web_time::Instant::now();
-        while rustgis_render::rustgis_tiles::cache::generation() == drawn_at && !TILE_WAIT.saturating_sub(start.elapsed()).is_zero() {
-            let left = TILE_WAIT.saturating_sub(start.elapsed());
+        while rustgis_render::rustgis_tiles::cache::generation() == drawn_at && !wait.saturating_sub(start.elapsed()).is_zero() {
+            let left = wait.saturating_sub(start.elapsed());
             rustgis_render::rustgis_tiles::cache::wait_for_news_unless(drawn_at, left.min(web_time::Duration::from_secs(30)), cancelled);
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             if built.elapsed() > web_time::Duration::from_millis(1100) {

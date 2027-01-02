@@ -18847,6 +18847,8 @@ fn serve_s3_together(files: Vec<(&'static str, Vec<u8>)>) -> String {
     base
 }
 
+#[path = "../tests/common/block_fixture.rs"]
+mod block_fixture;
 #[path = "../tests/common/scaled_raster_fixture.rs"]
 mod scaled_raster_fixture;
 use scaled_raster_fixture::{draw_until, scaled_tiff};

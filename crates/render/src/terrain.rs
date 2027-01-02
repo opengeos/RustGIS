@@ -146,6 +146,13 @@ impl Block {
     }
 }
 
+/// The zoom whose elevation tiles' pixels are no larger than `spacing` Web Mercator units, a tenth
+/// over counting as no larger.
+fn zoom_for(spacing: f64) -> f64 {
+    let world = 2.0 * std::f64::consts::PI * MERCATOR_R;
+    (world / (256.0 * 1.1 * spacing.max(1e-9))).log2().ceil()
+}
+
 /// Points along each side of the grid of heights read for a block's lowest and highest ground.
 const BLOCK_SAMPLES: usize = 64;
 
@@ -176,11 +183,18 @@ impl Ground {
     pub fn at_spacing(map: &Map, camera: &Camera, spacing: f64) -> Option<Ground> {
         let mut ground = Ground::of(map, camera)?;
         if let Heights::Tiles { zoom, .. } = &mut ground.heights {
-            let world = 2.0 * std::f64::consts::PI * MERCATOR_R;
-            let z = (world / (256.0 * 1.1 * spacing.max(1e-9))).log2().ceil();
+            let z = zoom_for(spacing);
             *zoom = if z.is_finite() { z.clamp(0.0, f64::from(MAX_TILE_ZOOM)) as u8 } else { 0 };
         }
         Some(ground)
+    }
+
+    /// The zoom of the elevation tiles read and the size of their pixels (Web Mercator units), when
+    /// points `spacing` units apart ask for a deeper one than is read; `None` over a DEM.
+    pub fn coarser_than(&self, spacing: f64) -> Option<(u8, f64)> {
+        let Heights::Tiles { zoom, .. } = &self.heights else { return None };
+        let pixel = 2.0 * std::f64::consts::PI * MERCATOR_R / (256.0 * f64::from(1u32 << *zoom));
+        (zoom_for(spacing) > f64::from(*zoom)).then_some((*zoom, pixel))
     }
 
     /// Asks for the elevation tiles over the box `[x0, y0, x1, y1]` (Web Mercator) not read yet,

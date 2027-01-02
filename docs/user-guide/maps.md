@@ -350,9 +350,12 @@ finer one for a close camera or a large print, or a coarser one for a light mode
 whole cells along the box, and the answer's `cell` gives what it came to. Each point of the ground
 is the mean of the elevation over the cell around it (`"cell": 120` on a 30 m DEM averages sixteen
 of its cells), a lake stays at the level the map draws it at, and a spacing finer than the DEM adds
-points but no detail. A DEM too large to hold whole is read from its file at its full size, and
-elevation tiles at the zoom the spacing needs. A model has at most 4 million points of ground, about
-2,000 a side and some 220 MB before its texture: a finer spacing is coarsened to that, said.
+points but no detail. A DEM too large to hold whole is read again at its full size where it is a
+GeoTIFF on this computer, with no world file beside it, that is still there; otherwise the heights
+can be from an overview of it, said (`approximated.overview`). Elevation tiles are read at the zoom
+the spacing needs, down to zoom 15 (pixels of about 5 m at the equator); a finer spacing is said. A
+model has at most 4 million points of ground, about 2,000 a side and some 220 MB before its texture:
+a finer spacing is coarsened to that, said.
 Units are metres east (x), up (y) and south (z) of the box's south-west corner, scaled as at the
 box's centre, with heights above sea level times the exaggeration drawn; the file's `extras` give the
 corner's longitude and latitude and that exaggeration. The view's sky, fog and shadows aren't in the model, nor the
