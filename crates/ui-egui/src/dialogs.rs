@@ -84,6 +84,8 @@ pub struct Dialogs {
     /// Layout Wizard: what it has asked so far (#2850).
     pub publication: Option<crate::publicationwizard::Draft>,
     pub repair: Option<crate::repairsource::Form>,
+    /// Share Web Map and Share Web Layer: the fields ticked.
+    pub share_fields: Option<crate::sharefields::Form>,
     pub conflicts: Option<crate::conflictsui::Form>,
     #[cfg(not(target_arch = "wasm32"))]
     pub reload: Option<crate::reloaddata::Form>,
@@ -516,9 +518,13 @@ impl Dialogs {
             "pgExportLayer" => "exportLayer",
             "saveProject" => "saveProject",
             "exportOrbit" => "exportOrbit",
+            "shareWebMap" => "shareWebMap",
+            "shareWebLayer" => "shareWebLayer",
             other => return Err(format!("unknown dialog '{other}'")),
         };
-        if matches!(name, "addField" | "calculateField" | "renameLayer" | "exportLayer" | "defineProjection") && active.is_none() {
+        if matches!(name, "addField" | "calculateField" | "renameLayer" | "exportLayer" | "shareWebLayer" | "defineProjection")
+            && active.is_none()
+        {
             return Err(tl!("select a layer in the Layers pane first").into());
         }
         if name == "exportLayer" && active.is_some_and(|l| l.is_raster()) {
@@ -539,6 +545,12 @@ impl Dialogs {
         if name == "selectByAttributes" && s.map().layers.is_empty() {
             return Err(tl!("the map has no layers").into());
         }
+        // Read first, as a layer it can't share leaves the dialog that is open as it was.
+        let share_fields = match name {
+            "shareWebMap" => Some(crate::sharefields::Form::new(s, None)?),
+            "shareWebLayer" => Some(crate::sharefields::Form::new(s, active)?),
+            _ => None,
+        };
         // Each opening is counted, kept across the reset a new dialog starts from.
         let opened = self.opened + 1;
         *self = Dialogs {
@@ -548,6 +560,7 @@ impl Dialogs {
             edit: which == "pgAddLayer",
             reset_collapse: true,
             opened,
+            share_fields,
             ..Dialogs::default()
         };
         self.layer = active.or_else(|| s.map().layers.first()).map(|l| l.name.clone()).unwrap_or_default();
@@ -818,6 +831,8 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         "s3Connections" => "Choose S3 connection",
         "zarr" => "Add Zarr Variable",
         "exportLayer" => "Export Features",
+        "shareWebMap" => "Share Web Map",
+        "shareWebLayer" => "Share Web Layer",
         "exportTable" => "Export Table",
         "saveProject" => "Save Project As",
         "exportOrbit" => "Export Orbit",
@@ -1181,6 +1196,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             "zarr" => close = crate::zarrui::dialog(app, ui),
             "exportLayer" => close = export_data(app, ui, false),
             "exportTable" => close = export_data(app, ui, true),
+            "shareWebMap" | "shareWebLayer" => close = crate::sharefields::show(app, ui),
             "camera" => {
                 let mut first = None;
                 egui::Grid::new("cam").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
@@ -1481,6 +1497,7 @@ fn closed(app: &mut RustGisApp, which: &str) {
     // The forms their own modules keep, as their Cancel drops them (a listing on its way with it).
     app.dialogs.geometry = None;
     app.dialogs.repair = None;
+    app.dialogs.share_fields = None;
     // The password typed.
     if matches!(which, "addDatabase" | "exportLayer") {
         app.dialogs.b.clear();
@@ -3979,7 +3996,7 @@ pub(crate) fn text_box(text: &mut String) -> egui::TextEdit<'_> {
 }
 
 /// The dialogs whose OK button takes the focus as they open, as they have no box for it.
-const NO_BOX: [&str; 6] = ["exportLayer", "exportTable", "pgSave", "pgDiscard", "gpkgSave", "gpkgDiscard"];
+const NO_BOX: [&str; 8] = ["exportLayer", "exportTable", "shareWebMap", "shareWebLayer", "pgSave", "pgDiscard", "gpkgSave", "gpkgDiscard"];
 
 /// OK/Cancel row; returns true when the dialog should close.
 pub(crate) fn buttons(app: &mut RustGisApp, ui: &mut egui::Ui, ok: &str, f: impl FnOnce(&mut RustGisApp) -> Result<(), String>) -> bool {
