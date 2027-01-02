@@ -4551,10 +4551,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     }
     let tool = app.session.tool;
     if app.map.traverse_click.as_ref().is_some_and(|(phase, was, owner, at)| {
-        (*was != tool && matches!(phase, TraverseClick::Resumed))
-            || !owner.holds(&app.session)
+        // egui counts no drag as a click, so the pick's stays the last one through it.
+        (matches!(phase, TraverseClick::Resumed) && (*was != tool || resp.drag_started()))
+            || !owner.in_view(&app.session)
             || time - at > 2.0 * ui.ctx().options(|o| o.input_options.max_double_click_delay)
-            || resp.drag_started()
             || resp.secondary_clicked()
             || ui.input(|i| i.pointer.middle_down())
     }) {

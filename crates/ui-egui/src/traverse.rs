@@ -54,13 +54,7 @@ impl Form {
         let map = app.session.map();
         let layer = self.target(&app.session)?;
         let start = self.snapped.or_else(|| map.to_lonlat(Coord::new(number(&self.x)?, number(&self.y)?)))?;
-        if !start.is_finite()
-            || start.x.abs() > 180.
-            || start.y.abs() > 85.
-            || app.ui.traverse_picking
-            || self.legs.is_empty()
-            || !map.editing.settings.enabled
-        {
+        if !start.is_finite() || start.y.abs() > 85. || app.ui.traverse_picking || self.legs.is_empty() || !map.editing.settings.enabled {
             return None;
         }
         let units = self.units.as_deref().unwrap_or(&app.forms.distance_units);
@@ -117,15 +111,19 @@ pub(crate) fn sync(app: &mut RustGisApp) {
             crate::Landed::Ran(Err(e)) | crate::Landed::NotRun(e) => f.error = Some(e),
         }
     }
-    if f.owner.as_ref().is_some_and(|owner| !owner.in_view(&app.session)) || (f.layer.is_some() && f.target(&app.session).is_none()) {
-        let entered = f.finishing.is_none()
-            && (!f.x.is_empty() || !f.y.is_empty() || f.legs.iter().any(|(angle, length)| !angle.is_empty() || !length.is_empty()));
+    let gone =
+        f.owner.as_ref().is_some_and(|owner| !owner.in_view(&app.session)) || (f.layer.is_some() && f.target(&app.session).is_none());
+    // A Finish under way keeps its course until its answer lands, above.
+    if gone && f.finishing.is_none() {
+        let entered = !f.x.is_empty() || !f.y.is_empty() || f.legs.iter().any(|(angle, length)| !angle.is_empty() || !length.is_empty());
         *f = Form::default();
         app.map.clear_traverse_click();
-        app.ui.traverse_picking = false;
         if entered {
             app.session.notify(tl!("The traverse was cleared: its map is no longer in view, or its layer was removed or replaced."), false);
         }
+    }
+    if gone {
+        app.ui.traverse_picking = false;
     }
     let map = app.session.map();
     let f = &mut app.forms.traverse;
@@ -1109,5 +1107,71 @@ mod tests {
         crate::click_in_one_frame(&mut h, b, 0.05);
         crate::click_in_one_frame(&mut h, b, 0.05);
         assert_eq!(h.state().session.undo_depth(), depth + 1, "one selection step for the pair");
+    }
+
+    /// A map switched while Finish reads heights: the course goes only once the answer is in, and
+    /// says so.
+    #[test]
+    fn a_map_switched_during_finish_is_not_silent() {
+        let mut app = setup(GeometryType::Polyline, false);
+        let done = crate::Slot::default();
+        app.forms.traverse.finishing = Some(done.clone());
+        let mark = app.session.notice_mark();
+        let cleared = |app: &RustGisApp| app.session.notices_since(mark).iter().filter(|n| n.text.contains("traverse was cleared")).count();
+        app.run("map.duplicate", json!({"name": "Second"})).unwrap();
+        sync(&mut app);
+        assert_eq!(app.forms.traverse.legs.len(), 4, "kept while the edit is under way");
+        assert_eq!(cleared(&app), 0);
+        *done.lock().unwrap() = Some(crate::Landed::NotRun("the map changed".into()));
+        sync(&mut app);
+        assert!(app.forms.traverse.legs.is_empty());
+        assert_eq!(cleared(&app), 1);
+    }
+
+    /// Past the 180th meridian a map shows places with longitudes beyond 180°.
+    #[test]
+    fn a_start_past_the_antimeridian_is_taken() {
+        let mut app = setup(GeometryType::Polyline, false);
+        app.run("map.projection", json!({"type":"mercator"})).unwrap();
+        let f = &mut app.forms.traverse;
+        (f.x, f.y, f.snapped) = ("20594105.796755608".into(), "0".into(), None);
+        let course = app.forms.traverse.parameters(&app).unwrap();
+        assert!(course.complete && (course.args["start"][0].as_f64().unwrap() - 185.).abs() < 1e-6);
+        let path = preview(&app, &course.args).unwrap();
+        assert!(path.iter().all(|c| (c.x - 185.).abs() < 0.1), "{path:?}");
+        app.run("edit.traverse", course.args).unwrap();
+    }
+
+    /// A drag between the pick and the next click is no click: that click is still the tool's first.
+    #[test]
+    fn a_drag_after_a_pick_keeps_the_next_click_single() {
+        let mut h = polygon_selection_harness();
+        h.state_mut().run("tool.set", json!({"tool":"explore"})).unwrap();
+        h.state_mut().ui.traverse_picking = true;
+        h.run_steps(2);
+        let b = h.state().map.view_rect.unwrap().0.center();
+        crate::click_in_one_frame(&mut h, b, 3.);
+        assert!(!h.state().ui.traverse_picking);
+        let time = h.ctx.input(|i| i.time);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (after, event) in [
+            (0.02, button(b, true)),
+            (0.04, egui::Event::PointerMoved(b + egui::vec2(40., 0.))),
+            (0.06, egui::Event::PointerMoved(b + egui::vec2(80., 0.))),
+            (0.08, button(b + egui::vec2(80., 0.), false)),
+        ] {
+            h.input_mut().time = Some(time + after);
+            h.input_mut().events.push(event);
+            h.step();
+        }
+        let res = h.state().session.map().camera.res;
+        crate::click_in_one_frame(&mut h, b, 0.02);
+        assert!(h.ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)), "egui counts the pick's click");
+        assert_eq!(h.state().session.map().camera.res, res, "no zoom");
     }
 }
