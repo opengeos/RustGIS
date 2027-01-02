@@ -307,8 +307,8 @@ wasn't applied. Scripts and agents have the same two steps as commands:
   1,000,000 cells, and a very long straight line in 1,000 pieces. The row's `reason` says so in each
   case, with how many places, how much line or how many line segments it is about, of all of them or
   of the sampled ones. It also counts what has no place on the globe, and says when a layer that is
-  `always` has a range it doesn't need, which `map.setScaleRanges` takes off. In the app the work is
-  on a thread of its own, with progress and **Cancel**.
+  `always` has a range it doesn't need, which `map.setScaleRanges` takes off. In the desktop app the
+  work is on a thread of its own, with progress and **Cancel**; in the browser the page waits for it.
 - `map.setScaleRanges` sets the ranges of many layers in one Undo step: `min` is **Out Beyond**,
   `max` is **In Beyond**, `null` takes a limit off, and one left out stays as it is (`layer.scaleRange`
   clears it). When one of them can't be set, none is.

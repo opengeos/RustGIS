@@ -164,6 +164,10 @@ impl Draft {
             let was = |key: &str| r.get(key).and_then(Value::as_f64);
             if (was("min"), was("max")) != (l.min_scale, l.max_scale) {
                 edit.reason = Some(tl!("Its range changed while the layers were measured.").to_string());
+                // Nor does what an earlier suggestion left in the box go over the new range.
+                if !edit.min.typed {
+                    edit.min = Cell::default();
+                }
                 continue;
             }
             edit.reason = r.get("reason").and_then(Value::as_str).map(String::from);
@@ -218,17 +222,11 @@ fn say_shared_names(app: &mut RustGisApp, set: &[(u64, Value)]) {
     if app.ws.recording.is_none() {
         return;
     }
-    for id in set.iter().filter_map(|(_, p)| p.get("layer")?.as_u64()).filter_map(|id| u32::try_from(id).ok()) {
-        let Some(name) = app.session.map().layer(id).map(|l| l.name.clone()) else { continue };
-        if app.ws.recording_shared_said.contains(&name) {
-            continue;
+    for (_, range) in set {
+        // None where the range gives its layer by name: no other layer shares it.
+        if let Some((name, true)) = RustGisApp::layer_named_in(app.session.map(), range) {
+            app.say_shared_name(name);
         }
-        let text = crate::i18n::fmt(
-            "Two layers are named {name}: the step names this one by its number, which may be another layer's when it replays on another map. Rename one to tell them apart.",
-            &[("name", &name)],
-        );
-        app.session.notify(text, false);
-        app.ws.recording_shared_said.push(name);
     }
 }
 
@@ -520,6 +518,10 @@ mod tests {
         let mut h = harness(towns(&["Town", "Meanwhile"]));
         write(&mut h, "Town In Beyond", "1:500");
         click(&mut h, Role::CheckBox, "Town");
+        // The second time over what the first one left in the box, waiting for Apply.
+        suggest(&mut h);
+        until_suggested(&mut h);
+        assert_eq!((text(&h, "Meanwhile Out Beyond").as_str(), tick(&h, "Meanwhile")), ("1:10,000", (true, true)));
         suggest(&mut h);
         h.state_mut().run("map.setScaleRanges", json!({"ranges": [{"layer": "Meanwhile", "min": 2000}]})).unwrap();
         until_suggested(&mut h);

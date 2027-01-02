@@ -6868,6 +6868,20 @@ impl RustGisApp {
         Some((name, shared))
     }
 
+    /// Says that the step being recorded names a layer by its number, as another one shares `name`:
+    /// once a recording for each name.
+    fn say_shared_name(&mut self, name: String) {
+        if self.ws.recording_shared_said.contains(&name) {
+            return;
+        }
+        let text = crate::i18n::fmt(
+            "Two layers are named {name}: the step names this one by its number, which may be another layer's when it replays on another map. Rename one to tell them apart.",
+            &[("name", &name)],
+        );
+        self.session.notify(text, false);
+        self.ws.recording_shared_said.push(name);
+    }
+
     /// Applies the engine-held background tool owner, then records the completed operation in the
     /// recording it was started in, if that is still the one open.
     pub(crate) fn finish_gp(&mut self, id: u64, recording: Option<u64>) -> rustgis_engine::CmdResult {
@@ -7162,15 +7176,8 @@ impl RustGisApp {
                         o.insert("layer".into(), json!(name));
                     }
                 }
-                Some((name, true)) if !self.ws.recording_shared_said.contains(&name) => {
-                    let text = crate::i18n::fmt(
-                        "Two layers are named {name}: the step names this one by its number, which may be another layer's when it replays on another map. Rename one to tell them apart.",
-                        &[("name", &name)],
-                    );
-                    self.session.notify(text, false);
-                    self.ws.recording_shared_said.push(name);
-                }
-                _ => {}
+                Some((name, true)) => self.say_shared_name(name),
+                None => {}
             }
             finished = again;
             (id, &finished)
