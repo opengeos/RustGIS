@@ -2056,6 +2056,10 @@ fn a_resampled_pixel_with_no_value_takes_the_no_data_value() {
         assert_eq!((out.width, out.nodata), (N / 2, Some(-9999.0)), "in blocks {in_blocks}");
         assert_eq!(out.bands[0].data[..2], [-9999.0, 6.0], "in blocks {in_blocks}");
         assert!(!said(&s, mark).iter().any(|n| n.contains("colour table")), "in blocks {in_blocks}: no palette, nothing said");
+        assert!(
+            !s.notices_since(mark).iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedResampleExtent)),
+            "in blocks {in_blocks}: divisible dimensions extend nothing"
+        );
     }
 }
 
@@ -2116,7 +2120,7 @@ fn a_resample_keeps_partial_edge_blocks() {
         let extent_notes: Vec<_> =
             notes.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedResampleExtent)).collect();
         assert_eq!(extent_notes.len(), 1);
-        assert!(extent_notes[0].text.contains("1 × 1 source pixels"));
+        assert!(extent_notes[0].text.contains("1 source column and 1 source row"), "{}", extent_notes[0].text);
     }
 }
 

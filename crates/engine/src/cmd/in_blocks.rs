@@ -269,7 +269,7 @@ pub(crate) fn streams(bands: usize) -> bool {
 /// raster itself), and the result's columns and rows including partial edge blocks.
 pub(crate) fn resample_size(full: (u32, u32), factor: u32) -> (u32, u32, u32) {
     let k = factor.min(full.0.min(full.1)).max(1);
-    (k, full.0.div_ceil(k), full.1.div_ceil(k))
+    (k, full.0.div_ceil(k).max(1), full.1.div_ceil(k).max(1))
 }
 
 /// The samples of a resample by `factor` of a raster `full` in size, of `bands` bands.

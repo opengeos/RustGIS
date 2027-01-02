@@ -48,6 +48,23 @@ fn resampled_integer_elevations_are_float_before_and_after_export() {
     let (first, second) = (raster(&s, "first"), raster(&s, "second"));
     assert_eq!(first.bands[0].data, second.bands[0].data);
     assert_eq!(first.bands[0].data[1], 3.75, "bilinear, not nearest");
+    // 16-bit opaque RGB does not depend on byte stretch or alpha scaling, so its means are Float32 too.
+    let rgb16 = Raster::new(
+        "rgb16",
+        4,
+        4,
+        vec![[1.0, 2.0, 1.0, 2.0].repeat(4); 3],
+        gt,
+        Crs::LonLat,
+        None,
+        ColorHint::Rgb { alpha: false },
+        "UInt16",
+    )
+    .unwrap();
+    let (rgb_bytes, _) = geotiff::write_all_as(&rgb16, ExportOptions { data_type: Some(PixelType::UInt16), nodata: None }).unwrap();
+    add(&mut s, "rgb16.tif", rgb_bytes);
+    s.run("raster.process", &json!({"layer": "rgb16", "operation": "resample", "factor": 2, "name": "rgb16_coarse"})).unwrap();
+    assert_eq!(raster(&s, "rgb16_coarse").data_type, "Float32");
 }
 
 /// Metadata limits are reported from downloads, mosaics and warped files, with the files checked.

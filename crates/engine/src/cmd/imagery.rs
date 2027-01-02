@@ -3809,9 +3809,10 @@ fn resample_block(k: u32, chunk: Option<(u32, u32)>, fits: impl Fn(u32, u32) -> 
 /// A resample by `factor` of `r` read whole (the finest level of a file read in place that
 /// fits), called `out`: each output pixel the mean of the valid pixels of the block it covers.
 fn resample_whole(r: &super::workflows::Input, factor: u32, out: String) -> Result<super::workflows::Made, String> {
+    let layer = r.layer_name();
     let r = r.read()?;
     let k = factor.min(r.width.min(r.height)).max(1);
-    let (w, h) = (r.width.div_ceil(k), r.height.div_ceil(k));
+    let (w, h) = (r.width.div_ceil(k).max(1), r.height.div_ceil(k).max(1));
     // Each output pixel is the mean of the valid pixels it covers; one covering none
     // takes the result's no-data value (the raster's, else the one cells with no value
     // take).
@@ -3850,7 +3851,7 @@ fn resample_whole(r: &super::workflows::Input, factor: u32, out: String) -> Resu
     // The blocks average values rounded when the file was read, some or all of them.
     out.keep_rounded_mark(&r);
     let notes: Vec<rustgis_data::loss::Note> =
-        resample_palette_note(&r, &r.name).into_iter().chain(resample_extent_note(&r.name, (r.width, r.height), k)).collect();
+        resample_palette_note(&r, layer).into_iter().chain(resample_extent_note(layer, (r.width, r.height), k)).collect();
     let then: super::workflows::Then = Box::new(move |s: &mut Session, _: &mut Value| {
         for note in notes {
             s.say(note);
@@ -3887,21 +3888,24 @@ fn resample_palette_note(r: &Raster, layer: &str) -> Option<rustgis_data::loss::
 /// The regular grid of a resample includes any partial edge cells, so its extent may grow.
 fn resample_extent_note(layer: &str, full: (u32, u32), k: u32) -> Option<rustgis_data::loss::Note> {
     let (dx, dy) = ((k - full.0 % k) % k, (k - full.1 % k) % k);
-    (dx != 0 || dy != 0).then(|| {
-        rustgis_data::loss::Note::loss(
-            rustgis_data::loss::LossCode::ApproximatedResampleExtent,
-            format!("{layer}: partial edge blocks averaged; the result extends by {dx} × {dy} source pixels (columns × rows) past the original extent"),
-        )
-    })
+    let unit = |n: u32, singular: &str| if n == 1 { format!("1 {singular}") } else { format!("{n} {singular}s") };
+    let growth = match (dx, dy) {
+        (0, 0) => return None,
+        (dx, 0) => unit(dx, "source column"),
+        (0, dy) => unit(dy, "source row"),
+        (dx, dy) => format!("{} and {}", unit(dx, "source column"), unit(dy, "source row")),
+    };
+    Some(rustgis_data::loss::Note::loss(
+        rustgis_data::loss::LossCode::ApproximatedResampleExtent,
+        format!("{layer}: partial edge blocks averaged; the result extends by {growth} past the original extent"),
+    ))
 }
 
 /// Numeric means are floats, even if the original values are integers. Keep the source type
-/// of colour images, whose byte stretch and alpha scale depend on it.
+/// only where byte RGB stretch or alpha scaling depends on it.
 fn resample_data_type(r: &Raster) -> &str {
-    match r.color {
-        ColorHint::Gray | ColorHint::Palette(_) => "Float32",
-        ColorHint::Rgb { .. } | ColorHint::GrayAlpha => &r.data_type,
-    }
+    let byte_rgb = matches!(r.color, ColorHint::Rgb { .. }) && r.band_count() >= 3 && r.data_type == "UInt8";
+    if byte_rgb || r.color.alpha(r.band_count()).is_some() { &r.data_type } else { "Float32" }
 }
 
 /// A resample by `k` of a large file read in place, made a block at a time from the file at its
@@ -3919,7 +3923,7 @@ fn resample_in_blocks(
     size: (u32, u32),
 ) -> Result<super::workflows::Made, String> {
     let (fw, fh) = reading.full();
-    let (w, h) = (fw.div_ceil(k), fh.div_ceil(k));
+    let (w, h) = (fw.div_ceil(k).max(1), fh.div_ceil(k).max(1));
     let need = resample_need(w, h, reading.held().band_count(), folder.is_none(), size, k);
     let _held = rustgis_data::memory::Holding::of(need);
     let note = |rounded: u64| {
