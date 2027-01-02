@@ -2198,12 +2198,15 @@ fn search_platform_disabled(id: &str, web: bool) -> Option<&'static str> {
 }
 
 /// Availability of the interactive entry point, not the parameterized engine operation.
-fn search_disabled(app: &RustGisApp, id: &str) -> Option<&'static str> {
+pub(crate) fn search_disabled(app: &RustGisApp, id: &str) -> Option<&'static str> {
     if id.starts_with("gp:") || id.starts_with("panel:") || id.starts_with("pane:") {
         return None;
     }
     if matches!(search_action(id), Some(SearchAction::Workflow(_))) {
         return None; // The workflow lets the user choose its inputs, including the layer.
+    }
+    if id == "edit.traverse" {
+        return None; // So does its pane, which also says when editing is off.
     }
     if let Some(reason) = search_platform_disabled(id, cfg!(target_arch = "wasm32")) {
         return Some(reason);

@@ -1222,6 +1222,11 @@ impl MapView {
         self.render_ms
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_radius_text_for_tests(&mut self, text: &str) {
+        self.radius_text = text.into();
+    }
+
     pub(crate) fn clear_traverse_click(&mut self) {
         self.traverse_click = None;
     }
@@ -1229,10 +1234,6 @@ impl MapView {
     /// Drops unfinished map sketches, selection shapes, node previews and a shape or text being
     /// dragged without committing them.
     pub fn cancel_sketch(&mut self) {
-        // The pick's click belonged to no tool, so the next click is still a tool's first.
-        if !matches!(self.traverse_click, Some((TraverseClick::Picked, ..))) {
-            self.clear_traverse_click();
-        }
         self.sketch.clear();
         self.sketch_class = None;
         self.sketch_done = false;
@@ -4859,6 +4860,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         let label_pending = cfg!(not(target_arch = "wasm32"))
             && tool == Tool::MoveLabel
             && !middle
+            && !picking
             && app.map.tilt_settle.busy()
             && app.map.key.is_some_and(|k| k.rev != app.session.revision)
             && label_at_displayed(app, rect, origin, |l| l.collide.source.is_some()).is_some();

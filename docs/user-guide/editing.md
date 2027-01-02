@@ -32,7 +32,9 @@ click **Pick on map** (it snaps when Snapping is on, and dragging still pans the
 legs; press ++enter++ in the last distance for another. Bearings run clockwise from north, or tick
 **Deflections after first leg** to turn from the previous leg. The map previews the course as you
 type, a polygon closes back to its start, and **Finish** adds the feature as one Undo step. The
-course stays in the pane until the feature is added. If the map's projection changes, the start
+course stays in the pane until the feature is added, unless you switch maps or its layer is removed
+or replaced, which clears it with a message. In a layer that isn't in a projected coordinate system,
+leg lengths are approximate (up to 0.7% off on short legs), and the pane says so. If the map's projection changes, the start
 keeps its place and shows its new coordinates. A start that the new projection can't show, or that
 has only X or Y, is cleared with a message, and the legs stay. [Ground to grid](#modifying-features)
 corrections apply, and `edit.traverse` does the same from the command line or a script.

@@ -41,7 +41,7 @@ struct Course {
 impl Form {
     fn target<'a>(&self, session: &'a Session) -> Option<&'a Layer> {
         let (id, instance, revision) = self.layer?;
-        if !self.owner.as_ref()?.holds(session) {
+        if !self.owner.as_ref()?.in_view(session) {
             return None;
         }
         session
@@ -117,10 +117,15 @@ pub(crate) fn sync(app: &mut RustGisApp) {
             crate::Landed::Ran(Err(e)) | crate::Landed::NotRun(e) => f.error = Some(e),
         }
     }
-    if f.owner.as_ref().is_some_and(|owner| !owner.holds(&app.session)) || (f.layer.is_some() && f.target(&app.session).is_none()) {
+    if f.owner.as_ref().is_some_and(|owner| !owner.in_view(&app.session)) || (f.layer.is_some() && f.target(&app.session).is_none()) {
+        let entered = f.finishing.is_none()
+            && (!f.x.is_empty() || !f.y.is_empty() || f.legs.iter().any(|(angle, length)| !angle.is_empty() || !length.is_empty()));
         *f = Form::default();
         app.map.clear_traverse_click();
         app.ui.traverse_picking = false;
+        if entered {
+            app.session.notify(tl!("The traverse was cleared: its map is no longer in view, or its layer was removed or replaced."), false);
+        }
     }
     let map = app.session.map();
     let f = &mut app.forms.traverse;
@@ -161,6 +166,16 @@ fn field(ui: &mut egui::Ui, text: &mut String, hint: &str) -> egui::Response {
     let response = ui.add(egui::TextEdit::singleline(text).desired_width(74.));
     let _ = response.clone().labelled_by(label.id);
     response
+}
+
+/// A leg's box or button, named with the leg's number for a screen reader: every leg has the same
+/// captions.
+fn name_leg(ui: &egui::Ui, response: &egui::Response, leg: usize, caption: &str) {
+    let name = crate::i18n::fmt("Leg {n}: {caption}", &[("n", &leg.to_string()), ("caption", caption)]);
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.clear_labelled_by();
+        node.set_label(name);
+    });
 }
 
 fn preview(app: &RustGisApp, p: &Value) -> Result<Vec<Coord>, String> {
@@ -276,7 +291,12 @@ fn body(app: &mut RustGisApp, ui: &mut egui::Ui) {
         .response
         .labelled_by(unit_label.id);
     ui.checkbox(&mut f.relative, tl!("Deflections after first leg"));
-    ui.label(tl!("Bearing clockwise from north (0–360°). Projected layers use grid north."));
+    let on_grid = f.target(&app.session).is_none_or(|l| rustgis_engine::analysis::works_in(l.dataset.coord_crs()));
+    ui.label(if on_grid {
+        tl!("Bearing clockwise from grid north (0–360°).")
+    } else {
+        tl!("Bearing clockwise from north (0–360°). Lengths are up to 0.7% off: the layer isn't projected.")
+    });
     if f.relative {
         ui.label(tl!("Then turn right (+) or left (−) up to 180° from the previous leg."));
     }
@@ -293,16 +313,21 @@ fn body(app: &mut RustGisApp, ui: &mut egui::Ui) {
         ui.push_id(i, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label((i + 1).to_string());
-                let bearing = field(ui, angle, if f.relative && i > 0 { tl!("Turn") } else { tl!("Bearing") });
+                let caption = if f.relative && i > 0 { tl!("Turn") } else { tl!("Bearing") };
+                let bearing = field(ui, angle, caption);
+                name_leg(ui, &bearing, i + 1, caption);
                 if i == last && f.focus_leg {
                     bearing.request_focus();
                     f.focus_leg = false;
                 }
                 let length = field(ui, distance, tl!("Distance"));
+                name_leg(ui, &length, i + 1, tl!("Distance"));
                 if length.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) && i == last {
                     append = true;
                 }
-                if ui.small_button(tl!("Remove leg")).clicked() {
+                let button = ui.small_button(tl!("Remove leg"));
+                name_leg(ui, &button, i + 1, tl!("Remove leg"));
+                if button.clicked() {
                     remove = Some(i);
                 }
             })
@@ -317,6 +342,7 @@ fn body(app: &mut RustGisApp, ui: &mut egui::Ui) {
     }
     ui.separator();
     let mut submit = None;
+    let mut bad_leg = None;
     if let Some(course) = app.forms.traverse.parameters(app) {
         match preview(app, &course.args) {
             Ok(path) => {
@@ -327,6 +353,8 @@ fn body(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 }
                 if course.complete {
                     submit = Some(course.args);
+                } else if course.count < app.forms.traverse.legs.len() {
+                    bad_leg = Some(course.count + 1);
                 }
             }
             Err(e) => {
@@ -334,7 +362,12 @@ fn body(app: &mut RustGisApp, ui: &mut egui::Ui) {
             }
         }
     }
-    if submit.is_none() {
+    if let Some(n) = bad_leg {
+        ui.label(crate::i18n::fmt(
+            "Leg {n} needs a valid angle and a positive distance. The preview stops before it.",
+            &[("n", &n.to_string())],
+        ));
+    } else if submit.is_none() {
         ui.label(tl!("Choose a layer and enter a valid start and positive leg distances. Polygons need two legs."));
     }
     if let Some(e) = &app.forms.traverse.error {
@@ -831,6 +864,8 @@ mod tests {
                 (f.x.clone(), f.y.clone(), f.snapped, f.legs.clone(), f.relative)
             };
             let (entered, steps) = (form(&h), h.state().session.undo_labels().count());
+            h.get_by_role_and_label(egui::accesskit::Role::Button, "Finish").scroll_to_me();
+            h.run_steps(20);
             h.get_by_role_and_label(egui::accesskit::Role::Button, "Finish").click();
             h.step();
             assert!(crate::readjob::under_way(h.state()).is_some(), "{end}: the read is in the background");
@@ -874,6 +909,9 @@ mod tests {
         for _ in 0..3 {
             h.step();
         }
+        // Where the pane is taller than the window, Finish is scrolled to.
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Finish").scroll_to_me();
+        h.run_steps(20);
         h.get_by_role_and_label(egui::accesskit::Role::Button, "Finish").click();
         h.step();
         h.step();
@@ -883,6 +921,8 @@ mod tests {
         h.state_mut().forms.traverse.units = Some("Feet".into());
         h.state_mut().ui.traverse_picking = true;
         h.step();
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").scroll_to_me();
+        h.run_steps(20);
         h.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").click();
         h.step();
         h.step();
@@ -927,5 +967,147 @@ mod tests {
         app.ui.traverse_picking = false;
         app.forms.traverse.x = "NaN".into();
         assert!(app.forms.traverse.parameters(&app).is_none());
+    }
+
+    /// Every leg has the same captions, so each box and button is named with its leg's number.
+    #[test]
+    fn each_leg_is_named_by_its_number() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut h = polygon_selection_harness();
+        for leg in 1..=4 {
+            let angle = if leg == 1 { "Bearing" } else { "Turn" };
+            h.get_by_role_and_label(Role::TextInput, &format!("Leg {leg}: {angle}"));
+            h.get_by_role_and_label(Role::TextInput, &format!("Leg {leg}: Distance"));
+        }
+        h.get_by_role_and_label(Role::TextInput, "X");
+        h.get_by_role_and_label(Role::Button, "Leg 2: Remove leg").click();
+        h.run_steps(2);
+        assert_eq!(h.state().forms.traverse.legs.len(), 3);
+        assert!(h.query_by_label("Leg 4: Distance").is_none());
+    }
+
+    /// Hand-computed on the layer's own grid: N 30 E 100 m, then a right turn of 90, a left one of
+    /// 45 and a right one of 180, each from the leg before.
+    #[test]
+    fn bearings_and_turns_match_a_hand_computed_course() {
+        let mut app = setup(GeometryType::Polyline, true);
+        let half = 0.5_f64;
+        let root3 = 3_f64.sqrt() / 2.;
+        let (cos75, sin75) = (75_f64.to_radians().cos(), 75_f64.to_radians().sin());
+        // Bearings 30, 120, 75 and 255, as (east, north).
+        let steps = [(half, root3), (root3, -half), (sin75, cos75), (-sin75, -cos75)];
+        for relative in [true, false] {
+            let angles = if relative { ["30", "90", "-45", "180"] } else { ["30", "120", "75", "255"] };
+            app.forms.traverse.relative = relative;
+            app.forms.traverse.legs = angles.into_iter().map(|a| (a.into(), "100".into())).collect();
+            let args = app.forms.traverse.parameters(&app).unwrap().args;
+            let (_, Geometry::Line(lines)) = rustgis_engine::cmd::design::traverse_preview(&app.session, &args).unwrap() else {
+                panic!("expected a line");
+            };
+            for (pair, (e, n)) in lines[0].windows(2).zip(steps) {
+                let step = (pair[1].x - pair[0].x, pair[1].y - pair[0].y);
+                assert!((step.0 - 100. * e).abs() < 1e-6 && (step.1 - 100. * n).abs() < 1e-6, "{step:?}, relative={relative}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_pane_says_lengths_are_approximate_off_a_grid_and_which_leg_is_wrong() {
+        use egui_kittest::kittest::Queryable;
+        for projected in [false, true] {
+            let mut app = setup(GeometryType::Polyline, projected);
+            app.ui.open_right(RightPane::Traverse);
+            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280., 900.)).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    app.logic(&ui.ctx().clone());
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run_steps(3);
+            assert_eq!(h.query_by_label_contains("up to 0.7% off").is_some(), !projected);
+            assert!(h.query_by_label_contains("Leg 2 needs").is_none());
+            h.state_mut().forms.traverse.legs[1].1 = "0".into();
+            h.run_steps(2);
+            h.get_by_label_contains("Leg 2 needs");
+        }
+    }
+
+    #[test]
+    fn command_search_offers_the_pane_with_editing_off_or_no_layer() {
+        let mut app = RustGisApp::new(Session::new(Project::default()));
+        assert!(crate::chrome::search_disabled(&app, "edit.traverse").is_none());
+        app.run("ui.pane.traverse", json!({})).unwrap();
+        assert_eq!(app.ui.right, Some(RightPane::Traverse));
+    }
+
+    #[test]
+    fn renaming_the_map_keeps_the_course_and_removing_its_layer_says_it_is_cleared() {
+        let mut app = setup(GeometryType::Polyline, false);
+        let mark = app.session.notice_mark();
+        let cleared = |app: &RustGisApp| app.session.notices_since(mark).iter().filter(|n| n.text.contains("traverse was cleared")).count();
+        let name = app.session.map().name.clone();
+        app.run("map.rename", json!({"map":name,"name":"Survey"})).unwrap();
+        assert_eq!(app.session.map().name, "Survey");
+        sync(&mut app);
+        assert!(app.forms.traverse.parameters(&app).unwrap().complete);
+        assert_eq!(cleared(&app), 0);
+        app.run("layer.remove", json!({"layer":"Course"})).unwrap();
+        sync(&mut app);
+        sync(&mut app);
+        assert!(app.forms.traverse.legs.is_empty() && app.forms.traverse.x.is_empty());
+        assert_eq!(cleared(&app), 1, "said once");
+    }
+
+    #[test]
+    fn a_setup_opens_the_pane_and_one_that_hides_it_ends_the_pick() {
+        let file = tempfile::Builder::new().suffix(".json").tempfile().unwrap();
+        let mut h = polygon_selection_harness();
+        let app = h.state_mut();
+        app.run("ui.setup", json!({"save": file.path().display().to_string(), "parts": ["panes"]})).unwrap();
+        let mut setup: Value = serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+        assert_eq!(setup["interface"]["panes"]["right"], "traverse", "{setup}");
+        setup["interface"]["panes"]["right"] = Value::Null;
+        std::fs::write(file.path(), setup.to_string()).unwrap();
+        app.ui.traverse_picking = true;
+        app.run("ui.setup", json!({"open": file.path().display().to_string()})).unwrap();
+        assert!(app.ui.right.is_none());
+        app.run("ui.setup", json!({"leave": true})).unwrap();
+        assert_eq!(app.ui.right, Some(RightPane::Traverse));
+        assert!(!app.ui.traverse_picking);
+    }
+
+    /// The tool's own reset of a finished measurement, or after a radius selection, doesn't lose
+    /// that the next quick click is the second of a double-click.
+    #[test]
+    fn two_clicks_after_a_pick_are_one_double_click_when_the_first_resets_the_tool() {
+        use rustgis_engine::Tool;
+        let mut h = polygon_selection_harness();
+        h.state_mut().run("tool.set", json!({"tool":"measure"})).unwrap();
+        h.run_steps(2);
+        // 3 s is past the longest double-click the app allows after a slow frame.
+        let b = h.state().map.view_rect.unwrap().0.center();
+        crate::click_in_one_frame(&mut h, b - egui::vec2(50., 40.), 3.);
+        crate::click_in_one_frame(&mut h, b - egui::vec2(50., 0.), 3.);
+        crate::click_in_one_frame(&mut h, b - egui::vec2(50., 0.), 0.05);
+        assert!(!h.state().map.sketching(), "a finished measurement on show");
+        h.state_mut().ui.traverse_picking = true;
+        crate::click_in_one_frame(&mut h, b, 3.);
+        crate::click_in_one_frame(&mut h, b, 0.05);
+        assert_eq!((h.state().map.sketch_len(), h.state().map.sketching()), (1, true), "a new measurement");
+        crate::click_in_one_frame(&mut h, b, 0.05);
+        assert!(!h.state().map.sketching(), "ended by the double-click");
+
+        h.state_mut().run("tool.set", json!({"tool":"selectRadius"})).unwrap();
+        h.state_mut().map.set_radius_text_for_tests("1000");
+        h.run_steps(2);
+        assert_eq!(h.state().session.tool, Tool::SelectRadius);
+        h.state_mut().ui.traverse_picking = true;
+        crate::click_in_one_frame(&mut h, b, 3.);
+        let depth = h.state().session.undo_depth();
+        crate::click_in_one_frame(&mut h, b, 0.05);
+        crate::click_in_one_frame(&mut h, b, 0.05);
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "one selection step for the pair");
     }
 }
