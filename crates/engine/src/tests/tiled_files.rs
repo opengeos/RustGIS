@@ -2059,6 +2059,62 @@ fn a_resampled_pixel_with_no_value_takes_the_no_data_value() {
     }
 }
 
+/// Partial right and bottom blocks keep their source pixels, including the corner, with
+/// the same means, grid and notice whether held, read in blocks or streamed to a new file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_resample_keeps_partial_edge_blocks() {
+    use rustgis_data::raster::{ExportOptions, PixelType, cogwrite};
+    let d = dir("resample-edges");
+    let (w, h) = (601u32, 603u32);
+    let band = (0..w * h)
+        .map(|i| match (i % w, i / w) {
+            (600, 602) => 30.0,
+            (600, 0) | (1, 602) => -9999.0,
+            (600, _) => 10.0,
+            (_, 602) => 20.0,
+            (x, _) => (x % 2 + 1) as f32,
+        })
+        .collect();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.001, pixel_height: -0.001 };
+    let r = Raster::new("edges", w, h, vec![band], gt, Crs::LonLat, Some(-9999.0), ColorHint::Gray, "Int16").unwrap();
+    let path = d.join("edges.tif");
+    cogwrite::write_file_as(&r, 0, ExportOptions { data_type: Some(PixelType::Int16), nodata: None }, &path).unwrap();
+    let p = json!({"layer": "edges", "operation": "resample", "factor": 2, "name": "out"});
+    for (held, past, written) in [(1_000_000, 100_000, false), (1000, 100_000, false), (1000, 50_000, true)] {
+        let (_held, _blocks) = (HeldWhole::at(held), BlocksPast::at(past));
+        let mut s = Session::new(Project::default());
+        s.path = Some(d.join(format!("Survey-{held}-{past}.rgis")));
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+        assert_eq!(raster(&s, "edges").tiled, held == 1000);
+        let mark = s.notice_mark();
+        s.run("raster.process", &p).unwrap();
+        let rl = raster(&s, "out");
+        assert_eq!(rl.tiled, written);
+        let out = if written {
+            rustgis_data::raster::read_path(std::path::Path::new(rl.path.as_deref().unwrap())).unwrap()
+        } else {
+            rl.preview_ok("test fixture").map(std::sync::Arc::as_ref).unwrap().clone()
+        };
+        assert_eq!((out.width, out.height, out.data_type.as_str()), (301, 302, "Float32"));
+        assert_eq!(out.transform, GeoTransform { pixel_width: 0.002, pixel_height: -0.002, ..gt });
+        for (i, &value) in out.bands[0].data.iter().enumerate() {
+            let expected = match (i % 301, i / 301) {
+                (300, 301) => 30.0,
+                (300, _) => 10.0,
+                (_, 301) => 20.0,
+                _ => 1.5,
+            };
+            assert_eq!(value, expected, "cell {i}, written {written}");
+        }
+        let notes = s.notices_since(mark);
+        let extent_notes: Vec<_> =
+            notes.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedResampleExtent)).collect();
+        assert_eq!(extent_notes.len(), 1);
+        assert!(extent_notes[0].text.contains("1 × 1 source pixels"));
+    }
+}
+
 /// A palette raster's resample says its colour table isn't kept (its indexes are averaged as grey
 /// values), whether the file is held whole or read a block at a time.
 #[cfg(not(target_arch = "wasm32"))]
