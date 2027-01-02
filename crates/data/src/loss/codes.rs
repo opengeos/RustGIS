@@ -9,6 +9,13 @@ loss_codes! {
         "Check the catalog's links. Use short, valid HTTP or HTTPS addresses that the catalog is allowed to reach.",
         "listing collections, searching a static STAC catalog or browsing a saved STAC connection.",
     ),
+    DroppedCollection => (
+        "dropped.collection",
+        Dropped,
+        "A collection of a STAC API was left out because it has no id, which a search needs to name it.",
+        "Ask whoever runs the API to give each collection an id: RustGIS can't list one without it.",
+        "listing the collections of a STAC API or browsing a saved STAC connection.",
+    ),
     DroppedLegend => (
         "dropped.legend",
         Dropped,
@@ -287,7 +294,7 @@ loss_codes! {
         Dropped,
         "RustGIS included only part of the data because it is past a size limit.",
         "Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it. In Simulation, lower the rate or count, simulate fewer polygons at a time, or split multi-part and thin polygons first.",
-        "reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, sharing a web map, web layer viewer, web scene or locator, or publishing to GeoLens a layer with more than 500 field aliases, or with an alias or a name longer than 500 characters; opening a project with more layouts than are held; importing a QGIS project or style with label rules past the first 64 (or past 256 read or nested more than 32 deep), diagram categories past the first 16, annotations past the first 100,000, or print layouts or pages past the 200 layouts an import makes; opening a project, or importing a map, layer or style file, with label classes past the 64 a layer holds; opening a project or importing a layout file with more layout elements than are held; importing the maps of a project that holds more than are taken; opening a project, or importing a map, layer or style file, whose label expressions (in the Default class and the named classes that are kept) are longer than 10,000 characters or are written as a list of more than four entries; adding a feature service layer whose server sends only its first features (its record limit) or one page of them, or whose pages reach RustGIS's own limit on rows, linked pages or memory; running Simulation with a field that asks for more than 100,000 points in a polygon, or where its random tries run out, which polygons that fill little of their extent use up fastest.\n\nOpening a project or importing a map, layer, group or style also reports line strokes past the\n16 held in each stack, including class-specific stacks, and values chosen for a legend of sizes past the\n6 it draws (they stay in the file).",
+        "reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, sharing a web map, web layer viewer, web scene or locator, or publishing to GeoLens a layer with more than 500 field aliases, or with an alias or a name longer than 500 characters; opening a project with more layouts than are held; importing a QGIS project or style with label rules past the first 64 (or past 256 read or nested more than 32 deep), diagram categories past the first 16, annotations past the first 100,000, or print layouts or pages past the 200 layouts an import makes; opening a project, or importing a map, layer or style file, with label classes past the 64 a layer holds; opening a project or importing a layout file with more layout elements than are held; importing the maps of a project that holds more than are taken; opening a project, or importing a map, layer or style file, whose label expressions (in the Default class and the named classes that are kept) are longer than 10,000 characters or are written as a list of more than four entries; listing more than 2,000 collections of a STAC API or links of a static STAC catalog (500 of either in a saved connection), or those of an API whose server sends only the first page of its list; adding a feature service layer whose server sends only its first features (its record limit) or one page of them, or whose pages reach RustGIS's own limit on rows, linked pages or memory; running Simulation with a field that asks for more than 100,000 points in a polygon, or where its random tries run out, which polygons that fill little of their extent use up fastest.\n\nOpening a project or importing a map, layer, group or style also reports line strokes past the\n16 held in each stack, including class-specific stacks, and values chosen for a legend of sizes past the\n6 it draws (they stay in the file).",
         extra: "\n\nFor a label expression dropped while opening a project, or importing a map, layer or style file, shorten it to\n10,000 characters or fewer, or cut its list to at most four entries. One way is to split it across label classes\nwhose clauses take different features; hide the Default class or give it a clause too, since it otherwise takes\nevery feature.",
     ),
     DroppedGlyph => (
@@ -576,9 +583,9 @@ loss_codes! {
     DroppedColorTable => (
         "dropped.color-table",
         Dropped,
-        "A raster's colour table was not kept: its colour indexes were resampled as grey values, or written to a plain GeoTIFF, which holds a table only when it is written from band 1 alone of an 8-bit raster whose values and no-data value are all whole numbers from 0 to 255, so the result is drawn in greys, not in the table's colours.",
-        "Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.",
-        "a resample by a factor (`raster.process` with the `resample` operation) of a\nraster with a colour table, held or read in place from its file, and an export of one to a plain\nGeoTIFF (`share.exportRaster`).",
+        "A raster's colour table was not kept: its colour indexes were resampled as grey values, or written to a plain GeoTIFF, which holds a table only when it is written from band 1 alone of an 8-bit raster whose values and no-data value are all whole numbers from 0 to 255, so the result is drawn in greys, not in the table's colours. Or rasters joined in a mosaic have different tables: a value two of them hold in different colours is drawn in the earlier one's, and no table is kept when the first raster has none.",
+        "Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster. For a mosaic, give the rasters the same values for the same classes first, and list one with a colour table first.",
+        "a resample by a factor (`raster.process` with the `resample` operation) of a\nraster with a colour table, held or read in place from its file, and an export of one to a plain\nGeoTIFF (`share.exportRaster`). Also Mosaic Rasters (`raster.mosaic`) of rasters whose colour tables\ndisagree.",
     ),
     DroppedClassNames => (
         "dropped.class-names",
