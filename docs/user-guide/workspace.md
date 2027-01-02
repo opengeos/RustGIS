@@ -73,7 +73,8 @@ would replace the project:
 
 A model changed in [Model Designer](analysis.md#model-designer) and not saved to the project is asked
 about too, even when the project has no other changes: **Save** adds the model to the project, then
-saves the project. A model that can't be saved comes into view and nothing is discarded.
+saves the project. A model that can't be saved comes into view and nothing is discarded. Undoing the
+model's save in the project leaves it on the canvas, unsaved again.
 
 Commands don't ask: `project.new`, `project.open` and the rest replace the project as they always
 have when a script, a task, the AI Assistant, the command line or an attached agent runs them.

@@ -364,7 +364,7 @@ pub fn open(app: &mut RustGisApp, name: Option<&str>) -> Result<(), String> {
         if m.graph.is_none() {
             model::checked_steps_to_graph_in(&app.session, &m.steps)?;
         }
-        if app.mb.open && app.mb.dirty() && !app.mb.saved_as.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(n)) {
+        if unsaved(app) && !app.mb.saved_as.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(n)) {
             app.mb.confirm = Some(Pending::Open(n.to_string()));
         } else if !(app.mb.open && app.mb.saved_as.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(n))) {
             load_saved(app, n)?;
@@ -476,9 +476,12 @@ fn save(app: &mut RustGisApp) -> bool {
 }
 
 /// Whether the canvas has changes the open project doesn't hold, in view or not. One left from a
-/// project replaced since doesn't count: it is dropped ([`forget_old_project`]).
+/// project replaced since doesn't count: it is dropped ([`forget_old_project`]). Project Undo of a save
+/// leaves the canvas as it is, so its changes are unsaved again.
 pub(crate) fn unsaved(app: &RustGisApp) -> bool {
-    app.mb.open && app.mb.project == app.session.project_starts && app.mb.dirty()
+    let mb = &app.mb;
+    let taken_back = || mb.saved_as.as_deref().is_some_and(|saved| mb.bindings.taken_back(&app.session, saved, &mb.graph));
+    mb.open && mb.project == app.session.project_starts && (mb.dirty() || taken_back())
 }
 
 /// The name the canvas is saved under, for a question about it.
@@ -701,7 +704,7 @@ pub(crate) fn import_path(app: &mut RustGisApp, path: &str) {
         return;
     }
     // A hidden canvas would draw its discard prompt nowhere; bring it forward first.
-    if app.mb.open && app.mb.dirty() {
+    if unsaved(app) {
         show_view(app);
     }
     request(app, Pending::Import(path.to_string()));
@@ -760,8 +763,8 @@ fn request(app: &mut RustGisApp, p: Pending) {
     // A confirmation is drawn inside the designer: a closed canvas gets no prompt to show.
     // An import protects any dirty canvas, even one whose last node was deleted; the other
     // actions keep their existing empty-canvas rule.
-    let asks = app.mb.dirty() && (!app.mb.graph.nodes.is_empty() || matches!(&p, Pending::Import(_)));
-    if app.mb.open && asks {
+    let asks = unsaved(app) && (!app.mb.graph.nodes.is_empty() || matches!(&p, Pending::Import(_)));
+    if asks {
         app.mb.confirm = Some(p);
     } else {
         proceed(app, p);
@@ -908,7 +911,7 @@ fn toolbar(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, problems: &[model::Pro
                 ui.add(
                     egui::TextEdit::singleline(&mut app.mb.name).hint_text(tl!("Untitled model")).desired_width(170.0).font(semibold(13.0)),
                 );
-                if app.mb.dirty() {
+                if unsaved(app) {
                     ui.label(egui::RichText::new("●").color(t.amber)).on_hover_text(tl!("Unsaved changes"));
                 }
                 ui.separator();

@@ -822,6 +822,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Undoing a model's save in the project leaves the canvas as it is, so closing asks about it again,
+    /// and Save puts it back. Redo and a later save of it elsewhere leave nothing to ask about.
+    #[test]
+    fn closing_asks_about_a_model_whose_save_was_undone() {
+        let dir = folder("model-undone");
+        let file = dir.join("atlas.rgis");
+        let mut h = launch();
+        frames(&mut h, 2);
+        h.state_mut().run("project.saveAs", json!({"path": file})).unwrap();
+        // The first save of a model, which Undo removes, then one over a model the project had.
+        for kept in [0, 1] {
+            change_model(&mut h);
+            assert!(crate::modeldesigner::save_unsaved(h.state_mut()));
+            frames(&mut h, 2);
+            assert!(!crate::modeldesigner::unsaved(h.state()));
+            let graph = h.state().mb.graph.clone();
+            h.state_mut().run("edit.undo", Value::Null).unwrap();
+            frames(&mut h, 2);
+            assert_eq!(h.state().session.project.models.len(), kept);
+            assert!(!h.state().session.dirty() && h.state().mb.graph == graph && h.state().has_unsaved_changes());
+            h.state_mut().run("edit.redo", Value::Null).unwrap();
+            assert!(!crate::modeldesigner::unsaved(h.state()), "the project holds it again");
+            h.state_mut().run("edit.undo", Value::Null).unwrap();
+            // Model Designer has a Save of its own.
+            h.state_mut().mb.active = false;
+            close_window(&mut h);
+            assert!(close_cancelled(&h));
+            frames(&mut h, 2);
+            assert!(asking(&h) && h.query_by_label_contains("The model Model").is_some());
+            click(&mut h, "Save");
+            land_save(&mut h);
+            frames(&mut h, 2);
+            assert!(h.state().quit_requested && !h.state().has_unsaved_changes());
+            let saved = rustgis_engine::project::Project::load(&file).unwrap();
+            assert!(saved.models.len() == 1 && saved.models[0].graph.as_ref() == Some(&graph));
+            h.state_mut().save_prompt.closing = false;
+            h.state_mut().quit_requested = false;
+        }
+        // A later save made elsewhere isn't a change of the canvas.
+        h.state_mut().run("model.save", json!({"name": "Model", "graph": {"nodes": [], "edges": []}})).unwrap();
+        assert!(!crate::modeldesigner::unsaved(h.state()));
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A close that waits for a save under way asks about a model changed meanwhile.
     #[test]
     fn closing_during_a_save_asks_about_a_changed_model() {
