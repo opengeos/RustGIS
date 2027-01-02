@@ -37,6 +37,8 @@ struct Edit {
     skip: bool,
     /// What the suggestion says of the layer.
     reason: Option<String>,
+    /// The range the layer had for the suggestion in its box.
+    of: (Option<f64>, Option<f64>),
 }
 
 /// A scale box: what is in it in place of the layer's own scale, if anything.
@@ -69,6 +71,14 @@ enum Ready {
 }
 
 impl Edit {
+    /// A suggestion waiting in the box isn't for a range set since, by another command or Undo.
+    fn drop_stale(&mut self, l: &Row) {
+        if !self.min.typed && self.min.text.is_some() && self.of != (l.min, l.max) {
+            self.min = Cell::default();
+            self.reason = Some(tl!("Its range changed after it was suggested one.").to_string());
+        }
+    }
+
     fn ready(&self, l: &Row) -> Ready {
         let (Ok(min), Ok(max)) = (self.min.change(l.min), self.max.change(l.max)) else {
             return Ready::Wrong(tl!("A scale is written as 1:50,000, 50000 or 50k. Leave it empty for no limit.").to_string());
@@ -173,6 +183,7 @@ impl Draft {
             edit.reason = r.get("reason").and_then(Value::as_str).map(String::from);
             if !edit.min.typed {
                 edit.min.text = was("suggested").map(|s| shown(Some(s)));
+                edit.of = (l.min_scale, l.max_scale);
             }
         }
     }
@@ -184,6 +195,8 @@ impl Draft {
         let p = json!({"replace": self.replace});
         #[cfg(not(target_arch = "wasm32"))]
         let ran = crate::readjob::run_with_reply(app, "map.suggestScaleRanges", p, answer.clone());
+        // The browser build has no thread to measure on: the page waits here, as for its other
+        // commands.
         #[cfg(target_arch = "wasm32")]
         let ran = {
             let ran = app.run("map.suggestScaleRanges", p);
@@ -257,6 +270,7 @@ fn content(app: &mut RustGisApp, draft: &mut Draft, ui: &mut egui::Ui) {
             ui.end_row();
             for r in &rows {
                 let edit = draft.rows.entry(r.instance).or_default();
+                edit.drop_stale(r);
                 let mut ready = edit.ready(r);
                 // Ticked where Apply would change the layer.
                 let changes = !matches!(ready, Ready::Same);
@@ -530,10 +544,20 @@ mod tests {
         let mut h = harness(towns(&["Town", "Meanwhile"]));
         write(&mut h, "Town In Beyond", "1:500");
         click(&mut h, Role::CheckBox, "Town");
+        let suggested = |h: &mut Harness| {
+            suggest(h);
+            until_suggested(h);
+            assert_eq!((text(h, "Meanwhile Out Beyond").as_str(), tick(h, "Meanwhile")), ("1:10,000", (true, true)));
+        };
+        // Set by another command while the suggestion waits for Apply.
+        suggested(&mut h);
+        h.state_mut().run("layer.scaleRange", json!({"layer": "Meanwhile", "min": 5000})).unwrap();
+        h.run_steps(2);
+        assert_eq!((text(&h, "Meanwhile Out Beyond").as_str(), tick(&h, "Meanwhile")), ("1:5,000", (false, false)));
+        h.get_by_label("Its range changed after it was suggested one.");
+        h.state_mut().run("layer.scaleRange", json!({"layer": "Meanwhile", "min": null})).unwrap();
         // The second time over what the first one left in the box, waiting for Apply.
-        suggest(&mut h);
-        until_suggested(&mut h);
-        assert_eq!((text(&h, "Meanwhile Out Beyond").as_str(), tick(&h, "Meanwhile")), ("1:10,000", (true, true)));
+        suggested(&mut h);
         suggest(&mut h);
         h.state_mut().run("map.setScaleRanges", json!({"ranges": [{"layer": "Meanwhile", "min": 2000}]})).unwrap();
         until_suggested(&mut h);
@@ -574,6 +598,12 @@ mod tests {
         h.state_mut().run("layer.scaleRange", json!({"layer": "Cities", "min": 75_000})).unwrap();
         h.run_steps(2);
         assert_eq!((text(&h, "Cities Out Beyond").as_str(), tick(&h, "Cities")), ("1:75,000", (false, false)));
+        // The box shows the whole number, so a rounder one typed is a change.
+        h.state_mut().run("layer.scaleRange", json!({"layer": "Cities", "min": 12_345})).unwrap();
+        h.run_steps(2);
+        assert_eq!(text(&h, "Cities Out Beyond"), "1:12,345");
+        write(&mut h, "Cities Out Beyond", "1:12,300");
+        assert_eq!(tick(&h, "Cities"), (true, true));
         suggest(&mut h);
         until_suggested(&mut h);
         assert_eq!((text(&h, "Town Out Beyond").as_str(), tick(&h, "Town")), ("1:10,000", (true, true)));
