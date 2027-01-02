@@ -674,6 +674,14 @@ the frame again without the theme (#4887). Saved `layout.addFrame` and `layout.u
 frame requires it as well, as does a saved `project.openText` whose project has one, and a layout file
 (`.rgislayout`) with one lists it in its header.
 
+## `layout-grid-auto`
+
+A saved `layout.addElement` for a grid (unless it turns the grid off) or `layout.update` whose grid has
+`"type": "auto"`, a saved `layout.publication` whose `grid` is `"auto"`, `"both"` or has that type, and a saved
+script with any of them (#4530): an older reader refuses them. The grid made is saved as the graticule or
+measured grid it got, so a layout needs nothing. A command that names no type needs nothing either: an older
+reader makes its default, a graticule.
+
 ## `layout-grid-halo`
 
 Projects with a map frame whose grid's halo isn't the usual one (`halo` on a grid, written only then) require

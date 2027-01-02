@@ -205,13 +205,55 @@ pub(in crate::cmd::layout) fn cleared_steps(p: &Value, base: &Grid, new: &Grid) 
     })
 }
 
-/// A grid with the options in `p` over `base`'s; a bad value is an error, leaving nothing changed.
-pub(in crate::cmd::layout) fn grid_params(p: &Value, base: Grid) -> Result<Grid, String> {
+/// The type a grid of the map frame `kind` takes as `"auto"`, at the map and scale the same call
+/// `p` may give the frame: a graticule where its map isn't in the project.
+pub(in crate::cmd::layout) fn auto_grid_kind(s: &Session, kind: &ElementKind, p: &Value) -> GridKind {
+    let ElementKind::MapFrame { map, scale, .. } = kind else { return GridKind::Graticule };
+    let map = ps(p, "map").unwrap_or(map);
+    let scale = f(p, "scale").unwrap_or(*scale);
+    s.project.maps.iter().find(|m| m.is_called(map)).map_or(GridKind::Graticule, |m| GridKind::auto(m, scale))
+}
+
+/// Refuses a step of `p`, where it gives no grid type, too wide for the degrees it is then in.
+pub(in crate::cmd::layout) fn step_in_degrees(p: &Value) -> Result<(), String> {
+    const WIDEST: f64 = rustgis_map::layout::MAX_GRATICULE_STEP;
+    if !gives(p, "type")
+        && let Some((k, v)) = ["step", "stepY"].into_iter().find_map(|k| f(p, k).filter(|v| *v > WIDEST).map(|v| (k, v)))
+    {
+        return Err(format!(
+            "{k} {v} is too wide for degrees, which a step is in unless the grid's type says otherwise: give \"type\": \"measured\" with it for one in the system's units"
+        ));
+    }
+    Ok(())
+}
+
+/// A new grid as `default`, of the type its options `p` don't name: `auto`, unless they give what
+/// only a graticule reads or a step, which is in degrees where no type says otherwise (#4530). One
+/// too wide for degrees is refused, not cut to them without a word.
+pub(in crate::cmd::layout) fn new_grid(p: &Value, default: Grid, auto: GridKind) -> Result<Grid, String> {
+    step_in_degrees(p)?;
+    let degrees = ["step", "stepY"].iter().any(|k| f(p, k).is_some_and(|v| v > 0.0)) || gives(p, "format") || gives(p, "hemisphere");
+    let kind = if degrees { GridKind::Graticule } else { auto };
+    Ok(if kind == default.kind { default } else { Grid { kind, step: 0.0, step_y: None, ..default } })
+}
+
+/// A grid with the options in `p` over `base`'s, `auto` the kind its type `"auto"` is; a bad value
+/// is an error, leaving nothing changed.
+pub(in crate::cmd::layout) fn grid_params(p: &Value, base: Grid, auto: GridKind) -> Result<Grid, String> {
     let mut g = base;
     // A graticule or a measured grid; a change of type without a step picks one, as degrees and
     // metres don't carry over.
-    if let Some(v) = given_name(p, "type", "graticule or measured")? {
-        let kind = GridKind::from_name(v).ok_or_else(|| format!("unknown grid type '{v}' (graticule or measured)"))?;
+    if let Some(v) = given_name(p, "type", "auto, graticule or measured")? {
+        let kind = if v.trim().eq_ignore_ascii_case("auto") {
+            if let Some(k) = ["step", "stepY"].into_iter().find(|k| f(p, k).is_some_and(|v| v > 0.0)) {
+                return Err(format!(
+                    "{k} needs the grid's type: it is in degrees for \"graticule\" and in the system's units for \"measured\", and \"auto\" picks one of them"
+                ));
+            }
+            auto
+        } else {
+            GridKind::from_name(v).ok_or_else(|| format!("unknown grid type '{v}' (auto, graticule or measured)"))?
+        };
         if kind != g.kind {
             g.kind = kind;
             g.step = 0.0;

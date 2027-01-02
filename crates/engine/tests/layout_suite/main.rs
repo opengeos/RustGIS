@@ -29,6 +29,7 @@ mod layout_files;
 mod layout_frame_scale;
 mod layout_frame_selected;
 mod layout_frame_theme;
+mod layout_grid_auto;
 mod layout_grid_halo;
 mod layout_grid_labels_outside;
 mod layout_grid_step;

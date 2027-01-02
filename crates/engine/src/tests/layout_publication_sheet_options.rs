@@ -47,7 +47,7 @@ fn warned(r: &Value, part: &str) -> bool {
 #[test]
 fn a_portuguese_sheet_writes_its_words_in_portuguese() {
     let mut s = utm24s();
-    let (_, l) = publish(&mut s, json!({"language": "pt"})).unwrap();
+    let (_, l) = publish(&mut s, json!({"language": "pt", "grid": {"type": "graticule"}})).unwrap();
     assert_eq!(text(&l, "Sources Heading"), "FONTES");
     assert_eq!(text(&l, "Reference Heading"), "REFERÊNCIA CARTOGRÁFICA");
     let reference = text(&l, "Reference");

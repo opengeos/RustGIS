@@ -3915,7 +3915,7 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
                 app,
                 "graticule",
                 "Grid",
-                "Draw a labelled latitude/longitude grid over the map frame.",
+                "Draw a labelled grid over the map frame: in the map's coordinate system when it is projected and the scale is large, else in latitude and longitude.",
                 "ui.menu",
                 Value::Null,
                 has_grid,

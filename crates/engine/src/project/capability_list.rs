@@ -696,6 +696,16 @@ capability once it is in the project.
 "#,
     ),
     capability(
+        "layout-grid-auto",
+        r#"
+A saved `layout.addElement` for a grid (unless it turns the grid off) or `layout.update` whose grid has
+`"type": "auto"`, a saved `layout.publication` whose `grid` is `"auto"`, `"both"` or has that type, and a saved
+script with any of them (#4530): an older reader refuses them. The grid made is saved as the graticule or
+measured grid it got, so a layout needs nothing. A command that names no type needs nothing either: an older
+reader makes its default, a graticule.
+"#,
+    ),
+    capability(
         "layout-grid-step-y",
         r#"
 Projects with a map frame whose grid has a step across of its own (`step_y`, written only then) require

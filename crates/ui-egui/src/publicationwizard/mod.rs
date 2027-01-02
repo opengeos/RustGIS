@@ -29,7 +29,7 @@ use rustgis_engine::cmd::layout::{
 };
 use rustgis_engine::geom::Extent;
 use rustgis_engine::map::Map;
-use rustgis_engine::map::layout::PAGES;
+use rustgis_engine::map::layout::{GridKind, PAGES};
 use serde_json::{Value, json};
 use size::size_step;
 use sources::{reference_step, sources_step};
@@ -691,7 +691,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                             Step::Placement => arrange_step(ui, &app.session, &mut d),
                             Step::Texts => texts_step(ui, &mut d, app.session.map()),
                             Step::Sources => sources_step(ui, &mut d, app.session.map()),
-                            Step::Reference => reference_step(ui, &mut d),
+                            Step::Reference => reference_step(ui, &mut d, app.session.map()),
                             Step::Accent => accent_step(ui, &mut d, t.accent),
                             Step::Review => bug = review_step(ui, &app.session, &mut d, app.reads_off_frame),
                         });

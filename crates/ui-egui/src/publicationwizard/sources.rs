@@ -6,7 +6,7 @@ pub(super) fn sources_step(ui: &mut egui::Ui, d: &mut Draft, map: &Map) {
     egui::Grid::new("publication_wizard_sources").num_columns(2).spacing(egui::vec2(8.0, 8.0)).show(ui, |ui| {
         list(ui, d, tl!("Sources"), Field::Sources, "", 3);
         heading(ui, d, tl!("Sources heading"), 0);
-        reference_rows(ui, d);
+        reference_rows(ui, d, map);
         heading(ui, d, tl!("Reference heading"), 1);
     });
     statistic_menu(ui, d, map, Field::Sources);
@@ -14,14 +14,20 @@ pub(super) fn sources_step(ui: &mut egui::Ui, d: &mut Draft, map: &Map) {
 }
 
 /// A figure's reference step: the one text it draws, with no heading.
-pub(super) fn reference_step(ui: &mut egui::Ui, d: &mut Draft) {
-    egui::Grid::new("publication_wizard_reference").num_columns(2).spacing(egui::vec2(8.0, 8.0)).show(ui, |ui| reference_rows(ui, d));
+pub(super) fn reference_step(ui: &mut egui::Ui, d: &mut Draft, map: &Map) {
+    egui::Grid::new("publication_wizard_reference").num_columns(2).spacing(egui::vec2(8.0, 8.0)).show(ui, |ui| reference_rows(ui, d, map));
     limit_note(ui, d, &[Field::Reference]);
 }
 
 /// The reference's box and the tick that leaves it out, as two rows of a step's grid.
-fn reference_rows(ui: &mut egui::Ui, d: &mut Draft) {
-    let hint = sheet_language().reference(d.elements.frame_grid).join("\n");
+fn reference_rows(ui: &mut egui::Ui, d: &mut Draft, map: &Map) {
+    let language = sheet_language();
+    // The sheet's scale isn't known yet: where it may bring a measured grid, it is named as either.
+    let hint = if d.elements.frame_grid && GridKind::auto(map, 0.0) == GridKind::Measured {
+        language.reference_with_a_grid().join("\n")
+    } else {
+        language.reference(d.elements.frame_grid).join("\n")
+    };
     list(ui, d, tl!("Reference"), Field::Reference, &hint, 2);
     ui.label("");
     // Wrapped to the column: a long label would widen the narrowed window.
@@ -385,7 +391,7 @@ pub(super) mod tests {
     fn the_review_lists_sources_reference_and_headings() {
         let mut h = at(Step::Review, |d| d.sources = "IBGE\nANA".into());
         assert!(h.query_by_label("IBGE\nANA").is_some());
-        let default = "The default: projection, datum and graticule, filled in on the sheet";
+        let default = "The default: projection, datum and grid, filled in on the sheet";
         assert!(h.query_by_label(default).is_some(), "said in words, not as tokens");
         assert!(h.query_by_label(PUBLICATION_HEADINGS[1]).is_some());
         let d = h.state_mut().dialogs.publication.as_mut().unwrap();
@@ -457,7 +463,7 @@ pub(super) mod tests {
     /// lines typed and then switched off said not to be used; no headings.
     #[test]
     fn a_figures_review_lists_its_reference() {
-        let default = "The default: projection, datum and graticule, filled in on the sheet";
+        let default = "The default: projection, datum and grid, filled in on the sheet";
         let unused = "(none; the lines typed aren't used)";
         let mut h = at(Step::Review, |d| {
             d.size = "figure-1col".into();
@@ -501,7 +507,7 @@ pub(super) mod tests {
     /// and on a figure; lines typed and no reference read as with one.
     #[test]
     fn without_a_frame_grid_the_default_reference_names_no_graticule() {
-        let with = "The default: projection, datum and graticule, filled in on the sheet";
+        let with = "The default: projection, datum and grid, filled in on the sheet";
         let without = "The default: projection and datum, filled in on the sheet";
         for size in ["a4", "figure-1col"] {
             let mut h = at(Step::Review, |d| (d.size, d.elements.frame_grid) = (size.into(), false));
@@ -530,6 +536,10 @@ pub(super) mod tests {
                 edit.accesskit_node().placeholder().map(str::to_owned)
             };
             assert_eq!(hint(&h).as_deref(), Some(with), "{size}");
+            // On a map in a projected system the grid may be a measured one (#4530).
+            h.state_mut().run("map.projection", json!({"type": "EPSG:31983"})).unwrap();
+            h.run_steps(4);
+            assert_eq!(hint(&h), Some(with.replace("Graticule", "Grid")), "{size}");
             h.state_mut().dialogs.publication.as_mut().unwrap().elements.frame_grid = false;
             h.run_steps(4);
             assert_eq!(hint(&h).as_deref(), Some(without), "{size}");

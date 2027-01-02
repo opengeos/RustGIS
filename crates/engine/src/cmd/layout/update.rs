@@ -543,10 +543,12 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             (ElementKind::MapFrame { .. }, Some(v)) => Some(match v {
                 Value::Bool(false) => Vec::new(),
                 // The default grid where there is none; the frame's grids as they are otherwise.
-                Value::Bool(true) if kind.grid_list().next().is_none() => vec![Grid::default()],
+                Value::Bool(true) if kind.grid_list().next().is_none() => {
+                    vec![new_grid(&Value::Null, Grid::default(), auto_grid_kind(s, kind, p))?]
+                }
                 Value::Bool(true) => kind.grid_list().cloned().collect(),
                 Value::Object(_) => {
-                    let (new, said) = grids_changed(kind, v, false)?;
+                    let (new, said) = grids_changed(kind, v, false, auto_grid_kind(s, kind, p))?;
                     cleared = said;
                     new
                 }

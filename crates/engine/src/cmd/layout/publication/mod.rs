@@ -81,10 +81,17 @@ pub(in crate::cmd::layout) fn landscape_suits(aspect: f64, short: f64, long: f64
     map_w(long, short) > 1.03 * map_w(short, long)
 }
 
+/// The height of a figure's map `width` mm wide, for an area `shape` times as tall as it is wide.
+fn figure_height(width: f64, shape: f64) -> f64 {
+    (width * shape).clamp(0.45 * width, 1.3 * width).round()
+}
+
 enum PublicationOutcome {
     Done(Value),
     RetrySources(Vec<String>),
     RetryGrid(Option<MeasuredSaid>),
+    /// Again with the grid's kind that suits the scale the frame came out at.
+    RetryKind(GridKind),
 }
 
 /// Default Sources for a publication sheet at `scales` (or all shown layers when `None`), capped at
@@ -171,12 +178,13 @@ fn push_credit_warnings(warnings: &mut Vec<String>, info: &crate::render::MapCre
 /// layout math); only if legend placement shifts scale across a layer's scale threshold (or a
 /// cold local archive finishes reading during layout) does a second full render pass run (at most
 /// two source retries; tile credit lookups themselves are non-blocking). A measured grid that the
-/// fitted frame draws with another step or system than estimated takes up to two more passes, for
-/// at most five passes total (#4530).
+/// fitted frame draws with another step or system than estimated takes up to two more passes,
+/// and one that comes out past the scale its kind was picked for, one more, for at most six passes
+/// total (#4530).
 pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResult {
-    let (mut settled, mut grid, mut retries) = (None, None, 0);
-    for _ in 0..5 {
-        match publication_inner(s, p, settled.clone(), grid.clone(), retries < 2)? {
+    let (mut settled, mut grid, mut kind, mut retries) = (None, None, None, 0);
+    for _ in 0..6 {
+        match publication_inner(s, p, settled.clone(), grid.clone(), kind, retries < 2)? {
             PublicationOutcome::Done(out) => return Ok(out),
             PublicationOutcome::RetrySources(credits) => {
                 settled = Some(credits);
@@ -184,6 +192,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             }
             // (Comes twice at most: the second says to name no grid, which is then accepted.)
             PublicationOutcome::RetryGrid(said) => grid = Some(said),
+            // (Once: a kind settled isn't picked again.)
+            PublicationOutcome::RetryKind(k) => kind = Some(k),
         }
     }
     Err("layout.publication could not settle its layout".into())
@@ -196,6 +206,8 @@ fn publication_inner(
     // What the texts say of a measured grid, when a pass found the frame draws it otherwise than
     // estimated; `Some(None)` names no grid.
     settled_grid: Option<Option<MeasuredSaid>>,
+    // The kind of a grid left to the map, when a pass found the frame at another scale than estimated.
+    settled_kind: Option<GridKind>,
     can_retry_sources: bool,
 ) -> Result<PublicationOutcome, String> {
     let (auto, profile) = publication_profile(p)?;
@@ -341,21 +353,48 @@ fn publication_inner(
     // Labels along the left and bottom edges of a figure's frame, along all four of a sheet's,
     // unless "grid" says otherwise.
     let edges = GridEdges { top: sheet, bottom: true, left: true, right: sheet };
-    let grid = publication_grid(p, Grid { step: grid_step(&extent), edges, label_size: grid_pt, ..Grid::default() })?;
+    // The room of the frame as it is likely to come out (mirrors Classic/Panel/Edge margins below),
+    // before its labels take any. A figure's map takes its width, and its height follows the area's.
+    let estimated_room = if !sheet {
+        (page_w, if page_h > 0.0 { page_h } else { figure_height(page_w, aspect(&plane).unwrap_or(0.75)) })
+    } else {
+        let texts_h = if style == Style::Panel { 50.0 } else { 100.0 } * k;
+        let sides_w = if style == Style::Edge { 0.0 } else { 30.0 * k };
+        (if style.has_column() { 0.68 * (page_w - sides_w) } else { page_w - sides_w }, page_h - texts_h)
+    };
+    // The grid's kind goes by the map's system and the scale (#4530): that room's, checked against
+    // the frame's once it is fitted.
+    let auto_grid = settled_kind.unwrap_or_else(|| {
+        fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (estimated_room.0.max(1.0), estimated_room.1.max(1.0)))
+            .map_or(GridKind::Graticule, |(_, fitted)| GridKind::auto(s.map(), fixed_scale.unwrap_or(fitted)))
+    });
+    let default_grid = Grid { step: grid_step(&extent), edges, label_size: grid_pt, ..Grid::default() };
+    let grids = publication_grids(p, default_grid.clone(), auto_grid)?;
+    // The measured one, where there are two.
+    let grid = grids.first().cloned();
     let mut scale_kind = publication_scale_bar(p, bar_pt)?;
     // A fit given alongside a division asked for by length isn't read (#3741): said below.
     let fit_unread = scale_kind.as_ref().is_some_and(ElementKind::scale_bar_uses_division_value)
         && p.get("scaleBar").and_then(|b| b.get("fit")).is_some_and(|v| !v.is_null());
-    // The step of the frame's graticule: none without a grid, or with a measured one.
-    let step = grid.as_ref().filter(|g| g.kind == GridKind::Graticule).map(|g| g.step);
+    // The step of the frame's graticule: none without a grid, or with a measured one alone.
+    let graticule = grids.iter().find(|g| g.kind == GridKind::Graticule);
+    let step = graticule.map(|g| g.step);
     // With a step across of its own (#4019), both: the one up, then the one across.
-    let step_y = grid.as_ref().filter(|g| g.kind == GridKind::Graticule).and_then(|g| g.step_y);
+    let step_y = graticule.and_then(|g| g.step_y);
     // The edges that carry labels, and the strips they take inside the frame.
-    let labelled =
-        grid.as_ref().filter(|g| g.labels).map_or(GridEdges { top: false, bottom: false, left: false, right: false }, |g| g.edges);
+    let edge_labelled = |on: fn(&GridEdges) -> bool| grids.iter().any(|g| g.labels && on(&g.edges));
+    let labelled = GridEdges {
+        top: edge_labelled(|e| e.top),
+        bottom: edge_labelled(|e| e.bottom),
+        left: edge_labelled(|e| e.left),
+        right: edge_labelled(|e| e.right),
+    };
     // Reserve space for the drawn labels, including the larger slide type, not just the margins.
     let strip_scale = grid.as_ref().map_or(k, |g| text_k * (g.label_size / grid_pt));
-    let strip_side = if labelled.left || labelled.right { LABEL_ROOM_SIDE * strip_scale } else { 0.0 };
+    // A measured grid's numbers are longer than a graticule's whole degrees.
+    let flat_numbers = |g: &Grid| g.kind == GridKind::Measured && g.label_orientation == Orientation::Horizontal;
+    let side = if grids.iter().any(flat_numbers) { LABEL_ROOM_SIDE_NUMBERS } else { LABEL_ROOM_SIDE };
+    let strip_side = if labelled.left || labelled.right { side * strip_scale } else { 0.0 };
     let strip_end = if labelled.top || labelled.bottom { LABEL_ROOM_END * strip_scale } else { 0.0 };
     // Labels outside the frame (#3847) take their room from the page round it, not from the map
     // inside: the frame gives up a ring for them (wider at the sides for long flat labels) on the
@@ -368,19 +407,16 @@ fn publication_inner(
     // Long labels written flat: a measured grid's numbers, and a graticule's fractions of a degree.
     let fraction = |g: &Grid| g.step.fract() != 0.0 || g.step_y.is_some_and(|y| y.fract() != 0.0);
     let long = |g: &Grid| (g.kind == GridKind::Measured || fraction(g)) && g.label_orientation == Orientation::Horizontal;
-    let widen = if grid.as_ref().is_some_and(long) { LABEL_ROOM_SIDE_MEASURED / LABEL_ROOM_SIDE } else { 1.0 };
+    let widen = if grid.as_ref().is_some_and(long) { LABEL_ROOM_SIDE_MEASURED / side } else { 1.0 };
     let (ring_side, ring_end) = if outside { (strip_side * widen, strip_end) } else { (0.0, 0.0) };
     let ring = |on: bool, room: f64| if on { room } else { 0.0 };
     let (ring_l, ring_r) = (ring(labelled.left, ring_side), ring(labelled.right, ring_side));
     let (ring_t, ring_b) = (ring(labelled.top, ring_end), ring(labelled.bottom, ring_end));
-    // The frame as it is likely to come out (mirrors Classic/Panel/Edge margins below), for what
-    // the texts say before it is fitted: its centre, scale and size.
+    // The frame as it is likely to come out, for what the texts say before it is fitted: its centre,
+    // scale and size.
     let estimated_frame = |map: &rustgis_map::Map| {
-        let texts_h = if style == Style::Panel { 50.0 } else { 100.0 } * k;
-        let sides_w = if style == Style::Edge { 0.0 } else { 30.0 * k };
-        let est_w =
-            (if style.has_column() { 0.68 * (page_w - sides_w) } else { page_w - sides_w } - ring_l - ring_r - 2.0 * room_side).max(1.0);
-        let est_h = (page_h - texts_h - ring_t - ring_b - 2.0 * room_end).max(1.0);
+        let est_w = (estimated_room.0 - ring_l - ring_r - 2.0 * room_side).max(1.0);
+        let est_h = (estimated_room.1 - ring_t - ring_b - 2.0 * room_end).max(1.0);
         fit_frame(map, &extent, rectangle.as_ref(), whole_globe, (est_w, est_h))
             .map(|(c, fitted)| (c, fixed_scale.unwrap_or(fitted), (est_w + 2.0 * room_side, est_h + 2.0 * room_end)))
     };
@@ -392,9 +428,16 @@ fn publication_inner(
         measured_drawn(s.map(), Some(g), center, scale, size).map(|drawn| drawn.said(s.map(), g, language, comma))
     });
     let reference_default = reference.is_none();
-    let reference = reference.unwrap_or_else(|| match &measured {
-        Some(m) => vec![language.projection.into(), format!("{} · {}: {{grid}}", language.datum, m.name)],
-        None => language.reference(step.is_some()).map(Into::into).to_vec(),
+    let graticule_said = step.map(|x| match step_y {
+        Some(y) => format!("{} × {}", step_text(x), step_text(y)),
+        None => step_text(x),
+    });
+    let reference = reference.unwrap_or_else(|| match (&measured, &graticule_said) {
+        (Some(m), Some(degrees)) => {
+            vec![language.projection.into(), format!("{} · {}: {} · {}: {degrees}", language.datum, m.name, m.step, language.graticule)]
+        }
+        (Some(m), None) => vec![language.projection.into(), format!("{} · {}: {{grid}}", language.datum, m.name)],
+        (None, _) => language.reference(step.is_some()).map(Into::into).to_vec(),
     });
     // Without an explicit `sources` key, a sheet fills Sources from the visible layers' distinct
     // credits (tile basemap and overlay attributions last) and warns about visible layers without
@@ -428,11 +471,8 @@ fn publication_inner(
         || headlines.iter().flat_map(|(v, l)| [Some(v), l.as_ref()]).flatten().any(|t| t.contains("{grid}"))
         || panels.iter().filter_map(|panel| panel.label.as_deref()).any(|t| t.contains("{grid}"));
     let mut sources_cut_loss = None;
-    let graticule_said = step.map(|x| match step_y {
-        Some(y) => format!("{} × {}", step_text(x), step_text(y)),
-        None => step_text(x),
-    });
-    let step_said = measured.as_ref().map(|m| m.step.clone()).or(graticule_said).unwrap_or_else(|| "—".to_string());
+    let steps_said: Vec<String> = measured.as_ref().map(|m| m.step.clone()).into_iter().chain(graticule_said).collect();
+    let step_said = if steps_said.is_empty() { "—".to_string() } else { steps_said.join(" · ") };
     let fill = |t: &str| t.replace("{projection}", &projection).replace("{datum}", &datum).replace("{grid}", &step_said);
     // Text is measured as it is drawn: bold as bold, and the tokens the layout fills only when it
     // draws (`{date}`, `{scale}`…) as wide as a typical value of theirs.
@@ -1235,7 +1275,7 @@ fn publication_inner(
                         warnings.push("the extent's shape on the map's projection isn't known: the figure is 4 wide by 3 tall".into());
                         0.75
                     });
-                    (page_w * shape).clamp(0.45 * page_w, 1.3 * page_w).round()
+                    figure_height(page_w, shape)
                 };
                 if fh < 40.0 {
                     return Err("the reference leaves the map no room: shorten it".into());
@@ -1446,7 +1486,7 @@ fn publication_inner(
             scale,
             shape: FrameShape::Rectangle,
             grid: grid.clone(),
-            grids: Vec::new(),
+            grids: grids.iter().skip(1).cloned().collect(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
@@ -2104,6 +2144,11 @@ fn publication_inner(
             }
         }
     }
+    let suits = GridKind::auto(s.map(), scale);
+    // (Asked for by its type, a grid is the same for either kind.)
+    if settled_kind.is_none() && suits != auto_grid && publication_grids(p, default_grid, suits).is_ok_and(|other| other != grids) {
+        return Ok(PublicationOutcome::RetryKind(suits));
+    }
     let grid_drawn = measured_drawn(s.map(), grid.as_ref(), center, scale, (fw, fh));
     if grid_in_text {
         if settled_grid != Some(None) {
@@ -2116,7 +2161,7 @@ fn publication_inner(
             }
         } else if grid_drawn.is_some() {
             warnings.push(
-                "the reference names no grid: the measured grid's step changes with the length of its text; give it a \"step\"".into(),
+                "the reference names no measured grid: its step changes with the length of its text; give one, as \"grid\": {\"type\": \"measured\", \"step\": 1000}".into(),
             );
         }
     }
@@ -2511,8 +2556,9 @@ fn publication_inner(
         legend_rect.filter(|_| column.is_none() && !style.cards() && veiled.is_none() && !legend_box_always).is_some_and(|r| {
             covered(r) == 0.0
                 // A measured grid's lines aren't traced, so the box stays under one.
-                && grid.as_ref().is_none_or(|_| {
-                    step.is_some_and(|step| !graticule_crosses(s, center, scale, (fw, fh), (r.0 - fx, r.1 - fy, r.2, r.3), (step, step_y.unwrap_or(step))))
+                && grids.iter().all(|g| {
+                    g.kind == GridKind::Graticule
+                        && step.is_some_and(|step| !graticule_crosses(s, center, scale, (fw, fh), (r.0 - fx, r.1 - fy, r.2, r.3), (step, step_y.unwrap_or(step))))
                 })
                 && crate::render::layout::without_graticule(s.map_mut(), hide, |map| {
                     crate::render::layout::frame_plain_under(map, center, scale, (fw, fh), (r.0 - fx, r.1 - fy, r.2, r.3), 384)
@@ -2756,7 +2802,15 @@ fn publication_inner(
     // One locator's map by name; two, both names, the inset's first.
     let mut named_maps: Vec<String> = locator_maps.into_iter().map(|(_, (map, ..))| map).collect();
     let locator = if named_maps.len() > 1 { json!(named_maps) } else { json!(named_maps.pop()) };
-    let grid_said = grid_drawn.map_or_else(|| json!(step), |d| d.answer());
+    let grid_said = match grid_drawn.map(|d| d.answer()) {
+        // (Two grids: each by its type.)
+        measured if grids.len() > 1 => {
+            let graticule = json!({"type": GridKind::Graticule.code(), "step": step});
+            measured.into_iter().chain([graticule]).collect()
+        }
+        Some(measured) => measured,
+        None => json!(step),
+    };
     Ok(PublicationOutcome::Done(
         json!({"layout": i, "name": name, "profile": profile.id, "page": [w, h], "scale": scale, "grid": grid_said, "locator": locator, "style": style.code(), "arrangement": arrangement_used, "legendColumns": legend.as_ref().map(|_| legend_cols), "mapShift": [map_shift.0, map_shift.1], "veiled": veiled.is_some(), "legendBox": legend_rect.is_some() && !legend_bare, "elements": elements, "moved": moved, "coverage": coverage_written, "warnings": warnings}),
     ))

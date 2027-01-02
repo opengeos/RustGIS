@@ -241,9 +241,19 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     room for the surrounds, as the blank page is.
   - **Grid, scale bar and north arrow**: `"grid"`, `"scaleBar"` and `"northArrow"` each take
     `"none"` to leave that part out, or an object with its options, and a key the part doesn't
-    read is refused. `"grid"` takes a frame grid's options (`{"step": 5}`,
+    read is refused. Not given (or `"auto"`), the grid is a **measured grid** in the map's own
+    system when the map is drawn in a projected one by its EPSG or ESRI code, other than Web
+    Mercator and the projections of the whole world, and the frame comes out at 1:1,000,000 or
+    larger; otherwise it is a graticule. (The room the grid's labels take can move a frame that
+    comes out right at that scale just past it: the grid then keeps its type.) `"both"` draws the
+    two, as the sheets of a topographic series do: the measured grid's lines labelled at the left
+    and bottom, and the graticule as ticks
+    labelled at the top and right; the reference names both, `{grid}` reads both steps, and the
+    answer's `grid` lists them. `"grid"` also takes a frame grid's options (`{"step": 5}`,
     `{"type": "measured"}`, `{"edges": ["bottom"]}`; a graticule takes no `crs`, `short` or `mgrs`,
-    and a measured grid no `format` or `hemisphere`); the strips inside the frame follow its
+    and a measured grid no `format` or `hemisphere`; given a `step`, a `format` or a `hemisphere`
+    and no `type`, it is a graticule, as a step is in degrees, up to 90, unless the type says
+    otherwise); the strips inside the frame follow its
     labels, edges and `labelSize`. A measured grid given no `step` keeps the round one the frame
     draws (one past the widest a grid stores, 10,000,000 units, is picked again when drawn). The
     reference text names the step drawn ("UTM grid: 1 km", or "Grid: 1 km" in another system),
@@ -450,7 +460,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   where the map view has it on; untick **Map graticule** in its properties to leave it out of the
   frame, the map view keeping it (`"mapGraticule": false` on `layout.addFrame` or
   `layout.update`, and on `layout.publication` for every frame of the sheet). Its north arrows turn
-  with it. **Grid** draws a labelled graticule over a frame; **Section Lines** draws the traces of
+  with it. **Grid** draws a labelled grid over a frame, a measured grid or a graticule as the map
+  suits (see **Measured grids** below); **Section Lines** draws the traces of
   cross-sections; **Extent Indicator** outlines another frame's extent (an overview map).
 - **A frame that follows a map theme**: a frame shows the layers its map shows. To put two versions
   of one map side by side, relief and land use, give each frame one of the map's
@@ -539,7 +550,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   it) says which grid is changed; an index equal to the number of grids the frame has adds one:
   `layout.addElement={"kind":"grid","index":1,"type":"measured","labelPosition":"outside"}`
   (`"off": true` removes that one, the later ones moving up, and `layout.update` with
-  `"grid": false` removes them all). A publication takes one grid.
+  `"grid": false` removes them all). A publication takes one grid, or two with `"grid": "both"`.
 - **Section lines**: the **Section Lines** section of a frame's properties draws the traces of
   cross-sections over its map, up to 26 a frame. **Add Horizontal** and **Add Vertical** add one
   across the whole frame, straight on the page, through the place at the frame's centre, its name in
@@ -639,6 +650,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   projected (a latitude/longitude one) is refused: that is a graticule's job. From a command:
   `layout.update={"element":1,"grid":{"type":"measured","crs":"EPSG:25832","step":1000,"short":true}}`;
   a change of type without a step picks one, as degrees and map units don't carry over.
+  A new grid given no `type`, or `"auto"`, is a measured grid when the frame's map is drawn in a
+  projected system by its EPSG or ESRI code, other than Web Mercator and the ones made for the
+  whole world, at 1:1,000,000 or larger, and a graticule otherwise. The type is picked once: a grid
+  keeps it when the map or the scale changes, and grids in saved layouts stay as they are. Given a
+  `step`, a `format` or a `hemisphere` and no `type`, a new grid is a graticule, and `"auto"` with a
+  step is refused, as the type says what unit the step is in. A `step` over 90 with no `type` is
+  refused for a graticule, new or not: it isn't in degrees. A script that adds a grid and then
+  changes its `step` or `format` should give the `type` when it adds it.
 - **MGRS labels**: a measured grid's **MGRS labels** name each 100 km square that shows with
   its grid zone designation and square letters (`32T MT`), in the middle of what shows of it, and
   label the lines by their kilometres' last two digits (`05`; whole, at an interval of 100 km or

@@ -161,8 +161,9 @@ fn a_rectangle_around_the_whole_projection_is_framed() {
 fn the_graticule_and_the_north_arrow_follow_the_rectangles_size() {
     let mut s = on("EPSG:32633");
     let around = box_around(&s, UTM33);
-    let (exact, l) = in_map(&mut s, UTM33, "EPSG:32633").unwrap();
-    let (boxed, _) = publish(&mut s, around, json!({})).unwrap();
+    let graticule = json!({"type": "graticule"});
+    let (exact, l) = publish(&mut s, UTM33, json!({"crs": "EPSG:32633", "grid": graticule})).unwrap();
+    let (boxed, _) = publish(&mut s, around, json!({"grid": graticule})).unwrap();
     assert_eq!(exact["grid"], boxed["grid"]);
     assert!(has_arrow(&l));
     // 100 km is about 1.3°, ten times that about 13°: the step is each one's own.

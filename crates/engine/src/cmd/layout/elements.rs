@@ -1197,7 +1197,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             unlocked(l, frame)?;
             let kind = &l.element(frame).ok_or("no such map frame")?.kind;
             // A grid of another type over one of the frame's clears its steps (#4067).
-            let (new, cleared) = grids_changed(kind, p, b(p, "off").unwrap_or(false))?;
+            let (new, cleared) = grids_changed(kind, p, b(p, "off").unwrap_or(false), auto_grid_kind(s, kind, p))?;
             let l = active(s, p)?;
             if let Some(e) = l.element_mut(frame) {
                 e.kind.set_grid_list(new);
@@ -1760,12 +1760,14 @@ pub(in crate::cmd::layout) fn nested_ignored_keys(name: &str, v: &Value, known: 
 
 /// A map frame's grids after the one at `p`'s `"index"` (the first without one) is changed by
 /// `p`'s grid options, added as the next one, or (`off`) removed, the later ones moving up (#4019).
-/// Options not given keep that grid's, or the defaults for a new one. With them, the steps a change
-/// of that grid's type cleared, for a notice ([`cleared_steps`], #4067).
+/// Options not given keep that grid's, or the defaults for a new one, whose type is then `auto`
+/// ([`new_grid`]). With them, the steps a change of that grid's type cleared, for a notice
+/// ([`cleared_steps`], #4067).
 pub(in crate::cmd::layout) fn grids_changed(
     kind: &ElementKind,
     p: &Value,
     off: bool,
+    auto: GridKind,
 ) -> Result<(Vec<Grid>, Option<crate::notice_text::NoticeText>), String> {
     let mut list: Vec<Grid> = kind.grid_list().cloned().collect();
     let mut cleared = None;
@@ -1783,11 +1785,14 @@ pub(in crate::cmd::layout) fn grids_changed(
             list.remove(index);
         }
     } else if let Some(g) = list.get_mut(index) {
-        let changed = grid_params(p, g.clone())?;
+        if g.kind == GridKind::Graticule {
+            step_in_degrees(p)?;
+        }
+        let changed = grid_params(p, g.clone(), auto)?;
         cleared = cleared_steps(p, g, &changed);
         *g = changed;
     } else if index == list.len() {
-        list.push(grid_params(p, Grid::default())?);
+        list.push(grid_params(p, new_grid(p, Grid::default(), auto)?, auto)?);
     } else {
         return Err(format!("this frame's next grid is \"index\" {}", list.len()));
     }

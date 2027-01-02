@@ -973,6 +973,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-grid-halo", command_uses_grid_halo),
     ("layout-grid-labels-outside", command_puts_grid_labels_outside),
     ("layout-grid-step-y", command_gives_grid_step_y),
+    ("layout-grid-auto", command_lets_grid_pick_its_type),
     ("layout-multi-grid", command_gives_grid_index),
     ("blank-paper", command_uses_blank_paper),
     ("blank-paper-white", command_uses_white_blank_paper),
@@ -4012,6 +4013,25 @@ fn command_puts_grid_labels_outside(id: &str, params: &Value) -> bool {
         "layout.update" | "layout.publication" => params.get("grid").is_some_and(outside),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"label_position"], grids_with_labels_outside),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_puts_grid_labels_outside)),
+        _ => false,
+    }
+}
+
+/// A saved command that asks for a grid's type as `"auto"`, or for a publication's grid as `"auto"`
+/// or `"both"` (#4530): an older reader refuses either. The grid made is saved as the type it got.
+fn command_lets_grid_pick_its_type(id: &str, params: &Value) -> bool {
+    let auto = |p: &Value| p.get("type").and_then(Value::as_str).is_some_and(|t| t.trim().eq_ignore_ascii_case("auto"));
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("grid"))
+                && params.get("off").and_then(crate::cmd::bool_value) != Some(true)
+                && auto(params)
+        }
+        "layout.update" => params.get("grid").is_some_and(auto),
+        "layout.publication" => {
+            params.get("grid").is_some_and(|g| auto(g) || g.as_str().is_some_and(|t| matches!(t.trim(), "auto" | "both")))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_lets_grid_pick_its_type)),
         _ => false,
     }
 }
@@ -7801,6 +7821,11 @@ mod tests {
             (&["layout-publication-locator-map"], "layout.publication", json!({"locator": "inset", "locatorMap": "Context"})),
             (&["layout-text-statistics"], "layout.addElement", json!({"kind": "text", "text": "{count:Cities}"})),
             (&["layout-publication-parts"], "layout.publication", json!({"grid": "none"})),
+            (&["layout-grid-auto"], "layout.addElement", json!({"kind": "grid", "type": "auto"})),
+            (&[], "layout.addElement", json!({"kind": "grid", "type": "measured"})),
+            (&["layout-grid-auto"], "layout.update", json!({"element": 1, "grid": {"type": "Auto"}})),
+            (&["layout-grid-auto", "layout-publication-parts"], "layout.publication", json!({"grid": "both"})),
+            (&["layout-grid-auto", "layout-publication-parts"], "layout.publication", json!({"grid": {"type": "auto"}})),
             (&["layout-publication-legend"], "layout.publication", json!({"legend": "none"})),
             (&["layout-publication-crs"], "layout.publication", json!({"crs": "EPSG:3857"})),
             (&["shaded-relief-shadow-softness"], "raster.symbology", json!({"type": "shadedRelief", "shadowSoftness": 1.5})),
@@ -8506,7 +8531,8 @@ mod tests {
         // The fixtures reach each layout capability this RustGIS reads (#3253 follow-up), not
         // a list kept by hand: one added to `CAPABILITIES` with no fixture fails here. A capability
         // only a command asks for, never a saved layout, is named in `ONLY_FOR_COMMANDS`.
-        const ONLY_FOR_COMMANDS: [&str; 9] = [
+        const ONLY_FOR_COMMANDS: [&str; 10] = [
+            "layout-grid-auto",
             "layout-legend-class-texts",
             "layout-legend-class-fields",
             "layout-publication-language",

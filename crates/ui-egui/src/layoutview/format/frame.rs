@@ -681,7 +681,8 @@ pub(super) fn frame_sections(
                 }
             }
             if (1..MAX_GRIDS).contains(&grids.len()) && ui.button(tl!("Add Grid")).clicked() {
-                set(app, grids.len(), json!({}));
+                // Another of the default type would only repeat a measured grid's lines.
+                set(app, grids.len(), json!({"type": "graticule"}));
             }
         });
     }

@@ -13,6 +13,8 @@ pub(in crate::cmd::layout) const GRID_STEPS: &[f64] = &[0.01, 0.02, 0.05, 0.1, 0
 /// sheet scales them with its labels, by its short side (#2581).
 pub(in crate::cmd::layout) const LABEL_ROOM_SIDE: f64 = 9.0;
 pub(in crate::cmd::layout) const LABEL_ROOM_END: f64 = 6.0;
+/// The side strip inside the frame for a measured grid's numbers written flat (`7804000`).
+pub(in crate::cmd::layout) const LABEL_ROOM_SIDE_NUMBERS: f64 = 10.0;
 /// The side room of long labels written flat outside the frame (a measured grid's numbers, a
 /// graticule's fractions of a degree), where a narrower one leaves them off the page.
 /// shortcut: a constant, not the widest label's width; measure it if longer labels are cut.

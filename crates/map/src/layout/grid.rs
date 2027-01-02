@@ -156,6 +156,24 @@ impl GridKind {
         }
     }
 
+    /// The kind that suits a frame of `map` at 1:`scale`, as a grid of type `"auto"` takes it
+    /// (#4530): a measured grid where the map is drawn in a projected system with an EPSG or ESRI
+    /// code, other than Web Mercator and those for the whole world, and the scale is
+    /// [`MEASURED_GRID_SCALE`] or larger, else a graticule.
+    pub fn auto(map: &Map, scale: f64) -> GridKind {
+        use rustgis_data::raster::crs_search::{Kind, lookup};
+        let crate::Projection::Custom(code) = &map.projection else { return GridKind::Graticule };
+        if scale.is_nan() || scale > MEASURED_GRID_SCALE {
+            return GridKind::Graticule;
+        }
+        // The catalog says where a system is for; one it doesn't list goes by how its map is drawn.
+        let regional = match lookup(code) {
+            Some(found) => found.kind == Kind::Projected && !found.bounds.is_some_and(around_the_world),
+            None => map.own_system().is_some_and(|crs| crs != rustgis_data::raster::Crs::WebMercator && !crs.is_geographic()),
+        };
+        if regional { GridKind::Measured } else { GridKind::Graticule }
+    }
+
     pub fn from_name(s: &str) -> Option<GridKind> {
         GridKind::ALL.into_iter().find(|v| v.code().eq_ignore_ascii_case(s.trim()))
     }
@@ -165,6 +183,17 @@ impl GridKind {
     }
 }
 
+/// Whether an area of use (west, south, east, north; west past east across the antimeridian) is the
+/// whole world's: over half of it round and more than a hemisphere tall, which a polar system isn't.
+fn around_the_world([w, s, e, n]: [f64; 4]) -> bool {
+    let wide = if w > e { e + 360.0 - w } else { e - w };
+    wide > 180.0 && n - s > 90.0
+}
+
+/// The scale denominator up to which (1:1,000,000 and larger scales) [`GridKind::auto`] takes a
+/// measured grid: that of the smallest topographic series, past which a zone's lines lean and bend
+/// across the map.
+pub const MEASURED_GRID_SCALE: f64 = 1_000_000.0;
 /// The widest step of a measured grid, in its units.
 pub const MAX_MEASURED_STEP: f64 = 10_000_000.0;
 /// The narrowest step of a measured grid, in its units (a metre).

@@ -29,16 +29,37 @@ fn part<T>(p: &Value, key: &str, keys: &[&str], default: T, set: impl FnOnce(&Va
     }
     match options(key, v, keys)? {
         Some(o) => set(&o, default).map(Some),
-        None => Err(format!("{key} is \"none\" or an object with any of {}", keys.join(", "))),
+        None => {
+            let other = if key == "grid" { "\"none\", \"auto\", \"both\"" } else { "\"none\"" };
+            Err(format!("{key} is {other} or an object with any of {}", keys.join(", ")))
+        }
     }
 }
 
-/// The map frame's grid: `default` with the `"grid"` options over it, or none. A graticule given
-/// no step keeps the default's, which the reference text says.
-pub(super) fn publication_grid(p: &Value, default: Grid) -> Result<Option<Grid>, String> {
+/// The map frame's grids: `default`, a graticule, of the kind `auto` unless `"grid"` says
+/// otherwise, with its options over it; two for `"both"`, or none. A graticule given no step keeps
+/// the default's, which the reference text says.
+pub(super) fn publication_grids(p: &Value, default: Grid, auto: GridKind) -> Result<Vec<Grid>, String> {
     let step = default.step;
-    part(p, "grid", GRID_OPTION_KEYS, default, |o, base| {
-        let mut grid = grid_params(o, base)?;
+    match p.get("grid").filter(|v| !v.is_null()) {
+        None => return Ok(vec![new_grid(&Value::Null, default, auto)?]),
+        Some(Value::String(t)) => match t.trim() {
+            "auto" => return Ok(vec![new_grid(&Value::Null, default, auto)?]),
+            // The sheet of a topographic series: the system's lines, and the degrees at the edges.
+            "both" => {
+                let edges = |top, bottom, left, right| GridEdges { top, bottom, left, right };
+                let measured =
+                    Grid { edges: edges(false, true, true, false), ..new_grid(&Value::Null, default.clone(), GridKind::Measured)? };
+                return Ok(vec![measured, Grid { style: GridStyle::Ticks, edges: edges(true, false, false, true), ..default }]);
+            }
+            "none" => return Ok(Vec::new()),
+            _ => {}
+        },
+        _ => {}
+    }
+    let base = new_grid(p.get("grid").unwrap_or(&Value::Null), default, auto)?;
+    let grid = part(p, "grid", GRID_OPTION_KEYS, base, |o, base| {
+        let mut grid = grid_params(o, base, auto)?;
         // The keys only the other kind of grid reads: a graticule draws degrees, a measured grid
         // its system's units.
         let (kind, unread): (&str, &[&str]) = match grid.kind {
@@ -52,7 +73,8 @@ pub(super) fn publication_grid(p: &Value, default: Grid) -> Result<Option<Grid>,
             grid.step = step;
         }
         Ok(grid)
-    })
+    });
+    grid.map(|g| g.into_iter().collect())
 }
 
 /// What a publication's reference says of its measured grid (#4530).

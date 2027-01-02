@@ -17,6 +17,8 @@ pub struct SheetLanguage {
     pub projection: &'static str,
     pub datum: &'static str,
     pub datum_graticule: &'static str,
+    /// What it calls a graticule, where it names one beside a measured grid.
+    pub graticule: &'static str,
     /// What the reference line calls a measured grid: in a UTM zone, with MGRS labels, or in
     /// another system.
     pub utm_grid: &'static str,
@@ -45,6 +47,7 @@ pub const PUBLICATION_LANGUAGES: [SheetLanguage; 3] = [
         projection: "Projection: {projection}",
         datum: "Datum: {datum}",
         datum_graticule: "Datum: {datum} · Graticule: {grid}",
+        graticule: "Graticule",
         utm_grid: "UTM grid",
         mgrs_grid: "MGRS grid",
         grid: "Grid",
@@ -61,6 +64,7 @@ pub const PUBLICATION_LANGUAGES: [SheetLanguage; 3] = [
         projection: "Projeção: {projection}",
         datum: "Datum: {datum}",
         datum_graticule: "Datum: {datum} · Gratícula: {grid}",
+        graticule: "Gratícula",
         utm_grid: "Quadrícula UTM",
         mgrs_grid: "Quadrícula MGRS",
         grid: "Quadrícula",
@@ -77,6 +81,7 @@ pub const PUBLICATION_LANGUAGES: [SheetLanguage; 3] = [
         projection: "Proyección: {projection}",
         datum: "Datum: {datum}",
         datum_graticule: "Datum: {datum} · Retícula: {grid}",
+        graticule: "Retícula",
         utm_grid: "Cuadrícula UTM",
         mgrs_grid: "Cuadrícula MGRS",
         grid: "Cuadrícula",
@@ -104,6 +109,12 @@ impl SheetLanguage {
     /// `{datum}` and `{grid}` are filled with the sheet's).
     pub fn reference(self, graticule: bool) -> [&'static str; 2] {
         [self.projection, if graticule { self.datum_graticule } else { self.datum }]
+    }
+
+    /// The same lines where the sheet's grid may be a graticule or a measured one, as its scale will
+    /// say: a name for either.
+    pub fn reference_with_a_grid(self) -> [String; 2] {
+        [self.projection.to_string(), format!("{} · {}: {{grid}}", self.datum, self.grid)]
     }
 
     /// A projection's name with a UTM zone's called as this language calls it.
