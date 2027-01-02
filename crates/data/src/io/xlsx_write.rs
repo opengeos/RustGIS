@@ -192,7 +192,7 @@ impl<'a> PlacedSheet<'a> {
         // Counts of what is written, not the writing: not a missing grid's loss.
         let to = self.ds.lonlat_conversion().map(Reprojection::unnoted).map_err(DataError::of_conversion)?;
         let mut extent = Extent::EMPTY;
-        let (mut several, mut none, mut unplaced) = (0usize, 0usize, 0usize);
+        let (mut several, mut none, mut unplaced, mut tiny) = (0usize, 0usize, 0usize, 0usize);
         for row in self.ds.features.rows() {
             crate::progress::check()?;
             // Counted whatever becomes of the point that is written.
@@ -201,7 +201,10 @@ impl<'a> PlacedSheet<'a> {
                 Placed::NoGeometry => {}
                 Placed::NoPoint => none += 1,
                 Placed::NoPlace => unplaced += 1,
-                Placed::At(c) => extent.expand(c),
+                Placed::At(c) => {
+                    tiny += usize::from(too_small(c.x)) + usize::from(too_small(c.y));
+                    extent.expand(c);
+                }
             }
         }
         let mut notes = Vec::new();
@@ -214,6 +217,14 @@ impl<'a> PlacedSheet<'a> {
         lost(several, "1 feature has", "features have", "more than one point: a row holds one, so the others aren't written");
         lost(none, "1 feature has", "features have", "a geometry with no point to write, so the longitude and latitude are empty");
         lost(unplaced, "1 feature has", "features have", "a place that can't be given in longitude and latitude, so those are empty");
+        if tiny > 0 {
+            let what = if tiny == 1 {
+                "1 coordinate too small for Excel was".into()
+            } else {
+                format!("{tiny} coordinates too small for Excel were")
+            };
+            notes.push(Note::loss(LossCode::ChangedRounded, format!("{target}: {what} written as 0, as Excel would read it")));
+        }
         let [x, y] = &self.names;
         if x != "longitude" || y != "latitude" {
             notes.push(Note::plain(format!(

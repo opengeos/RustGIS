@@ -237,6 +237,24 @@ fn xlsx_places_leave_a_field_of_their_name_alone() {
     assert!(PlacedSheet::of(&lines).err().unwrap().to_string().contains("point layer"));
 }
 
+/// A place nearer to 0° than Excel can tell is written as 0, and said; one farther isn't.
+#[test]
+fn xlsx_places_too_small_for_excel_are_said() {
+    let said_of = |places: &[(f64, f64)]| {
+        let mut ds = Dataset::new("wells", GeometryType::Point, vec![Field::new("code", FieldType::Integer)]);
+        for (x, y) in places {
+            ds.push_next(Some(Geometry::Point(Coord::new(*x, *y))), vec![Value::Int(1)]);
+        }
+        placed(&ds)
+    };
+    let (back, said) = said_of(&[(1e-310, 0.0)]);
+    assert_eq!(place(&back, 0), [Some(0.0), Some(0.0)]);
+    let text = |what: &str| (Some(LossCode::ChangedRounded), format!("out.xlsx: {what} written as 0, as Excel would read it"));
+    assert_eq!(said, [text("1 coordinate too small for Excel was")]);
+    assert_eq!(said_of(&[(1e-310, -1e-310), (1.0, 2.0)]).1, [text("2 coordinates too small for Excel were")]);
+    assert_eq!(said_of(&[(1e-300, 0.0)]).1, []);
+}
+
 /// A download's limit holds the sheet with its places too.
 #[test]
 fn xlsx_places_keep_to_a_limit() {
