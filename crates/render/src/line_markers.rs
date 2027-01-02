@@ -383,7 +383,7 @@ pub(crate) fn draw(pm: &mut Canvas, runs: &[Run], m: &LineMarkers, color: Rgba, 
 
 /// How far from a line (points) its stacked `strokes` reach, for culling. A stroke: four times its
 /// offset (the shifted line's mitred corners, `offset_polyline`, reach that far) and twice
-/// its width (`width`, the feature's, where it takes that), as far as tiny-skia's default mitre
+/// its width (`width`, the feature's, where it takes that; a taper's wider end), as far as tiny-skia's default mitre
 /// limit, 4, lets a corner reach. Its marks: its offset and a marker as far as its corners however
 /// it's turned (at least a point across, as [`draw`] draws it), and twice its outline's width (its
 /// mitred points, at the same limit).
@@ -391,7 +391,7 @@ pub(crate) fn reach(strokes: &[LineStroke], width: f32) -> f32 {
     strokes
         .iter()
         .map(|s| {
-            let w = s.width.unwrap_or(width).max(0.0);
+            let w = s.tapered().map_or(s.width.unwrap_or(width), |t| t.from.max(t.to)).max(0.0);
             let off = s.offset.abs();
             let arrow = s.arrow.map_or(0.0, |a| crate::line_arrows::reach(&a, w, s.offset));
             let own = match s.markers {

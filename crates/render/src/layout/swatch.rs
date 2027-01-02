@@ -193,9 +193,10 @@ pub(super) fn patched<'a>(
     ((out, Cow::Owned(own), &[]), shown)
 }
 
-/// The width `st` strokes a line of symbol `s` with, in points; 0 for one that is no number.
+/// The width `st` strokes a line of symbol `s` with, in points, a taper's wider end; 0 for one that
+/// is no number.
 fn stroke_width(st: &LineStroke, s: &rustgis_map::Symbol) -> f32 {
-    let (_, w) = st.resolve(s);
+    let w = st.widest(s);
     if w.is_finite() { w.max(0.0) } else { 0.0 }
 }
 
@@ -253,7 +254,13 @@ fn widened(s: &rustgis_map::Symbol, strokes: &[LineStroke], width: f32, fits: im
     let shifted = |by: f32| -> Vec<LineStroke> {
         let one = |st: &LineStroke| {
             let st = LineStroke { offset: st.offset * by, ..*st };
-            if takes(&st) { LineStroke { width: Some(own(&st)), dash: st.dash.map(dashes), ..st } } else { st }
+            if !takes(&st) {
+                return st;
+            }
+            // A taper's two widths by the same factor; nothing widens one of no width at all.
+            let by = if widest > 0.0 { width / widest } else { 0.0 };
+            let taper = st.tapered().map(|t| rustgis_map::LineTaper { from: t.from * by, to: t.to * by }).or(st.taper);
+            LineStroke { width: Some(own(&st)), dash: st.dash.map(dashes), taper, ..st }
         };
         strokes.iter().map(one).collect()
     };
@@ -386,7 +393,7 @@ fn stroke_ink(
     st: &rustgis_map::LineStroke,
     wppp: f32,
 ) -> Option<Rect> {
-    let (c, w) = st.resolve(s);
+    let (c, w) = (st.resolve(s).0, st.widest(s));
     let w = if w.is_finite() { w.max(0.0) } else { 0.0 };
     if let Some(a) = &st.arrow {
         // An arrow the map skips (no fill, no outline) puts no ink; markers a file gives the
@@ -512,7 +519,7 @@ pub(super) fn swatch_ink(
     strokes
         .iter()
         .filter_map(|st| {
-            let (c, w) = st.resolve(s);
+            let (c, w) = (st.resolve(s).0, st.widest(s));
             let w = if w.is_finite() { w.max(0.0) } else { 0.0 };
             if st.arrow.is_some() {
                 return stroke_ink(&pts, &path, s, st, wppp);
@@ -684,8 +691,8 @@ pub(super) fn flat_swatch(
         let (c, w) = st.resolve(s);
         let mut stroke = crate::line_stroke(st, (w * at.1).max(crate::MIN_STROKE_PX));
         let steps = st.dash.and_then(|d| crate::dash_steps(&d, at.1, &p));
-        if let Some(g) = st.fade().filter(|g| g.from != g.to) {
-            crate::line_gradient::draw(pm, &crate::line_gradient::Along::of_path(&p), g, &stroke, steps.as_deref(), 0.0);
+        if st.changes_along() {
+            crate::changing_line(pm, &crate::line_gradient::Along::of_path(&p), st, c, stroke, at.1, steps.as_deref(), 0.0);
             continue;
         }
         stroke.dash = steps.and_then(|steps| tiny_skia::StrokeDash::new(steps, 0.0));

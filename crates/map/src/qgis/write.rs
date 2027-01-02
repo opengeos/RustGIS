@@ -882,8 +882,11 @@ fn sorted_differently(r: &Renderer) -> bool {
 /// Said of a marker smaller than RustGIS draws one.
 const SMALLEST: &str = "markers smaller than a point, written at a point, as RustGIS draws them";
 
-/// Says a gradient that a stroke of markers or an arrow keeps, which isn't drawn.
-fn undrawn_gradient(st: &LineStroke, said: &mut Said) {
+/// Says a gradient or a taper that a stroke of markers or an arrow keeps, which isn't drawn.
+fn undrawn_along(st: &LineStroke, said: &mut Said) {
+    if st.taper.is_some() {
+        said.dropped("its widths along the line on markers or arrows, kept but not drawn, which a QGIS style can't keep undrawn");
+    }
     if st.gradient.is_some() {
         said.dropped("its colour gradients on markers or arrows, kept but not drawn, which a QGIS style can't keep undrawn");
     }
@@ -904,7 +907,7 @@ fn marker_layers(levels: bool, s: &Symbol, marks: &[LineStroke], said: &mut Said
     let mut out = Vec::new();
     for (i, st) in marks.iter().enumerate() {
         let Some(m) = st.markers else { continue };
-        undrawn_gradient(st, said);
+        undrawn_along(st, said);
         let width = st.width.unwrap_or(s.stroke_width).max(0.0);
         let fill = st.color.unwrap_or(s.fill);
         let size = mark_size(&m);
@@ -1011,6 +1014,9 @@ fn line_layers(levels: bool, s: &Symbol, strokes: &[LineStroke], said: &mut Said
     for (i, st) in strokes.iter().enumerate() {
         let pass = if levels { st.level.unwrap_or_else(|| u8::try_from(i).unwrap_or(u8::MAX)) } else { 0 };
         if st.markers.is_none() && st.arrow.is_none() {
+            if st.tapered().is_some_and(|t| t.from != t.to) {
+                said.approximated("its widths that change along the line, written in the width halfway along");
+            }
             if let Some(g) = st.fade().filter(|g| g.from != g.to) {
                 if st.dash.is_none() && st.offset == 0.0 {
                     out.push(interpolated_line(st, g, s, pass, said));
@@ -1031,7 +1037,7 @@ fn line_layers(levels: bool, s: &Symbol, strokes: &[LineStroke], said: &mut Said
             });
             continue;
         }
-        undrawn_gradient(st, said);
+        undrawn_along(st, said);
         // A stroke of an arrow and markers draws both, the arrow under them: two layers at its
         // level, read back as two strokes.
         if let Some(a) = st.arrow {

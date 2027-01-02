@@ -22,7 +22,7 @@ const CELL: f32 = 64.0;
 const RECORDED_CELL: f32 = 2048.0;
 
 /// A place on a line in device pixels, and how far along the whole line it is, 0 to 1.
-type At = (f32, f32, f32);
+pub(crate) type At = (f32, f32, f32);
 
 /// The pieces of a line that may show, each with how far along its part it starts in pixels, for
 /// dashes.
@@ -82,6 +82,18 @@ impl Along {
             out.add(&run, None, None);
         }
         out.done()
+    }
+
+    /// Its pieces `shift` pixels to the right of its direction, cut into their dashes of `dash`
+    /// pixels.
+    pub(crate) fn ink(&self, dash: Option<&[f32]>, shift: f32) -> Vec<Vec<At>> {
+        let lines: Vec<Vec<At>> = self.0.iter().map(|(_, p)| if shift == 0.0 { p.clone() } else { offset_polyline_at(p, shift) }).collect();
+        // Each dash with its places along the line: a gap has no colour to give where the line
+        // crosses itself.
+        match dash {
+            Some(steps) => lines.iter().zip(&self.0).flat_map(|(line, (start, _))| dashes(line, steps, *start)).collect(),
+            None => lines,
+        }
     }
 }
 
@@ -219,15 +231,18 @@ const MARGIN: u32 = 2;
 const WHOLE_EDGE: u32 = 128;
 
 /// Draws `along` in `g`'s colours with `stroke`, `shift` pixels to the right of its direction,
-/// dashed in `dash` pixels.
-pub(crate) fn draw(pm: &mut Canvas, along: &Along, g: LineGradient, stroke: &Stroke, dash: Option<&[f32]>, shift: f32) {
-    let lines: Vec<Vec<At>> = along.0.iter().map(|(_, p)| if shift == 0.0 { p.clone() } else { offset_polyline_at(p, shift) }).collect();
-    // Each dash with its places along the line: a gap has no colour to give where the line crosses
-    // itself.
-    let ink = match dash {
-        Some(steps) => lines.iter().zip(&along.0).flat_map(|(line, (start, _))| dashes(line, steps, *start)).collect(),
-        None => lines,
-    };
+/// dashed in `dash` pixels; from `taper`'s first width to its second, in pixels, where it has one,
+/// `stroke` then as wide as the wider.
+pub(crate) fn draw(
+    pm: &mut Canvas,
+    along: &Along,
+    g: LineGradient,
+    stroke: &Stroke,
+    taper: Option<(f32, f32)>,
+    dash: Option<&[f32]>,
+    shift: f32,
+) {
+    let ink = along.ink(dash, shift);
     // As far as a mitre or a square cap reaches, and the pixel its edge is blended in.
     let reach = stroke.width / 2.0 * if stroke.line_join == LineJoin::Miter { stroke.miter_limit.max(1.5) } else { 1.5 } + 2.0;
     let Some(area) = shown(pm, &ink, reach) else { return };
@@ -246,6 +261,7 @@ pub(crate) fn draw(pm: &mut Canvas, along: &Along, g: LineGradient, stroke: &Str
         tips: stroke.line_cap == LineCap::Square || matches!(stroke.line_join, LineJoin::Miter | LineJoin::MiterClip),
         edge: paint(Rgba::rgb(0, 0, 0), 1.0),
         stroke: Stroke { dash: None, ..stroke.clone() },
+        taper,
     });
     for (at, ink) in by_cell(ink, area, reach, cell) {
         let (x, y) = (area.0 + at.0 as f32 * cell, area.1 + at.1 as f32 * cell);
@@ -258,6 +274,8 @@ pub(crate) fn draw(pm: &mut Canvas, along: &Along, g: LineGradient, stroke: &Str
 struct Look {
     shades: [PremultipliedColorU8; 256],
     stroke: Stroke,
+    /// The widths it goes between, in pixels, where it tapers: `stroke` is then as wide as the wider.
+    taper: Option<(f32, f32)>,
     /// Its edge's paint, smoothed or not as the thread that draws the layer is set, which the ones
     /// that make the pictures aren't.
     edge: Paint<'static>,
@@ -328,14 +346,21 @@ impl Cell {
             [(look.near, look.past, true), (look.reach, look.reach, false)].into_iter().take(1 + usize::from(look.tips))
         {
             for run in &self.ink {
-                colour(&mut colours, run, (x, y, rows.start), (reach, past), over, &look.shades);
+                // Where it tapers, no farther than it is wide there: a narrow stretch that crosses a
+                // wide one leaves it its colours.
+                let narrower = look.taper.filter(|_| over).map(|(a, b)| [a, b].map(|w| (w - look.stroke.width) / 2.0));
+                colour(&mut colours, run, (x, y, rows.start), (reach, past, narrower), over, &look.shades);
             }
         }
-        let mut pb = PathBuilder::new();
-        self.ink.iter().for_each(|run| add(&mut pb, run));
-        let edge = pb.finish()?;
         let to = Transform::from_translate(MARGIN as f32 - x, MARGIN as f32 - y - edges.start as f32);
-        mask.stroke_path(&edge, &look.edge, &look.stroke, to, None);
+        if let Some(widths) = look.taper {
+            let edge = crate::line_taper::outline(&self.ink, widths, &look.stroke)?;
+            mask.fill_path(&edge, &look.edge, tiny_skia::FillRule::Winding, to, None);
+        } else {
+            let mut pb = PathBuilder::new();
+            self.ink.iter().for_each(|run| add(&mut pb, run));
+            mask.stroke_path(&pb.finish()?, &look.edge, &look.stroke, to, None);
+        }
         let cut = PixmapPaint { blend_mode: BlendMode::DestinationIn, ..PixmapPaint::default() };
         let up = MARGIN as i32 + rows.start.saturating_sub(edges.start) as i32;
         colours.draw_pixmap(-(MARGIN as i32), -up, mask.as_ref(), &cut, Transform::identity(), None);
@@ -346,13 +371,13 @@ impl Cell {
 
 /// Colours the pixels within `reach` of `run` by the place on it they are beside, the later one
 /// where it crosses itself: over what is there, or only what has no colour yet. Its ends give theirs
-/// `past` pixels on. (`x`, `y`) is the corner of the
+/// `past` pixels on. `narrower`: what `reach` is off by at the line's start and end, where it tapers. (`x`, `y`) is the corner of the
 /// whole picture, and `first` the first row of it that `pm` holds.
 fn colour(
     pm: &mut Pixmap,
     run: &[At],
     (x, y, first): (f32, f32, u32),
-    (reach, past): (f32, f32),
+    (reach, past, narrower): (f32, f32, Option<[f32; 2]>),
     over: bool,
     shades: &[PremultipliedColorU8; 256],
 ) {
@@ -393,8 +418,9 @@ fn colour(
                         continue;
                     }
                     let t = t.clamp(0.0, 1.0);
+                    let at = w[0].2 + (w[1].2 - w[0].2) * t;
+                    let reach = reach + narrower.map_or(0.0, |[a, b]| a + (b - a) * at);
                     if (fx - dx * t).powi(2) + (fy - dy * t).powi(2) <= reach * reach {
-                        let at = w[0].2 + (w[1].2 - w[0].2) * t;
                         *pixel = shades[(at * 255.0).round().clamp(0.0, 255.0) as usize];
                     }
                 }

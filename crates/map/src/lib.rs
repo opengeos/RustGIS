@@ -69,7 +69,7 @@ pub use raster::{RasterClassRow, RasterDefaults, RasterLayer, RasterRenderer, Ra
 pub use shapes::Shapes;
 pub use symbology::{
     ArrowHalf, ArrowHeads, ClassMethod, Classer, FontName, Glyph, LabelBackground, LabelClass, LabelGuide, LabelKey, LabelMatcher,
-    LabelPlacement, LabelRepel, Labeling, LineArrow, LineCap, LineGradient, LineJoin, LineMark, LineMarkers, LineStroke, Marker,
+    LabelPlacement, LabelRepel, Labeling, LineArrow, LineCap, LineGradient, LineJoin, LineMark, LineMarkers, LineStroke, LineTaper, Marker,
     MarkerRotation, Picture, Placements, Renderer, RepelDirection, SquareSide, SquareTo, Symbol,
 };
 pub use tiles::{TileKind, TileLayer};
@@ -1983,12 +1983,12 @@ impl Layer {
         }
     }
 
-    /// Whether its lines draw arrows, markers, an offset or a gradient of two colours along them,
+    /// Whether its lines draw arrows, markers, an offset, or a gradient or taper of two ends along them,
     /// which follow each line's direction: merged, its lines are joined only head to tail ([`merge::lines`]).
     pub fn draws_along_lines(&self) -> bool {
         // An offset stroke too: turned round, a line's offset would move to its other side.
         let along = |strokes: &[LineStroke]| {
-            strokes.iter().any(|s| s.arrow.is_some() || s.markers.is_some() || s.offset != 0.0 || s.fade().is_some_and(|g| g.from != g.to))
+            strokes.iter().any(|s| s.arrow.is_some() || s.markers.is_some() || s.offset != 0.0 || s.changes_along())
         };
         along(&self.line_strokes) || self.renderer.any_class_strokes(along)
     }
@@ -2232,6 +2232,12 @@ impl Layer {
         fades(&self.line_strokes) || self.renderer.any_class_strokes(fades)
     }
 
+    /// Whether a stroke's width changes along its line, as [`Layer::fades_along_lines`] has its colour.
+    pub fn tapers_along_lines(&self) -> bool {
+        let tapers = |strokes: &[LineStroke]| strokes.iter().any(|s| s.tapered().is_some_and(|t| t.from != t.to));
+        tapers(&self.line_strokes) || self.renderer.any_class_strokes(tapers)
+    }
+
     /// Whether a stroke of the layer's, or of one of its classes', is drawn with a gradient
     /// ([`symbology::LineStroke::fade`]), its two colours alike or not.
     pub fn draws_stroke_gradients(&self) -> bool {
@@ -2243,6 +2249,12 @@ impl Layer {
     /// ([`symbology::LineStroke::gradient`]).
     pub fn has_stroke_gradients(&self) -> bool {
         symbology::strokes_have_gradients(&self.line_strokes) || self.renderer.any_class_strokes(symbology::strokes_have_gradients)
+    }
+
+    /// Whether a stroke of the layer's, or of one of its classes', keeps a taper along its line
+    /// ([`symbology::LineStroke::taper`]).
+    pub fn has_stroke_tapers(&self) -> bool {
+        symbology::strokes_have_tapers(&self.line_strokes) || self.renderer.any_class_strokes(symbology::strokes_have_tapers)
     }
 
     /// Whether any marker the layer keeps is an image ([`Marker::Picture`]): its renderer's, its

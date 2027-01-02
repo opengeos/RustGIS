@@ -1138,14 +1138,20 @@ pub(crate) fn displaced_marks_unlevelled(name: &str) {
     );
 }
 
-/// Layer `name`, with strokes that fade along its lines, is drawn from its thinned copy, on which a
-/// winding stretch is shorter than it is: memory has no room for its full shapes.
-pub(crate) fn fade_thinned(name: &str) {
+/// `layer`, with strokes that fade or taper along its lines, is drawn from its thinned copy, on which
+/// a winding stretch is shorter than it is: memory has no room for its full shapes.
+pub(crate) fn fade_thinned(layer: &rustgis_map::Layer) {
+    let name = &layer.name;
+    let what = match (layer.fades_along_lines(), layer.tapers_along_lines()) {
+        (true, true) => "colours and widths",
+        (false, true) => "widths",
+        _ => "colours",
+    };
     note_loss(
         format!("{name}\0fade thinned"),
         LossCode::ApproximatedLineGradient,
         format!(
-            "{name}: the colours along its lines may shift a little as you zoom: its lines have more vertices than memory allows drawing at full detail; filter or clip the layer to fewer features to keep them still"
+            "{name}: the {what} along its lines may shift a little as you zoom: its lines have more vertices than memory allows drawing at full detail; filter or clip the layer to fewer features to keep them still"
         ),
     );
 }

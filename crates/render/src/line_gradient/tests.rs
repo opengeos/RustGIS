@@ -265,7 +265,7 @@ fn a_closed_line_joins_its_first_corner() {
     for line_join in [tiny_skia::LineJoin::Miter, tiny_skia::LineJoin::Round, tiny_skia::LineJoin::Bevel] {
         let stroke = tiny_skia::Stroke { width: 12.0, line_join, line_cap: tiny_skia::LineCap::Butt, ..Default::default() };
         let [mut fades, mut plain] = [(); 2].map(|()| crate::Canvas::new(170, 110).unwrap());
-        super::draw(&mut fades, &super::Along::of_path(&path), FADE, &stroke, None, 0.0);
+        super::draw(&mut fades, &super::Along::of_path(&path), FADE, &stroke, None, None, 0.0);
         plain.stroke_path(&path, &crate::paint(RED, 1.0), &stroke, tiny_skia::Transform::identity(), None);
         let apart = fades
             .into_pixmap()
@@ -446,7 +446,7 @@ fn many(pm: &mut crate::Canvas, every: bool) {
             continue;
         }
         let g = LineGradient { from: Rgba::new(255, 0, 0, 200), to: BLUE };
-        super::draw(pm, &super::Along::of_path(&path), g, &stroke, (i % 5 == 0).then_some(&[14.0, 6.0][..]), (i % 2) as f32 * 5.0);
+        super::draw(pm, &super::Along::of_path(&path), g, &stroke, None, (i % 5 == 0).then_some(&[14.0, 6.0][..]), (i % 2) as f32 * 5.0);
     }
 }
 
@@ -496,7 +496,7 @@ fn several_threads_record_the_same_as_one() {
             path.line_to(1000.0, y);
             let path = path.finish().unwrap();
             let stroke = tiny_skia::Stroke { width: 30.0, ..Default::default() };
-            super::draw(&mut pm, &super::Along::of_path(&path), FADE, &stroke, None, 0.0);
+            super::draw(&mut pm, &super::Along::of_path(&path), FADE, &stroke, None, None, 0.0);
             pm.pixels().fill_rect(
                 tiny_skia::Rect::from_xywh(400.0, 250.0, 60.0, 400.0).unwrap(),
                 &crate::paint(Rgba::rgb(0, 0, 0), 1.0),
@@ -536,7 +536,7 @@ fn blended_features_hold_their_gradients_whole() {
             if n == 1 {
                 pm.stroke_path(&path, &crate::paint(Rgba::rgb(0, 120, 0), 1.0), &wide(24.0), tiny_skia::Transform::identity(), None);
             }
-            super::draw(pm, &super::Along::of_path(&path), FADE, &wide(12.0), None, 0.0);
+            super::draw(pm, &super::Along::of_path(&path), FADE, &wide(12.0), None, None, 0.0);
         };
         together.next_feature(blend);
         feature(&mut together);
@@ -583,6 +583,7 @@ fn a_picture_past_memory_fails_the_canvas() {
         let look = super::Look {
             shades: [tiny_skia::PremultipliedColorU8::TRANSPARENT; 256],
             stroke: tiny_skia::Stroke::default(),
+            taper: None,
             edge: tiny_skia::Paint::default(),
             near: 1.0,
             past: 1.0,

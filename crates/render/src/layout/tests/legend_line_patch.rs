@@ -282,3 +282,20 @@ fn a_line_gradient_fades_in_its_legend_row() {
     let p = own.pixel(40, 30).unwrap();
     assert_eq!((p.red(), p.green(), p.blue()), (0, 160, 0));
 }
+
+/// A stroke that tapers along its line tapers across its row's line, and a patch's width is its
+/// wider end's, the other in proportion (#5199).
+#[test]
+fn a_taper_shows_in_its_legend_row() {
+    let taper = Some(rustgis_map::LineTaper { from: 1.0, to: 6.0 });
+    let map = blue_line(1.0, &[LineStroke { taper, ..LineStroke::default() }]);
+    for (patch, widest) in [(None, 6.0), (Some(LegendPatch { width: Some(3.0), ..Default::default() }), 3.0)] {
+        let row = drawn(&map, STRAIGHT, patch);
+        for x in [20, 80, 140] {
+            let got: f32 = (0..60).map(|y| 1.0 - f32::from(row.pixel(x, y).unwrap().red()) / 255.0).sum();
+            // At 4 pixels a point.
+            let want = 4.0 * widest * (1.0 + 5.0 * (x as f32 + 0.5) / 160.0) / 6.0;
+            assert!((got - want).abs() < 0.3, "{widest}, {x}: {got}, not {want}");
+        }
+    }
+}

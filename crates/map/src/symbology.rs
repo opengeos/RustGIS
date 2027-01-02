@@ -572,6 +572,19 @@ pub struct LineStroke {
     /// arrow don't take it: with either, it is kept but not drawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gradient: Option<LineGradient>,
+    /// A width that changes along the line, in place of `width` (which is kept). Markers and an
+    /// arrow don't take it: with either, it is kept but not drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taper: Option<LineTaper>,
+}
+
+/// The two widths a stroke goes between, in points, by the distance along the line: `from` at its
+/// first vertex, `to` at its last. A feature of several parts has one taper, through its parts in
+/// turn.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LineTaper {
+    pub from: f32,
+    pub to: f32,
 }
 
 /// The two colours a stroke fades between, by the distance along the line: `from` at its first
@@ -619,6 +632,7 @@ impl Default for LineStroke {
             markers: None,
             arrow: None,
             gradient: None,
+            taper: None,
         }
     }
 }
@@ -1002,7 +1016,28 @@ pub fn strokes_have_gradients(strokes: &[LineStroke]) -> bool {
     strokes.iter().any(|s| s.gradient.is_some())
 }
 
+/// Whether any of `strokes` keeps a taper along its line ([`LineStroke::taper`]).
+pub fn strokes_have_tapers(strokes: &[LineStroke]) -> bool {
+    strokes.iter().any(|s| s.taper.is_some())
+}
+
 impl LineStroke {
+    /// The taper it draws its line with; `None` with markers or an arrow, which don't take one.
+    pub fn tapered(&self) -> Option<LineTaper> {
+        self.taper.filter(|_| self.markers.is_none() && self.arrow.is_none())
+    }
+
+    /// Whether its colour or its width changes along its line: not one with two ends alike, nor one
+    /// that markers or an arrow draw instead.
+    pub fn changes_along(&self) -> bool {
+        self.fade().is_some_and(|g| g.from != g.to) || self.tapered().is_some_and(|t| t.from != t.to)
+    }
+
+    /// Its own width, for what shows one: a taper's is the one halfway along. `None` for the symbol's.
+    pub fn one_width(&self) -> Option<f32> {
+        self.tapered().map(|t| (t.from + t.to) / 2.0).or(self.width)
+    }
+
     /// The gradient it draws its line with; `None` with markers or an arrow, which don't take one.
     pub fn fade(&self) -> Option<LineGradient> {
         self.gradient.filter(|_| self.markers.is_none() && self.arrow.is_none())
@@ -1019,16 +1054,23 @@ impl LineStroke {
         self.fade().map(|g| g.from.lerp(g.to, 0.5)).or(self.color)
     }
 
-    /// The colour and width it draws a feature whose renderer symbol is `s` with, its colour as
-    /// [`LineStroke::one_color`].
+    /// The widest it is along a line of the symbol `s`: a taper's wider end, else its width.
+    pub fn widest(&self, s: &Symbol) -> f32 {
+        self.tapered().map_or_else(|| self.resolve(s).1, |t| t.from.max(t.to))
+    }
+
+    /// The colour and width it draws a feature whose renderer symbol is `s` with, as
+    /// [`LineStroke::one_color`] and [`LineStroke::one_width`].
     pub fn resolve(&self, s: &Symbol) -> (Rgba, f32) {
-        (self.one_color().unwrap_or(s.stroke), self.width.unwrap_or(s.stroke_width))
+        (self.one_color().unwrap_or(s.stroke), self.one_width().unwrap_or(s.stroke_width))
     }
 
     /// Brought into range: finite, width 0 to [`MAX_STROKE_WIDTH`], offset within
     /// ±[`MAX_STROKE_OFFSET`].
     pub fn clamped(mut self) -> LineStroke {
-        self.width = self.width.map(|w| if w.is_finite() { w.clamp(0.0, MAX_STROKE_WIDTH) } else { 1.0 });
+        let width = |w: f32| if w.is_finite() { w.clamp(0.0, MAX_STROKE_WIDTH) } else { 1.0 };
+        self.width = self.width.map(width);
+        self.taper = self.taper.map(|t| LineTaper { from: width(t.from), to: width(t.to) });
         self.offset = if self.offset.is_finite() { self.offset.clamp(-MAX_STROKE_OFFSET, MAX_STROKE_OFFSET) } else { 0.0 };
         self.markers = self.markers.map(LineMarkers::clamped);
         self
@@ -1084,6 +1126,9 @@ impl LineStroke {
     pub fn clamped_counted(self) -> (Self, usize) {
         let kept = self.clamped();
         let mut n = usize::from(self.width != kept.width) + usize::from(self.offset != kept.offset);
+        if let (Some(a), Some(b)) = (self.taper, kept.taper) {
+            n += usize::from(a.from != b.from) + usize::from(a.to != b.to);
+        }
         if let (Some(a), Some(b)) = (self.markers, kept.markers) {
             n += usize::from(a.size != b.size)
                 + usize::from(a.interval != b.interval)

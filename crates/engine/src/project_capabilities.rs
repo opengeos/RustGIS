@@ -243,6 +243,8 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (styles.iter().any(|s| s.renderer.any_class_strokes(rustgis_map::symbology::strokes_have_arrows)), super::LINE_ARROWS),
         // And its classes' gradients: an older reader would apply the style in one colour.
         (styles.iter().any(|s| s.renderer.any_class_strokes(rustgis_map::symbology::strokes_have_gradients)), super::LINE_GRADIENTS),
+        // And its classes' tapers: an older reader would apply the style in one width.
+        (styles.iter().any(|s| s.renderer.any_class_strokes(rustgis_map::symbology::strokes_have_tapers)), super::LINE_TAPERS),
         // And its label guide line (#2262): an older reader would apply the style without it.
         (labels().any(|c| c.guide.is_some()), "label-guide"),
         // And its obstacle weight (#3526): an older reader would apply the style without it.
@@ -1052,6 +1054,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::FILL_LEVELS, command_sets_fill_levels),
     (super::LINE_ARROWS, command_draws_arrows),
     (super::LINE_GRADIENTS, command_fades_lines),
+    (super::LINE_TAPERS, command_tapers_lines),
     (super::LINE_GRADIENT_EXPRESSIONS, command_fades_by_expression),
     (super::SIZE_LEGEND_VALUES, command_chooses_legend_values),
     ("layer-glow", command_casts_glow),
@@ -1575,6 +1578,19 @@ fn command_fades_lines(id: &str, params: &Value) -> bool {
             .and_then(Value::as_array)
             .is_some_and(|l| l.iter().any(|st| st.get("gradient").is_some_and(|v| !v.is_null()))),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_fades_lines)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.lineStrokes` step giving a stroke a taper: an older reader would draw the stroke
+/// in one width.
+fn command_tapers_lines(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.lineStrokes" => params
+            .get("strokes")
+            .and_then(Value::as_array)
+            .is_some_and(|l| l.iter().any(|st| st.get("taper").is_some_and(|v| !v.is_null()))),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_tapers_lines)),
         _ => false,
     }
 }
@@ -5078,6 +5094,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.draws_arrows(), super::LINE_ARROWS),
         // A gradient along a line (#2524): an older reader would draw one colour.
         (layer.has_stroke_gradients(), super::LINE_GRADIENTS),
+        (layer.has_stroke_tapers(), super::LINE_TAPERS),
         // A gradient's colours by expression (#2524): an older reader would draw the stroke's own.
         (layer.symbol_by.sets_gradient(), super::LINE_GRADIENT_EXPRESSIONS),
         // The values its legend of sizes draws (#3388): an older reader would list its own.
@@ -5148,7 +5165,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut classes_off = false;
     let mut fill_levels = false;
     let mut arrows = false;
-    let (mut gradients, mut gradient_expressions, mut legend_values) = (false, false, false);
+    let (mut gradients, mut gradient_expressions, mut tapers) = (false, false, false);
+    let mut legend_values = false;
     let mut centre_outline = false;
     let (mut shadow, mut glow, mut tone, mut tone_mask) = (false, false, false, false);
     let mut joins = false;
@@ -5328,6 +5346,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         fill_levels |= map.layers.iter().any(Layer::keeps_fill_levels);
         arrows |= map.layers.iter().any(Layer::draws_arrows);
         gradients |= map.layers.iter().any(Layer::has_stroke_gradients);
+        tapers |= map.layers.iter().any(Layer::has_stroke_tapers);
         gradient_expressions |= map.layers.iter().any(|layer| layer.symbol_by.sets_gradient());
         legend_values |= map.layers.iter().any(chooses_legend_values);
         shared |= shares_embedded_files(map);
@@ -5395,6 +5414,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (fill_levels, super::FILL_LEVELS),
         (arrows, super::LINE_ARROWS),
         (gradients, super::LINE_GRADIENTS),
+        (tapers, super::LINE_TAPERS),
         (gradient_expressions, super::LINE_GRADIENT_EXPRESSIONS),
         (legend_values, super::SIZE_LEGEND_VALUES),
         (guided, "label-guide"),
@@ -8023,6 +8043,8 @@ mod tests {
             // A gradient along a line stroke (#2524); a null one draws the line in one colour.
             (&["line-gradients"], "layer.lineStrokes", json!({"strokes": [{"gradient": {"from": "#FF0000", "to": "#0000FF"}}]})),
             (&[], "layer.lineStrokes", json!({"strokes": [{"gradient": null}]})),
+            (&["line-tapers"], "layer.lineStrokes", json!({"strokes": [{"taper": {"from": 1, "to": 6}}]})),
+            (&[], "layer.lineStrokes", json!({"strokes": [{"taper": null}]})),
             // And its colours by expression; one removed asks for nothing.
             (&["line-gradient-expressions"], "layer.symbolBy", json!({"gradientTo": "'red'"})),
             (&[], "layer.symbolBy", json!({"stroke": "'red'", "gradientFrom": null, "gradientTo": " "})),

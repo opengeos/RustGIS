@@ -1240,6 +1240,12 @@ A line stroke with a gradient along its line (#2524), on a layer or in a saved s
 `layer.lineStrokes` step that gives a stroke a `gradient`: an older reader would draw the stroke in one colour
 and save the project without the gradient.
 
+## `line-tapers`
+
+A line stroke whose width changes along its line (#5199), stored as `taper` on a stroke of a layer, of a class
+or of a saved style, or set by a saved `layer.lineStrokes` step: an older reader would draw the stroke in one
+width and save the project without the taper.
+
 ## `line-width-by-field`
 
 Line widths from a numeric field (`size_by` on a line layer whose lines it widens, #3684), with

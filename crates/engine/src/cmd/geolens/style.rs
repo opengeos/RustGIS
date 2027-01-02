@@ -906,12 +906,15 @@ fn strokes_and_fills(l: &Layer, kind: Geom, paint: &mut Map<String, Value>, loss
             if one.fade().is_some_and(|g| g.from != g.to) {
                 loss.add("style", LossKind::SymbolStyle, "a colour gradient along the line is drawn in its middle colour");
             }
+            if one.tapered().is_some_and(|t| t.from != t.to) {
+                loss.add("style", LossKind::SymbolStyle, "a width that changes along the line is drawn in its middle width");
+            }
             if let Some(c) = one.fade().map(|g| g.from.lerp(g.to, 0.5)).or(one.color) {
                 // The stroke's whole colour: the symbol's opacity goes with the symbol's colour.
                 paint.insert("line-color".into(), json!(hex(c)));
                 paint.insert("line-opacity".into(), num(alpha(c)));
             }
-            let width = one.width.map(px);
+            let width = one.one_width().map(px);
             if let Some(w) = width {
                 paint.insert("line-width".into(), num(w));
             }

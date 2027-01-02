@@ -2153,6 +2153,14 @@ layer without the values.
 "#,
     ),
     capability(
+        super::LINE_TAPERS,
+        r#"
+A line stroke whose width changes along its line (#5199), stored as `taper` on a stroke of a layer, of a class
+or of a saved style, or set by a saved `layer.lineStrokes` step: an older reader would draw the stroke in one
+width and save the project without the taper.
+"#,
+    ),
+    capability(
         super::SIZE_LEGEND_VALUES,
         r#"
 Values chosen for a legend of sizes (#3388), stored as `legend_values` on Proportional Symbols, a layer's or a

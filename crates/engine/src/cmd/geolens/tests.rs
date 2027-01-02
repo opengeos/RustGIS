@@ -363,6 +363,15 @@ fn a_strokes_own_colour_replaces_the_symbols_opacity() {
     let (st, loss) = styled(l);
     assert_eq!(paint(&st)["line-color"], json!("#800080"));
     assert_eq!(kinds(&loss), [("symbol_style", "a colour gradient along the line is drawn in its middle colour")]);
+
+    // Nor has a taper (#5199): its middle width, said.
+    let taper = Some(rustgis_map::LineTaper { from: 1.0, to: 6.0 });
+    l.line_strokes = vec![LineStroke { width: Some(3.5), ..Default::default() }];
+    let plain = paint(&styled(l).0)["line-width"].clone();
+    l.line_strokes = vec![LineStroke { width: Some(20.0), taper, ..Default::default() }];
+    let (st, loss) = styled(l);
+    assert_eq!(paint(&st)["line-width"], plain);
+    assert_eq!(kinds(&loss), [("symbol_style", "a width that changes along the line is drawn in its middle width")]);
 }
 
 /// The scale denominator that is MapLibre zoom `z`, by GeoLens's publishing constant.

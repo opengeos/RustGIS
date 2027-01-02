@@ -2675,3 +2675,26 @@ fn sizes_of_stacked_marks_read_back_as_written() {
     assert!(!written.text.contains("data_defined_properties"), "{}", written.text);
     assert!(codes(&written).iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("a symbol of no size")));
 }
+
+/// A stroke that tapers along its line (#5199) is written in the width halfway along, its colours as
+/// they are, and said; one of two ends alike isn't said, and one kept by an arrow is said left out.
+#[test]
+fn a_taper_is_written_in_its_middle_width() {
+    let mut l = layer(GeometryType::Polyline);
+    let taper = Some(crate::LineTaper { from: 1.0, to: 6.0 });
+    let line = LineStroke { width: Some(20.0), color: Some(Rgba::rgb(255, 0, 0)), taper, ..LineStroke::default() };
+    let gradient = Some(crate::LineGradient { from: Rgba::rgb(255, 0, 0), to: Rgba::rgb(0, 0, 255) });
+    let middle = (Some(LossCode::ApproximatedQgisExport), "its widths that change along the line, written in the width halfway along");
+    let even = Some(crate::LineTaper { from: 3.5, to: 3.5 });
+    for (st, said) in [(line, vec![middle]), (LineStroke { gradient, ..line }, vec![middle]), (LineStroke { taper: even, ..line }, vec![])]
+    {
+        l.line_strokes = vec![st, st];
+        assert_eq!(codes(&write_style(&l).unwrap()), said, "{st:?}");
+        let back = round_trip(&l).0.line_strokes[0];
+        assert!((back.width.unwrap() - 3.5).abs() < 0.01 && back.taper.is_none(), "{back:?}");
+        assert_eq!(back.gradient, st.gradient);
+    }
+    l.line_strokes = vec![LineStroke { arrow: Some(Default::default()), ..line }];
+    let kept = "its widths along the line on markers or arrows, kept but not drawn, which a QGIS style can't keep undrawn";
+    assert_eq!(codes(&write_style(&l).unwrap()), [(Some(LossCode::DroppedQgisExport), kept)]);
+}

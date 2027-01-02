@@ -226,7 +226,7 @@ fn a_see_through_layer_is_placed_at_its_opacity_as_a_whole() {
 
 #[test]
 fn what_differs_in_more_than_colour_is_told_apart() {
-    use rustgis_map::symbology::{Dash, LineStroke, Marker};
+    use rustgis_map::symbology::{Dash, LineStroke, LineTaper, Marker};
     let mut s = paper();
     let line = |y: f64| Geometry::Line(vec![vec![Coord::new(0.0, y), Coord::new(1.0, y)]]);
     let roads = classed(&mut s, "roads", GeometryType::Polyline, &[("a", RED), ("b", GREEN)], vec![("a", line(0.0)), ("b", line(1.0))]);
@@ -261,6 +261,13 @@ fn what_differs_in_more_than_colour_is_told_apart() {
     assert_eq!(strokes(&[beside(BLUE, 2.0), wide(3.0)], &[beside(RED, 2.0), wide(3.0)]), 0);
     let clear = LineStroke { color: Some(RED.with_alpha(60)), ..wide(1.5) };
     assert_eq!(strokes(&[casing(BLUE), clear], &[casing(Rgba::rgb(255, 255, 255)), clear]), 0);
+    // A taper's widths are the ones drawn, not the width kept under it: it covers a stroke only where
+    // it is at its thinnest as wide as that one.
+    let taper = |from: f32, to: f32| LineStroke { taper: Some(LineTaper { from, to }), ..wide(1.5) };
+    assert_eq!(strokes(&[taper(1.0, 6.0)], &[wide(1.5)]), 0);
+    assert_eq!(strokes(&[taper(1.0, 6.0)], &[taper(6.0, 1.0)]), 1);
+    assert_eq!(strokes(&[under(BLUE), taper(6.0, 0.5)], &[under(RED), taper(6.0, 0.5)]), 0);
+    assert_eq!(strokes(&[under(BLUE), taper(2.0, 6.0)], &[under(RED), taper(2.0, 6.0)]), 1);
     // A line without strokes of its own, and no width.
     let mut widths = |a: f32, b: f32| {
         if let Renderer::Unique { classes, class_strokes, .. } = &mut s.map_mut().layer_mut(roads).unwrap().renderer {

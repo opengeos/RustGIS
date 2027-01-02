@@ -1401,6 +1401,9 @@ fn a_stacked_stroke_of_no_width_is_no_obstacle() {
     let sym = rustgis_map::Symbol { stroke: Rgba::new(0, 0, 0, 255), ..m.layer(id).unwrap().symbol(0) };
     let flat: rustgis_map::LineStroke = serde_json::from_value(serde_json::json!({"width": 0.0})).unwrap();
     assert!(line_obstacle_lanes(&sym, &[flat], 1.0, false).is_empty());
+    // A taper (#5199) is as wide as it gets.
+    let taper = LineStroke { width: None, taper: Some(rustgis_map::LineTaper { from: 10.0, to: 2.0 }), ..flat };
+    assert_eq!(line_obstacle_lanes(&sym, &[taper], 1.0, false), [(flat.offset, 5.0)]);
 }
 
 /// An arrow per part on a line whose every part is closed draws none, so keeps nothing off; one

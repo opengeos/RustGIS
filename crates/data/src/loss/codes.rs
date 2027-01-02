@@ -1035,9 +1035,9 @@ loss_codes! {
     ApproximatedLineGradient => (
         "approximated.line-gradient",
         Approximated,
-        "A layer whose strokes change colour along the line (a stroke's gradient) was drawn otherwise than set: from a copy with fewer vertices, as memory has no room for its full shapes, so the colours along a winding stretch may shift a little as the map zooms; or as pictures rather than vectors in a PDF or SVG, which have no such stroke. The layer's own data is not changed.",
-        "To keep the colours still, filter or clip the layer to fewer features, or close other work that holds memory; for vector lines in a PDF or SVG, take the gradient off.",
-        "drawing a very large line layer with a gradient on one of its strokes, on a map, in a layout or in an export; and exporting a map or layout with such a stroke, or its legend, to PDF or SVG.",
+        "A layer whose strokes change colour or width along the line (a stroke's gradient or taper) was drawn otherwise than set: from a copy with fewer vertices, as memory has no room for its full shapes, so the colours and widths along a winding stretch may shift a little as the map zooms; or, with a gradient, as pictures rather than vectors in a PDF or SVG, which have no such stroke. The layer's own data is not changed.",
+        "To keep them still, filter or clip the layer to fewer features, or close other work that holds memory; for vector lines in a PDF or SVG, take the gradient off.",
+        "drawing a very large line layer with a gradient or a taper on one of its strokes, on a map, in a layout or in an export; and exporting a map or layout with a gradient on a stroke, or its legend, to PDF or SVG.",
     ),
     ApproximatedMarkOffset => (
         "approximated.mark-offset",

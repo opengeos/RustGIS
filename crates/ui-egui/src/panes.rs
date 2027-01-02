@@ -16,9 +16,9 @@ use rustgis_engine::map::raster::RasterStops;
 use rustgis_engine::map::raster::{Flats, GENERALIZE_MAX, Normalizer, RasterLegend, RasterStyle, ReliefTones, Rock, relief_ambient};
 use rustgis_engine::map::symbology::{
     ArrowHalf, ArrowHeads, ClassRef, ClassStyle, Dash, LegendEntry, LineArrow, LineCap, LineGradient, LineJoin, LineMark, LineMarkers,
-    LineStroke, MAX_LABEL, MAX_LINE_MARKER_SIZE, MAX_MARKER_INTERVAL, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, MAX_UNIQUE,
-    MAX_UNIQUE_CLASSES, MIN_MARKER_INTERVAL, OPEN_ABOVE, OPEN_BELOW, OTHER_VALUES, Placements, fmt_num, normalize_label, one_line,
-    range_label,
+    LineStroke, LineTaper, MAX_LABEL, MAX_LINE_MARKER_SIZE, MAX_MARKER_INTERVAL, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES,
+    MAX_UNIQUE, MAX_UNIQUE_CLASSES, MIN_MARKER_INTERVAL, OPEN_ABOVE, OPEN_BELOW, OTHER_VALUES, Placements, fmt_num, normalize_label,
+    one_line, range_label,
 };
 use rustgis_engine::map::tiles::{TileKind, TileLayer};
 use rustgis_engine::map::{
@@ -7977,6 +7977,7 @@ fn stroke_json(st: &LineStroke) -> Value {
         "markers": st.markers.map(|m| markers_json(&m)),
         "arrow": st.arrow.map(|a| arrow_json(&a)),
         "gradient": st.gradient.map(|g| json!({"from": g.from.hex8(), "to": g.to.hex8()})),
+        "taper": st.taper.map(|t| json!({"from": t.from, "to": t.to})),
     })
 }
 
@@ -8011,6 +8012,7 @@ fn stroke_changes(cur: LineStroke, was: LineStroke, new: LineStroke) -> LineStro
         markers: pick(cur.markers, was.markers, new.markers),
         arrow: pick(cur.arrow, was.arrow, new.arrow),
         gradient: pick(cur.gradient, was.gradient, new.gradient),
+        taper: pick(cur.taper, was.taper, new.taper),
     }
 }
 
@@ -8048,6 +8050,37 @@ fn gradient_row(
         }
         if now != g {
             set(app, LineStroke { gradient: Some(now), ..st });
+        }
+    });
+    ui.end_row();
+}
+
+/// The row of a stroke's taper: on or off, and the widths the line starts and ends with. Turned on,
+/// it grows from a quarter of `own`, the stroke's width, to that width.
+fn taper_row(app: &mut RustGisApp, ui: &mut Ui, st: LineStroke, own: f32, set: &impl Fn(&mut RustGisApp, LineStroke)) {
+    ui.label(tl!("Taper"));
+    ui.horizontal(|ui| {
+        let mut on = st.taper.is_some();
+        let tip = tl!("Changes the width along the line, by distance, from its first vertex to its last");
+        if ui.checkbox(&mut on, tl!("Start to end")).on_hover_text(tip).changed() {
+            let to = if own > 0.0 { own } else { 1.0 };
+            set(app, LineStroke { taper: on.then_some(LineTaper { from: to / 4.0, to }), ..st });
+        }
+        let Some(t) = st.taper else { return };
+        let mut now = t;
+        for (width, tip) in [(&mut now.from, tl!("The width where the line starts")), (&mut now.to, tl!("The width where the line ends"))] {
+            let drag = egui::DragValue::new(width)
+                .update_while_editing(false)
+                .range(0.0..=MAX_STROKE_WIDTH)
+                .speed(0.05)
+                .suffix(Unit::SymbolPt.suffix());
+            let resp = Unit::SymbolPt.hint_with(ui.add(drag), tip);
+            if crate::widgets::changed(&resp) {
+                crate::widgets::one_step_per_press(app, &resp);
+            }
+        }
+        if now != t {
+            set(app, LineStroke { taper: Some(now), ..st });
         }
     });
     ui.end_row();
@@ -8616,7 +8649,7 @@ fn strokes_reach(strokes: &[LineStroke], base: &Symbol) -> f32 {
         // An arrow's widest, and its outline past it (a stroke wide, for its mitred corners).
         let outline = |a: &LineArrow| if a.outline.is_some_and(|o| o.a() > 0) { st.resolve(base).1.max(0.0) } else { 0.0 };
         let arrow = st.arrow.map_or(0.0, |a| a.head_thickness.max(a.start_width / 2.0).max(a.end_width / 2.0) + outline(&a));
-        (st.resolve(base).1 / 2.0).max(st.markers.map_or(0.0, |m| mark_reach(st, &m, base))).max(arrow)
+        (st.widest(base) / 2.0).max(st.markers.map_or(0.0, |m| mark_reach(st, &m, base))).max(arrow)
     };
     strokes.iter().map(|st| st.offset.abs() + reach(st)).fold(1.0_f32, f32::max)
 }
@@ -8673,6 +8706,26 @@ fn strokes_preview(p: &egui::Painter, (x0, x1): (f32, f32), y: f32, strokes: &[L
             }
         } else {
             runs.push((x0, x1));
+        }
+        // A taper too, its dashes and caps as wide as it is where they are.
+        if let Some(t) = st.tapered().filter(|t| t.from != t.to) {
+            let half = |x: f32| ((t.from + (t.to - t.from) * ((x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0)) * k).max(0.5) / 2.0;
+            for (from, to) in runs {
+                if st.cap == LineCap::Round {
+                    for x in [from, to] {
+                        p.circle_filled(pos2(x, y), half(x), ink(x));
+                    }
+                }
+                let (a, b) = if st.cap == LineCap::Square { (from - half(from), to + half(to)) } else { (from, to) };
+                // A piece at least every 4 points where it fades too, each in one colour.
+                let n = if fade.is_some() { ((b - a) / 4.0).ceil().clamp(1.0, 65_536.0) as usize } else { 1 };
+                let at = |i: usize| a + (b - a) * i as f32 / n as f32;
+                for (xa, xb) in (0..n).map(|i| (at(i), at(i + 1))) {
+                    let pts = vec![pos2(xa, y - half(xa)), pos2(xb, y - half(xb)), pos2(xb, y + half(xb)), pos2(xa, y + half(xa))];
+                    p.add(egui::Shape::convex_polygon(pts, ink((xa + xb) / 2.0), Stroke::NONE));
+                }
+            }
+            continue;
         }
         let mut y = y;
         if fade.is_some() {
@@ -9638,7 +9691,8 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                 set_strokes(app, class, &next);
             };
             egui::Grid::new(("stroke_grid", i)).num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
-                let w = st.resolve(&base).1;
+                // The stroke's own width, kept but not drawn while a taper is.
+                let w = LineStroke { taper: None, ..st }.resolve(&base).1;
                 // A point's marks are markers.
                 if !points {
                     let input_label = ui.label(tl!("Draw"));
@@ -9698,24 +9752,31 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                     gradient_row(app, ui, st, own, &set);
                 }
                 ui.label(tl!("Width"));
-                ui.horizontal(|ui| {
-                    let mut ww = w;
-                    let drag = egui::DragValue::new(&mut ww)
-                        .update_while_editing(false)
-                        .range(0.0..=MAX_STROKE_WIDTH)
-                        .speed(0.05)
-                        .suffix(Unit::SymbolPt.suffix());
-                    let resp = Unit::SymbolPt.hint_with(ui.add_enabled(st.width.is_some(), drag), tl!("Width"));
-                    if crate::widgets::changed(&resp) {
-                        crate::widgets::one_step_per_press(app, &resp);
-                        set(app, LineStroke { width: Some(ww), ..st });
-                    }
-                    let mut from_symbol = st.width.is_none();
-                    if ui.checkbox(&mut from_symbol, tl!("From symbol")).on_hover_text(tl!("Use each feature's line width")).changed() {
-                        set(app, LineStroke { width: if from_symbol { None } else { Some(w) }, ..st });
-                    }
+                let width_row = ui.add_enabled_ui(st.tapered().is_none(), |ui| {
+                    ui.horizontal(|ui| {
+                        let mut ww = w;
+                        let drag = egui::DragValue::new(&mut ww)
+                            .update_while_editing(false)
+                            .range(0.0..=MAX_STROKE_WIDTH)
+                            .speed(0.05)
+                            .suffix(Unit::SymbolPt.suffix());
+                        let resp = Unit::SymbolPt.hint_with(ui.add_enabled(st.width.is_some(), drag), tl!("Width"));
+                        if crate::widgets::changed(&resp) {
+                            crate::widgets::one_step_per_press(app, &resp);
+                            set(app, LineStroke { width: Some(ww), ..st });
+                        }
+                        let mut from_symbol = st.width.is_none();
+                        if ui.checkbox(&mut from_symbol, tl!("From symbol")).on_hover_text(tl!("Use each feature's line width")).changed() {
+                            set(app, LineStroke { width: if from_symbol { None } else { Some(w) }, ..st });
+                        }
+                    });
                 });
+                width_row.response.on_disabled_hover_text(tl!("The taper is drawn instead. Turn it off to use this width."));
                 ui.end_row();
+                // Markers and arrows don't take one.
+                if !points && st.markers.is_none() && st.arrow.is_none() {
+                    taper_row(app, ui, st, w, &set);
+                }
                 ui.label(if points { tl!("Offset down") } else { tl!("Offset") });
                 let mut off = st.offset;
                 let drag = egui::DragValue::new(&mut off)
@@ -11866,7 +11927,8 @@ pub(crate) mod tests {
     fn a_strokes_rows_committed_in_one_frame_both_keep_theirs() {
         use rustgis_engine::map::{LineGradient, Rgba};
         let gradient = Some(LineGradient { from: Rgba::rgb(255, 0, 0), to: Rgba::new(0, 0, 255, 128) });
-        let was = LineStroke { width: Some(1.0), arrow: Some(LineArrow::default()), gradient, ..LineStroke::default() };
+        let taper = Some(LineTaper { from: 1.0, to: 6.0 });
+        let was = LineStroke { width: Some(1.0), arrow: Some(LineArrow::default()), gradient, taper, ..LineStroke::default() };
         let wider = LineStroke { width: Some(3.0), ..was };
         let sent = stroke_changes(was, was, wider);
         let curved = LineStroke { arrow: Some(LineArrow { curved: !LineArrow::default().curved, ..LineArrow::default() }), ..was };
@@ -11876,6 +11938,8 @@ pub(crate) mod tests {
         // A gradient, which no row sets, is sent with every other change.
         assert_eq!(both.gradient, gradient);
         assert_eq!(stroke_json(&both)["gradient"], json!({"from": "#FF0000FF", "to": "#0000FF80"}));
+        // Nor does one lose a taper.
+        assert_eq!((both.taper, &stroke_json(&both)["taper"]), (taper, &json!({"from": 1.0, "to": 6.0})));
     }
 
     /// The Symbology pane with Rivers active, drawn as `strokes`.
@@ -11921,6 +11985,33 @@ pub(crate) mod tests {
         for drawn in [json!({"markers": {"mark": "circle"}}), json!({"arrow": {}})] {
             let h = rivers_strokes_pane(json!([drawn]));
             assert!(h.query_by_label("Along the line").is_none(), "{drawn}");
+        }
+    }
+
+    /// The Taper row turns a taper on, from a quarter of the stroke's width to all of it, and off
+    /// again; on, the stroke's own width is kept, greyed out. Markers and arrows, which don't take
+    /// one, have no such row (#5199).
+    #[test]
+    fn the_taper_row_turns_a_taper_on_and_off() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let stroke = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer_by_name("Rivers").unwrap().line_strokes[0];
+        let off = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.query_all_by_label("From symbol").filter(|n| n.accesskit_node().is_disabled()).count()
+        };
+        for (width, to) in [(6.0, 6.0), (0.0, 1.0)] {
+            let mut h = rivers_strokes_pane(json!([{"width": width, "color": "#0064C8"}]));
+            assert_eq!(off(&h), 0);
+            h.get_by_label("Start to end").click();
+            h.run_steps(3);
+            assert_eq!(stroke(&h).taper, Some(LineTaper { from: to / 4.0, to }));
+            assert_eq!((stroke(&h).width, off(&h)), (Some(width), 1));
+            h.get_by_label("Start to end").click();
+            h.run_steps(3);
+            assert_eq!((stroke(&h).taper, stroke(&h).width, off(&h)), (None, Some(width), 0));
+        }
+        for drawn in [json!({"markers": {"mark": "circle"}}), json!({"arrow": {}})] {
+            let h = rivers_strokes_pane(json!([drawn]));
+            assert!(h.query_by_label("Start to end").is_none(), "{drawn}");
         }
     }
 

@@ -1100,6 +1100,7 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
                         markers: None,
                         arrow: None,
                         gradient: None,
+                        taper: None,
                     }
                     .clamped(),
                 );

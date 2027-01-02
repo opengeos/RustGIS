@@ -32,6 +32,7 @@ mod line_arrows;
 mod line_gradient;
 mod line_labels;
 mod line_markers;
+mod line_taper;
 pub mod logo;
 mod mapgrid;
 mod mesh;
@@ -1173,6 +1174,30 @@ struct CachedSprite {
 /// The marker sprites a frame has drawn ([`Ctx::sprites`]).
 type Sprites = std::collections::HashMap<SpriteKey, Option<CachedSprite>>;
 
+/// Draws a stroke whose colour or width changes `along` its line: in `c` and as `stroke` but for
+/// what changes, at `ppp` pixels a point, dashed in `dash` pixels, `shift` pixels to the side.
+#[expect(clippy::too_many_arguments, reason = "a line and how it is stroked")]
+pub(crate) fn changing_line(
+    pm: &mut Canvas,
+    along: &line_gradient::Along,
+    st: &LineStroke,
+    c: Rgba,
+    mut stroke: Stroke,
+    ppp: f32,
+    dash: Option<&[f32]>,
+    shift: f32,
+) {
+    let taper = st.tapered().filter(|t| t.from != t.to).map(|t| line_taper::widths(t, ppp));
+    if let Some((from, to)) = taper {
+        stroke.width = from.max(to);
+    }
+    match (st.fade().filter(|g| g.from != g.to), taper) {
+        (Some(g), taper) => line_gradient::draw(pm, along, g, &stroke, taper, dash, shift),
+        (None, Some(widths)) => line_taper::draw(pm, along, c, widths, &stroke, dash, shift),
+        (None, None) => {}
+    }
+}
+
 /// The stroke a stacked line's `st` is drawn with, `width` device pixels wide: its cap and join.
 pub(crate) fn line_stroke(st: &LineStroke, width: f32) -> Stroke {
     Stroke {
@@ -1501,7 +1526,7 @@ impl Ctx<'_> {
         let mut shifted: Vec<(f32, Option<tiny_skia::Path>)> = Vec::new();
         // The line in device pixels, made for the first stroke of markers.
         let mut runs: Option<Vec<line_markers::Run>> = None;
-        // How far along the line its places are, for the first stroke that fades along it.
+        // How far along the line its places are, for the first stroke that fades or tapers along it.
         let mut along: Option<line_gradient::Along> = None;
         // Whether a dashed stroke of the line was drawn solid: said once for the line.
         let mut solid = false;
@@ -1546,9 +1571,9 @@ impl Ctx<'_> {
             let stroke = line_stroke(st, (w * self.ppp).max(MIN_STROKE_PX));
             let steps = st.dash.and_then(|d| self.dash(&d, drawn));
             solid |= st.dash.is_some() && steps.is_none();
-            if let Some(g) = st.fade().filter(|g| g.from != g.to) {
+            if st.changes_along() {
                 let along = along.get_or_insert_with(|| line_gradient::Along::of(self, parts, starts.apart));
-                line_gradient::draw(pm, along, g, &stroke, steps.as_deref(), st.offset * self.ppp);
+                changing_line(pm, along, st, c, stroke, self.ppp, steps.as_deref(), st.offset * self.ppp);
                 continue;
             }
             let period: f32 = steps.iter().flatten().sum();
@@ -1909,6 +1934,7 @@ impl Ctx<'_> {
                                 .map(|m| rustgis_map::LineMarkers { outline: Some(SELECTION), ..m }),
                             arrow: st.arrow.filter(|_| arrow_shows(st)).map(|a| rustgis_map::LineArrow { outline: Some(SELECTION), ..a }),
                             gradient: None,
+                            taper: st.taper.map(|t| rustgis_map::LineTaper { from: t.from + 3.0, to: t.to + 3.0 }),
                             ..*st
                         }
                     })
@@ -7755,11 +7781,12 @@ fn draw_frame_attempt(
         }
         // LOD is chosen for the entire layer, not separately for each chunk. Both the
         // activation threshold and the required saving must match an ordinary whole read.
-        // A line that fades along its length is drawn from its full shape: thinning shortens a
-        // winding stretch more than a straight one, which would move its colours with the zoom.
+        // A line that fades or tapers along its length is drawn from its full shape: thinning
+        // shortens a winding stretch more than a straight one, which would move its colours and
+        // widths with the zoom.
         // One too large for memory to hold so draws from its thinned copy alone where it has one, as
         // any other, which it says.
-        let whole = layer.fades_along_lines() && globe.is_none();
+        let whole = (layer.fades_along_lines() || layer.tapers_along_lines()) && globe.is_none();
         let thin_tol = if whole && layer.merge_fits_projected() { 0.0 } else { view.lod_tolerance() };
         let mut thin_complete = false;
         if globe.is_none()
@@ -8002,7 +8029,7 @@ fn draw_frame_attempt(
                     layer.prepare_display(&flat, thin_tol, complete_source)
                 });
             if whole && display_only {
-                approximations::fade_thinned(&layer.name);
+                approximations::fade_thinned(layer);
             }
             // With no thinned copy to draw from alone, its full shapes are held in any case.
             let thin_tol = if whole && !display_only { 0.0 } else { thin_tol };
@@ -14555,7 +14582,8 @@ fn line_obstacle_lanes(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32, 
             }
             // Marks are gathered where each is drawn.
             None if s.markers.is_some() || color.a() == 0 || width.is_nan() || width <= 0.0 => continue,
-            None => (s.offset, half(width)),
+            // As wide as it gets, where it tapers.
+            None => (s.offset, half(s.widest(sym))),
         };
         let Some((offset, reach)) = usable(lane) else { continue };
         match lanes.iter_mut().find(|(o, _)| *o == offset) {

@@ -460,6 +460,8 @@ fn in_order<T>(l: &Layer, stack: &[T], level: impl Fn(&T) -> Option<u8>) -> Vec<
 fn stacked_strokes(made: &mut Class, l: &Layer, symbol: &Symbol, strokes: &[LineStroke], paper: Rgba) {
     struct Seen {
         color: Rgba,
+        /// Its widths where it is thinnest and widest: the same but for a taper.
+        thin: f32,
         width: f32,
         /// The width of a stroke in the middle of the line that covers it.
         reach: f32,
@@ -470,22 +472,25 @@ fn stacked_strokes(made: &mut Class, l: &Layer, symbol: &Symbol, strokes: &[Line
     }
     let mut seen: Vec<Seen> = Vec::new();
     for s in in_order(l, strokes, |s| s.level).into_iter().filter_map(|i| strokes.get(i)) {
-        let (color, width) = (s.color.unwrap_or(symbol.stroke), s.width.unwrap_or(symbol.stroke_width));
-        let by_feature = s.width.is_none() && l.symbol_by.stroke_width.is_some();
+        let color = s.color.unwrap_or(symbol.stroke);
+        let fixed = s.width.unwrap_or(symbol.stroke_width);
+        let (thin, width) = s.tapered().map_or((fixed, fixed), |t| (t.from.min(t.to), t.from.max(t.to)));
+        let by_feature = s.tapered().is_none() && s.width.is_none() && l.symbol_by.stroke_width.is_some();
         if color.a() == 0 || width.is_nan() || (width <= 0.0 && !by_feature) {
             continue;
         }
         let (whole, reach) = (s.dash.is_none() && s.offset == 0.0, width + 2.0 * s.offset.abs());
-        let under = seen.iter().rev().find(|u| u.whole && u.width >= reach);
+        let under = seen.iter().rev().find(|u| u.whole && u.thin >= reach);
         let one = Seen {
             color: over(color, under.map_or(paper, |u| u.color)),
+            thin,
             width,
             reach,
             whole,
             opaque: color.a() == 255 || under.is_some_and(|u| u.opaque),
         };
         if whole && color.a() == 255 {
-            seen.retain(|u| u.reach > width);
+            seen.retain(|u| u.reach > thin);
         }
         seen.push(one);
         made.dash = s.dash;

@@ -2391,6 +2391,7 @@ fn line_strokes_stack_and_survive_save_and_undo() {
             markers: None,
             arrow: None,
             gradient: None,
+            taper: None,
         },
         LineStroke {
             color: Some(Rgba::rgb(0xFF, 0x8C, 0)),
@@ -2403,6 +2404,7 @@ fn line_strokes_stack_and_survive_save_and_undo() {
             markers: None,
             arrow: None,
             gradient: None,
+            taper: None,
         },
         LineStroke { offset: -2.0, ..LineStroke::default() },
     ];

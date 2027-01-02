@@ -42,6 +42,7 @@ fn cached_pixels_equal_sequential_strokes_including_overlap_and_alpha() {
                         markers: None,
                         arrow: None,
                         gradient: None,
+                        taper: None,
                     },
                     LineStroke {
                         offset: -2.0,
@@ -54,6 +55,7 @@ fn cached_pixels_equal_sequential_strokes_including_overlap_and_alpha() {
                         markers: None,
                         arrow: None,
                         gradient: None,
+                        taper: None,
                     },
                     LineStroke {
                         offset: 2.0,
@@ -66,6 +68,7 @@ fn cached_pixels_equal_sequential_strokes_including_overlap_and_alpha() {
                         markers: None,
                         arrow: None,
                         gradient: None,
+                        taper: None,
                     },
                 ];
                 let mut batch = Paths::default();
