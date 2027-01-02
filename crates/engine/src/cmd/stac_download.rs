@@ -565,7 +565,7 @@ mod desktop {
         // that raster is opened; keep it working (it may belong to this asset) and warn (#6623).
         let mut stale_sidecars = Vec::new();
         for path in &made.files {
-            for sidecar in existing_aux_sidecars(path) {
+            for sidecar in existing_aux_sidecars(path, &made.files) {
                 if !stale_sidecars.contains(&sidecar) {
                     stale_sidecars.push(sidecar);
                 }
@@ -662,21 +662,34 @@ mod desktop {
     }
 
     /// Names of any `.aux.xml` sidecars already on disk beside a newly downloaded raster file, in
-    /// GDAL precedence order (`<file>.aux.xml`, then `<stem>.aux.xml`). Non-raster assets (such as
-    /// point clouds) don't read PAM sidecars and return none.
-    fn existing_aux_sidecars(path: &Path) -> Vec<String> {
-        let is_raster = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| rustgis_data::raster::READ_EXTENSIONS.iter().any(|r| r.eq_ignore_ascii_case(e)));
+    /// GDAL precedence order (`<file>.aux.xml`, then `<stem>.aux.xml`). Excludes sidecars created
+    /// in the same run (`made_files`) and non-raster assets (including `.pdf`, which doesn't read
+    /// PAM sidecars). Stat errors other than `NotFound`/`InvalidFilename` are reported rather than
+    /// silently treated as absent.
+    fn existing_aux_sidecars(path: &Path, made_files: &[PathBuf]) -> Vec<String> {
+        let is_raster = path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+            (rustgis_data::raster::is_raster_name(name) && !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")))
+                || rustgis_data::raster::is_gdal_raster_name(name)
+        });
         if !is_raster {
             return Vec::new();
         }
-        rustgis_data::raster::pam::sidecar_paths(path)
-            .into_iter()
-            .filter(|sidecar| std::fs::metadata(sidecar).is_ok_and(|m| m.is_file()))
-            .filter_map(|sidecar| sidecar.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .collect()
+        let mut found = Vec::new();
+        for sidecar in rustgis_data::raster::pam::sidecar_paths(path) {
+            if made_files.iter().any(|m| m == &sidecar) {
+                continue;
+            }
+            let Some(name) = sidecar.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            match std::fs::metadata(&sidecar) {
+                Ok(m) if m.is_file() => found.push(name),
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename) => {}
+                Err(e) => found.push(format!("{name} (could not check: {e})")),
+            }
+        }
+        found
     }
 
     /// Combines an item's origin reach with the URL's recorded ceiling without ever widening
@@ -2327,6 +2340,34 @@ mod desktop {
             assert!(entry.collection_omitted);
             assert!(entry.value.get("collection").is_none(), "{}", entry.value);
             assert_eq!(entry.value["links"], json!([]), "{}", entry.value);
+        }
+
+        #[test]
+        fn existing_aux_sidecars_skips_same_run_and_non_raster_files() {
+            let dir = std::env::temp_dir().join(format!("rustgis-stac-aux-unit-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let tif = dir.join("scene.tif");
+            let long = dir.join("scene.tif.aux.xml");
+            let short = dir.join("scene.aux.xml");
+            std::fs::write(&long, "<PAMDataset/>").unwrap();
+            std::fs::write(&short, "<PAMDataset/>").unwrap();
+
+            // Pre-existing sidecars are reported in GDAL precedence order.
+            assert_eq!(existing_aux_sidecars(&tif, &[]), vec!["scene.tif.aux.xml", "scene.aux.xml"]);
+            // A sidecar created in the same run is excluded.
+            assert_eq!(existing_aux_sidecars(&tif, std::slice::from_ref(&long)), vec!["scene.aux.xml"]);
+            assert!(existing_aux_sidecars(&tif, &[long.clone(), short.clone()]).is_empty());
+
+            // Non-raster files (point clouds, PDFs) don't read PAM sidecars.
+            assert!(existing_aux_sidecars(&dir.join("scene.laz"), &[]).is_empty());
+            assert!(existing_aux_sidecars(&dir.join("scene.pdf"), &[]).is_empty());
+
+            // GDAL raster formats (e.g. JP2) are also checked.
+            assert_eq!(existing_aux_sidecars(&dir.join("scene.jp2"), &[]), vec!["scene.aux.xml"]);
+
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
