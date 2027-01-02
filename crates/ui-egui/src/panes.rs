@@ -3718,8 +3718,15 @@ fn start_tool_run(app: &mut RustGisApp, tool: &'static str, params: &Value, ctx:
 /// as the pane's Run does: on a thread of its own, with progress and Cancel in the pane, on the
 /// desktop. While another tool runs, its form opens with these values instead, to run from there.
 /// A shell's interface ([`RustGisApp::chrome`]) has no Tools pane: it says so, and why a run
-/// couldn't start, in a notice.
+/// couldn't start, in a notice. A name two layers share is refused in a notice too, as by the form.
 pub(crate) fn run_tool_now(app: &mut RustGisApp, tool: &'static str, params: Value, ctx: &egui::Context) {
+    // No table of the form's: `params` are the caller's own.
+    if let Some(spec) = rustgis_engine::analysis::tool(tool)
+        && let Err(e) = check_tool_layers(app.session.map(), spec, &params, &HashMap::new())
+    {
+        app.session.notify(e, true);
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         if app.gp.tool_run.is_some() || app.gp.plugin_run.is_some() {
@@ -13332,6 +13339,17 @@ pub(crate) mod tests {
             assert!(app.gp.tool_run.is_none(), "{tool}");
         }
         assert_eq!(app.session.map().layers.len(), layers);
+        // So does a run from outside the form (Check again), whatever table the form holds.
+        app.gp.last = None;
+        app.gp.tables.insert("input", 3);
+        let mark = app.session.notice_mark();
+        run_tool_now(&mut app, "checkGeometry", json!({"input": "Cities", "selectedOnly": false}), &ctx);
+        app.gp.tables.clear();
+        let notices: Vec<_> = app.session.notices_since(mark).iter().map(|n| (n.text.clone(), n.error)).collect();
+        assert_eq!(notices, [("More than one layer is named Cities: rename one first".to_string(), true)]);
+        assert_eq!(app.gp.last, None);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(app.gp.tool_run.is_none());
         // A table goes by its id, as text for a plugin's tool: layers named as that number don't refuse it.
         let map = app.session.map();
         let (params, tables) = (json!({"input": "Cities"}), HashMap::from([("input", 3)]));

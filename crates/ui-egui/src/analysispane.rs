@@ -1548,7 +1548,8 @@ pub(crate) fn check_unique_name(map: &rustgis_engine::map::Map, name: &str) -> R
 }
 
 /// The parameters of this pane's commands, and of the Profile pane's, that name a layer.
-const LAYER_KEYS: [&str; 10] = ["layer", "layers", "lines", "images", "raster", "polygons", "polygon", "before", "after", "training"];
+const LAYER_KEYS: [&str; 11] =
+    ["layer", "layers", "lines", "images", "inputs", "raster", "polygons", "polygon", "before", "after", "training"];
 
 /// [`check_unique_name`] for every layer that `p`, a command's parameters, names: the command would
 /// read the first layer with a shared name, whichever of them was picked (#6402). A layer given by
@@ -2930,8 +2931,9 @@ fn convert_layer(app: &mut RustGisApp) -> Result<(), String> {
 /// (#4597), Simulation once its points are made on one (#5622), a profile or an exploration once the
 /// layer's rows are read on one (#5768), the rest here.
 ///
-/// Nothing runs on a name two layers share ([`check_named_layers`]), and an older run of the same
-/// command still under way isn't shown over that refusal.
+/// Nothing runs on a name two layers share ([`check_named_layers`]). An older profile, exploration,
+/// measurement, simulation or Line Of Sight still under way isn't shown over that refusal; an older
+/// background job is, as it lands.
 fn run(app: &mut RustGisApp, id: &str, p: Value) {
     if let Err(e) = check_named_layers(app.session.map(), &p) {
         match id {
