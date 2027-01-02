@@ -8993,8 +8993,16 @@ fn read_zip_gpkg(
         // Free the inflated member bytes before materializing its tables.
         drop(bytes);
         raster_tables = upload.raster_tables().map(|tables| tables.into_iter().map(|t| t.table_name).collect());
-        let mut features = picked(upload.feature_tables()?);
-        let mut attributes = upload.attribute_tables()?;
+        let mut features = picked(upload.feature_tables().inspect_err(|_| {
+            if pick.is_some() {
+                *picked_failed = true;
+            }
+        })?);
+        let mut attributes = upload.attribute_tables().inspect_err(|_| {
+            if pick.is_some() {
+                *picked_failed = true;
+            }
+        })?;
         // QGIS's styles are added only by name.
         if pick.is_none() {
             let listed = attributes.len();
@@ -10202,7 +10210,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
                     .map(plain);
             out.extend(unpicked.into_iter().map(|name| ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() }));
             for name in overflow {
-                if member_matches_pick(&n) || pick.is_some_and(|want| picks_layer(&name, want)) {
+                if pick.is_some_and(|want| picks_layer(&name, want)) {
                     limited_matches_pick = true;
                 }
                 past_limit.push(format!("{n}: {name}"));
@@ -10219,7 +10227,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             Ok(layers) => {
                 for mut layer in layers {
                     if held(&out) >= MAX_ZIP_LAYERS {
-                        if member_matches_pick(&n) || pick.is_some_and(|want| picks_layer(&layer.dataset.name, want)) {
+                        if pick.is_some_and(|want| picks_layer(&layer.dataset.name, want)) {
                             limited_matches_pick = true;
                         }
                         past_limit.push(format!("{n}: {}", layer.dataset.name));
@@ -10238,7 +10246,8 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             // A run cancelled while a member was read stops the archive, not just that member.
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
             Err(e) => {
-                if if gpkg_checked { gpkg_picked_failed } else { member_matches_pick(&n) } {
+                let failed_pick = if gpkg_checked { gpkg_picked_failed } else { member_matches_pick(&n) };
+                if failed_pick {
                     left_out_matches_pick = true;
                 }
                 skipped.push(format!("{n} ({e})"));
@@ -18964,6 +18973,68 @@ mod tests {
             let notes = all_notes(&layers);
             assert!(
                 notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedFeature) && n.text.contains("data.gpkg")),
+                "{label}: {notes:?}"
+            );
+        }
+
+        // (6) Picked layer from a multi-layer GPX is read (slot 32), while only an unrelated
+        // sibling layer (`z routes`) exceeds the 32-layer limit: notice stays plain (no loss code).
+        let gpx_two = br#"<gpx version="1.1"><wpt lat="1" lon="2"><name>p</name></wpt><rte><rtept lat="1" lon="2"/><rtept lat="3" lon="4"/></rte></gpx>"#;
+        let mut sibling_entries: Vec<(String, Vec<u8>)> = (0..31).map(|i| (format!("a{i:02}.csv"), b"v\n1\n".to_vec())).collect();
+        sibling_entries.push(("z.gpx".into(), gpx_two.to_vec()));
+        let sibling_zip = crate::zip::write(&sibling_entries).unwrap();
+        let sibling_path = dir.path().join("sibling_gpx.zip");
+        std::fs::write(&sibling_path, &sibling_zip).unwrap();
+        let sibling_file = std::fs::File::open(&sibling_path).unwrap();
+        for (label, layers) in [
+            ("sibling-bytes", read_zip_layers_picked("sibling_gpx.zip", &sibling_zip, &opts, None, "waypoints").unwrap()),
+            (
+                "sibling-file",
+                read_zip_layers_file_in_place(
+                    &sibling_path,
+                    &sibling_file,
+                    &opts,
+                    None,
+                    ZipStreamOptions { stream: None, stream_above: u64::MAX, pick: Some("waypoints") },
+                )
+                .unwrap(),
+            ),
+        ] {
+            let notes = all_notes(&layers);
+            assert!(notes.iter().any(|n| n.text.contains("past the 32-layer limit")), "{label}: {notes:?}");
+            assert!(notes.iter().all(|n| n.loss.is_none()), "{label}: unrelated sibling layer should not fail --strict: {notes:?}");
+        }
+
+        // (7) `roads.csv` alongside `catalog.gpkg` whose table listing fails (malformed
+        // `gpkg_geometry_columns`): preserves `DroppedFeature`.
+        let bad_gpkg_path = dir.path().join("catalog.gpkg");
+        crate::source::gpkg::write(&Dataset::new("other", GeometryType::None, vec![]), &bad_gpkg_path).unwrap();
+        let db = rusqlite::Connection::open(&bad_gpkg_path).unwrap();
+        db.execute_batch("DROP TABLE gpkg_geometry_columns; CREATE TABLE gpkg_geometry_columns (bad INTEGER);").unwrap();
+        drop(db);
+        let catalog_zip =
+            crate::zip::write(&[("roads.csv".into(), b"v\n1\n".to_vec()), ("catalog.gpkg".into(), std::fs::read(&bad_gpkg_path).unwrap())])
+                .unwrap();
+        let catalog_path = dir.path().join("catalog_gpkg.zip");
+        std::fs::write(&catalog_path, &catalog_zip).unwrap();
+        let catalog_file = std::fs::File::open(&catalog_path).unwrap();
+        for (label, layers) in [
+            ("catalog-bytes", read_zip_layers_picked("catalog_gpkg.zip", &catalog_zip, &opts, None, "roads").unwrap()),
+            (
+                "catalog-file",
+                read_zip_layers_file_in_place(
+                    &catalog_path,
+                    &catalog_file,
+                    &opts,
+                    None,
+                    ZipStreamOptions { stream: None, stream_above: u64::MAX, pick: Some("roads") },
+                )
+                .unwrap(),
+            ),
+        ] {
+            let notes = all_notes(&layers);
+            assert!(
+                notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedFeature) && n.text.contains("catalog.gpkg")),
                 "{label}: {notes:?}"
             );
         }
