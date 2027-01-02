@@ -8960,6 +8960,7 @@ fn read_zip_gpkg(
     pick: Option<&str>,
     unpicked: &mut Vec<String>,
     rasters: &mut Vec<String>,
+    picked_failed: &mut bool,
 ) -> Result<Vec<(Dataset, ReadReport)>> {
     let raster_tables: Result<Vec<String>>;
     let mut picked = |mut tables: Vec<String>| {
@@ -8984,7 +8985,11 @@ fn read_zip_gpkg(
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let upload = crate::source::gpkg::GpkgUpload::new(&bytes)?;
+        let upload = crate::source::gpkg::GpkgUpload::new(&bytes).inspect_err(|_| {
+            if pick.is_some() {
+                *picked_failed = true;
+            }
+        })?;
         // Free the inflated member bytes before materializing its tables.
         drop(bytes);
         raster_tables = upload.raster_tables().map(|tables| tables.into_iter().map(|t| t.table_name).collect());
@@ -9020,8 +9025,16 @@ fn read_zip_gpkg(
         // Take ownership of the inflated bytes without making a second copy.
         let shared = crate::source::Shared(std::sync::Arc::new(bytes));
         raster_tables = crate::source::gpkg_mem::raster_tables(shared.clone());
-        let mut features = picked(crate::source::gpkg_mem::layers(shared.clone())?);
-        let mut attributes = crate::source::gpkg_mem::attribute_tables(shared.clone())?;
+        let mut features = picked(crate::source::gpkg_mem::layers(shared.clone()).inspect_err(|_| {
+            if pick.is_some() {
+                *picked_failed = true;
+            }
+        })?);
+        let mut attributes = crate::source::gpkg_mem::attribute_tables(shared.clone()).inspect_err(|_| {
+            if pick.is_some() {
+                *picked_failed = true;
+            }
+        })?;
         // QGIS's styles are added only by name.
         if pick.is_none() {
             let listed = attributes.len();
@@ -9069,6 +9082,9 @@ fn read_zip_gpkg(
         })
         .collect();
     // Nothing picked here isn't a failure of this member.
+    if pick.is_some() && (!feature_failures.is_empty() || !attr_failures.is_empty()) {
+        *picked_failed = true;
+    }
     if out.is_empty() && (!reasons.is_empty() || unpicked.is_empty()) {
         let mut why = if reasons.is_empty() { "no feature or attribute tables".to_string() } else { reasons.join("; ") };
         if styles_left {
@@ -9544,10 +9560,23 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     }
     let lower = |n: &str| n.to_ascii_lowercase();
     let ext_of = |n: &str| Path::new(n).extension().and_then(|e| e.to_str()).map(lower).unwrap_or_default();
-    let member_matches_pick = |member: &str| -> bool {
+    let member_matches_pick = |name: &str| -> bool {
         let Some(want) = pick else { return false };
-        let layer_name = Path::new(member).file_stem().and_then(|s| s.to_str()).unwrap_or(member);
-        picks_layer(layer_name, want) || picks_layer(member, want)
+        let leaf = name.rsplit('/').next().unwrap_or(name);
+        let base_leaf = if is_gzip_text_name(leaf) { leaf.get(..leaf.len().saturating_sub(3)).unwrap_or(leaf) } else { leaf };
+        let layer_name = Path::new(base_leaf).file_stem().and_then(|s| s.to_str()).unwrap_or(base_leaf);
+        if picks_layer(layer_name, want) || picks_layer(name, want) {
+            return true;
+        }
+        let ext = ext_of(leaf);
+        if ext == "gpx" {
+            return ["waypoints", "routes", "tracks", "track points"]
+                .iter()
+                .any(|suffix| picks_layer(&format!("{layer_name} {suffix}"), want));
+        }
+        // Multi-layer archives/databases whose internal layer names can't be known from the file
+        // name alone conservatively preserve their loss code when omitted under a pick.
+        crate::raster::is_gpkg_name(leaf) || (is_multi_layer_name(leaf) && !leaf.to_ascii_lowercase().ends_with(".zip"))
     };
     // Sidecar files by their path without the extension, compared without regard to case.
     let stem = |n: &str| lower(n.get(..n.len().saturating_sub(ext_of(n).len() + 1)).unwrap_or(n));
@@ -10085,6 +10114,8 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         let mut table = false;
         // The ground overlays of a KML member, said once the member is read.
         let mut member_overlays = None;
+        let mut gpkg_checked = false;
+        let mut gpkg_picked_failed = false;
         // A city model has many layers.
         let read = if ext_of(&n) == "dbf" {
             let cpg = cpg_entry.map(|e| inflate(&e)).transpose()?;
@@ -10162,10 +10193,13 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
                 Ok(layers)
             })
         } else if crate::raster::is_gpkg_name(leaf) {
+            gpkg_checked = true;
             let room = MAX_ZIP_LAYERS.saturating_sub(held(&out));
             let mut overflow = Vec::new();
             let mut unpicked = Vec::new();
-            let result = read_zip_gpkg(leaf, &n, b, room, budget, &mut overflow, pick, &mut unpicked, &mut gpkg_rasters).map(plain);
+            let result =
+                read_zip_gpkg(leaf, &n, b, room, budget, &mut overflow, pick, &mut unpicked, &mut gpkg_rasters, &mut gpkg_picked_failed)
+                    .map(plain);
             out.extend(unpicked.into_iter().map(|name| ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() }));
             for name in overflow {
                 if member_matches_pick(&n) || pick.is_some_and(|want| picks_layer(&name, want)) {
@@ -10204,7 +10238,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             // A run cancelled while a member was read stops the archive, not just that member.
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
             Err(e) => {
-                if member_matches_pick(&n) {
+                if if gpkg_checked { gpkg_picked_failed } else { member_matches_pick(&n) } {
                     left_out_matches_pick = true;
                 }
                 skipped.push(format!("{n} ({e})"));
@@ -18837,6 +18871,99 @@ mod tests {
             let notes = all_notes(&layers);
             assert!(
                 notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedOverLimit) && n.text.contains("z/roads.csv")),
+                "{label}: {notes:?}"
+            );
+        }
+
+        // (3) Picked `roads.csv` alongside an invalid `roads.csv.gz`: `.gz` is stripped so it
+        // matches `roads` and preserves `DroppedFeature`.
+        let partial_gz =
+            crate::zip::write(&[("roads.csv".into(), b"v\n1\n".to_vec()), ("roads.csv.gz".into(), b"not-valid-gzip".to_vec())]).unwrap();
+        let partial_gz_path = dir.path().join("partial_gz.zip");
+        std::fs::write(&partial_gz_path, &partial_gz).unwrap();
+        let partial_gz_file = std::fs::File::open(&partial_gz_path).unwrap();
+        for (label, layers) in [
+            ("gz-bytes", read_zip_layers_picked("partial_gz.zip", &partial_gz, &opts, None, "roads").unwrap()),
+            (
+                "gz-file",
+                read_zip_layers_file_in_place(
+                    &partial_gz_path,
+                    &partial_gz_file,
+                    &opts,
+                    None,
+                    ZipStreamOptions { stream: None, stream_above: u64::MAX, pick: Some("roads") },
+                )
+                .unwrap(),
+            ),
+        ] {
+            let notes = all_notes(&layers);
+            assert!(
+                notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedFeature) && n.text.contains("roads.csv.gz")),
+                "{label}: {notes:?}"
+            );
+        }
+
+        // (4) Multi-layer GPX past the 32-layer limit whose stem-derived layer matches `waypoints`:
+        // preserves `DroppedOverLimit`.
+        let gpx = br#"<gpx version="1.1"><wpt lat="1" lon="2"><name>p</name></wpt></gpx>"#;
+        let mut gpx_limit_entries: Vec<(String, Vec<u8>)> = vec![("a.gpx".into(), gpx.to_vec())];
+        gpx_limit_entries.extend((0..31).map(|i| (format!("m{i:02}.csv"), b"v\n1\n".to_vec())));
+        gpx_limit_entries.push(("z.gpx".into(), gpx.to_vec()));
+        let gpx_limit = crate::zip::write(&gpx_limit_entries).unwrap();
+        let gpx_limit_path = dir.path().join("gpx_limit.zip");
+        std::fs::write(&gpx_limit_path, &gpx_limit).unwrap();
+        let gpx_limit_file = std::fs::File::open(&gpx_limit_path).unwrap();
+        for (label, layers) in [
+            ("gpx-bytes", read_zip_layers_picked("gpx_limit.zip", &gpx_limit, &opts, None, "waypoints").unwrap()),
+            (
+                "gpx-file",
+                read_zip_layers_file_in_place(
+                    &gpx_limit_path,
+                    &gpx_limit_file,
+                    &opts,
+                    None,
+                    ZipStreamOptions { stream: None, stream_above: u64::MAX, pick: Some("waypoints") },
+                )
+                .unwrap(),
+            ),
+        ] {
+            let notes = all_notes(&layers);
+            assert!(
+                notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedOverLimit) && n.text.contains("z.gpx")),
+                "{label}: {notes:?}"
+            );
+        }
+
+        // (5) `roads.csv` alongside `data.gpkg` whose registered `roads` table fails to read:
+        // preserves `DroppedFeature`.
+        let gpkg_path = dir.path().join("data.gpkg");
+        crate::source::gpkg::write(&Dataset::new("other", GeometryType::None, vec![]), &gpkg_path).unwrap();
+        let db = rusqlite::Connection::open(&gpkg_path).unwrap();
+        db.execute_batch("INSERT INTO gpkg_contents (table_name, data_type) VALUES ('roads', 'attributes');").unwrap();
+        drop(db);
+        let partial_gpkg =
+            crate::zip::write(&[("roads.csv".into(), b"v\n1\n".to_vec()), ("data.gpkg".into(), std::fs::read(&gpkg_path).unwrap())])
+                .unwrap();
+        let partial_gpkg_path = dir.path().join("partial_gpkg.zip");
+        std::fs::write(&partial_gpkg_path, &partial_gpkg).unwrap();
+        let partial_gpkg_file = std::fs::File::open(&partial_gpkg_path).unwrap();
+        for (label, layers) in [
+            ("gpkg-bytes", read_zip_layers_picked("partial_gpkg.zip", &partial_gpkg, &opts, None, "roads").unwrap()),
+            (
+                "gpkg-file",
+                read_zip_layers_file_in_place(
+                    &partial_gpkg_path,
+                    &partial_gpkg_file,
+                    &opts,
+                    None,
+                    ZipStreamOptions { stream: None, stream_above: u64::MAX, pick: Some("roads") },
+                )
+                .unwrap(),
+            ),
+        ] {
+            let notes = all_notes(&layers);
+            assert!(
+                notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedFeature) && n.text.contains("data.gpkg")),
                 "{label}: {notes:?}"
             );
         }
