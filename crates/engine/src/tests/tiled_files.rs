@@ -1032,11 +1032,7 @@ fn band_math_blocks_same_grid_and_linked_result() {
     mixed.run("layer.addData", &json!({"path": path})).unwrap();
     let _held = HeldWhole::at(1_000_000);
     mixed.run("layer.addData", &json!({"path": other_path, "name": "other"})).unwrap();
-    {
-        let _blocks = BlocksPast::at(900_000);
-        assert!(crate::cmd::in_blocks::writes_file(&mixed, "raster.function", &params));
-    }
-    assert!(!crate::cmd::in_blocks::writes_file(&mixed, "raster.function", &params));
+    assert!(crate::cmd::in_blocks::writes_file(&mixed, "raster.function", &params));
     let made = mixed.run("raster.function", &params).unwrap();
     assert!(made.get("path").is_none());
     let got = raster(&mixed, "result").preview_ok("mixed band math").unwrap();

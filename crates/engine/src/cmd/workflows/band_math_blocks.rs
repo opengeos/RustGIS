@@ -14,34 +14,29 @@ fn size(input: &Input) -> (u32, u32) {
     r.overview.unwrap_or((r.width, r.height))
 }
 
-fn streamed(input: &Input) -> bool {
-    let (w, h) = size(input);
-    !in_blocks::holds(u64::from(w) * u64::from(h))
-}
-
 pub(in crate::cmd) fn may_write(context: &impl crate::cmd::InputSource, input: &Input, p: &Value) -> bool {
-    input.held().overview.is_none()
-        && streamed(input)
-        && p.get("expression").and_then(Value::as_str).and_then(|expr| rasterops::band_math_refs(expr).ok()).is_some_and(|refs| {
-            refs.iter().filter(|r| !r.layer.eq_ignore_ascii_case(input.layer_name())).any(|r| {
-                super::unique_quoted_raster(context.input_context().map(), &r.layer)
-                    .ok()
-                    .flatten()
-                    .and_then(|layer| layer.raster.as_ref())
-                    .and_then(|r| r.preview_ok("band math"))
-                    .is_some_and(|r| r.overview.is_some())
-            })
+    // Every multi-raster block job can need a linked result, regardless of the memory available now.
+    let primary_at_overview = input.held().overview.is_some();
+    p.get("expression").and_then(Value::as_str).and_then(|expr| rasterops::band_math_refs(expr).ok()).is_some_and(|refs| {
+        refs.iter().filter(|r| !r.layer.eq_ignore_ascii_case(input.layer_name())).any(|r| {
+            super::unique_quoted_raster(context.input_context().map(), &r.layer)
+                .ok()
+                .flatten()
+                .and_then(|layer| layer.raster.as_ref())
+                .and_then(|r| r.preview_ok("band math"))
+                .is_some_and(|r| primary_at_overview || r.overview.is_some())
         })
+    })
 }
 
 pub(super) fn work(s: &Session, primary: Input, plan: BandMathPlan, params: Value, name: String) -> Result<Work, String> {
     let primary_file = candidate(s, &primary)?;
     let files = plan.extras.iter().map(|extra| candidate(s, &extra.input)).collect::<Result<Vec<_>, _>>()?;
-    let folder = streamed(&primary).then(|| in_blocks::results_folder(s));
+    let folder = s.admitted_file_effect("raster.function").then(|| in_blocks::results_folder(s));
     Ok(Box::new(move || {
         let primary = Source::open(&primary, primary_file)?;
         let sources = plan.extras.iter().zip(files).map(|(extra, file)| Source::open(&extra.input, file)).collect::<Result<Vec<_>, _>>()?;
-        run(&primary, &sources, &plan, &params, name, folder.transpose()?)
+        run(&primary, &sources, &plan, &params, name, folder)
     }))
 }
 
@@ -215,19 +210,20 @@ fn run(
     plan: &BandMathPlan,
     params: &Value,
     name: String,
-    folder: Option<PathBuf>,
+    folder: Option<Result<PathBuf, String>>,
 ) -> Result<Made, String> {
     let (w, h) = primary.size;
-    let tile = cogwrite::TILE;
-    let base = if folder.is_some() {
-        in_blocks::stream_peak(w, h, 1)
-    } else {
-        // Result pixels and the embedded TIFF made from them.
-        bytes(w, h, 1, 16)
-    }
-    .saturating_add(bytes(w, h.min(tile), 1, 4));
+    let strip = bytes(w, h.min(cogwrite::TILE), 1, 4);
+    // Result pixels and the embedded TIFF made from them.
+    let embedded = bytes(w, h, 1, 16).saturating_add(strip);
     // Plan before allocating the writer/whole output; every block is bounded by the remainder.
     let budget = in_blocks::available().min(memory::planned(rustgis_data::raster::samples_floor().saturating_mul(4), usize::MAX, 1) as u64);
+    let (base, folder) = if in_blocks::holds(u64::from(w) * u64::from(h)) && embedded <= budget {
+        (embedded, None)
+    } else {
+        let folder = folder.ok_or_else(budget_error)??;
+        (in_blocks::stream_peak(w, h, 1).saturating_add(strip), Some(folder))
+    };
     let room = budget.checked_sub(base).ok_or_else(budget_error)?;
     let grid = warp::Grid::of_transform(primary.raster.crs, primary.transform, primary.size);
     let mut remaps = Remaps::default();
@@ -510,4 +506,44 @@ fn slice_band(r: &Raster, at: (u32, u32), [x, y, w, h]: Area, band: usize) -> Re
         dest.copy_from_slice(from);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn band_math_blocks_fall_back_to_linked_only_when_admitted() {
+    use rustgis_data::raster::Crs;
+    use serde_json::json;
+
+    let dir = crate::tests::temp_dir::Dir::new("band-math-budget");
+    let path = dir.0.join("primary.tif");
+    let side = 2048;
+    let grid = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.0001, pixel_height: -0.0001 };
+    let raster =
+        Raster::new("primary", side, side, vec![vec![7.0; (side * side) as usize]], grid, Crs::LonLat, None, ColorHint::Gray, "Float32")
+            .unwrap();
+    cogwrite::write_file(&raster, 0, &path).unwrap();
+    let mut s = Session::new(crate::Project::default());
+    s.path = Some(dir.0.join("Survey.rgis"));
+    let held = crate::cmd::raster::HELD_WHOLE.with(|limit| limit.replace(Some(1_100_000)));
+    let added = s.run("layer.addData", &json!({"path":path}));
+    crate::cmd::raster::HELD_WHOLE.with(|limit| limit.set(held));
+    added.unwrap();
+    assert_eq!(super::raster_of(&s, "primary").unwrap().held().overview, Some((side, side)));
+    s.map_mut().add_raster("extra", rustgis_map::RasterLayer::from_bytes(raster, "extra.tif", std::fs::read(&path).unwrap()));
+    let params = json!({"layer":"primary","function":"bandMath","expression":"b1 + 'extra'","name":"result"});
+    assert!(in_blocks::writes_file(&s, "raster.function", &params));
+
+    // The embedded reservation needs over 64 MiB. A linked result and its windows fit in 56 MiB.
+    let budget = in_blocks::AFFORDS.with(|limit| limit.replace(Some(56 << 20)));
+    // Prepare the same worker outside command admission to exercise the missing file effect.
+    let work = super::function_work(&s, &params).unwrap();
+    let refused = super::reading_files("raster.function", work);
+    assert_eq!(ErrorCode::from_message(&refused.err().unwrap()), Some(ErrorCode::MemoryBudgetExceeded));
+    assert!(!dir.0.join("Survey.rgis.data").exists());
+    let made = s.run("raster.function", &params);
+    in_blocks::AFFORDS.with(|limit| limit.set(budget));
+    let made = made.unwrap();
+    let output = rustgis_data::raster::read_path(Path::new(made["path"].as_str().unwrap())).unwrap();
+    assert_eq!((output.width, output.height), (side, side));
+    assert!(output.bands[0].data.iter().all(|&value| value == 14.0));
 }
