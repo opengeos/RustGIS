@@ -1,7 +1,7 @@
 //! Writes a layer's attributes as an `.xlsx` workbook (ECMA-376): one sheet named after the layer,
 //! a bold header row that stays in view, text as inline strings (never formulas), numbers, yes/no
 //! and dates as such. Geometry isn't written, but a point layer's places can go in two columns
-//! ([`with_places`]).
+//! ([`PlacedSheet`]).
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -10,8 +10,9 @@ use std::io::Write;
 use crate::capped::Limit;
 use crate::error::ErrorCode;
 use crate::loss::{LossCode, Note};
-use crate::raster::Crs;
-use crate::{DataError, Dataset, Date, DateTime, Field, FieldType, Geometry, GeometryType, Result, Value, ValueRef};
+use crate::raster::{Crs, Reprojection};
+use crate::{Coord, DataError, Dataset, Date, DateTime, Geometry, GeometryType, Result, RowRef, ValueRef};
+use rustgis_geom::Extent;
 
 /// The most rows (the header's included), columns and characters in a cell an Excel sheet holds.
 const MAX_ROWS: usize = 1_048_576;
@@ -102,11 +103,17 @@ fn blank(value: ValueRef<'_>) -> bool {
 /// What an export to `target` says of `ds`: its geometry left out, the records reading it back
 /// leaves out, and what its sheet holds as something else.
 pub(super) fn notes(ds: &Dataset, target: &str) -> Result<Vec<Note>> {
+    attribute_notes(ds, None, target)
+}
+
+/// [`notes`], for a sheet with the places of `places` too: their geometry isn't said to be left
+/// out here, and a record with a place isn't an empty row.
+fn attribute_notes(ds: &Dataset, places: Option<(&PlacedSheet<'_>, &Reprojection)>, target: &str) -> Result<Vec<Note>> {
     let (mut geometry, mut long, mut dates, mut empty, mut tiny) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for row in ds.features.rows() {
         crate::progress::check()?;
-        geometry += usize::from(row.geometry().is_some());
-        empty += usize::from(row.values().all(blank));
+        geometry += usize::from(places.is_none() && row.has_geometry());
+        empty += usize::from(row.values().all(blank) && places.is_none_or(|(sheet, to)| sheet.cells(to, row).into_iter().all(blank)));
         for value in row.values() {
             match value {
                 ValueRef::Int(i) if i.unsigned_abs() > MAX_EXACT => long += 1,
@@ -148,61 +155,101 @@ pub(super) fn notes(ds: &Dataset, target: &str) -> Result<Vec<Note>> {
     Ok(notes)
 }
 
-/// The point layer `ds` as a table: each feature's longitude and latitude (WGS 84) in two columns,
-/// named as a CSV's are, then its attributes; with what an export of it to `target` says of the
-/// places the columns can't hold.
-pub fn with_places(ds: &Dataset, target: &str) -> Result<(Dataset, Vec<Note>)> {
-    if ds.geometry_type != GeometryType::Point {
-        return Err(DataError::Format("longitude and latitude columns are for a point layer".into()));
-    }
-    let to = ds.lonlat_conversion().map_err(DataError::Format)?;
-    let names = super::csv_coordinate_names(&ds.fields);
-    let fields = names.iter().map(|name| Field::new(name, FieldType::Double)).chain(ds.fields.iter().cloned()).collect();
-    let mut table = Dataset::new(ds.name.clone(), GeometryType::None, fields);
-    let (mut several, mut none, mut unplaced) = (0usize, 0usize, 0usize);
-    for row in ds.features.rows() {
-        crate::progress::check()?;
-        let shape = row.geometry();
-        let point = shape.as_deref().and_then(Geometry::label_point).filter(|c| c.is_finite());
-        let place = point.and_then(|c| match Dataset::converted_to_lonlat(&to, &Geometry::Point(c)).as_deref() {
-            Some(Geometry::Point(c)) if c.is_finite() => Some(*c),
-            _ => None,
-        });
-        match shape.as_deref() {
-            None => {}
-            Some(_) if point.is_none() => none += 1,
-            Some(_) if place.is_none() => unplaced += 1,
-            Some(Geometry::Point(_)) => {}
-            Some(Geometry::MultiPoint(points)) if points.len() == 1 => {}
-            Some(_) => several += 1,
+/// An Excel file of a point layer with each feature's longitude and latitude (WGS 84) in two
+/// columns before its attributes, named as a CSV's are. Each place is worked out as its row is
+/// written, so no copy of the layer is held.
+pub struct PlacedSheet<'a> {
+    ds: &'a Dataset,
+    to: Reprojection,
+    names: [String; 2],
+}
+
+impl<'a> PlacedSheet<'a> {
+    /// Refused for a layer not of points, and for one with no place on the globe.
+    pub fn of(ds: &'a Dataset) -> Result<Self> {
+        if ds.geometry_type != GeometryType::Point {
+            return Err(DataError::Format("longitude and latitude columns are for a point layer".into()));
         }
-        let cell = |at: Option<f64>| at.map_or(Value::Null, Value::Float);
-        let places = [cell(place.map(|c| c.x)), cell(place.map(|c| c.y))];
-        table.push_next(None, places.into_iter().chain(row.values().map(|v| v.to_value())).collect());
+        let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+        Ok(Self { ds, to, names: super::csv_coordinate_names(&ds.fields) })
     }
-    let mut notes = Vec::new();
-    if several > 0 {
-        let what = if several == 1 { "1 feature has" } else { &format!("{several} features have") };
-        let text = format!("{target}: {what} more than one point (a multipoint, line or polygon): only one is written, as a row holds one");
-        notes.push(Note::loss(LossCode::DroppedGeometry, text));
+
+    /// The workbook, within `limit`, or what the memory plans for one where there is none.
+    pub fn bytes(&self, limit: &Limit) -> Result<Vec<u8>> {
+        within(self.ds, Some(self), limit)
     }
-    if none > 0 {
-        let what = if none == 1 { "1 feature has" } else { &format!("{none} features have") };
-        let text = format!("{target}: {what} a geometry with no point to write, so the longitude and latitude are empty");
-        notes.push(Note::loss(LossCode::DroppedGeometry, text));
+
+    /// The workbook at `path`, which is left as it was when it can't be written.
+    pub fn write(&self, path: &std::path::Path) -> Result<()> {
+        crate::open_guard::check(path)?;
+        super::write_atomic(path, &self.bytes(&Limit::none())?)?;
+        Ok(())
     }
-    if unplaced > 0 {
-        let what = if unplaced == 1 { "1 feature has" } else { &format!("{unplaced} features have") };
-        let text = format!("{target}: {what} a place that can't be given in longitude and latitude, so those are empty");
-        notes.push(Note::loss(LossCode::DroppedGeometry, text));
+
+    /// What an export to `target` says of the places and of the attributes, and the box of the
+    /// places written.
+    pub fn notes(&self, target: &str) -> Result<(Vec<Note>, Extent)> {
+        // Counts of what is written, not the writing: not a missing grid's loss.
+        let to = self.ds.lonlat_conversion().map(Reprojection::unnoted).map_err(DataError::of_conversion)?;
+        let mut extent = Extent::EMPTY;
+        let (mut several, mut none, mut unplaced) = (0usize, 0usize, 0usize);
+        for row in self.ds.features.rows() {
+            crate::progress::check()?;
+            // Counted whatever becomes of the point that is written.
+            several += usize::from(row.coord_count() > 1);
+            match placed(&to, row) {
+                Placed::NoGeometry => {}
+                Placed::NoPoint => none += 1,
+                Placed::NoPlace => unplaced += 1,
+                Placed::At(c) => extent.expand(c),
+            }
+        }
+        let mut notes = Vec::new();
+        let mut lost = |count: usize, one: &str, more: &str, why: &str| {
+            if count > 0 {
+                let what = if count == 1 { one.to_string() } else { format!("{count} {more}") };
+                notes.push(Note::loss(LossCode::DroppedGeometry, format!("{target}: {what} {why}")));
+            }
+        };
+        lost(several, "1 feature has", "features have", "more than one point: a row holds one, so the others aren't written");
+        lost(none, "1 feature has", "features have", "a geometry with no point to write, so the longitude and latitude are empty");
+        lost(unplaced, "1 feature has", "features have", "a place that can't be given in longitude and latitude, so those are empty");
+        let [x, y] = &self.names;
+        if x != "longitude" || y != "latitude" {
+            notes.push(Note::plain(format!(
+                "{target}: the coordinates are in columns '{x}' and '{y}', as the layer has a field of the usual name"
+            )));
+        }
+        notes.extend(attribute_notes(self.ds, Some((self, &to)), target)?);
+        Ok((notes, extent))
     }
-    let [x, y] = names;
-    if x != "longitude" || y != "latitude" {
-        notes.push(Note::plain(format!(
-            "{target}: the coordinates are in columns '{x}' and '{y}', as the layer has a field of the usual name"
-        )));
+
+    /// The two cells of `row`, empty where it has no place.
+    fn cells(&self, to: &Reprojection, row: RowRef<'_>) -> [ValueRef<'static>; 2] {
+        // A coordinate nearer to 0 than Excel can tell is 0.
+        let cell = |v: f64| ValueRef::Float(if too_small(v) { 0.0 } else { v });
+        match placed(to, row) {
+            Placed::At(c) => [cell(c.x), cell(c.y)],
+            _ => [ValueRef::Null, ValueRef::Null],
+        }
     }
-    Ok((table, notes))
+}
+
+/// Where a feature's first point is in longitude and latitude.
+enum Placed {
+    NoGeometry,
+    NoPoint,
+    NoPlace,
+    At(Coord),
+}
+
+fn placed(to: &Reprojection, row: RowRef<'_>) -> Placed {
+    let Some(shape) = row.geometry() else { return Placed::NoGeometry };
+    let Some(point) = shape.label_point().filter(|c| c.is_finite()) else { return Placed::NoPoint };
+    match Dataset::converted_to_lonlat(to, &Geometry::Point(point)).as_deref() {
+        Some(Geometry::Point(c)) if c.is_finite() => Placed::At(*c),
+        _ => Placed::NoPlace,
+    }
 }
 
 /// The sheet up to its first cell: the header row stays in view.
@@ -230,12 +277,17 @@ thread_local! {
 /// The workbook of `ds`, refused past what a sheet holds before any of it reaches a file, and
 /// past `limit`, or what the memory plans for one where there is none.
 pub(crate) fn xlsx(ds: &Dataset, _: Crs, limit: &Limit) -> Result<(Vec<u8>, usize)> {
+    Ok((within(ds, None, limit)?, 0))
+}
+
+/// [`xlsx`], with the places of `places` in two columns before the attributes.
+fn within(ds: &Dataset, places: Option<&PlacedSheet<'_>>, limit: &Limit) -> Result<Vec<u8>> {
     if limit.bounded() {
-        return workbook(ds, limit);
+        return workbook(ds, places, limit);
     }
     let most = room();
     let planned = Limit::new(most);
-    workbook(ds, &planned).map_err(|why| {
+    workbook(ds, places, &planned).map_err(|why| {
         if !planned.passed() {
             return why;
         }
@@ -246,12 +298,13 @@ pub(crate) fn xlsx(ds: &Dataset, _: Crs, limit: &Limit) -> Result<(Vec<u8>, usiz
     })
 }
 
-fn workbook(ds: &Dataset, limit: &Limit) -> Result<(Vec<u8>, usize)> {
+fn workbook(ds: &Dataset, places: Option<&PlacedSheet<'_>>, limit: &Limit) -> Result<Vec<u8>> {
     let rows = ds.features.len().saturating_add(1);
     if rows > MAX_ROWS {
         return Err(DataError::Format(format!("an Excel sheet holds 1,048,576 rows (header included); this export has {rows}")));
     }
-    let columns = ds.fields.len();
+    let names: Vec<&str> = places.iter().flat_map(|p| &p.names).chain(ds.fields.iter().map(|f| &f.name)).map(String::as_str).collect();
+    let columns = names.len();
     if columns > MAX_COLUMNS {
         return Err(DataError::Format(format!("an Excel sheet holds 16,384 columns; this export has {columns}")));
     }
@@ -259,16 +312,17 @@ fn workbook(ds: &Dataset, limit: &Limit) -> Result<(Vec<u8>, usize)> {
     // Built in a buffer of the limit, which counts what it allocates and refuses a write past it.
     let sheet = limit.file(|sheet| {
         sheet.write_all(SHEET_HEAD.as_bytes())?;
-        for (letter, field) in letters.iter().zip(&ds.fields) {
-            fits(&field.name, &field.name, 0)?;
-            text_cell(sheet, letter, 1, &field.name, BOLD)?;
+        for (letter, name) in letters.iter().zip(&names) {
+            fits(name, name, 0)?;
+            text_cell(sheet, letter, 1, name, BOLD)?;
         }
         sheet.write_all(b"</row>")?;
         for (at, row) in ds.features.rows().enumerate() {
             crate::progress::check()?;
             let number = at + 2;
             write!(sheet, r#"<row r="{number}">"#)?;
-            for ((letter, field), value) in letters.iter().zip(&ds.fields).zip(row.values()) {
+            let place = places.map(|sheet| sheet.cells(&sheet.to, row));
+            for ((letter, name), value) in letters.iter().zip(&names).zip(place.into_iter().flatten().chain(row.values())) {
                 let text: Cow<'_, str> = match value {
                     ValueRef::Null => continue,
                     ValueRef::Text(t) => Cow::Borrowed(t),
@@ -303,7 +357,7 @@ fn workbook(ds: &Dataset, limit: &Limit) -> Result<(Vec<u8>, usize)> {
                         None => Cow::Owned(t.to_string()),
                     },
                 };
-                fits(&text, &field.name, at + 1)?;
+                fits(&text, name, at + 1)?;
                 text_cell(sheet, letter, number, &text, 0)?;
             }
             sheet.write_all(b"</row>")?;
@@ -312,7 +366,7 @@ fn workbook(ds: &Dataset, limit: &Limit) -> Result<(Vec<u8>, usize)> {
         Ok(())
     })?;
     let entries = parts(&sheet_name(&ds.name), sheet);
-    Ok((crate::zip::write_within(&entries, limit)?, 0))
+    crate::zip::write_within(&entries, limit)
 }
 
 /// Refuses text longer than a cell holds, counted as Excel counts it (UTF-16 units).

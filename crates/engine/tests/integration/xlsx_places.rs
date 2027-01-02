@@ -23,6 +23,7 @@ fn session() -> Session {
     let mut roads = Dataset::new("Roads", GeometryType::Polyline, Vec::new());
     roads.push(Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]])), Vec::new());
     s.map_mut().add_dataset(roads);
+    s.map_mut().add_dataset(Dataset::new("Untyped", GeometryType::None, Vec::new()));
     s
 }
 
@@ -75,6 +76,7 @@ fn the_option_is_refused_where_it_has_no_meaning() {
         assert!(!path.exists());
     };
     refused("Roads", "roads.xlsx", json!({}), "xy is for a point layer");
+    refused("Untyped", "untyped.xlsx", json!({}), "xy is for a point layer");
     refused("Wells", "wells.csv", json!({}), "xy is for an Excel file");
     refused("Wells", "wells.xlsx", json!({"crs": "EPSG:3857"}), "\"crs\" doesn't apply");
     refused("Wells", "wells.xlsx", json!({"xy": "yes"}), "xy must be true or false");
