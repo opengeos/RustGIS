@@ -561,6 +561,16 @@ mod desktop {
         let reused = files.len().saturating_sub(downloaded);
         // Written while the run can still take its files away: a list that can't be saved fails it.
         let listed = list.map(|name| write_list(folder, name, &files, entries, initial)).transpose()?;
+        // Any pre-existing `.aux.xml` sidecar beside a newly downloaded raster will be read when
+        // that raster is opened; keep it working (it may belong to this asset) and warn (#6623).
+        let mut stale_sidecars = Vec::new();
+        for path in &made.files {
+            for sidecar in existing_aux_sidecars(path) {
+                if !stale_sidecars.contains(&sidecar) {
+                    stale_sidecars.push(sidecar);
+                }
+            }
+        }
         // Finished: what it made stays, and what it reused stays claimed.
         made.files.clear();
         made.folders.clear();
@@ -571,6 +581,23 @@ mod desktop {
                 "{reused} file(s) had already been downloaded to {}: kept, not fetched again",
                 folder.display()
             )));
+        }
+        if !stale_sidecars.is_empty() {
+            let text = if stale_sidecars.len() == 1 {
+                format!(
+                    "{} was already in {} and will be read with the newly downloaded file; remove it if it belonged to an earlier file",
+                    stale_sidecars[0],
+                    folder.display()
+                )
+            } else {
+                format!(
+                    "{} .aux.xml sidecar(s) were already in {} and will be read with the newly downloaded file(s): {}; remove any that belonged to an earlier file",
+                    stale_sidecars.len(),
+                    folder.display(),
+                    named(&stale_sidecars)
+                )
+            };
+            notes.push(Note::loss(LossCode::ChangedStaleSidecar, text));
         }
         if shortened > 0 {
             notes.push(Note::loss(
@@ -632,6 +659,24 @@ mod desktop {
             text.push_str(&format!("; and {} more", failed.len() - NAMED));
         }
         text
+    }
+
+    /// Names of any `.aux.xml` sidecars already on disk beside a newly downloaded raster file, in
+    /// GDAL precedence order (`<file>.aux.xml`, then `<stem>.aux.xml`). Non-raster assets (such as
+    /// point clouds) don't read PAM sidecars and return none.
+    fn existing_aux_sidecars(path: &Path) -> Vec<String> {
+        let is_raster = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| rustgis_data::raster::READ_EXTENSIONS.iter().any(|r| r.eq_ignore_ascii_case(e)));
+        if !is_raster {
+            return Vec::new();
+        }
+        rustgis_data::raster::pam::sidecar_paths(path)
+            .into_iter()
+            .filter(|sidecar| std::fs::metadata(sidecar).is_ok_and(|m| m.is_file()))
+            .filter_map(|sidecar| sidecar.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect()
     }
 
     /// Combines an item's origin reach with the URL's recorded ceiling without ever widening
