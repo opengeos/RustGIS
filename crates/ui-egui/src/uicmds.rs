@@ -176,6 +176,7 @@ pub(crate) const UI_COMMANDS: &[UiCommand] = &[
     UiCommand::new("ui.pane.window"),
     UiCommand::new("ui.pane.diagnostics"),
     UiCommand::new("ui.pane.editing"),
+    UiCommand::new("ui.pane.traverse"),
     UiCommand::new("ui.pane.format"),
     UiCommand::new("ui.pane.history"),
     UiCommand::new("ui.pane.infographics"),

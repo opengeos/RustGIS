@@ -94,6 +94,7 @@ mod mapmenu;
 mod mapview;
 mod markerimages;
 mod markerpick;
+mod traverse;
 pub use markerpick::{MarkerImage, marker_file_too_large};
 /// The check that every control and line of text on a surface can be reached, for this crate's
 /// tests and, through the `testing` feature, the phone's.
@@ -1561,6 +1562,7 @@ pub enum RightPane {
     Symbology,
     History,
     Editing,
+    Traverse,
     Annotation,
     Design,
     Workflows,
@@ -1633,6 +1635,7 @@ pub struct UiState {
     /// The right pane in view: one of `right_open`, or none. Changed through `open_right`,
     /// `close_right` and `toggle_right`, which keep the two in step.
     pub right: Option<RightPane>,
+    pub(crate) traverse_picking: bool,
     /// The right panes open as tabs, in the order they were opened (#303).
     pub right_open: Vec<RightPane>,
     /// The right panes that go to windows of their own, in `panewindow::PANES`'s order (#3930).
@@ -2052,12 +2055,18 @@ impl UiState {
         if !self.right_open.contains(&pane) {
             self.right_open.push(pane);
         }
+        if pane != RightPane::Traverse {
+            self.traverse_picking = false;
+        }
         self.right = Some(pane);
     }
 
     /// Closes right pane `pane`'s tab. Closing the one in view shows its neighbour (the next tab,
     /// else the one before); closing the last hides the right side.
     pub fn close_right(&mut self, pane: RightPane) {
+        if pane == RightPane::Traverse {
+            self.traverse_picking = false;
+        }
         let Some(i) = self.right_open.iter().position(|p| *p == pane) else {
             if self.right == Some(pane) {
                 self.right = None;
@@ -2101,6 +2110,7 @@ impl Default for UiState {
             backstage_page: "open",
             left: Some(LeftPane::Contents),
             right: None,
+            traverse_picking: false,
             right_open: Vec::new(),
             pane_windows: Default::default(),
             diagnostic_filter: rustgis_engine::data::diagnostics::Filter::All,
@@ -5733,6 +5743,7 @@ impl RustGisApp {
         annotation::sync(self);
         crate::boxedit::cancel_stale(self);
         crate::circleedit::cancel_stale(self);
+        traverse::sync(self);
         // Commands can replace the project, switch maps or change the renderer while the pane
         // is closed. A field picked for the old context must not overwrite the new renderer.
         if self.ui.symbology_pending.as_ref().is_some_and(|pending| !pending.is_current(&self.session)) {
@@ -5758,6 +5769,8 @@ impl RustGisApp {
         self.map.deleting = None;
         self.map.cancel_sketch();
         pluginpanel::cancel_pick(self);
+        self.ui.traverse_picking = false;
+        self.forms.traverse = Default::default();
         // Nor are a spectral profile's points read on a namesake raster of the new one.
         self.workflow.spectral.clear();
         self.workflow.spectral.clear_zone();
@@ -6593,6 +6606,7 @@ impl RustGisApp {
             self.map.cancel_sketch();
             // Esc chooses Explore: a plugin's pick stops waiting for the map, as for any tool.
             pluginpanel::cancel_pick(self);
+            self.ui.traverse_picking = false;
             // And so does a row's Edit in the Georeference section: the key never reaches that pane.
             analysispane::georef_end_edit_and_selection(&mut self.workflow);
         }
@@ -7544,6 +7558,7 @@ impl RustGisApp {
             "ui.annotationAssignClass" => annotation_classes::assign(self, p)?,
             "ui.annotationClassColours" => annotation_classes::colours(self)?,
             "ui.pane.editing" => toggle_right(&mut self.ui, RightPane::Editing),
+            "ui.pane.traverse" => toggle_right(&mut self.ui, RightPane::Traverse),
             "ui.pane.design" => toggle_right(&mut self.ui, RightPane::Design),
             "ui.pane.script" => {
                 toggle_right(&mut self.ui, RightPane::Script);
@@ -9255,6 +9270,7 @@ impl RustGisApp {
                     self.ui.pane_sets.push((n.to_string(), self.ui.left, self.ui.right, self.ui.tab.clone(), open));
                 } else if let Some(n) = p.get("load").and_then(Value::as_str) {
                     let set = self.ui.pane_sets.iter().find(|x| x.0 == n).cloned().ok_or_else(|| format!("no pane set '{n}'"))?;
+                    self.ui.traverse_picking = false;
                     (self.ui.left, self.ui.right, self.ui.tab) = (set.1, set.2, ribbon::current_tab(&set.3).to_string());
                     // A pane in its window keeps it: no tab for it too.
                     self.ui.right_open = set.4.into_iter().filter(|p| !self.ui.pane_out(*p)).collect();
@@ -12329,6 +12345,7 @@ impl RustGisApp {
         fieldmenu::play(self, &ctx);
         // Before the shortcuts: a key acts on the pane this frame's press is in.
         inuse::follow(self, &ctx);
+        traverse::sync(self);
         chrome::shortcuts(self, &ctx);
         panes::follow_layer_filter(self);
         // A Zarr summary or point series, a trend, a workflow, an export, a read or a preview the

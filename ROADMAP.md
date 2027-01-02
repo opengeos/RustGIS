@@ -223,8 +223,8 @@ And alongside it:
   ([#872](https://github.com/opengeos/RustGIS/issues/872)). Coincident vertices already move
   together (`edit.moveSharedVertex`, with Shared Vertices on); boundaries with different vertex
   densities still separate, and linked insertion and deletion remain open.
-- Traverse closure for `edit.traverse`: a misclosure report, an optional compass-rule adjustment,
-  curve legs and a form.
+- Traverse closure for `edit.traverse`: a misclosure report, an optional compass-rule adjustment
+  and curve legs.
 - Editor tracking fields (created/edited by and at).
 - Attribute forms: widgets, constraints and conditional visibility, on top of domains and
   subtypes.

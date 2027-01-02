@@ -2881,6 +2881,17 @@ fn traverse(s: &mut Session, p: &Json) -> CmdResult {
 
 /// Constructs the stored traverse without changing the layer.
 pub(super) fn traverse_geometry(s: &Session, p: &Json) -> Result<(u32, Geometry), String> {
+    build_traverse(s, p, false)
+}
+
+/// As stored, except that the first leg of an unfinished polygon previews as a line, and that
+/// places aren't matched to the layers' stored ones (a round trip's rounding, far below a pixel):
+/// a preview is drawn every frame, and that search reads every feature the course spans.
+pub fn traverse_preview(s: &Session, p: &Json) -> Result<(u32, Geometry), String> {
+    build_traverse(s, p, true)
+}
+
+fn build_traverse(s: &Session, p: &Json, preview: bool) -> Result<(u32, Geometry), String> {
     let start = p
         .get("start")
         .and_then(Json::as_array)
@@ -2901,10 +2912,11 @@ pub(super) fn traverse_geometry(s: &Session, p: &Json) -> Result<(u32, Geometry)
     // A layer held in a projected system is drawn on its own grid (#2032 C2f-6): the start in its
     // coordinates, each leg flat in its unit from its grid north.
     let grid = OwnGrid::of(l);
+    let held = |g: &Geometry| if preview { rustgis_data::HeldPlaces::default() } else { held_places(s, id, &[], &[g]) };
     // The start converted, or a stored place that reads exactly as it (a traverse begun at a
     // corner), as an added feature keeps it.
     let start_own = match grid {
-        Some(_) => Some(match held_places(s, id, &[], &[&Geometry::Point(start)]).get(start) {
+        Some(_) => Some(match held(&Geometry::Point(start)).get(start) {
             Some(stored) => stored,
             None => rustgis_data::raster::Crs::LonLat
                 .to(l.dataset.coord_crs())?
@@ -2935,7 +2947,9 @@ pub(super) fn traverse_geometry(s: &Session, p: &Json) -> Result<(u32, Geometry)
             None => shift(last, dx, dy),
         });
     }
+    let first_leg = preview && gt == GeometryType::Polygon && legs.len() == 1;
     let g = match gt {
+        GeometryType::Polygon if first_leg => Geometry::Line(vec![pts]),
         GeometryType::Polygon => {
             pts.push(start_own.unwrap_or(start));
             Geometry::Polygon(vec![vec![pts]])
@@ -2943,7 +2957,16 @@ pub(super) fn traverse_geometry(s: &Session, p: &Json) -> Result<(u32, Geometry)
         GeometryType::Polyline => Geometry::Line(vec![pts]),
         _ => return Err("traverses go into a line or polygon layer".into()),
     };
-    let g = if start_own.is_some() { g } else { super::edit::stored_geometry(s, id, g)? };
+    let g = if start_own.is_some() {
+        g
+    } else {
+        // A polygon's first leg, a line, cannot pass the layer's check.
+        if !first_leg {
+            super::edit::fits(s, id, &g)?;
+        }
+        let held = held(&g);
+        l.dataset.edit_from_lonlat(g, &held)?
+    };
     if !g.is_finite() {
         return Err("the traverse reaches a place that has no finite coordinates".into());
     }

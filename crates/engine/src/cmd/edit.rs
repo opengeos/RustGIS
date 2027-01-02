@@ -353,7 +353,7 @@ pub(crate) fn add_feature_own(s: &mut Session, id: u32, p: &Json, g: Geometry) -
 }
 
 /// Refuses `g` where layer `id` can't take it: of another kind, or too few vertices.
-fn fits(s: &Session, id: u32, g: &Geometry) -> Result<(), String> {
+pub(super) fn fits(s: &Session, id: u32, g: &Geometry) -> Result<(), String> {
     let want = s.map().layer(id).ok_or("no layer")?.geometry_type();
     if want != g.kind() && want != GeometryType::None {
         return Err(format!("{} can't go in a {} layer", g.kind().label(), want.label()));

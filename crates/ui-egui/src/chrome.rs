@@ -1726,6 +1726,10 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
                 app.layout.cancel_tool();
                 continue;
             }
+            if explore && app.ui.traverse_picking {
+                app.ui.traverse_picking = false;
+                continue;
+            }
             app.map.cancel_sketch();
             // A layout in a window of its own keeps its drawing tool when the key is the main
             // window's.
@@ -2085,6 +2089,7 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "select.rows" => Command("table.open"),
         "edit.addField" => Dialog("addField"),
         "edit.calculateField" => Dialog("calculateField"),
+        "edit.traverse" => Pane(RightPane::Traverse),
         "edit.move" | "edit.rotate" | "edit.scale" | "edit.template" | "edit.elevation" | "edit.groundToGrid" => Pane(RightPane::Editing),
         "data.domain" | "data.subtypes" | "data.attributeRule" | "data.contingentValues" | "data.relate" | "data.archiveRestore" => {
             Pane(RightPane::Design)
@@ -2193,12 +2198,15 @@ fn search_platform_disabled(id: &str, web: bool) -> Option<&'static str> {
 }
 
 /// Availability of the interactive entry point, not the parameterized engine operation.
-fn search_disabled(app: &RustGisApp, id: &str) -> Option<&'static str> {
+pub(crate) fn search_disabled(app: &RustGisApp, id: &str) -> Option<&'static str> {
     if id.starts_with("gp:") || id.starts_with("panel:") || id.starts_with("pane:") {
         return None;
     }
     if matches!(search_action(id), Some(SearchAction::Workflow(_))) {
         return None; // The workflow lets the user choose its inputs, including the layer.
+    }
+    if id == "edit.traverse" {
+        return None; // So does its pane, which also says when editing is off.
     }
     if let Some(reason) = search_platform_disabled(id, cfg!(target_arch = "wasm32")) {
         return Some(reason);

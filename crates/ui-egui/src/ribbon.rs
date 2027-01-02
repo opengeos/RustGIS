@@ -2772,6 +2772,16 @@ fn view_tab(app: &mut RustGisApp, ui: &mut Ui) {
                 Value::Null,
                 app.ui.right == Some(RightPane::GeoLens),
             );
+            small(
+                ui,
+                app,
+                "line_tool",
+                "Traverse",
+                "Show or hide the Traverse pane.",
+                "ui.pane.traverse",
+                Value::Null,
+                app.ui.right == Some(RightPane::Traverse),
+            );
         });
         big(
             ui,
@@ -3407,6 +3417,16 @@ fn edit_tab(app: &mut RustGisApp, ui: &mut Ui) {
             false,
         );
         col(ui, |ui| {
+            small(
+                ui,
+                app,
+                "line_tool",
+                "Traverse",
+                "Draw from bearings and distances.",
+                "ui.pane.traverse",
+                Value::Null,
+                app.ui.right == Some(RightPane::Traverse),
+            );
             small(
                 ui,
                 app,

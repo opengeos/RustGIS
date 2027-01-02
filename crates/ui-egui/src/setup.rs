@@ -55,11 +55,12 @@ const RIBBON: [&str; 2] = ["hidden_tabs", "hidden_groups"];
 
 /// The panes a setup can open: those that need no layer, document or service of their own.
 const LEFT: [(&str, LeftPane); 3] = [("contents", LeftPane::Contents), ("catalog", LeftPane::Catalog), ("sources", LeftPane::Sources)];
-const RIGHT: [(&str, RightPane); 11] = [
+const RIGHT: [(&str, RightPane); 12] = [
     ("geoprocessing", RightPane::Geoprocessing),
     ("symbology", RightPane::Symbology),
     ("history", RightPane::History),
     ("editing", RightPane::Editing),
+    ("traverse", RightPane::Traverse),
     ("workflows", RightPane::Workflows),
     ("script", RightPane::Script),
     ("tasks", RightPane::Tasks),
@@ -755,6 +756,7 @@ fn named(key: &str, value: &Value) -> String {
 fn set_panes(app: &mut RustGisApp, (left, right, open): Panes) {
     app.ui.left = left;
     app.ui.right = None;
+    app.ui.traverse_picking = false;
     // A pane in its window keeps it: no tab for it too.
     app.ui.right_open = open.into_iter().filter(|p| !app.ui.pane_out(*p)).collect();
     if let Some(pane) = right {

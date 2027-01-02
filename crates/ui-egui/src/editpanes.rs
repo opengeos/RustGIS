@@ -15,6 +15,7 @@ pub(crate) const DISTANCE_UNITS_PREF: &str = "editing_distance_units";
 /// Text typed into the panes' forms.
 #[derive(Default)]
 pub struct Forms {
+    pub(crate) traverse: crate::traverse::Form,
     pub dx: String,
     pub dy: String,
     /// Remembered units for Move and constant elevation.
@@ -150,6 +151,9 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     let units = app.forms.distance_units.clone();
 
+    if ui.button(tl!("Traverse")).clicked() {
+        app.ui.open_right(crate::RightPane::Traverse);
+    }
     heading(ui, "Modify Selected Features");
     // Texts alone (#516): of these tools only Move applies to them (the others turn, scale or cut
     // shapes, and a text is a point); they are formatted in the Format pane.

@@ -610,6 +610,12 @@ struct SelectionGesture {
     rect: Rect,
 }
 
+/// Which click after a traverse pick comes next: egui still counts the pick's own click.
+enum TraverseClick {
+    Picked,
+    Resumed,
+}
+
 /// The frame key that triggered the last tile-label lock check for a map: the main view's
 /// [`Key`] or the side-by-side view's cache key (as raw bits).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -693,6 +699,7 @@ pub struct MapView {
     /// second click of a double-click right after it selects again only with another mode (Shift
     /// then Ctrl, say).
     radius_click: Option<(&'static str, f64)>,
+    traverse_click: Option<(TraverseClick, Tool, crate::dialogs::MapOwner, f64)>,
     radius_imperial: bool,
     /// A finished measurement stays on screen until the next click.
     sketch_done: bool,
@@ -903,6 +910,7 @@ impl Default for MapView {
             radius_preview: None,
             radius_text: String::new(),
             radius_click: None,
+            traverse_click: None,
             radius_imperial: false,
             sketch_done: false,
             split_mode: false,
@@ -1212,6 +1220,15 @@ impl MapView {
     /// How long the last map draw took, in milliseconds.
     pub fn render_ms(&self) -> u64 {
         self.render_ms
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_radius_text_for_tests(&mut self, text: &str) {
+        self.radius_text = text.into();
+    }
+
+    pub(crate) fn clear_traverse_click(&mut self) {
+        self.traverse_click = None;
     }
 
     /// Drops unfinished map sketches, selection shapes, node previews and a shape or text being
@@ -4229,7 +4246,7 @@ fn radius_panel(app: &mut RustGisApp, ui: &Ui, rect: Rect) {
 
 /// Handles polygon/lasso gestures and typed or dragged radius selection.
 /// Clicks on the radius entry belong to its own area.
-fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect: Rect) {
+fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect: Rect, double_click: bool) {
     let tool = app.session.tool;
     // While a shortcut is being captured, Escape cancels the capture, not the sketch. In a text box
     // it is the box's (#5376), unless a drag is under way, which would otherwise select on release.
@@ -4242,7 +4259,7 @@ fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect
         return;
     }
     if tool == Tool::SelectPolygon {
-        if (resp.clicked() || resp.double_clicked())
+        if resp.clicked()
             && let Some(point) = resp.interact_pointer_pos()
         {
             begin_selection(app, rect);
@@ -4252,7 +4269,7 @@ fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect
                 finish_area_selection(app, ui, rect);
             } else if let Err(error) = add_selection_point(app, rect, point, false) {
                 selection_error(app, error);
-            } else if resp.double_clicked() {
+            } else if double_click {
                 finish_area_selection(app, ui, rect);
             }
         }
@@ -4267,7 +4284,7 @@ fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect
     // egui times a double-click from the first release to the second press; twice its delay
     // covers the second click's own length.
     let window = 2.0 * ui.ctx().options(|o| o.input_options.max_double_click_delay);
-    let repeated = resp.double_clicked() && app.map.radius_click.is_some_and(|(was, at)| was == mode && now - at <= window);
+    let repeated = double_click && app.map.radius_click.is_some_and(|(was, at)| was == mode && now - at <= window);
     if tool == Tool::SelectRadius && resp.clicked() && !repeated && !app.map.radius_text.trim().is_empty() {
         // Kept only once the selection is sent below: a refused radius leaves none.
         app.map.radius_click = None;
@@ -4298,7 +4315,7 @@ fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect
         app.map.radius_click = None;
     }
     // Both drag tools consume ordinary clicks and double-clicks without identifying or zooming.
-    if resp.double_clicked() {
+    if double_click {
         app.map.cancel_sketch();
         return;
     }
@@ -4533,6 +4550,16 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         app.map.kept_lonlat = Some((c, app.session.map().instance_id(), app.session.opened));
     }
     let tool = app.session.tool;
+    if app.map.traverse_click.as_ref().is_some_and(|(phase, was, owner, at)| {
+        // egui counts no drag as a click, so the pick's stays the last one through it.
+        (matches!(phase, TraverseClick::Resumed) && (*was != tool || resp.drag_started()))
+            || !owner.in_view(&app.session)
+            || time - at > 2.0 * ui.ctx().options(|o| o.input_options.max_double_click_delay)
+            || resp.secondary_clicked()
+            || ui.input(|i| i.pointer.middle_down())
+    }) {
+        app.map.clear_traverse_click();
+    }
     // A radius click's mode is for the next click of a typed-radius double-click only: any other
     // tool ends it (a click the radius branch doesn't take ends it there).
     if tool != Tool::SelectRadius {
@@ -4775,8 +4802,41 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             crate::georefscan::Grab::Corner(_) => egui::CursorIcon::ResizeNwSe,
         });
     }
-    if selection_tool(tool) && !middle && !app.map.drag.is_some_and(|(_, k)| matches!(k, DragKind::Pan | DragKind::Turn)) {
-        selection_interact(app, ui, resp, rect);
+    // The Traverse pane borrows one click, and drags pan until then, without changing the active
+    // tool or its unfinished sketch.
+    let picking = app.ui.traverse_picking && app.ui.right == Some(crate::RightPane::Traverse) && !middle && app.map.drag.is_none();
+    if picking {
+        if hover.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if resp.clicked()
+            && let Some(c) = resp.interact_pointer_pos().and_then(|p| screen_to_lonlat(app, rect, p))
+        {
+            let point = snapped(app, c);
+            crate::traverse::pick(app, point);
+            if !app.ui.traverse_picking {
+                app.map.traverse_click = Some((TraverseClick::Picked, tool, crate::dialogs::MapOwner::of(&app.session), time));
+            }
+        }
+        if !resp.drag_started() {
+            return;
+        }
+    }
+    let mut double_click = resp.double_clicked();
+    if resp.clicked()
+        && let Some((phase, _, owner, _)) = app.map.traverse_click.take()
+    {
+        // Even a distant single can be followed by a triple: egui checks distance only for the last pair.
+        match phase {
+            TraverseClick::Picked => {
+                app.map.traverse_click = Some((TraverseClick::Resumed, tool, owner, time));
+                double_click = false;
+            }
+            TraverseClick::Resumed => double_click |= resp.triple_clicked(),
+        }
+    }
+    if selection_tool(tool) && !middle && !picking && !app.map.drag.is_some_and(|(_, k)| matches!(k, DragKind::Pan | DragKind::Turn)) {
+        selection_interact(app, ui, resp, rect, double_click);
         return;
     }
     // Drag start.
@@ -4800,6 +4860,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         let label_pending = cfg!(not(target_arch = "wasm32"))
             && tool == Tool::MoveLabel
             && !middle
+            && !picking
             && app.map.tilt_settle.busy()
             && app.map.key.is_some_and(|k| k.rev != app.session.revision)
             && label_at_displayed(app, rect, origin, |l| l.collide.source.is_some()).is_some();
@@ -4810,7 +4871,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             .then(|| shape_graphic_at(app, rect, origin))
             .flatten()
             .and_then(|(layer, row)| Some((layer, row, screen_to_lonlat(app, rect, origin)?)));
-        let kind = if let Some((layer, row)) = grabbed {
+        let kind = if picking {
+            DragKind::Pan
+        } else if let Some((layer, row)) = grabbed {
             DragKind::Text { layer, row, origin }
         } else if let Some((layer, row, from)) = shape {
             DragKind::Shape { layer, row, from, scene: (app.session.opened, app.session.map().instance_id()) }
@@ -5332,11 +5395,11 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     }
 
     // Space-click navigates without placing a point, adding a vertex or opening a popup.
-    if annotation_click && middle && (resp.clicked() || resp.double_clicked()) {
+    if annotation_click && middle && resp.clicked() {
         return;
     }
     // Clicks.
-    if resp.double_clicked() {
+    if double_click {
         if matches!(tool, Tool::Measure | Tool::MeasureArea) || tool.draws_edit() || vertex_shape(tool) {
             finish_sketch(app);
         } else if matches!(tool, Tool::EditVertices | Tool::RotatedBox | Tool::Circle) {
@@ -5749,6 +5812,7 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
     }
     // The STAC search area, while that pane is open.
     crate::stacui::paint_area(app, p, rect, accent);
+    crate::traverse::paint(app, p, rect, accent);
     // Vertices of the selected features while editing.
     let editing = &app.session.map().editing;
     if editing.settings.enabled
