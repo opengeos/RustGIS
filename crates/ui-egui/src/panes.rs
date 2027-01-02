@@ -17,8 +17,8 @@ use rustgis_engine::map::raster::{Flats, GENERALIZE_MAX, Normalizer, RasterLegen
 use rustgis_engine::map::symbology::{
     ArrowHalf, ArrowHeads, ClassRef, ClassStyle, Dash, LegendEntry, LineArrow, LineCap, LineGradient, LineJoin, LineMark, LineMarkers,
     LineStroke, MAX_LABEL, MAX_LINE_MARKER_SIZE, MAX_MARKER_INTERVAL, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, MAX_UNIQUE,
-    MAX_UNIQUE_CLASSES, MIN_MARKER_INTERVAL, OPEN_ABOVE, OPEN_BELOW, OTHER_VALUES, Placements, fmt_num, normalize_label, one_line,
-    range_label,
+    MAX_UNIQUE_CLASSES, MIN_MARKER_INTERVAL, OPEN_ABOVE, OPEN_BELOW, OTHER_VALUES, Placements, fmt_num, graduated_label, normalize_label,
+    one_line,
 };
 use rustgis_engine::map::tiles::{TileKind, TileLayer};
 use rustgis_engine::map::{
@@ -2649,6 +2649,9 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
 /// What a layer's legend in the Layers pane is headed by with no heading of its own: the field its
 /// renderer classes by, or the expression, cut short.
 fn classed_by(r: &Renderer) -> String {
+    if let Renderer::Graduated { field, normalization: Some(by), .. } = r {
+        return crate::i18n::fmt("{field} / {by}", &[("field", field), ("by", by)]);
+    }
     match r.expression() {
         Some(e) if e.chars().count() > 60 => format!("{}…", e.chars().take(60).collect::<String>()),
         Some(e) => e.to_string(),
@@ -6184,59 +6187,97 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             });
             legend_list(app, ui, &l, t);
         }
-        Renderer::Graduated { field, breaks, ramp, method, min, .. } => {
+        Renderer::Graduated { field, normalization, breaks, ramp, method, min, .. } => {
             // Re-classing keeps the classes asked for, not the fewer some methods found. An
             // imported style can remember more than the pane and engine allow it to create.
             let asked = graduated_pane_class_count(&l.renderer);
             let (kept, capped) = graduated_kept(&l.renderer);
-            if field_combo_with(app, ui, "Field", field, &numeric, "graduated", &kept)
-                && let Some((remembered, asked)) = capped
-            {
-                notify_graduated_class_count_capped(app, &l.name, remembered, asked);
-            }
-            ui.horizontal(|ui| {
-                let input_label = ui.label(tl!("Method"));
-                egui::ComboBox::from_id_salt("sym_method")
-                    .selected_text(tl!(method.label()))
-                    .width(180.0)
-                    .show_ui(ui, |ui| {
-                        for m in methods_by_name() {
-                            if ui.selectable_label(m == *method, tl!(m.label())).clicked() {
-                                let remembered = l.renderer.classes_asked();
-                                let mut params =
-                                    json!({"type": "graduated", "field": field, "method": format!("{m:?}"), "ramp": ramp.name()});
-                                if m != ClassMethod::Manual {
-                                    params["classes"] = json!(asked);
-                                }
-                                if app.run("layer.symbology", params).is_ok() && m != ClassMethod::Manual {
-                                    notify_graduated_class_count_capped(app, &l.name, remembered, asked);
+            // These send the style on screen, which stays the old one until a classification
+            // under way lands.
+            let pending = classifying(app, l.id);
+            ui.add_enabled_ui(!pending, |ui| {
+                if field_combo_with(app, ui, "Field", field, &numeric, "graduated", &kept)
+                    && let Some((remembered, asked)) = capped
+                {
+                    notify_graduated_class_count_capped(app, &l.name, remembered, asked);
+                }
+                ui.horizontal(|ui| {
+                    let input_label = ui.label(tl!("Normalization"));
+                    let current = normalization.as_deref();
+                    egui::ComboBox::from_id_salt("sym_normalization")
+                        .selected_text(current.unwrap_or(tl!("None")))
+                        .width(200.0)
+                        .show_ui(ui, |ui| {
+                            for by in std::iter::once(None).chain(numeric.iter().map(|f| Some(f.as_str()))) {
+                                if ui.selectable_label(by == current, by.unwrap_or(tl!("None"))).clicked() && by != current {
+                                    let mut p = kept.clone();
+                                    p.insert("type".into(), json!("graduated"));
+                                    p.insert("field".into(), json!(field));
+                                    p.insert("normalization".into(), json!(by));
+                                    if app.run("layer.symbology", Value::Object(p)).is_ok()
+                                        && let Some((remembered, asked)) = capped
+                                    {
+                                        notify_graduated_class_count_capped(app, &l.name, remembered, asked);
+                                    }
                                 }
                             }
-                        }
-                    })
-                    .response
-                    .labelled_by(input_label.id);
-            });
-            if *method == ClassMethod::Manual {
-                let (by, ramp) = (field.clone(), ramp.name().to_string());
-                manual_breaks(app, ui, field, breaks, *min, 12, OPEN_ABOVE, move |app, b| {
-                    app.run("layer.symbology", json!({"type": "graduated", "field": by, "method": "manual", "breaks": b, "ramp": ramp}))
+                        })
+                        .response
+                        .labelled_by(input_label.id);
                 });
-            } else {
                 ui.horizontal(|ui| {
-                    let input_label = ui.label(tl!("Classes"));
-                    let mut k = asked;
-                    let resp = ui.add(egui::DragValue::new(&mut k).update_while_editing(false).range(1..=12)).labelled_by(input_label.id);
-                    if crate::widgets::changed(&resp) {
-                        crate::widgets::one_step_per_press(app, &resp);
-                        let _ = app.run(
-                            "layer.symbology",
-                            json!({"type": "graduated", "field": field, "method": format!("{method:?}"), "classes": k, "ramp": ramp.name()}),
-                        );
-                    }
+                    let input_label = ui.label(tl!("Method"));
+                    egui::ComboBox::from_id_salt("sym_method")
+                        .selected_text(tl!(method.label()))
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for m in methods_by_name() {
+                                if ui.selectable_label(m == *method, tl!(m.label())).clicked() {
+                                    let remembered = l.renderer.classes_asked();
+                                    let mut params =
+                                        json!({"type": "graduated", "field": field, "method": format!("{m:?}"), "ramp": ramp.name()});
+                                    if m != ClassMethod::Manual {
+                                        params["classes"] = json!(asked);
+                                    }
+                                    if app.run("layer.symbology", params).is_ok() && m != ClassMethod::Manual {
+                                        notify_graduated_class_count_capped(app, &l.name, remembered, asked);
+                                    }
+                                }
+                            }
+                        })
+                        .response
+                        .labelled_by(input_label.id);
                 });
-            }
-            ramp_picker_with(app, ui, ramp, t, !l.graphics);
+                if *method == ClassMethod::Manual {
+                    let (by, ramp) = (field.clone(), ramp.name().to_string());
+                    manual_breaks(app, ui, field, breaks, *min, 12, OPEN_ABOVE, move |app, b| {
+                        app.run("layer.symbology", json!({"type": "graduated", "field": by, "method": "manual", "breaks": b, "ramp": ramp}))
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        let input_label = ui.label(tl!("Classes"));
+                        // Dividing by a field reads every row: a drag asks once, for the count it stops at.
+                        let id = egui::Id::unique(("ratio_classes", l.instance_id()));
+                        let held = ui.data(|d| d.get_temp::<usize>(id));
+                        let mut k = held.unwrap_or(asked);
+                        let resp = ui.add(egui::DragValue::new(&mut k).update_while_editing(false).range(1..=12)).labelled_by(input_label.id);
+                        let changed = crate::widgets::changed(&resp);
+                        if normalization.is_some() && resp.dragged() {
+                            if changed {
+                                ui.data_mut(|d| d.insert_temp(id, k));
+                            }
+                        } else if changed || held.is_some() {
+                            ui.data_mut(|d| d.remove_temp::<usize>(id));
+                            crate::widgets::one_step_per_press(app, &resp);
+                            let _ = app.run(
+                                "layer.symbology",
+                                json!({"type": "graduated", "field": field, "method": format!("{method:?}"), "classes": k, "ramp": ramp.name()}),
+                            );
+                        }
+                    });
+                }
+                ramp_picker_with(app, ui, ramp, t, !l.graphics);
+            });
             ui.add_space(6.0);
             legend_list(app, ui, &l, t);
         }
@@ -6721,6 +6762,16 @@ fn methods_by_name() -> Vec<ClassMethod> {
 
 fn field_combo(app: &mut RustGisApp, ui: &mut Ui, label: &str, cur: &str, fields: &[String], kind: &str) {
     field_combo_with(app, ui, label, cur, fields, kind, &serde_json::Map::new());
+}
+
+/// Whether classes of a field divided by another are being worked out for layer `id`, or wait to
+/// be. Only the desktop works them out off the frame.
+pub(crate) fn classifying(app: &RustGisApp, id: u32) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    let (pending, _) = (false, (app, id));
+    #[cfg(not(target_arch = "wasm32"))]
+    let pending = app.reads.symbology_pending(&app.session, id);
+    pending
 }
 
 /// [`field_combo`], classing by a new field with the extra parameters in `kept` too. Whether a new
@@ -7263,7 +7314,10 @@ fn refresh_class_color_drag(session: &Session, drag: &mut ClassColorDrag) -> boo
 fn same_class_basis(now: &Renderer, before: &Renderer) -> bool {
     match (now, before) {
         (Renderer::Unique { field: f1, expression: e1, .. }, Renderer::Unique { field: f2, expression: e2, .. }) => f1 == f2 && e1 == e2,
-        (Renderer::Graduated { field: f1, breaks: b1, .. }, Renderer::Graduated { field: f2, breaks: b2, .. }) => f1 == f2 && b1 == b2,
+        (
+            Renderer::Graduated { field: f1, normalization: n1, breaks: b1, .. },
+            Renderer::Graduated { field: f2, normalization: n2, breaks: b2, .. },
+        ) => f1 == f2 && n1 == n2 && b1 == b2,
         _ => true,
     }
 }
@@ -8312,13 +8366,13 @@ fn interface_legend(r: &Renderer, mut rows: Vec<LegendEntry>) -> Vec<LegendEntry
             lo = hi;
             continue;
         }
+        let english = graduated_label(lo, hi, r.normalization().is_some(), *min, breaks);
         let said = match (lo <= OPEN_BELOW, hi >= OPEN_ABOVE) {
             (true, true) => Some(tl!("every value").to_string()),
-            (true, false) => Some(crate::i18n::fmt("up to {bound}", &[("bound", &fmt_num(hi))])),
-            (false, true) => Some(crate::i18n::fmt("more than {bound}", &[("bound", &fmt_num(lo))])),
+            (true, false) => english.strip_prefix("up to ").map(|bound| crate::i18n::fmt("up to {bound}", &[("bound", bound)])),
+            (false, true) => english.strip_prefix("more than ").map(|bound| crate::i18n::fmt("more than {bound}", &[("bound", bound)])),
             (false, false) => None,
         };
-        let english = range_label(lo, hi);
         if let Some(said) = said
             && !class_labels.values().any(|own| *own == english)
         {
@@ -15874,6 +15928,132 @@ pub(crate) mod tests {
         h.get_by_label("Equal Interval").click();
         h.run_steps(3);
         assert!(h.state().session.notices_since(mark).is_empty());
+    }
+
+    #[test]
+    fn graduated_normalization_picker_sets_and_clears_the_divisor() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        let id = layer(&app, "Countries");
+        app.session.active_layer = Some(id);
+        app.run("layer.symbology", json!({"type":"graduated","field":"gdp_md","method":"quantile","classes":7})).unwrap();
+        app.reads_off_frame = true;
+        app.ui.open_right(RightPane::Symbology);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(6);
+        for (choice, by, heading) in [("pop_est", Some("pop_est"), "gdp_md / pop_est"), ("None", None, "gdp_md")] {
+            h.get_by_role_and_label(Role::ComboBox, "Normalization").click();
+            h.run_steps(3);
+            h.get_by_label(choice).click();
+            h.run_steps(3);
+            let start = std::time::Instant::now();
+            while crate::readjob::busy(h.state()) {
+                assert!(start.elapsed().as_secs() < 60, "normalized classes did not land");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: wait for the classification worker
+                h.run_steps(1);
+            }
+            h.run_steps(2);
+            let r = &h.state().session.map().layer(id).unwrap().renderer;
+            assert_eq!(r.normalization(), by);
+            assert_eq!(classed_by(r), heading);
+            assert_eq!(r.classes_asked(), 7);
+            assert!(matches!(r, Renderer::Graduated { method: ClassMethod::Quantile, .. }));
+        }
+    }
+
+    #[test]
+    fn queued_normalization_classification_disables_its_picker_until_it_lands() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut app = RustGisApp::with_sample();
+        let id = layer(&app, "Countries");
+        app.session.active_layer = Some(id);
+        app.run("layer.symbology", json!({"type":"graduated","field":"gdp_md","method":"quantile","classes":7})).unwrap();
+        app.reads_off_frame = true;
+        assert!(app.run("table.statistics", json!({"layer":id,"field":"pop_est"})).unwrap().get("started").is_some());
+        let queued = app
+            .run(
+                "layer.symbology",
+                json!({"layer":id,"type":"graduated","field":"gdp_md","method":"quantile","classes":7,"normalization":"pop_est"}),
+            )
+            .unwrap();
+        assert_eq!(queued["waiting"], 1, "the ratio classification waits behind the statistics read");
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(16).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                // Paint the pane before polling the worker, even on a fast machine.
+                symbology(app, ui, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+
+        let controls = [
+            (Role::ComboBox, "Field"),
+            (Role::ComboBox, "Normalization"),
+            (Role::ComboBox, "Method"),
+            (Role::SpinButton, "Classes"),
+            (Role::Button, "Invert Color Ramp"),
+        ];
+        for (role, label) in controls {
+            assert!(h.get_by_role_and_label(role, label).accesskit_node().is_disabled(), "{label} still sends the old style");
+        }
+        assert_eq!(h.state().session.map().layer(id).unwrap().renderer.normalization(), None);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::readjob::busy(h.state()) {
+            assert!(std::time::Instant::now() < deadline, "the queued normalization classification did not land");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: wait for the queued classification worker
+            crate::readjob::land(h.state_mut());
+        }
+        h.run_steps(3);
+        assert_eq!(h.state().session.map().layer(id).unwrap().renderer.normalization(), Some("pop_est"));
+        for (role, label) in controls {
+            assert!(!h.get_by_role_and_label(role, label).accesskit_node().is_disabled(), "{label}");
+        }
+
+        // A drag over several counts asks once, for the one it stops at.
+        let at = h.get_by_role_and_label(Role::SpinButton, "Classes").rect().center();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.hover_at(at);
+        h.event(button(at, true));
+        h.step();
+        for dx in [-20.0, -40.0, -60.0] {
+            h.hover_at(at + vec2(dx, 0.0));
+            h.step();
+            assert!(!crate::readjob::busy(h.state()), "nothing is read while the drag goes on");
+        }
+        h.event(button(at + vec2(-60.0, 0.0), false));
+        h.step();
+        assert!(crate::readjob::busy(h.state()));
+        let mark = h.state().session.notice_mark();
+        while crate::readjob::busy(h.state()) {
+            assert!(std::time::Instant::now() < deadline, "the dragged class count did not land");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: wait for the classification worker
+            crate::readjob::land(h.state_mut());
+        }
+        let renderer = &h.state().session.map().layer(id).unwrap().renderer;
+        assert_eq!(renderer.normalization(), Some("pop_est"));
+        assert!(renderer.classes_asked() < 7, "{}", renderer.classes_asked());
+        assert!(!h.state().session.notices_since(mark).iter().any(|n| n.text.contains("try again")));
     }
 
     /// Another Field keeps the Method and Classes chosen, except Manual, whose bounds are the old

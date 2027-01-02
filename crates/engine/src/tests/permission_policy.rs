@@ -5071,6 +5071,7 @@ fn scoped_background_read_declarations_have_the_reviewed_ids() {
             "layer.pasteSymbology",
             "layer.sizeBy",
             "layer.styleRoads",
+            "layer.symbology",
             "map.checkColors",
             "map.reloadTiles",
             "map.repairTiles",
@@ -5091,6 +5092,31 @@ fn scoped_background_read_declarations_have_the_reviewed_ids() {
             "topology.validate",
         ]
     );
+}
+
+/// Classes of a ratio are an edit of the map alone, so no access level asks first, and a layer
+/// named or left out is classified under the caller's own scope.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scoped_ratio_classes_need_no_approval_for_a_named_or_omitted_layer() {
+    use rustgis_analysis::control::Control;
+    let agent = |access| Scope::agent(access, false, "ratio-classes", None, Arc::new(Live(AtomicBool::new(true))));
+    for scope in [assistant(4173).0, agent(AgentAccess::Review), agent(AgentAccess::Refuse)] {
+        for named in [true, false] {
+            let mut s = world();
+            let id = s.map().layer_by_name("Countries").unwrap().id;
+            s.active_layer = Some(id);
+            let mut params = json!({"type": "graduated", "field": "gdp_md", "normalization": "pop_est"});
+            if named {
+                params["layer"] = json!("Countries");
+            }
+            let call = Call::command("layer.symbology", params);
+            assert!(matches!(s.review(&scope, &call), Outcome::Allowed));
+            let read = s.start_scoped_archive_read(scope.clone(), &call, None).unwrap().run(&Control::new()).unwrap();
+            crate::cmd::reads::read_land(&mut s, read).unwrap();
+            assert_eq!(s.map().layer(id).unwrap().renderer.normalization(), Some("pop_est"));
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -5118,6 +5144,8 @@ fn scoped_background_read_keeps_each_callers_routing_rules() {
         ("identify", json!({}), (true, true), (true, true)),
         ("raster.scaled", json!({"layer": scaled, "scaled": false}), (true, true), (false, true)),
         ("raster.scaled", json!({"layer": scaled, "scaled": true}), (false, false), (false, false)),
+        ("layer.symbology", json!({"type":"graduated", "field":"cases", "normalization":"pop"}), (true, true), (false, false)),
+        ("layer.symbology", json!({"type":"graduated", "field":"cases", "normalization":null}), (false, false), (false, false)),
         ("info.fileLayers", json!({"path": "map.gpkg"}), (false, false), (false, false)),
         ("info.fileLayers", json!({"path": "map.lpk"}), (true, true), (false, false)),
         ("style.apply", json!({"layer": "Countries", "name": "Area labels"}), (true, true), (false, false)),

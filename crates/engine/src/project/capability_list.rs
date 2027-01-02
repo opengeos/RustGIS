@@ -1600,6 +1600,14 @@ it leaves the classes as they are, where an older reader ignores it and makes th
 "#,
     ),
     capability(
+        super::GRADUATED_NORMALIZATION,
+        r#"
+A field used as the divisor for Graduated Colors on a layer or in a saved style, or a saved
+`layer.symbology` step that sets or clears `normalization`. An older reader would compare raw values
+with the class breaks of the ratio.
+"#,
+    ),
+    capability(
         super::CLASSES_OFF,
         r#"
 Renderer classes kept switched off, on a layer or in a saved style (a QGIS style's unticked classes under its

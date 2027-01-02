@@ -537,26 +537,24 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             layer.labels.classes.iter_mut().for_each(|class| class.moved.clear());
             // The joins are worked out again after the command: what reads one isn't judged here.
             let named = |name: &str| crate::cmd::join::awaits_field(&layer.joins, &layer.dataset, &had, name);
-            let joined_renderer = match &layer.renderer {
+            // Check the two fields independently. Waiting for one from a join must not
+            // mask the loss of the other from a complete service response.
+            let not_numeric = |field: &str| {
+                !named(field)
+                    && layer.dataset.field_index(field).and_then(|i| layer.dataset.fields.get(i)).is_none_or(|f| !f.ty.is_numeric())
+            };
+            let invalid_renderer = match &layer.renderer {
                 rustgis_map::Renderer::Single(_) => false,
                 rustgis_map::Renderer::Unique { expression: Some(e), .. } => {
-                    crate::cmd::join::awaits(&layer.joins, &layer.dataset, &had, e)
+                    !crate::cmd::join::awaits(&layer.joins, &layer.dataset, &had, e)
+                        && rustgis_data::query::parse_fields(e, &layer.dataset).is_err()
                 }
-                rustgis_map::Renderer::Unique { field, .. }
-                | rustgis_map::Renderer::Graduated { field, .. }
-                | rustgis_map::Renderer::Proportional { field, .. } => named(field),
+                rustgis_map::Renderer::Unique { field, .. } => !named(field) && layer.dataset.field_index(field).is_none(),
+                rustgis_map::Renderer::Graduated { field, normalization, .. } => {
+                    not_numeric(field) || normalization.as_deref().is_some_and(not_numeric)
+                }
+                rustgis_map::Renderer::Proportional { field, .. } => not_numeric(field),
             };
-            let invalid_renderer = !joined_renderer
-                && match &layer.renderer {
-                    rustgis_map::Renderer::Single(_) => false,
-                    rustgis_map::Renderer::Unique { expression: Some(e), .. } => {
-                        rustgis_data::query::parse_fields(e, &layer.dataset).is_err()
-                    }
-                    rustgis_map::Renderer::Unique { field, .. } => layer.dataset.field_index(field).is_none(),
-                    rustgis_map::Renderer::Graduated { field, .. } | rustgis_map::Renderer::Proportional { field, .. } => {
-                        layer.dataset.field_index(field).and_then(|i| layer.dataset.fields.get(i)).is_none_or(|f| !f.ty.is_numeric())
-                    }
-                };
             let mut kept = invalid_renderer && partial && !changed_type;
             if changed_type || (invalid_renderer && !partial) {
                 layer.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol::default_for(layer.geometry_type(), layer.id));

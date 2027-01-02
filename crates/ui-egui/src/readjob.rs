@@ -40,6 +40,19 @@ pub struct Reads {
 }
 
 impl Reads {
+    /// Whether a graduated ratio classification of this layer is still under way or waiting. Its
+    /// renderer remains the previous one until the read lands, so changing the normalization
+    /// picker again would compare against stale UI state and can miss an immediate reversion.
+    pub(crate) fn symbology_pending(&self, session: &rustgis_engine::Session, layer: u32) -> bool {
+        let Some(instance) = session.map().layer(layer).map(|l| l.instance_id()) else { return false };
+        let map = session.map().instance_id();
+        let matches = |asked: &Asked| {
+            asked.command == "layer.symbology" && asked.opened == session.opened && asked.map == map && asked.layer == Some(instance)
+        };
+        self.job.as_ref().is_some_and(|job| job.gone.is_none() && !job.control.is_cancelled() && matches(&job.asked))
+            || self.waiting.iter().any(matches)
+    }
+
     pub(crate) fn adding_class_field(&self, session: &rustgis_engine::Session, layer: u32) -> bool {
         let Some(instance) = session.map().layer(layer).map(|l| l.instance_id()) else { return false };
         let matches = |a: &Asked| {
@@ -560,6 +573,7 @@ fn run_presented(
                 | "raster.scaled"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
+                | "layer.symbology"
                 | "layer.styleRoads"
                 | "map.checkColors"
                 | "analysis.lineOfSight"
@@ -747,6 +761,7 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
             | "data.profile"
             | "data.explore"
             | "layer.sizeBy"
+            | "layer.symbology"
             | "layer.styleRoads"
             | "map.checkColors"
             | "analysis.route"
@@ -892,6 +907,7 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "labels.report") => tl_raw!("Label Report"),
         (true, "map.suggestScaleRanges") => tl_raw!("Suggest Visibility Ranges"),
         (true, "layer.sizeBy") => tl_raw!("Size by Field"),
+        (true, "layer.symbology") => tl_raw!("Graduated Colors"),
         (true, "layer.styleRoads") => tl_raw!("Roads by Type"),
         (true, "map.checkColors") => tl_raw!("Check Map Colors"),
         (true, "cache.fill" | "cache.auto") => tl_raw!("Fill Cache"),
@@ -4258,6 +4274,7 @@ mod tests {
                 "layer.addDataBytes" => json!({"fileName": "grid.asc"}),
                 "layer.addDataText" => json!({"fileName": "grid.asc", "text": "ncols 2"}),
                 "layer.pasteSymbology" => json!({"layer": polygon_id}),
+                "layer.symbology" => json!({"layer": 1, "type": "graduated", "field": "site", "normalization": "site"}),
                 "layer.zoomTo" | "layer.loadAll" => json!({"layer": 1}),
                 "layout.frameZoom" => json!({"to": "layer", "layer": 1}),
                 "profile.alongLine" | "profile.alongSelected" => json!({"layer": dem_id, "lines": "Transect"}),

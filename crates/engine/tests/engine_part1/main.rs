@@ -24,6 +24,7 @@ mod clear_form_text;
 mod elevation_tiles;
 mod gpkg_not_whole;
 mod gradient_expressions;
+mod graduated_normalization;
 mod heights_edits;
 mod label_lock_pictures;
 mod labels_convert;

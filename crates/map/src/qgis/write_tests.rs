@@ -49,6 +49,69 @@ fn codes(w: &Written) -> Vec<(Option<LossCode>, &str)> {
     w.notes.iter().map(|n| (n.loss, n.text.as_str())).collect()
 }
 
+#[test]
+fn normalized_graduated_style_guards_and_reports_undefined_ratios() {
+    use rustgis_data::{Dataset, Field, FieldType};
+    let mut l = crate::Layer::new(
+        1,
+        Dataset::new(
+            "l",
+            GeometryType::Point,
+            vec![Field::new("cases & visits", FieldType::Integer), Field::new("pop\"count", FieldType::Integer)],
+        ),
+    );
+    // Undefined ratios and a defined ratio share one style; the export can explain the rule
+    // without scanning rows on the command's UI thread.
+    l.dataset.push(None, vec![rustgis_data::Value::Int(8), rustgis_data::Value::Int(0)]);
+    l.dataset.push(None, vec![rustgis_data::Value::Int(8), rustgis_data::Value::Null]);
+    l.dataset.push(None, vec![rustgis_data::Value::Int(8), rustgis_data::Value::Int(2)]);
+    l.renderer = Renderer::Graduated {
+        field: "cases & visits".into(),
+        normalization: Some("pop\"count".into()),
+        breaks: vec![1.0],
+        symbols: vec![Symbol::default_for(GeometryType::Point, 0)],
+        ramp: Default::default(),
+        method: Default::default(),
+        min: 0.0,
+        classes: 1,
+        class_labels: Default::default(),
+        class_strokes: Default::default(),
+        class_fills: Default::default(),
+        off: Default::default(),
+    };
+    let written = write_style(&l).unwrap();
+    assert!(
+        written.text.contains(r#"attr="&quot;cases &amp; visits&quot; / nullif(&quot;pop&quot;&quot;count&quot;, 0)""#),
+        "{}",
+        written.text
+    );
+    assert_eq!(
+        codes(&written),
+        [(None, "QGIS doesn't draw features whose normalization divisor is NULL or zero; the style doesn't check for them")]
+    );
+
+    // Losing the joined divisor leaves the expression in the style and names the missing input.
+    l.dataset.fields.truncate(1);
+    let missing = write_style(&l).unwrap();
+    assert_eq!(missing.text, written.text);
+    assert_eq!(
+        codes(&missing),
+        [(
+            Some(LossCode::ApproximatedQgisExport),
+            "its graduated ratio cannot be evaluated on this layer because 1 field is missing (pop\"count)"
+        )]
+    );
+
+    // Without normalization, export keeps the original field expression and has no ratio warning.
+    if let Renderer::Graduated { normalization, .. } = &mut l.renderer {
+        *normalization = None;
+    }
+    let unnormalized = write_style(&l).unwrap();
+    assert!(unnormalized.text.contains(r#"attr="&quot;cases &amp; visits&quot;"#), "{}", unnormalized.text);
+    assert!(!unnormalized.text.contains("nullif"), "{}", unnormalized.text);
+    assert!(unnormalized.notes.is_empty(), "{:?}", unnormalized.notes);
+}
+
 /// Points by class: each class's marker (a shape or a font's character), its label, a class
 /// switched off, the rest with its own label; the layer's opacity, blending and scale range.
 #[test]
@@ -202,6 +265,7 @@ fn graduated_polygons_with_stacked_fills_read_back_as_written() {
         },
     ];
     l.renderer = Renderer::Graduated {
+        normalization: None,
         field: "pop".into(),
         breaks: vec![10.0, 100.0, 1000.0],
         symbols: vec![sym(Rgba::rgb(255, 240, 220)), sym(Rgba::rgb(250, 170, 120)), sym(Rgba::rgb(200, 60, 40))],
@@ -327,6 +391,7 @@ fn every_setting_left_out_or_approximated_is_said() {
     // A field whose name holds a character XML can't hold.
     let mut f = layer(GeometryType::Point);
     f.renderer = Renderer::Graduated {
+        normalization: None,
         field: "v\u{2}".into(),
         breaks: vec![1.0],
         symbols: vec![Symbol::default_for(GeometryType::Point, 0)],
@@ -716,6 +781,7 @@ fn a_graduated_range_of_invisible_marks_stays_switched_off() {
         ..LineStroke::default()
     }];
     l.renderer = Renderer::Graduated {
+        normalization: None,
         field: "v".into(),
         breaks: vec![10.0],
         symbols: vec![clear],
@@ -1581,6 +1647,7 @@ fn an_extrusion_reads_back_as_written() {
     }
     // With classes: written flat, said.
     l.renderer = Renderer::Graduated {
+        normalization: None,
         field: "v".into(),
         breaks: vec![1.0],
         symbols: vec![roof],

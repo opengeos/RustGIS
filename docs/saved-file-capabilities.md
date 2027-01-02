@@ -217,6 +217,12 @@ and save it again without the choice. By address the grid is kept as a GeoTIFF w
 needs nothing. A saved `layer.addData`, `layer.addUrl` or `layer.addDownload` command with `"undef"` needs
 nothing either: an older RustGIS says it ignores the key when it runs.
 
+## `graduated-normalization`
+
+A field used as the divisor for Graduated Colors on a layer or in a saved style, or a saved
+`layer.symbology` step that sets or clears `normalization`. An older reader would compare raw values
+with the class breaks of the ratio.
+
 ## `graticule-color`
 
 A map whose graticule has a colour of its own, or a saved `map.graticule` with `color`, whatever its value: an

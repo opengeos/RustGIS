@@ -55,6 +55,10 @@ impl Layer {
         });
         let heights = self.extrusion.iter().flat_map(|e| [e.field.as_deref(), e.base_field.as_deref()]).flatten();
         let time = self.time.iter().map(|t| Value(t.field.as_str()));
-        renderer.into_iter().chain(self.symbol_numbers().chain(heights).map(Number)).chain(time)
+        renderer
+            .into_iter()
+            .chain(self.renderer.normalization().map(Number))
+            .chain(self.symbol_numbers().chain(heights).map(Number))
+            .chain(time)
     }
 }

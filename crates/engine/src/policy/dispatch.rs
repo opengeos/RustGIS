@@ -171,6 +171,7 @@ impl Session {
             ScopedRead::Surface => cmd::surface::reads_in_place(self, id, params),
             ScopedRead::RasterUnits => (!assistant || native) && cmd::raster::reads_units(self, params),
             ScopedRead::AmbiguousAreas => native && cmd::design::measures_ambiguous_areas(self, id, params),
+            ScopedRead::Ratios => native && cmd::layer::reads_ratios(self, params),
             ScopedRead::Package => native && cmd::layer::lists_package_ahead(params),
             ScopedRead::Export => native && cmd::exports::writes_off_the_window(self, id, params),
             ScopedRead::SearchArea => native && cmd::stac_area::makes_ahead(id, params),
@@ -314,6 +315,7 @@ impl Session {
                 | "raster.scaled"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
+                | "layer.symbology"
                 | "layer.styleRoads"
                 | "map.checkColors"
                 | "analysis.route"
