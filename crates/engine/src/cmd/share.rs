@@ -1285,8 +1285,9 @@ pub fn gpkg_dates_note(ds: &rustgis_data::Dataset, ext: &str, path: &str) -> Vec
 /// Count numeric losses before committing the file. FlatGeobuf counts in its writer,
 /// since a feature that loses its geometry in reprojection writes no attributes.
 pub fn export_numbers_notes(ds: &rustgis_data::Dataset, ext: &str, path: &str) -> Result<Vec<rustgis_data::loss::Note>, String> {
-    use rustgis_data::io::{rounded_whole_numbers, rounded_whole_numbers_note};
+    use rustgis_data::io::{numbers_as_yes, numbers_as_yes_note, rounded_whole_numbers, rounded_whole_numbers_note};
     let rounded = rounded_whole_numbers(ds.features.rows(), &ds.fields, ext).map_err(|e| e.to_string())?;
+    let as_yes = numbers_as_yes(ds.features.rows(), &ds.fields, ext).map_err(|e| e.to_string())?;
     let unfit = if matches!(ext, "parquet" | "geoparquet") {
         let note = rustgis_data::source::parquet::values_note(ds, path);
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -1294,7 +1295,11 @@ pub fn export_numbers_notes(ds: &rustgis_data::Dataset, ext: &str, path: &str) -
     } else {
         None
     };
-    Ok(unfit.into_iter().chain(rounded_whole_numbers_note(&ds.fields, &rounded, path)).collect())
+    Ok(unfit
+        .into_iter()
+        .chain(rounded_whole_numbers_note(&ds.fields, &rounded, path))
+        .chain(numbers_as_yes_note(&ds.fields, &as_yes, path))
+        .collect())
 }
 
 /// Writes layer `l` to `path` in `asked`, or in the format's default system (using `project` for a
@@ -1428,6 +1433,7 @@ pub(crate) fn write_layer(
         dates.extend(rustgis_data::io::text_in_dates_note(&layer.fields, &e.text_in_dates, path));
         dates.extend(rustgis_data::io::unheld_yes_no_note(&layer.fields, &e.unheld_yes_no, path));
         dates.extend(rustgis_data::io::rounded_whole_numbers_note(&layer.fields, &e.rounded_numbers, path));
+        dates.extend(rustgis_data::io::numbers_as_yes_note(&layer.fields, &e.numbers_as_yes, path));
         if ext == "fgb" {
             dates.extend(rustgis_data::io::fgb_empty_dates_note(&layer.fields, &e.written_values, path));
         }

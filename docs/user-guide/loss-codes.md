@@ -1074,6 +1074,14 @@ A number or time was rounded to what the format or the field holds.
 
 **What to do:** Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field).
 
+### `changed.yes-no` { #changed.yes-no }
+
+A whole number other than 0 and 1 in a yes/no field was written as yes, so which number it was is lost.
+
+**Where you see it:** exporting a layer whose yes/no field holds such numbers to GeoPackage, GeoParquet or FlatGeobuf.
+
+**What to do:** Keep the numbers in a whole number field, or make sure that any number but 0 means yes.
+
 ### `changed.alpha-scale` { #changed.alpha-scale }
 
 A georeferenced GeoTIFF stores alpha as a fraction of the opaque value. The opacity stays the same but the numbers change.

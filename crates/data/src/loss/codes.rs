@@ -758,6 +758,13 @@ loss_codes! {
         "Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field).",
         "exporting to Shapefile or GeoPackage; reading spreadsheets or File Geodatabases; Calculate Field and table statistics; full-resolution surface elevation samples converted to f32; a tool or raster function that reads a raster file read in place again from its file, whose values were rounded to 32-bit floats as they were read; Mosaic Rasters (`raster.mosaic`) with an `operator` other than `first`, of rasters of an integer type.",
     ),
+    ChangedYesNo => (
+        "changed.yes-no",
+        Changed,
+        "A whole number other than 0 and 1 in a yes/no field was written as yes, so which number it was is lost.",
+        "Keep the numbers in a whole number field, or make sure that any number but 0 means yes.",
+        "exporting a layer whose yes/no field holds such numbers to GeoPackage, GeoParquet or FlatGeobuf.",
+    ),
     ChangedAlphaScale => (
         "changed.alpha-scale",
         Changed,

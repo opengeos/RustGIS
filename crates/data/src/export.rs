@@ -91,6 +91,9 @@ pub struct Exported {
     /// Per field of the layer, whole numbers rounded in decimal fields
     /// ([`crate::io::rounded_whole_numbers`]; empty for formats that keep their digits).
     pub rounded_numbers: Vec<usize>,
+    /// Per field of the layer, numbers other than 0 and 1 written as yes in yes/no fields
+    /// ([`crate::io::numbers_as_yes`]; empty for formats that keep them).
+    pub numbers_as_yes: Vec<usize>,
     /// GeoParquet timestamp representation changes counted during export.
     pub date_messages: Vec<crate::loss::Note>,
     /// Output losses and sidecar notices from the GeoJSON, Shapefile and XML writers, and the heights
@@ -531,6 +534,7 @@ fn write_chunks_as(
     let mut unheld_yes_no = Vec::new();
     let mut written_values = Vec::new();
     let mut rounded_numbers = Vec::new();
+    let mut numbers_as_yes = Vec::new();
     // Measured ($area, $length) in the system the source gives its features in.
     // Copy only schema metadata (not `layer.features`) so in-memory chunk exports hold no second reference.
     let mut scratch = query.map(|expr| {
@@ -566,6 +570,7 @@ fn write_chunks_as(
         unheld_yes_no.clear();
         written_values.clear();
         rounded_numbers.clear();
+        numbers_as_yes.clear();
         if let Some(count) = &mut ring_sides {
             count.reset();
         }
@@ -686,6 +691,10 @@ fn write_chunks_as(
                 &mut rounded_numbers,
                 &crate::io::rounded_whole_numbers(chunk.iter().map(crate::Feature::as_row), &layer.fields, ext)?,
             );
+            crate::source::add_unread_dates(
+                &mut numbers_as_yes,
+                &crate::io::numbers_as_yes(chunk.iter().map(crate::Feature::as_row), &layer.fields, ext)?,
+            );
             if ext == "fgb" {
                 crate::source::add_unread_dates(
                     &mut written_values,
@@ -767,6 +776,7 @@ fn write_chunks_as(
             })?;
             unfit = written.unfit;
             rounded_numbers = written.rounded;
+            numbers_as_yes = written.numbers_as_yes;
             written.left_out
         }
         _ => write_atomic_with(path, |out| {
@@ -810,6 +820,7 @@ fn write_chunks_as(
             unheld_yes_no,
             written_values,
             rounded_numbers,
+            numbers_as_yes,
             date_messages,
             format_notes,
             lonlat_extent: track_extent.then_some(lonlat_extent),

@@ -1521,6 +1521,8 @@ pub(crate) struct Written {
     pub left_out: usize,
     pub rounded: Vec<usize>,
     pub unfit: Vec<usize>,
+    /// Numbers other than 0 and 1 written as yes in yes/no columns.
+    pub numbers_as_yes: Vec<usize>,
 }
 
 /// Writes FlatGeobuf with a spatial index to `out`, in `crs`'s coordinates: the features `feed`
@@ -1616,7 +1618,7 @@ fn typed(ty: FieldType, value: ValueRef<'_>) -> Option<Value> {
             ValueRef::Float(x) => Some(Value::Float(x)),
             _ => value.as_f64().map(Value::Float),
         },
-        FieldType::Boolean => super::parquet::bool_cell(value).map(Value::Bool),
+        FieldType::Boolean => value.as_yes_no().map(Value::Bool),
         FieldType::Text | FieldType::Date | FieldType::DateTime => None,
     }
 }
@@ -1665,7 +1667,8 @@ fn write_run(
         };
         w.add_column(&f.name, t, |_, c| c.nullable = true);
     }
-    let mut written = Written { left_out: 0, rounded: vec![0; fields.len()], unfit: vec![0; fields.len()] };
+    let mut written =
+        Written { left_out: 0, rounded: vec![0; fields.len()], unfit: vec![0; fields.len()], numbers_as_yes: vec![0; fields.len()] };
     let (mut first_multi, mut again) = (None, None);
     #[cfg(target_arch = "wasm32")]
     let mut staging = 0usize;
@@ -1733,6 +1736,12 @@ fn write_run(
                             Some(held) => {
                                 if f.ty == FieldType::Double && matches!(v, Value::Int(_)) && v.view().rounds_as_double() {
                                     super::rounded_at(&mut written.rounded, i);
+                                }
+                                if f.ty == FieldType::Boolean
+                                    && v.view().yes_from_other_number()
+                                    && let Some(count) = written.numbers_as_yes.get_mut(i)
+                                {
+                                    *count += 1;
                                 }
                                 Cow::Owned(held)
                             }

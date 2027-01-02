@@ -4624,15 +4624,6 @@ pub(super) fn int_cell(value: ValueRef<'_>) -> Option<i64> {
     }
 }
 
-/// A Boolean column's value, `None` for one it can't hold (text, a float).
-pub(super) fn bool_cell(value: ValueRef<'_>) -> Option<bool> {
-    match value {
-        ValueRef::Bool(b) => Some(b),
-        ValueRef::Int(x) => Some(x != 0),
-        _ => None,
-    }
-}
-
 /// A timestamp column has one zone policy. A mixed zoned/unzoned column is written as ISO
 /// text so no assumption is invented; a wholly zoned column is normalized to UTC.
 #[derive(Default)]
@@ -4709,13 +4700,13 @@ fn date_cell(v: ValueRef<'_>) -> Option<crate::Date> {
 }
 
 /// Whether the GeoParquet writer writes `value` as null in a column of type `ty` although it
-/// isn't null (in a Double column: text that isn't a number, NaN or an infinity).
+/// doesn't ask for null (in a Double column: text that isn't a number, NaN or an infinity).
 fn unfit(ty: FieldType, value: ValueRef<'_>) -> bool {
-    !value.is_null()
+    !value.asks_null()
         && match ty {
             FieldType::Integer => int_cell(value).is_none(),
             FieldType::Double => value.as_f64().is_none(),
-            FieldType::Boolean => bool_cell(value).is_none(),
+            FieldType::Boolean => value.as_yes_no().is_none(),
             FieldType::Date => date_cell(value).is_none(),
             FieldType::DateTime => datetime_cell(value).is_none(),
             FieldType::Text => false,
@@ -5446,7 +5437,7 @@ impl GroupWriter<'_> {
             Part::Field(i) => {
                 let f = self.fields.get(i).ok_or_else(|| DataError::Format("GeoParquet: a field out of range".into()))?;
                 // A value the column's type can't hold is written as null, and counted: the values
-                // that aren't null less those written.
+                // that don't ask for null less those written.
                 let (mut values, mut written) = (0usize, 0usize);
                 let column = self.column(first_field + i, &mut |c| {
                     written = match f.ty {
@@ -5461,7 +5452,7 @@ impl GroupWriter<'_> {
                             v.len()
                         }
                         FieldType::Boolean => {
-                            let (v, d) = levels(cells(rows, i, &mut values).map(bool_cell));
+                            let (v, d) = levels(cells(rows, i, &mut values).map(ValueRef::as_yes_no));
                             c.typed::<BoolType>().write_batch(&v, Some(&d), None)?;
                             v.len()
                         }
@@ -5483,7 +5474,8 @@ impl GroupWriter<'_> {
                             for v in cells(rows, i, &mut values) {
                                 match v {
                                     ValueRef::Null => defs.push(0),
-                                    v if unfit(f.ty, v) => defs.push(0),
+                                    // Blank text in a date column is null; a text column keeps it.
+                                    v if f.ty != FieldType::Text && (v.asks_null() || unfit(f.ty, v)) => defs.push(0),
                                     ValueRef::Text(s) => {
                                         let start = buf.len();
                                         buf.extend_from_slice(s.as_bytes());
@@ -5654,11 +5646,11 @@ fn metadata_bbox(e: &Extent, heights: Range, measures: Range) -> Option<serde_js
 }
 
 /// The value of the field at `i` of each of `rows` (null for a row without one), counting in
-/// `values` those that aren't null.
+/// `values` those that don't ask for null ([`ValueRef::asks_null`]).
 fn cells<'r>(rows: &'r dyn GroupRows, i: usize, values: &'r mut usize) -> impl Iterator<Item = ValueRef<'r>> + 'r {
     (0..rows.len()).map(move |r| {
         let v = rows.row(r).map_or(ValueRef::Null, |row| row.value(i));
-        *values += usize::from(!v.is_null());
+        *values += usize::from(!v.asks_null());
         v
     })
 }
@@ -5773,7 +5765,7 @@ mod tests {
                     if id % 11 == 0 { Value::Text("many".into()) } else { Value::Int(id as i64 % 1000) },
                     if id % 13 == 0 { Value::Null } else { Value::Float(id as f64 * 0.25) },
                     Value::Text(format!("parcel {}", id % 5000)),
-                    if id % 17 == 0 { Value::Text("yes".into()) } else { Value::Bool(id % 2 == 0) },
+                    if id % 17 == 0 { Value::Text("maybe".into()) } else { Value::Bool(id % 2 == 0) },
                     crate::Date::from_days(18_000 + (id % 400) as i64).map_or(Value::Null, Value::Date),
                     Value::Text("2024-05-06T07:08:09".into()),
                 ];

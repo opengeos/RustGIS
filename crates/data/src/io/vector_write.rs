@@ -129,6 +129,7 @@ pub(crate) fn flatgeobuf(
     if let Some(path) = target {
         notes.extend(crate::source::parquet::unfit_note(&ds.fields, &written.unfit, path));
         notes.extend(rounded_whole_numbers_note(&ds.fields, &written.rounded, path));
+        notes.extend(numbers_as_yes_note(&ds.fields, &written.numbers_as_yes, path));
     }
     Ok((written.left_out, notes))
 }

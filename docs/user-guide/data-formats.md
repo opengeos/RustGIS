@@ -87,6 +87,10 @@ GeoParquet or FlatGeobuf text column holding `<Null>` keeps it as text. Number, 
 fields read past the spaces (`' 2535'` in a number column is 2535). To clean the spaces, use
 `trim()` in Calculate Field; text typed into the attribute table is trimmed.
 
+A GeoPackage, GeoParquet or FlatGeobuf yes/no column holds a whole number as yes unless it is 0, and
+text as the word it says (`yes`, `no`, `t`, `0`…). Notices count the numbers other than 0 and 1
+written as yes, and the values that are neither, which are written empty.
+
 For Shapefile and standalone dBASE text, an explicit `encoding` (for example, `"Shift_JIS"`
 or `932`) takes precedence over file metadata. Use it in `layer.addData` or `layer.addDataBytes`
 for loose or zipped dBASE data. The host can also supply it in the internal

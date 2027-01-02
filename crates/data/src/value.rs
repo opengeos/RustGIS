@@ -453,6 +453,16 @@ impl<'a> ValueRef<'a> {
             _ => None,
         }
     }
+
+    /// Whether this value is a whole number other than 0 and 1, which a yes/no field holds as a
+    /// plain yes ([`as_yes_no`](ValueRef::as_yes_no)): which number it was is lost.
+    pub fn yes_from_other_number(self) -> bool {
+        match self {
+            ValueRef::Int(i) => i != 0 && i != 1,
+            ValueRef::Float(f) => f != 1.0 && self.as_yes_no() == Some(true),
+            _ => false,
+        }
+    }
 }
 
 impl Value {

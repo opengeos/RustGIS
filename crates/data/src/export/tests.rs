@@ -308,6 +308,11 @@ fn a_streamed_export_writes_what_a_whole_export_writes() {
                     } else {
                         crate::io::rounded_whole_numbers(whole.features.rows(), &whole.fields, ext).unwrap()
                     },
+                    numbers_as_yes: if ext == "fgb" {
+                        vec![0; whole.fields.len()]
+                    } else {
+                        crate::io::numbers_as_yes(whole.features.rows(), &whole.fields, ext).unwrap()
+                    },
                     date_messages: Vec::new(),
                     written_geometry: Some(whole.geometry_type),
                     ..Default::default()
@@ -749,12 +754,15 @@ fn geoparquet_counts_values_written_as_null() {
     let d = folder("parquet-unfit");
     let mut ds = squares();
     // Two values the Integer column can't hold, one the Boolean column can't, one text cell
-    // (always kept) and a null (not a loss).
+    // (always kept), and a null and blank text, which ask for null (not a loss).
     ds.features.set_value(1, 1, Value::Float(2.5));
     ds.features.set_value(2, 1, Value::Text("many".into()));
-    ds.features.set_value(3, 3, Value::Text("yes".into()));
+    ds.features.set_value(3, 3, Value::Text("maybe".into()));
     ds.features.set_value(4, 0, Value::Int(4));
     ds.features.set_value(5, 1, Value::Null);
+    ds.features.set_value(7, 1, Value::Text(" ".into()));
+    ds.features.set_value(8, 2, Value::Text("<Null>".into()));
+    ds.features.set_value(9, 3, Value::Text(String::new()));
     ds.features.set_value(6, 2, Value::Float(f64::NAN));
     let layer = Dataset::new("squares", ds.geometry_type, ds.fields.clone());
     let streamed = write_chunks_in(&Runs::new(&ds, 40), &layer, &d.join("lossy.parquet"), Crs::LonLat, 2048).unwrap();
@@ -783,6 +791,72 @@ fn geoparquet_counts_values_written_as_null() {
     let want = "out .parquet: 2 values couldn't be written as their columns' types and were written as null, in 'a b c'";
     assert_eq!(note.as_str(), format!("{want}, '{}…'", "x".repeat(40)));
     let _ = std::fs::remove_dir_all(d);
+}
+
+/// A yes/no field is written by one rule in every format that has such a column: a whole number is
+/// yes unless it is 0 and text is read as its word. Numbers other than 0 and 1 are counted, as are
+/// values that are neither yes nor no, but not blank text, streamed or whole (#6582).
+#[test]
+fn yes_no_fields_are_written_by_one_rule() {
+    let d = folder("yes-no-rule");
+    let fields = vec![Field::new("open", FieldType::Boolean), Field::new("seen", FieldType::DateTime), Field::new("name", FieldType::Text)];
+    let mut ds = Dataset::new("gates", GeometryType::Point, fields);
+    let cells = [
+        (Value::Int(2), Some(true)),
+        (Value::Int(-1), Some(true)),
+        (Value::Float(5.0), Some(true)),
+        (Value::Int(1), Some(true)),
+        (Value::Float(1.0), Some(true)),
+        (Value::Int(0), Some(false)),
+        (Value::Text("no".into()), Some(false)),
+        (Value::Text("maybe".into()), None),
+        (Value::Float(0.5), None),
+        (Value::Text("  ".into()), None),
+        (Value::Text("<null>".into()), None),
+        (Value::Null, None),
+    ];
+    for (i, (v, _)) in cells.iter().enumerate() {
+        // Zoned and unzoned date-times, which a GeoParquet writes as text, and a blank one.
+        let seen = ["2026-01-02T03:04:05Z", "2026-01-02T03:04:05", " "][i % 3];
+        let attrs = vec![v.clone(), Value::Text(seen.into()), Value::Text(" ".into())];
+        ds.push(Some(Geometry::Point(Coord::new(i as f64, 1.0))), attrs);
+    }
+    let want: Vec<Value> = cells.iter().map(|(_, b)| b.map_or(Value::Null, Value::Bool)).collect();
+    let layer = Dataset::new("gates", ds.geometry_type, ds.fields.clone());
+    for ext in ["gpkg", "parquet", "fgb"] {
+        if ext == "fgb" {
+            // A FlatGeobuf refuses blank text in a date column, like any text that is no date.
+            for i in (2..cells.len()).step_by(3) {
+                ds.features.set_value(i, 1, Value::Null);
+            }
+        }
+        let path = d.join(format!("gates.{ext}"));
+        let e = write_chunks_in(&Runs::new(&ds, 5), &layer, &path, Crs::LonLat, 2048).unwrap();
+        assert_eq!(e.numbers_as_yes, [3, 0, 0], "{ext}");
+        assert_eq!(if ext == "gpkg" { &e.unheld_yes_no } else { &e.unfit }, &[2, 0, 0], "{ext}");
+        let whole = d.join(format!("whole.{ext}"));
+        crate::io::write_path(&ds, &whole).unwrap();
+        for path in [path, whole] {
+            let mut back: Vec<_> = read_back(&path).features.iter().map(|f| (f.geometry.clone(), f.attrs.to_vec())).collect();
+            back.sort_by_key(|(g, _)| match g {
+                Some(Geometry::Point(c)) => c.x as i64,
+                _ => i64::MAX,
+            });
+            let (open, rest): (Vec<Value>, Vec<(Value, Value)>) =
+                back.into_iter().map(|(_, a)| (a[0].clone(), (a[1].clone(), a[2].clone()))).unzip();
+            assert_eq!(open, want, "{}", path.display());
+            assert!(rest.iter().enumerate().all(|(i, (seen, _))| seen.is_null() == (i % 3 == 2)), "{}: {rest:?}", path.display());
+            assert!(rest.iter().all(|(_, name)| *name == Value::Text(" ".into())), "{}: {rest:?}", path.display());
+        }
+        let note = crate::io::numbers_as_yes_note(&ds.fields, &e.numbers_as_yes, "gates.x").unwrap();
+        assert_eq!(note.as_str(), "gates.x: 3 numbers other than 0 and 1 were written as yes, in 'open'");
+        assert_eq!(note.loss, Some(crate::loss::LossCode::ChangedYesNo));
+    }
+    assert_eq!(crate::io::numbers_as_yes(ds.features.rows(), &ds.fields, "parquet").unwrap(), [3, 0, 0]);
+    let (_, _, notes, _) = crate::io::write_bytes_noted(&ds, "fgb", ds.coord_crs(), "gates.fgb").unwrap();
+    assert!(notes.iter().any(|n| n.text.contains("3 numbers other than 0 and 1 were written as yes, in 'open'")), "{notes:?}");
+    assert_eq!(crate::io::numbers_as_yes_note(&ds.fields, &[0, 0, 0], "gates.x"), None);
+    std::fs::remove_dir_all(d).unwrap();
 }
 
 /// A streamed GeoPackage export of a layer holding another kind of geometry than its own writes

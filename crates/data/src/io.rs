@@ -11784,6 +11784,38 @@ pub fn unheld_yes_no_note(fields: &[Field], counts: &[usize], target: &str) -> O
     ))
 }
 
+/// For each field, how many numbers other than 0 and 1 a GeoPackage or GeoParquet export writes as
+/// yes in a yes/no field ([`ValueRef::yes_from_other_number`]). FlatGeobuf counts inside its writer,
+/// since reprojection can exclude rows.
+pub fn numbers_as_yes<'a>(rows: impl IntoIterator<Item = crate::RowRef<'a>>, fields: &[Field], ext: &str) -> Result<Vec<usize>> {
+    if !matches!(ext, "gpkg" | "parquet" | "geoparquet") {
+        return Ok(Vec::new());
+    }
+    let mut counts = vec![0usize; fields.len()];
+    for f in rows {
+        crate::progress::check()?;
+        for ((n, field), v) in counts.iter_mut().zip(fields).zip(f.values()) {
+            *n += usize::from(field.ty == FieldType::Boolean && v.yes_from_other_number());
+        }
+    }
+    Ok(counts)
+}
+
+/// What an export to `target` says of the numbers it wrote as yes ([`numbers_as_yes`]). `None`
+/// when there was none.
+pub fn numbers_as_yes_note(fields: &[Field], counts: &[usize], target: &str) -> Option<crate::loss::Note> {
+    let total: usize = counts.iter().sum();
+    if total == 0 {
+        return None;
+    }
+    let target: String = target.chars().map(dbf_notice_char).collect();
+    let what = if total == 1 { "1 number other than 0 and 1 was".to_string() } else { format!("{total} numbers other than 0 and 1 were") };
+    Some(crate::loss::Note::loss(
+        crate::loss::LossCode::ChangedYesNo,
+        format!("{target}: {what} written as yes, in {}", named_fields(fields, counts)),
+    ))
+}
+
 /// Whole numbers rounded in decimal columns of a GeoPackage or GeoParquet.
 /// FlatGeobuf counts inside its writer, since reprojection can exclude rows.
 pub fn rounded_whole_numbers<'a>(rows: impl IntoIterator<Item = crate::RowRef<'a>>, fields: &[Field], ext: &str) -> Result<Vec<usize>> {
