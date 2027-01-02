@@ -92,11 +92,11 @@ A File Geodatabase's area or length field (such as Shape_Area or Shape_Length) w
 
 ### `dropped.copyright` { #dropped.copyright }
 
-Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic, or a credit was left out of a map's credit line.
+Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic, or a credit was left out of a map's credit line, or a layer set back to its file's credit lost the list of credits it was made from.
 
-**Where you see it:** reading a GeoTIFF or COG; exporting a raster or map as GeoTIFF or COG; Mosaic Rasters; exporting a map whose credits are longer than its credit line holds (500 characters).
+**Where you see it:** reading a GeoTIFF or COG; exporting a raster or map as GeoTIFF or COG; Mosaic Rasters; exporting a map whose credits are longer than its credit line holds (500 characters); setting a layer's credit back to its file's (`layer.credit`).
 
-**What to do:** Keep the source credits and include the required attribution when sharing the raster or map; shorten long layer credits (`layer.credit`) so the credit line holds them all.
+**What to do:** Keep the source credits and include the required attribution when sharing the raster or map; shorten long layer credits (`layer.credit`) so the credit line holds them all. Undo brings a removed list back.
 
 ### `dropped.georeference` { #dropped.georeference }
 

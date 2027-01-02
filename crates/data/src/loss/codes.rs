@@ -70,9 +70,9 @@ loss_codes! {
     DroppedCopyright => (
         "dropped.copyright",
         Dropped,
-        "Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic, or a credit was left out of a map's credit line.",
-        "Keep the source credits and include the required attribution when sharing the raster or map; shorten long layer credits (`layer.credit`) so the credit line holds them all.",
-        "reading a GeoTIFF or COG; exporting a raster or map as GeoTIFF or COG; Mosaic Rasters; exporting a map whose credits are longer than its credit line holds (500 characters).",
+        "Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic, or a credit was left out of a map's credit line, or a layer set back to its file's credit lost the list of credits it was made from.",
+        "Keep the source credits and include the required attribution when sharing the raster or map; shorten long layer credits (`layer.credit`) so the credit line holds them all. Undo brings a removed list back.",
+        "reading a GeoTIFF or COG; exporting a raster or map as GeoTIFF or COG; Mosaic Rasters; exporting a map whose credits are longer than its credit line holds (500 characters); setting a layer's credit back to its file's (`layer.credit`).",
     ),
     DroppedGeoreference => (
         "dropped.georeference",

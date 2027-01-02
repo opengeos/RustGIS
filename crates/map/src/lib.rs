@@ -1096,10 +1096,9 @@ impl Layer {
     /// Drops the credits it was made from where its credit isn't known to be what they join, such as
     /// back to its file's. A raster whose pixels aren't in memory gives no file credit to compare, so
     /// they go there too: the file's, once read, shows the same text as one credit.
-    pub fn drop_stale_credit_sources(&mut self) {
-        if self.credits_shown().len() < 2 {
-            self.credit_sources.clear();
-        }
+    /// Returns how many it dropped.
+    pub fn drop_stale_credit_sources(&mut self) -> usize {
+        if self.credits_shown().len() < 2 { std::mem::take(&mut self.credit_sources).len() } else { 0 }
     }
 
     /// Gives this layer, made from others, their `credits` ([`distinct_credits`]); none leaves its own.

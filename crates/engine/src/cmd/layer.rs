@@ -652,13 +652,23 @@ pub fn commands() -> Vec<C> {
             let id = s.layer_id(p)?;
             let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
             // Back to the file's, a cube's output still joins the credits it was made with, where
-            // the file's Copyright tag holds them as they are.
+            // the file's Copyright tag is read and holds them as they are. Any other list goes.
             if credit.is_some() {
                 l.credit_sources.clear();
             }
             l.credit = credit;
-            l.drop_stale_credit_sources();
-            Ok(json!({"credit": l.credit_shown()}))
+            let dropped = l.drop_stale_credit_sources();
+            let (shown, name) = (l.credit_shown().map(str::to_string), l.name.clone());
+            if dropped > 0 {
+                s.notify_loss(
+                    rustgis_data::loss::LossCode::DroppedCopyright,
+                    crate::notice_text::NoticeText::format(
+                        "{layer}: the list of the {n} credits it was made from was removed, as its credit is now its file's",
+                        [("layer", name.into()), ("n", dropped.to_string().into())],
+                    ),
+                );
+            }
+            Ok(json!({"credit": shown}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_layer)
         .params(r#"{"layer"?, "credit": text (at most 500 characters: who the data is from, shown in the map's credit line, map exports and layout map frames) | "" (none) | null (what the file says, such as a GeoTIFF's copyright)} → the credit the layer now shows"#),

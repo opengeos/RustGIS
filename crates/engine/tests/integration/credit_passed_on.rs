@@ -382,8 +382,14 @@ fn an_output_set_back_to_its_files_credit_holds_no_list() {
         saved["requires"].as_array().is_some_and(|r| r.contains(&json!("layer-credit-sources")))
     };
     assert!(asks(&s));
+    let removed = |s: &Session, mark: u64| {
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedCopyright)).map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
+    let mark = s.notice_mark();
     s.run("layer.credit", &json!({"layer": "Both", "credit": null})).unwrap();
     assert_eq!((shown(&s, "Both"), asks(&s)), (None, false));
+    let said = "Both: the list of the 2 credits it was made from was removed, as its credit is now its file's";
+    assert_eq!(removed(&s, mark), [said]);
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!((each(&s, "Both"), asks(&s)), (vec!["Survey".to_string(), "Atlas".to_string()], true));
     // Nor does a raster whose pixels, and so its file's credit, aren't in memory.
@@ -393,8 +399,15 @@ fn an_output_set_back_to_its_files_credit_holds_no_list() {
     let out = s.run("cube.reduce", &json!({"layers": names, "stat": "mean"})).unwrap();
     let id = out["layers"][0].as_u64().unwrap() as u32;
     s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().data = None;
+    let mark = s.notice_mark();
     s.run("layer.credit", &json!({"layer": id, "credit": null})).unwrap();
     assert!(s.map().layer(id).unwrap().credit_sources.is_empty());
+    assert_eq!(removed(&s, mark).len(), 1);
+    // With no list, there is nothing to say.
+    let mark = s.notice_mark();
+    s.run("layer.credit", &json!({"layer": id, "credit": null})).unwrap();
+    s.run("layer.credit", &json!({"layer": names[0], "credit": null})).unwrap();
+    assert!(removed(&s, mark).is_empty());
 }
 
 /// Outside what #5081 names: a trend's rasters have no credit yet, rather than one not followed
