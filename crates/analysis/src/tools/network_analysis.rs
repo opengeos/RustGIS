@@ -2280,11 +2280,11 @@ mod tests {
             assert_eq!(loss.code, LossCode::AssumedTravelDirection);
             assert_eq!(
                 loss.text,
-                "Trace Network: 1 line(s) of 'pipes' have no known flow direction in flow, and are taken as open both ways"
+                "Trace Network: 1 line(s) of 'pipes' have no known flow direction in 'flow', and are taken as open both ways"
             );
             let (rows, notes, losses) = said([text("FT"), text("-1"), unknown], json!({"unknownFlow": "left out"}));
             assert_eq!(rows, [0, 1]);
-            assert_eq!(notes, ["Trace Network: 1 line(s) of 'pipes' have no known flow direction in flow, and are left out"]);
+            assert_eq!(notes, ["Trace Network: 1 line(s) of 'pipes' have no known flow direction in 'flow', and are left out"]);
             assert!(losses.is_empty());
         }
         // A line of several segments counts once.
@@ -2307,8 +2307,26 @@ mod tests {
         assert_eq!(said([Value::Int(1), Value::Float(2.0), Value::Int(3)], list).0, [0, 1, 2]);
         let (rows, notes, losses) = said([Value::Null, Value::Null, Value::Null], json!({"direction": "connected"}));
         assert_eq!(rows, [0, 1, 2]);
-        assert_eq!(notes, ["Trace Network: a connected trace goes both ways, so the flow in flow wasn't used"]);
+        assert_eq!(notes, ["Trace Network: a connected trace goes both ways, so the flow in 'flow' wasn't used"]);
         assert!(losses.is_empty());
+    }
+
+    /// Whole numbers past 2^53 share an `f64` with their neighbours, and are still other codes.
+    #[test]
+    fn trace_network_tells_large_whole_codes_apart() {
+        let large = 9_007_199_254_740_992;
+        let flow = |more: Json| {
+            let mut ds = pipes([Value::Int(large), Value::Int(large + 1), Value::Int(1)]);
+            ds.fields[0].ty = FieldType::Integer;
+            traced(ds, 0., more)
+        };
+        let listed = format!("{large}=both, 1.0=with");
+        let (rows, notes, _) = flow(json!({"flowField": "flow", "flowValues": listed, "unknownFlow": "left out"})).unwrap();
+        assert_eq!(rows, [0]);
+        assert_eq!(notes[1..], ["Trace Network: 1 line(s) of 'pipes' have no known flow direction in 'flow', and are left out"]);
+        // Nor are two of them one code listed twice.
+        let both = format!("{large}=with, {}=against, 1=with", large + 1);
+        assert_eq!(flow(json!({"flowField": "flow", "flowValues": both})).unwrap().0, [0, 1, 2]);
     }
 
     #[test]

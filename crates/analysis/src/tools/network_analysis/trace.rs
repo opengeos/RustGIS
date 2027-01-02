@@ -26,11 +26,31 @@ pub(in crate::tools) const UNKNOWN_FLOW: &[&str] = &["both ways", "left out"];
 /// The most entries Flow Values takes: each is compared with the others, and with every line's value.
 const MOST_VALUES: usize = 200;
 
+/// A number a flow field holds or Flow Values lists: a whole one exact, since an `f64` takes some
+/// past 2^53 for their neighbours.
+#[derive(Clone, Copy, PartialEq)]
+enum Number {
+    Whole(i64),
+    Other(f64),
+}
+
+impl Number {
+    fn of(n: f64) -> Option<Self> {
+        // 2^63, which an `i64` doesn't reach.
+        const PAST: f64 = 9_223_372_036_854_775_808.;
+        n.is_finite().then(|| if n.fract() == 0. && (-PAST..PAST).contains(&n) { Self::Whole(n as i64) } else { Self::Other(n) })
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        text.parse().map(Self::Whole).ok().or_else(|| Self::of(text.parse().ok()?))
+    }
+}
+
 /// A value listed in Flow Values.
 struct Listed {
     text: String,
     /// The number the text is, for a field of numbers.
-    number: Option<f64>,
+    number: Option<Number>,
     /// `None` where its direction is unknown.
     ways: Option<u8>,
 }
@@ -84,7 +104,7 @@ impl<'a> Flow<'a> {
             if values.len() == MOST_VALUES {
                 return Err(format!("{TOOL}: Flow Values takes at most {MOST_VALUES} entries"));
             }
-            values.push(Listed { text: value.to_string(), number: value.parse().ok(), ways });
+            values.push(Listed { text: value.to_string(), number: Number::parse(value), ways });
         }
         let name = s(p, "flowField").trim();
         if name.is_empty() {
@@ -99,7 +119,7 @@ impl<'a> Flow<'a> {
         let field =
             ds.field_index(name).ok_or_else(|| ErrorCode::FieldNotFound.message(format!("'{}' has no field named '{name}'", ds.name)))?;
         // In a numeric field "1" and "1.0" are the same value; in text they can be two codes.
-        if ds.fields[field].ty != FieldType::Text {
+        if ds.fields.get(field).is_some_and(|f| f.ty != FieldType::Text) {
             for (i, Listed { text, number, .. }) in values.iter().enumerate() {
                 if number.is_some() && values[..i].iter().any(|earlier| earlier.number == *number) {
                     return Err(format!("{TOOL}: Flow Values lists the number {text} more than once"));
@@ -137,7 +157,11 @@ impl<'a> Flow<'a> {
         // Text is a code as written, since "01" and "1" can be two; a number is its value.
         let written = self.values.iter().find(|listed| !text.is_empty() && listed.text.eq_ignore_ascii_case(text));
         let listed = written.or_else(|| {
-            let number = if matches!(value, ValueRef::Text(_)) { None } else { value.as_f64() }?;
+            let number = match value {
+                ValueRef::Text(_) => None,
+                ValueRef::Int(n) => Some(Number::Whole(n)),
+                _ => value.as_f64().and_then(Number::of),
+            }?;
             self.values.iter().find(|listed| listed.number == Some(number))
         });
         listed.and_then(|listed| listed.ways)
@@ -760,9 +784,9 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
     if let Some(flow) = &flow {
         let field = ds.fields.get(flow.field).map_or("", |f| f.name.as_str());
         if direction == "connected" {
-            net.notes.push(format!("{TOOL}: a connected trace goes both ways, so the flow in {field} wasn't used"));
+            net.notes.push(format!("{TOOL}: a connected trace goes both ways, so the flow in '{field}' wasn't used"));
         } else if trace.unknown > 0 {
-            let text = format!("{TOOL}: {} line(s) of '{}' have no known flow direction in {field}", trace.unknown, ds.name);
+            let text = format!("{TOOL}: {} line(s) of '{}' have no known flow direction in '{field}'", trace.unknown, ds.name);
             if flow.unknown == 0 {
                 net.notes.push(format!("{text}, and are left out"));
             } else {
