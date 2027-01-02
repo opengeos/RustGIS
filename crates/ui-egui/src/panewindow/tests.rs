@@ -85,6 +85,10 @@ fn system_windows() {
 /// The sample project with the Bookmarks and History panes open, Bookmarks in view, as the app
 /// draws them in a frame: the panes and the panes' windows.
 fn harness(system: bool) -> Harness<'static, RustGisApp> {
+    pane_frames(system, Harness::builder())
+}
+
+fn pane_frames(system: bool, builder: egui_kittest::HarnessBuilder<RustGisApp>) -> Harness<'static, RustGisApp> {
     WINDOWS.take();
     if system {
         system_windows();
@@ -98,7 +102,7 @@ fn harness(system: bool) -> Harness<'static, RustGisApp> {
     app.ui.open_right(RightPane::History);
     app.ui.open_right(RightPane::Bookmarks);
     let mut fonts = false;
-    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui_state(
+    let mut h = builder.with_size(egui::vec2(1200.0, 760.0)).build_ui_state(
         move |ui, app: &mut RustGisApp| {
             if !fonts {
                 crate::theme::install_fonts(ui.ctx(), &[], None);
@@ -244,6 +248,145 @@ fn detach_in_the_tabs_menu_and_attach_in_the_window_inside_the_app() {
     steps(&mut h);
     assert!(!h.state().ui.pane_out(RightPane::Bookmarks));
     assert_eq!(h.state().ui.right_open, vec![RightPane::Bookmarks, RightPane::History]);
+}
+
+fn pointer_click_at(h: &mut egui_kittest::Harness<'static, RustGisApp>, at: egui::Pos2) {
+    h.hover_at(at);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+    }
+    h.step();
+}
+
+fn pointer_double_click_at(h: &mut egui_kittest::Harness<'static, RustGisApp>, at: egui::Pos2) {
+    pointer_click_at(h, at);
+    pointer_click_at(h, at);
+}
+
+/// Each pointer event takes a frame, so clicks must fit within egui's double-click interval.
+fn click_frames() -> Harness<'static, RustGisApp> {
+    pane_frames(false, Harness::builder().with_step_dt(1.0 / 60.0))
+}
+
+#[test]
+fn right_pane_tab_double_click_detaches_only_panes_with_detach() {
+    let mut h = click_frames();
+    let tab = h.get_by_role_and_label(egui::accesskit::Role::Button, "History").rect();
+    pointer_click_at(&mut h, tab.center());
+    assert_eq!(h.state().ui.right, Some(RightPane::History));
+    assert!(!h.state().ui.pane_out(RightPane::History));
+    pointer_click_at(&mut h, tab.center());
+    steps(&mut h);
+    assert!(h.state().ui.pane_out(RightPane::History));
+    assert_eq!(h.state().ui.right, Some(RightPane::Bookmarks));
+
+    let mut h = click_frames();
+    h.state_mut().ui.open_right(RightPane::Annotation);
+    steps(&mut h);
+    let tab = h.get_by_role_and_label(egui::accesskit::Role::Button, "Annotate").rect();
+    pointer_double_click_at(&mut h, tab.center());
+    steps(&mut h);
+    assert_eq!(h.state().ui.right, Some(RightPane::Annotation));
+    assert!(h.state().ui.pane_windows.iter().all(|w| !w.out));
+}
+
+#[test]
+fn right_pane_free_header_detaches_and_buttons_keep_their_actions() {
+    let mut h = click_frames();
+    let last = h.get_by_label("Close History").rect();
+    let detach = h.get_by_label("Detach").rect();
+    let free = egui::pos2((last.max.x + detach.min.x) / 2.0, last.center().y);
+    pointer_double_click_at(&mut h, free);
+    steps(&mut h);
+    assert!(h.state().ui.pane_out(RightPane::Bookmarks));
+    assert_eq!(h.state().ui.right, Some(RightPane::History));
+    h.get_by_label("Close all panes").click();
+    steps(&mut h);
+    assert!(h.state().ui.right_open.is_empty());
+}
+
+#[test]
+fn the_free_header_space_is_no_tab_stop() {
+    let mut h = click_frames();
+    h.get_by_label("Close all panes").focus();
+    h.step();
+    h.key_press(egui::Key::Tab);
+    steps(&mut h);
+    assert!(h.get_by_label("Detach").is_focused());
+
+    run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "detached": true}));
+    h.get_by_label("Attach").focus();
+    h.step();
+    h.key_press(egui::Key::Tab);
+    steps(&mut h);
+    let focus = h.ctx.memory(|m| m.focused()).expect("Tab moves to the pane's first control");
+    let at = h.ctx.read_response(focus).expect("it was drawn").rect;
+    assert!(at.top() >= h.get_by_label("Attach").rect().bottom(), "{at:?}");
+}
+
+#[test]
+fn closing_a_pane_tab_does_not_turn_the_next_click_into_detach() {
+    let mut h = click_frames();
+    let close = h.get_by_label("Close Bookmarks").rect();
+    pointer_double_click_at(&mut h, close.center());
+    steps(&mut h);
+    assert_eq!(h.state().ui.right_open, [RightPane::History]);
+    assert!(h.state().ui.pane_windows.iter().all(|w| !w.out));
+}
+
+/// The Notebook is in a panel of its own, which opens as wide as the other panes' on a small window.
+#[test]
+fn a_double_click_detaches_a_tab_that_changes_panels() {
+    for (from, name, to) in [(RightPane::History, "Notebook", RightPane::Notebook), (RightPane::Notebook, "History", RightPane::History)] {
+        let mut h = click_frames();
+        h.set_size(egui::vec2(850.0, 760.0));
+        // First in the strip, where the other tab's width can't move it.
+        h.state_mut().ui.right_open = vec![to, from];
+        h.state_mut().ui.right = Some(from);
+        steps(&mut h);
+        let tab = |h: &Harness<'static, RustGisApp>| h.get_by_role_and_label(egui::accesskit::Role::Button, name).rect();
+        let at = tab(&h).center();
+        pointer_click_at(&mut h, at);
+        assert_eq!(h.state().ui.right, Some(to));
+        assert!(tab(&h).contains(at), "the tab stays under the pointer");
+        pointer_click_at(&mut h, at);
+        steps(&mut h);
+        assert!(h.state().ui.pane_out(to), "{name}");
+    }
+}
+
+/// A slow frame can get both clicks at once, also on a tab that isn't in view yet.
+#[test]
+fn two_clicks_in_one_frame_detach_the_pane() {
+    for (name, pane) in [("Bookmarks", RightPane::Bookmarks), ("History", RightPane::History)] {
+        let mut h = click_frames();
+        let at = h.get_by_role_and_label(egui::accesskit::Role::Button, name).rect().center();
+        h.hover_at(at);
+        h.step();
+        for pressed in [true, false, true, false] {
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.step();
+        steps(&mut h);
+        assert!(h.state().ui.pane_out(pane), "{name}");
+    }
+}
+
+#[test]
+fn a_detached_pane_header_double_click_attaches() {
+    let mut h = click_frames();
+    run(&mut h, "ui.pane.window", json!({"pane": "Bookmarks", "detached": true}));
+    let attach = h.get_by_role_and_label(egui::accesskit::Role::Button, "Attach").rect();
+    let free = egui::pos2(attach.left() - 40.0, attach.center().y);
+    pointer_double_click_at(&mut h, free);
+    steps(&mut h);
+    assert!(!h.state().ui.pane_out(RightPane::Bookmarks));
+    assert_eq!(h.state().ui.right_open, [RightPane::Bookmarks, RightPane::History]);
 }
 
 /// Detach at the right end of the panes' header, by the ✕ that closes them all, sends the pane in

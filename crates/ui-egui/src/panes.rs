@@ -332,9 +332,9 @@ fn web_data(app: &mut RustGisApp, ui: &mut Ui) {
     }
 }
 
-/// What Detach runs for right pane `pane`, in its tab's menu and on the header (#4113): the Script
-/// editor's window, or the pane's, where it has one. None for the Script pane while the editor is
-/// in its window already: the pane says so, with the way back.
+/// What Detach runs for right pane `pane`, in its tab's menu, on the header and on a double-click
+/// (#4113): the Script editor's window, or the pane's, where it has one. None for the Script pane
+/// while the editor is in its window already: the pane says so, with the way back.
 fn detach_command(app: &RustGisApp, pane: RightPane) -> Option<(&'static str, Value)> {
     if pane == RightPane::Script {
         return (!app.workflow.script_window.out).then(|| ("ui.script.window", json!({"detached": true})));
@@ -350,6 +350,8 @@ fn detach_command(app: &RustGisApp, pane: RightPane) -> Option<(&'static str, Va
 /// interface.
 fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens) {
     let r = header_strip(ui, t);
+    // Not by this `Ui`: a tab's first click can change which panel (and so which scope) draws it.
+    let twice = crate::panewindow::header_clicks(ui, egui::Id::unique("right_pane_header_click"));
     let (pad, cross, gap, more_w) = (9.0, 16.0, 2.0, 28.0);
     let open = app.ui.right_open.clone();
     let names: Vec<String> = open.iter().map(|p| right_name(app, *p)).collect();
@@ -416,6 +418,13 @@ fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens)
         icons::paint(ui.painter(), cr.shrink(4.0), "close", t.text_dim, t.accent);
         if x_resp.on_hover_text(tip).clicked() {
             let _ = app.run(cmd, json!({"close": true}));
+        } else if twice(&resp)
+            && app.chrome.is_none()
+            && let Some((cmd, params)) = detach_command(app, pane)
+        {
+            // This tab's pane, not the one in view: a slow frame can get both clicks before the
+            // first one shows it.
+            let _ = app.run(cmd, params);
         } else if resp.clicked() && !on {
             let _ = app.run(cmd, Value::Null);
         }
@@ -458,7 +467,16 @@ fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens)
     // Detach, left of it: the pane in view to a window of its own, as its tab's menu does.
     if let Some((cmd, params)) = detach {
         let at = Rect::from_center_size(pos2(r.max.x - all_w - detach_w / 2.0, r.center().y), crate::detach::BUTTON);
-        if crate::detach::button(ui, Some(at), tl!("Show this pane in a window of its own"), false) {
+        // Only the unused stretch after the tabs and before the buttons and overflow menu.
+        let free = if x < end {
+            let strip = Rect::from_min_max(pos2(x, r.min.y), pos2(end, r.max.y));
+            // Not focusable: Tab goes from ✕ straight to Detach, which does the same.
+            let response = ui.interact(strip, ui.scope_id().with(("detach_strip", right as u8)), Sense::CLICK);
+            twice(&response)
+        } else {
+            false
+        };
+        if crate::detach::button(ui, Some(at), tl!("Show this pane in a window of its own"), false) || free {
             let _ = app.run(cmd, params);
         }
     }
