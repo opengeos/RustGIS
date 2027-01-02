@@ -175,6 +175,7 @@ mod sqlpane;
 #[cfg(not(target_arch = "wasm32"))]
 mod stacformula;
 mod stacui;
+mod startlists;
 mod table;
 mod textform;
 pub mod theme;
@@ -1985,6 +1986,8 @@ pub struct UiState {
     pub search: searchbox::State,
     /// The Data Sources pane's boxes, and the sources' generation last kept in the preferences.
     pub sources: sourcespane::State,
+    /// Whether the lists read as the app starts are still to be read.
+    start_lists: startlists::State,
     pub sources_saved: u64,
     pub connections_saved: u64,
     /// The choice of a default raster style last kept in the preferences.
@@ -2245,6 +2248,7 @@ impl Default for UiState {
             landing_summary: false,
             search: Default::default(),
             sources: Default::default(),
+            start_lists: Default::default(),
             sources_saved: 0,
             connections_saved: 0,
             raster_defaults_saved: Default::default(),
@@ -3138,13 +3142,6 @@ impl RustGisApp {
             self.ui.start_with = StartWith::Sample;
         }
         self.ui.last_project = self.services.load_pref.as_ref().and_then(|load| load("last_project")).filter(|p| !p.trim().is_empty());
-        self.ui.recent_projects = self
-            .services
-            .load_pref
-            .as_ref()
-            .and_then(|load| load(backstage::RECENT_PREF))
-            .map(|v| backstage::projects_from_pref(&v))
-            .unwrap_or_default();
         self.ui.ask_layers = self.services.load_pref.as_ref().and_then(|load| load("ask_file_layers")).is_none_or(|v| v != "off");
         self.ui.ask_packages_folder =
             self.services.load_pref.as_ref().and_then(|load| load("ask_packages_folder")).is_some_and(|v| v == "on");
@@ -3161,20 +3158,6 @@ impl RustGisApp {
         self.ui.start_extent = self.services.load_pref.as_ref().and_then(|load| load("start_extent")).and_then(|v| parse_extent(&v));
         self.ui.start_basemap =
             self.services.load_pref.as_ref().and_then(|load| load("start_basemap")).and_then(|v| parse_start_basemap(&v));
-        self.ui.recent_crs = self
-            .services
-            .load_pref
-            .as_ref()
-            .and_then(|load| load(crspicker::RECENT_PREF))
-            .map(|v| crspicker::from_pref(&v))
-            .unwrap_or_default();
-        self.ui.favorite_crs = self
-            .services
-            .load_pref
-            .as_ref()
-            .and_then(|load| load(crsexplorer::FAVORITES_PREF))
-            .map(|v| crspicker::from_pref(&v))
-            .unwrap_or_default();
         // The parts of the main window that were in windows of their own, and where.
         let detached = self.services.load_pref.as_ref().and_then(|load| load(detach::PREF));
         detach::restore(&mut self, detached.as_deref());
@@ -3187,60 +3170,9 @@ impl RustGisApp {
             rustgis_engine::cmd::raster::use_default_style(&mut self.session, d);
         }
         self.ui.raster_defaults_saved = self.session.raster_defaults_chosen;
-        // The arrangements saved by name, before the favourite, which may name one; those this
-        // version can't use are said, and kept as they are with the preference. Text that isn't a
-        // list of them is said and never saved over: arrangements saved then last the session.
-        if let Some(text) = self.services.load_pref.as_ref().and_then(|load| load(LAYOUT_ARRANGEMENTS_PREF)) {
-            match rustgis_engine::cmd::layout::read_saved_arrangements(&text) {
-                Some((kept, unread)) => {
-                    if !unread.is_empty() {
-                        self.session.notify(
-                            crate::i18n::fmt(
-                                "Saved arrangements of publication layouts left out: {count} (not usable by this version, a second name for one kept, or past the limit of 20). They are kept with the preferences.",
-                                &[("count", &unread.len().to_string())],
-                            ),
-                            false,
-                        );
-                    }
-                    (self.session.layout_arrangements, self.ui.layout_arrangements_unread) = (kept, unread);
-                }
-                None => {
-                    self.ui.layout_arrangements_unreadable = true;
-                    self.session.notify(
-                        tl!("The saved arrangements of publication layouts can't be read: they are left as they are, and arrangements saved now last only until the app closes.").to_string(),
-                        false,
-                    );
-                }
-            }
-        }
-        self.ui.layout_arrangements_saved = self.session.layout_arrangements.clone();
-        // The relief presets saved by name (#3150): those this version can't use are said, and kept
-        // as they are with the preference; text that isn't a list of them is never saved over.
-        if let Some(text) = self.services.load_pref.as_ref().and_then(|load| load(RELIEF_PRESETS_PREF)) {
-            match rustgis_engine::cmd::relief_presets::read_saved(&text) {
-                Some((kept, unread)) => {
-                    if !unread.is_empty() {
-                        self.session.notify(
-                            crate::i18n::fmt(
-                                "Saved relief presets left out: {count} (not usable by this version, a second name for one kept, or past the limit of 50). They are kept with the preferences.",
-                                &[("count", &unread.len().to_string())],
-                            ),
-                            false,
-                        );
-                    }
-                    (self.session.relief_presets, self.session.relief_presets_unread) = (kept, unread);
-                }
-                None => {
-                    self.ui.relief_presets_unreadable = true;
-                    self.session.notify(
-                        tl!("The saved relief presets can't be read: they are left as they are, and presets saved now last only until the app closes.").to_string(),
-                        false,
-                    );
-                }
-            }
-        }
-        self.ui.relief_presets_saved = self.session.relief_presets.clone();
-        self.ui.relief_presets_unread_saved = self.session.relief_presets_unread.clone();
+        // The recent projects, the recent and favourite coordinate systems and what is saved by name.
+        // Before the favourite arrangement, which may name a saved one.
+        startlists::load(&mut self);
         // The favourite arrangement of publication layouts; one no longer valid is passed over,
         // said, and classic used.
         if let Some(text) = self.services.load_pref.as_ref().and_then(|load| load(LAYOUT_FAVOURITE_PREF)) {
@@ -3322,6 +3254,67 @@ impl RustGisApp {
             log::warn!("{e}");
         }
         self
+    }
+
+    /// Takes the arrangements of publication layouts saved by name from their preference; those this
+    /// version can't use are said, and kept as they are with the preference. Text that isn't a list
+    /// of them is said and never saved over: arrangements saved then last the session.
+    fn read_layout_arrangements(&mut self, stored: Option<&str>) {
+        if let Some(text) = stored {
+            match rustgis_engine::cmd::layout::read_saved_arrangements(text) {
+                Some((kept, unread)) => {
+                    if !unread.is_empty() {
+                        self.session.notify(
+                            crate::i18n::fmt(
+                                "Saved arrangements of publication layouts left out: {count} (not usable by this version, a second name for one kept, or past the limit of 20). They are kept with the preferences.",
+                                &[("count", &unread.len().to_string())],
+                            ),
+                            false,
+                        );
+                    }
+                    (self.session.layout_arrangements, self.ui.layout_arrangements_unread) = (kept, unread);
+                }
+                None => {
+                    self.ui.layout_arrangements_unreadable = true;
+                    self.session.notify(
+                        tl!("The saved arrangements of publication layouts can't be read: they are left as they are, and arrangements saved now last only until the app closes.").to_string(),
+                        false,
+                    );
+                }
+            }
+        }
+        self.ui.layout_arrangements_saved = self.session.layout_arrangements.clone();
+    }
+
+    /// Takes the relief presets saved by name (#3150) from their preference: those this version can't
+    /// use are said, and kept as they are with the preference; text that isn't a list of them is
+    /// never saved over.
+    fn read_relief_presets(&mut self, stored: Option<&str>) {
+        if let Some(text) = stored {
+            match rustgis_engine::cmd::relief_presets::read_saved(text) {
+                Some((kept, unread)) => {
+                    if !unread.is_empty() {
+                        self.session.notify(
+                            crate::i18n::fmt(
+                                "Saved relief presets left out: {count} (not usable by this version, a second name for one kept, or past the limit of 50). They are kept with the preferences.",
+                                &[("count", &unread.len().to_string())],
+                            ),
+                            false,
+                        );
+                    }
+                    (self.session.relief_presets, self.session.relief_presets_unread) = (kept, unread);
+                }
+                None => {
+                    self.ui.relief_presets_unreadable = true;
+                    self.session.notify(
+                        tl!("The saved relief presets can't be read: they are left as they are, and presets saved now last only until the app closes.").to_string(),
+                        false,
+                    );
+                }
+            }
+        }
+        self.ui.relief_presets_saved = self.session.relief_presets.clone();
+        self.ui.relief_presets_unread_saved = self.session.relief_presets_unread.clone();
     }
 
     /// The saved worldview and its detail, applied; each is its default when none is saved. `say` one
@@ -4923,20 +4916,21 @@ impl RustGisApp {
     /// keeps the list.
     fn remember_crs(&mut self, code: &str) {
         if crspicker::remember(&mut self.ui.recent_crs, code) {
-            self.save_pref(crspicker::RECENT_PREF, &self.ui.recent_crs.join("\n"));
+            self.save_start_list(crspicker::RECENT_PREF, &self.ui.recent_crs.join("\n"));
         }
     }
 
     /// Stars `code`, or takes its star off, and keeps the list.
     pub(crate) fn toggle_favorite_crs(&mut self, code: &str) {
         crsexplorer::toggle(&mut self.ui.favorite_crs, code);
-        self.save_pref(crsexplorer::FAVORITES_PREF, &self.ui.favorite_crs.join("\n"));
+        self.save_start_list(crsexplorer::FAVORITES_PREF, &self.ui.favorite_crs.join("\n"));
     }
 
     /// Forgets the recently used coordinate systems.
     pub(crate) fn clear_recent_crs(&mut self) {
         self.ui.recent_crs.clear();
-        self.save_pref(crspicker::RECENT_PREF, "");
+        self.ui.start_lists.forget_recent_crs();
+        self.save_start_list(crspicker::RECENT_PREF, "");
     }
 
     /// [`Self::remember_crs`] for a code the catalog lists (`EPSG:2056`), not a preset or a
@@ -7394,7 +7388,10 @@ impl RustGisApp {
     /// Saves the favourite arrangement of publication layouts, and those saved by name, when
     /// `layout.arrangement` changed them.
     fn save_layout_favourite(&mut self) {
-        if self.session.layout_arrangements != self.ui.layout_arrangements_saved && !self.ui.layout_arrangements_unreadable {
+        if self.session.layout_arrangements != self.ui.layout_arrangements_saved
+            && !self.ui.layout_arrangements_unreadable
+            && !self.ui.start_lists.waiting()
+        {
             // An arrangement removed, saved or replaced here takes with it the entries passed over
             // beside it under the same name but for case: one removed doesn't come back at the next
             // start, and one saved isn't passed over then for the older entry.
@@ -7438,6 +7435,9 @@ impl RustGisApp {
     /// changed them (#3150), with the entries this version passed over as they were. Not for an
     /// embedded session, which leaves the host's preferences alone.
     fn save_relief_presets(&mut self) {
+        if self.ui.start_lists.waiting() {
+            return;
+        }
         if self.session.relief_presets == self.ui.relief_presets_saved
             && self.session.relief_presets_unread == self.ui.relief_presets_unread_saved
         {
@@ -11926,6 +11926,9 @@ impl RustGisApp {
             ctx.request_repaint_after(retry);
         }
         sourcespane::save_connections(self);
+        if let Some(retry) = startlists::retry(self) {
+            ctx.request_repaint_after(retry);
+        }
         self.save_raster_defaults();
         self.save_layout_favourite();
         self.save_relief_presets();

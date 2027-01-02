@@ -341,7 +341,7 @@ impl RustGisApp {
     /// Keeps Recent Projects with the preferences, as Last Project is; an embedded app keeps
     /// them only in memory.
     pub(crate) fn save_recent_projects(&self) {
-        self.save_pref(RECENT_PREF, &self.ui.recent_projects.join("\n"));
+        self.save_start_list(RECENT_PREF, &self.ui.recent_projects.join("\n"));
     }
 }
 
