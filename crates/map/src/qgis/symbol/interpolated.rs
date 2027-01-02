@@ -217,7 +217,7 @@ pub(super) fn interpolated_line(
     let one = fade.from == fade.to;
     // What QGIS shows with the ramp turned off, kept under the gradient. An export writes the colour
     // halfway along for a stroke with none of its own, so that one is read back as none.
-    let own = || prop(p, "single_color").and_then(color).filter(|c| !alike(*c, fade.from.lerp(fade.to, 0.5)));
+    let own = || prop(p, "single_color").and_then(color).filter(|c| *c != fade.from.lerp(fade.to, 0.5));
     let stroke = LineStroke {
         color: if one { Some(fade.from) } else { own() },
         gradient: (!one).then_some(fade),
