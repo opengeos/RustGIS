@@ -215,6 +215,7 @@ fn each_tool_a_script_names_makes_that_layer_and_the_others_make_none() {
         ("buffer", json!({"input": "Cities", "distance": 5})),
         ("checkGeometry", json!({"input": "Countries"})),
         ("clip", json!({"input": "Cities", "clip": "Countries"})),
+        ("compareLayers", json!({"input": "Countries", "base": "Countries", "key": "name"})),
         ("contour", json!({"input": "Raster", "interval": 1_000_000})),
         ("convexHull", json!({"input": "Cities"})),
         ("countPoints", json!({"polygons": "Countries", "points": "Cities"})),

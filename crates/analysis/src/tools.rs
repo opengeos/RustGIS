@@ -5,6 +5,7 @@ mod check_dem;
 pub use check_dem::PLAUSIBLE_ELEVATION;
 mod check_geometry;
 mod clear_of_zones;
+mod compare_layers;
 mod compare_repairs;
 pub(crate) use check_geometry::details as check_geometry_details;
 mod contour;
@@ -211,6 +212,50 @@ pub static TOOLS: &[ToolSpec] = &[
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
         ],
         run: compare_repairs::run,
+    },
+    ToolSpec {
+        id: "compareLayers",
+        name: "Compare Layers",
+        toolbox: "Data Management › Features",
+        summary: "Compares two versions of a layer or table, pairing records by key, changing neither. The output has the new version's fields plus change (added, removed, changed or unchanged) and changed_fields (the fields that differ, and geometry), with the old values and geometry of removed records. Geometry is compared in x and y without regard to a ring's starting vertex or the order of parts, or to its direction, except where that decides which side of a pole is inside. Heights and measures aren't compared: the records whose heights or measures differ are counted.",
+        params: &[
+            P { name: "input", label: "New Version", kind: K::Layer, required: true, default: "", help: "" },
+            P { name: "base", label: "Old Version", kind: K::Layer, required: true, default: "", help: "" },
+            P {
+                name: "key",
+                label: "Key Fields",
+                kind: K::Fields { input: "input" },
+                required: true,
+                default: "",
+                help: "The fields that identify a record. A key on more than one record of either version is refused.",
+            },
+            P {
+                name: "fields",
+                label: "Fields to Compare",
+                kind: K::Fields { input: "input" },
+                required: false,
+                default: "",
+                help: "Every field in both versions but the key when empty.",
+            },
+            P {
+                name: "tolerance",
+                label: "Tolerance (m)",
+                kind: K::Number,
+                required: false,
+                default: "0",
+                help: "How far apart, in metres, vertices may be and still count as equal.",
+            },
+            P {
+                name: "keepUnchanged",
+                label: "Keep Unchanged",
+                kind: K::Choice(&["No", "Yes"]),
+                required: false,
+                default: "\"No\"",
+                help: "",
+            },
+            P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
+        ],
+        run: compare_layers::run,
     },
     ToolSpec {
         id: "buffer",
@@ -16597,6 +16642,7 @@ mod tests {
                 "update" => json!({"input":"polys","update":"mask"}),
                 "near" => json!({"input":"points","near":"mask"}),
                 "merge" => json!({"inputs":["polys","mask"]}),
+                "compareLayers" => json!({"input":"polys","base":"polys","key":"v","keepUnchanged":"Yes"}),
                 "spatialJoin" => json!({"target":"points","join":"polys"}),
                 "joinField" => json!({"target":"points","targetField":"v","joinTable":"polys"}),
                 "countPoints" => json!({"points":"points","polygons":"polys"}),

@@ -654,6 +654,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Check Geometry | `checkGeometry` | Data Management › Features |
 | Repair Geometry | `repairGeometry` | Data Management › Features |
 | Compare Repairs | `compareRepairs` | Data Management › Features |
+| Compare Layers | `compareLayers` | Data Management › Features |
 | XY Table To Point | `xyTableToPoint` | Data Management › Features |
 | Calculate Geometry Attributes | `calculateGeometry` | Data Management › Features |
 | Simplify | `simplify` | Cartography › Generalization |
@@ -2292,6 +2293,38 @@ Geometry.
 
 ```text
 gp.run={"tool":"compareRepairs","params":{"input":"Parcels"}}
+```
+
+**Compare Layers** (`compareLayers`) says what was added, removed or changed between two versions
+of a layer or table, such as a register that arrives as a new file each month. **Key Fields** name
+the fields that identify a record. The output has the new version's fields, with:
+
+- `change`: `added`, `removed`, `changed` or `unchanged` (the last only with **Keep Unchanged**);
+- `changed_fields`: the fields that differ, separated by commas, with `geometry` for the shape;
+  both names take a number (`change_2`) where the new version has a field called that;
+- for a removed record, the old version's values and geometry. A field is made Double or Text when
+  that is needed to hold them, and the run says so.
+
+Where the two versions' date-time fields are in different time zones, a removed record's time
+keeps its moment; the run is refused if that moment is past the years a date-time holds.
+
+A key on more than one record of either version is refused. A record with a null in its key is
+counted and left out. A key that is Long in one version and Text in the other pairs a whole number
+with the same digits (`5` with `"5"`, not with `"05"`), and the run says the type changed. In the
+compared fields, two nulls are equal, and a number and the same number stored as text differ. A
+field in only one version is named and not compared.
+
+Geometry is compared in x and y: heights and measures are not, and the run counts the records
+whose heights or measures differ. A ring's starting vertex and the order of parts don't matter; a
+line's direction does. An empty geometry and no geometry are the same. A ring's direction doesn't matter either, except for a ring around a pole
+in a layer whose source says polygons lie on the left of their rings: there it decides which side
+is inside, and the record is changed when the two versions put another side inside. **Tolerance** is how far
+apart, in metres, vertices may be and still count as equal: on the ground, or flat for a layer in a
+projected system. An old version in another coordinate system is reprojected into the new one's, so
+give a tolerance then.
+
+```text
+gp.run={"tool":"compareLayers","params":{"input":"Parcels 2027-01","base":"Parcels 2026-12","key":"parcel_id","tolerance":0.5}}
 ```
 
 ## GeoLibre tools

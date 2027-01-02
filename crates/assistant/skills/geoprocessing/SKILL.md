@@ -29,6 +29,7 @@ Based on the RustGIS user guide, Analysis › Geoprocessing tools
      `tabulateIntersection`, `getisOrdGiStar` (Hot Spot Analysis: where high or low values of a
      numeric field cluster among the points of a point layer; adds a z-score, a p-value and a hot or cold bin to each point; each point is compared with its nearest `neighbors`, or with `neighborhood` `Distance band` every point within `distance` in `units`)
    - joins: `spatialJoin` (by location), `joinField` (by a key field)
+   - versions: `compareLayers` (what was added, removed or changed between two versions of a layer or table, by a key field)
    - conversion: `exportFeatures`
    - missing-value codes: `setValuesToNull` (a copy of a layer or table with numbers such as -99997 made
      null in its numeric fields, so statistics and class breaks leave them out)

@@ -1187,6 +1187,7 @@ pub(crate) const SCRIPT_NAMED: &[&str] = &[
     "buffer",
     "checkGeometry",
     "clip",
+    "compareLayers",
     "contour",
     "convexHull",
     "countPoints",

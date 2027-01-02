@@ -2,6 +2,7 @@
 
 mod bend_lines;
 mod check_geometry;
+mod compare_layers;
 mod compare_repairs;
 mod contour;
 mod dissolve_lines;

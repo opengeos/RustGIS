@@ -1067,6 +1067,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("checkGeometry", json!({"input": "Countries"})),
         ("repairGeometry", json!({"input": "Countries"})),
         ("compareRepairs", json!({"input": "Countries"})),
+        ("compareLayers", json!({"input": "Countries", "base": "Countries", "key": "name"})),
     ];
     for (tool, params) in &tools {
         run_case(&s, tool, params, Kind::Tool);
