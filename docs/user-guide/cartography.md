@@ -94,9 +94,13 @@ Select a layer in Layers and open **Style › Symbology** (or the Symbology pane
   smallest and largest (at first the field's range; give two maps the same ones to share a scale),
   and **Sizes** the marker sizes they take, in points (at first 4 to 28). A marker's area grows
   with its value, and values past either end take that end's size. Applying Proportional Symbols
-  again on the same field keeps the values and sizes. By command:
-  `layer.symbology {"type": "proportional", "field": "pop_max", "minSize": 2, "maxSize": 40}`, or
-  later `layer.sizeBy {"maxSize": 30}`, which also takes `min` and `max`.
+  again on the same field keeps the values and sizes. The legend draws the smallest, middle and
+  largest value; **Legend values** chooses up to six others, such as round ones, each drawn at the
+  size the map gives it. One outside **Values** is kept and drawn at the nearest end's size, and a
+  notice says so; blank goes back to the three. By command:
+  `layer.symbology {"type": "proportional", "field": "pop_max", "minSize": 2, "maxSize": 40, "legendValues": [1000000, 5000000, 20000000]}`, or
+  later `layer.sizeBy {"maxSize": 30}`, which also takes `min`, `max` and `legendValues` (`null`
+  for the three). A project that chooses them requires the `size-legend-values` capability.
 
 A point layer of Unique Values or Graduated Colors can also be sized by a number field, its classes
 keeping their colours: **Size by**, under **Rotation**, picks the field. Choose **Use field range**
@@ -110,7 +114,8 @@ draws no marker. A web style or web layer shared from it draws the classes' size
 while its points are aggregated into bins or drawn as a heat map, those are drawn instead, and that
 is said too.
 The legend lists the
-classes, then the smallest, middle and largest size. Switching to another renderer keeps the
+classes, then the smallest, middle and largest size, or the **Legend values** chosen as for
+Proportional Symbols. Switching to another renderer keeps the
 setting unused, for when you switch back; a **Size** by expression, if set, wins over it. By
 command:
 
@@ -464,6 +469,25 @@ its `classes`. By command:
 ```text
 layer.orderClasses={"layer":"Hazard","values":["High","Medium","Low"]}
 layer.orderClasses={"layer":"Hazard","by":"name"}
+```
+
+**Roads by Type** draws a line layer of roads as a road map. The Symbology pane has the button when
+the layer has road types in a field `highway` (OpenStreetMap), `class` (Overture Maps) or `fclass`
+(Geofabrik); in a large layer it can take a moment to appear, as the features are looked at in the
+background. Reading the types shows its progress and can be cancelled. Each type gets its width and colour, the larger roads a casing, cycleways,
+paths and tracks dashes, and the more important road is drawn on top where two cross. `motorway_link`
+and the other links go with their road, as one legend entry. The palettes are **Classic**, **Quiet
+Greys** for roads that are only context, and **Night** for a dark basemap. Types it doesn't know are
+drawn as `<all other values>`, and a notice names them (of a layer read in place, those in the view).
+A width by field and expressions for the stroke's colour or width would draw over the classes, so they
+are removed, and a notice says so; Undo brings them back. The result is ordinary Unique Values: change
+a class's colour or width there, and its casing with **Strokes for**. It classes the types in the
+layer now; of a layer read in place, all types it knows. By command, `field` names another field with
+OpenStreetMap's values:
+
+```text
+layer.styleRoads={"layer":"Roads","palette":"quiet"}
+layer.styleRoads={"layer":"Streets","field":"road_type"}
 ```
 
 `value` names a Unique Values class, `index` a Graduated Colors class (0 is the lowest) and
@@ -985,7 +1009,11 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
 - **Weight** (Labeling pane › Position): where labels compete for a place, the heavier class's
   label wins, whatever its layer's place in the list, as QGIS's label priority (0 to 10, 5 to
   start with). Between equal weights the layer above wins, then the class listed first, then the
-  class's **Priority field**, then the bigger polygon, then the name whose box, with its line
+  class's **Priority field**. With **Try other places inside and around the polygon**, names that fit
+  inside go next, those with the least room to move first. RustGIS estimates that room from the
+  spread of the places it found inside at the chosen size, on one line if possible, otherwise on
+  two if stacking is on. Among ties and names that don't fit, the bigger polygon comes first.
+  With the option off, the bigger polygon still comes first. Next comes the name whose box, with its line
   breaks, is smaller, as more names fit that way (so for points and lines, which have no area;
   names sized by an expression go as the rows do, or the biggest would all come last); labels moved
   by hand still come before all of them. So the rivers' names can win over the towns' without moving
@@ -1569,7 +1597,7 @@ query, time window and display filters hide (a tile layer, such as a WMS map, ta
 masked with `"mask"` in `map.addTiles`, or in `service.add` for a layer added as map tiles, such
 as a WMS or WMTS layer);
 **Display Filters** show different features at different scales (a SQL condition per scale
-range); **Aggregation** draws points as hexagon or square bins coloured by count (the darkest for the most points a bin on the map holds),
+range); **Aggregation** draws points as hexagon or square bins coloured by count (the darkest for the most points a bin on the map holds; the Layers pane and layout legends show a bar of these colours),
 as a heat map, or near points as clusters.
 **Extrusion** raises polygons by a constant height or numeric field (in metres), multiplied by
 **Factor**, with **Face Culling**, **Lighting** and **Cast Shadow** controls. It draws in an

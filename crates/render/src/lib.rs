@@ -3149,30 +3149,12 @@ fn draw_fields(layer: &rustgis_map::Layer) -> Option<Vec<usize>> {
     }
     let ds = &layer.dataset;
     let mut used = vec![false; ds.fields.len()];
-    let mut names = vec![layer.renderer.field()];
     let mut expressions = layer.drawing_expressions(None, None, true);
     expressions.extend(layer.definition_query.as_deref());
-    if let Some(r) = &layer.marker_rotation {
-        names.push(Some(&r.field));
-    }
-    if let Some(size) = &layer.size_by {
-        names.push(Some(&size.field));
-    }
-    if let Some(time) = &layer.time {
-        names.push(Some(&time.field));
-    }
-    if let Some(extrusion) = &layer.extrusion {
-        names.extend([extrusion.field.as_deref(), extrusion.base_field.as_deref()]);
-    }
-    if let Some(weight) = layer.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref()) {
-        names.push(Some(weight));
-    }
-    for class in layer.labels.in_order().filter(|_| layer.labels.enabled) {
-        names.extend([Some(class.field.as_str()), class.guide.as_ref().and_then(|guide| guide.field.as_deref())]);
-        // The fields a callout's line starts at (#4558).
-        names.extend(class.callout_from.iter().flatten().map(|name| Some(name.as_str())));
-    }
-    for name in names.into_iter().flatten() {
+    let labels = layer.labels.in_order().filter(|_| layer.labels.enabled).flat_map(|class| class.named_fields());
+    // Heat weights can also name a column literally.
+    let weight = layer.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref());
+    for name in layer.named_fields().chain(labels).map(|f| f.name()).chain(weight) {
         if let Some(slot) = ds.field_index(name).and_then(|i| used.get_mut(i)) {
             *slot = true;
         }
@@ -3295,6 +3277,9 @@ struct Candidate {
     /// Its class's priority for its feature (#4826): compared only within its tier.
     /// [`Rank::NONE`] without one.
     rank: Rank,
+    /// Estimated area spanned by sampled inside positions, smallest first. Infinity when the name
+    /// has no such position or the class doesn't try alternatives (#4861).
+    room: f32,
     priority: f64,
     /// The area of its text's box, as its class breaks it into lines, or abbreviated or on one line
     /// where it is placed so along a line: among equal priorities, the
@@ -3578,6 +3563,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             tier: 0.0,
             rank: Rank::NONE,
             priority,
+            room: f32::INFINITY,
             box_area: 0.0,
             key,
             alternatives: Vec::new(),
@@ -3618,8 +3604,9 @@ fn tile_candidate(label: PlacedLabel, priority: f64, i: usize) -> Candidate {
 }
 
 /// The order labels are placed in: the heavier first, then the layer above and the class listed
-/// first, then the higher rank among a class's own labels (#4826), then the higher priority; a
-/// priority of no number last, not first (`total_cmp` puts NaN above everything). Among those still
+/// first, then the higher rank among a class's own labels (#4826), then the least room to move inside
+/// a polygon (#4861), then the higher priority. A priority of no number comes last
+/// (`total_cmp` puts NaN above everything). Among those still
 /// equal, as points' labels are, the smaller box, which leaves more room for others (#4826).
 fn placed_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     let rank = |p: f64| if p.is_nan() { f64::NEG_INFINITY } else { p };
@@ -3627,6 +3614,7 @@ fn placed_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
         .cmp(&a.weight)
         .then_with(|| b.tier.total_cmp(&a.tier))
         .then_with(|| b.rank.total_cmp(&a.rank))
+        .then_with(|| a.room.total_cmp(&b.room))
         .then_with(|| rank(b.priority).total_cmp(&rank(a.priority)))
         .then_with(|| a.box_area.total_cmp(&b.box_area))
 }
@@ -3908,6 +3896,12 @@ fn render_tilted(
     })
 }
 
+/// A vertex of a band's mesh in [`drape_terrain`]: its point on screen, in the band's picture, and
+/// its depth.
+type DrapeVertex = ((f64, f64), (f64, f64), f64);
+/// A triangle of [`drape_terrain`]: its depth, its band, and its cell × 2 + which half.
+type DrapeTriangle = (f64, u32, u32);
+
 /// Lays a tilted view's bands, drawn flat, over the ground's relief: each band as a grid of
 /// triangles raised to the ground's height and mapped from its picture, every band keeping to
 /// its own stretch of ground, all drawn far to near so nearer slopes hide what lies behind
@@ -3955,10 +3949,9 @@ fn drape_terrain(
     // settled mesh is fine (`terrain::settled_grid`), and corners copied into each triangle took
     // 112 bytes a triangle against 16 (13 MB against 8 with the grids, for a 1600 × 1100 export
     // at 160 cells).
-    type Vertex = ((f64, f64), (f64, f64), f64);
     let (pw, ph) = (f64::from(pm.width()), f64::from(pm.height()));
-    let mut grids: Vec<(usize, Vec<Option<Vertex>>, Vec<Option<u16>>)> = Vec::with_capacity(bands.len());
-    let mut tris: Vec<(f64, u32, u32)> = Vec::new();
+    let mut grids: Vec<(usize, Vec<Option<DrapeVertex>>, Vec<Option<u16>>)> = Vec::with_capacity(bands.len());
+    let mut tris: Vec<DrapeTriangle> = Vec::new();
     // A block diagram (#1914): each vertex's sides of the box it lies beyond, and the stretches of
     // the box's edge the ground cut to it ends at, for the walls.
     let block = ground.block(map);
@@ -3975,7 +3968,7 @@ fn drape_terrain(
         // Each vertex, and with a block, the sides of its box the vertex lies beyond, from the
         // same map point.
         let points = (nx + 1) * (ny + 1);
-        let mut grid: Vec<Option<Vertex>> = Vec::with_capacity(points);
+        let mut grid: Vec<Option<DrapeVertex>> = Vec::with_capacity(points);
         let mut codes: Vec<Option<u16>> = Vec::with_capacity(if block.is_some() { points } else { 0 });
         for (i, j) in (0..=ny).flat_map(|j| (0..=nx).map(move |i| (i, j))) {
             let (lx, ly) = (v.width * i as f64 / nx as f64, v.height * j as f64 / ny as f64);
@@ -5764,6 +5757,47 @@ const MAX_BAND_PX: f64 = 4096.0;
 fn band_view(view: &View, b: &rustgis_map::camera::Band) -> View {
     let ppp = view.pixels_per_point.min(MAX_BAND_PX / b.width.max(b.height).max(1.0));
     View { width: b.width, height: b.height, camera: b.camera, pixels_per_point: ppp, ..*view }
+}
+
+/// The bytes that drawing `view` of the map on the CPU holds beside its picture: a turned view's
+/// north-up picture of the box around it, or a tilted view's bands, one at a time (all of them on
+/// terrain, each with its mesh), and its mask of the pixels they gave a colour. Nothing for the globe, which turns and
+/// tilts as it draws. The layers' own needs aren't in it.
+pub fn beside_picture(map: &Map, view: &View) -> u64 {
+    let pixels = |view: &View| {
+        let (w, h) = view.pixel_size();
+        u64::from(w).saturating_mul(u64::from(h))
+    };
+    let mut view = *view;
+    view.camera.bearing = rustgis_map::camera::normalize_bearing(view.camera.bearing);
+    view.camera.pitch = rustgis_map::camera::normalize_pitch(view.camera.pitch);
+    if map.projection.is_globe() {
+        0
+    } else if view.camera.pitch != 0.0 {
+        let bands = view.camera.tilt_bands(view.width, view.height);
+        let terrain = map.view.terrain.is_some() && map.projection == rustgis_map::Projection::WebMercator;
+        let bands = bands.iter().map(|b| {
+            let band = band_view(&view, b);
+            pixels(&band).saturating_mul(4).saturating_add(if terrain { mesh_bytes(band.pixel_size()) } else { 0 })
+        });
+        let held = if terrain { bands.fold(0, u64::saturating_add) } else { bands.max().unwrap_or(0) };
+        pixels(&view).saturating_add(held)
+    } else if view.camera.bearing != 0.0 {
+        pixels(&turned_north(&view)).saturating_mul(4)
+    } else {
+        0
+    }
+}
+
+/// The bytes [`drape_terrain`] holds for the mesh of a band whose picture is `picture` pixels, over
+/// ground fine enough for the most cells: a vertex and its block code at each point, and the two
+/// triangles of each cell, in a list that grows by doubling.
+fn mesh_bytes(picture: (u32, u32)) -> u64 {
+    let (nx, ny) = terrain::settled_grid(picture, (None, None));
+    let points = (nx as u64 + 1) * (ny as u64 + 1);
+    let point = size_of::<Option<DrapeVertex>>() + size_of::<Option<u16>>();
+    // Two triangles per cell, with up to twice the space as the list doubles.
+    points * point as u64 + nx as u64 * ny as u64 * 4 * size_of::<DrapeTriangle>() as u64
 }
 
 /// Reads what a tilted view shows of the map's streamed layers, without waiting, as drawing it
@@ -9624,7 +9658,7 @@ fn draw_frame_attempt(
                     // out once (its path each way too), for the first that asks.
                     let mut screen_line: Option<Option<std::sync::Arc<line_labels::Line>>> = None;
                     let marker = if is_point { styler.symbol(row).size } else { 0.0 };
-                    // Bigger polygons get priority.
+                    // Bigger polygons win ties in room to move.
                     let area = match g {
                         Geometry::Polygon(_) => {
                             // (From the extent table on every frame of the per-row path, so the first frame and the later ones rank alike.)
@@ -9775,6 +9809,7 @@ fn draw_frame_attempt(
                         let mut squared = false;
                         // The forms whole inside its polygon at its first place (`LabelPlace::inside`).
                         let mut inside = 0;
+                        let mut move_room = f32::INFINITY;
                         // Whether a lock of this label needs a saved map anchor ([`LockCandidate`]).
                         let mut needs_anchor = false;
                         // Moved along its line, beside its place on that.
@@ -10251,6 +10286,20 @@ fn draw_frame_attempt(
                             // shown, and none for a label turned by its expression, whose box this
                             // isn't. A place not tried, or with none on the map for a lock to keep
                             // (past the globe's edge), keeps its slot.
+                            // Rank competing names by the spread of the centres that fit,
+                            // first as built, then stacked (#4861). Each form's offset is constant
+                            // across these places. Shrinking and going outside are fallbacks.
+                            // Only a streamed layer can have competitors outside this dataset.
+                            let rank_by_room =
+                                tries && turned.is_none() && lock.is_none() && (complete_source || ds_ptr.features.len() > 1);
+                            let mut centres = [Extent::EMPTY; 2];
+                            let mut include = |(x, y): (f32, f32), mask: u8| {
+                                for (form, bounds) in centres.iter_mut().enumerate() {
+                                    if mask & (1 << form) != 0 {
+                                        bounds.expand(Coord::new(f64::from(x), f64::from(y)));
+                                    }
+                                }
+                            };
                             let mut later = Vec::new();
                             if let Some(place) = locked_at.filter(|_| tries && locked_later) {
                                 // Locked there: the map place it was locked at, as the first is,
@@ -10367,6 +10416,9 @@ fn draw_frame_attempt(
                                             // doesn't break goes through its places in their order.)
                                             let breaks = may_stack && shapes.get(1).is_some_and(Option::is_some);
                                             let inside = if breaks { fits & (AS_BUILT | ON_TWO) } else { 0 };
+                                            if rank_by_room && place.x.is_finite() && place.y.is_finite() {
+                                                include(there, if breaks { inside } else { fits & AS_BUILT });
+                                            }
                                             let way = (fits & !AS_BUILT != 0).then_some(class.placement);
                                             LabelPlace { way, fits, inside, ..place }
                                         }));
@@ -10393,7 +10445,8 @@ fn draw_frame_attempt(
                                 let across = |side: f64| (side / ctx.view.camera.res) as f32 + 1.0;
                                 w * label_factor <= across(e.width()) && h * label_factor <= across(e.height())
                             };
-                            if let Some(two) = two.filter(|two| room((bw, bh)) || room(*two))
+                            if (rank_by_room || two.is_some())
+                                && (room((bw, bh)) || two.is_some_and(room))
                                 && let Some(rings) = ringed(search_origin.is_some_and(|(_, clip)| clip))
                             {
                                 let off = |(w, h)| class.placement.offset(w, h, marker, is_point);
@@ -10404,10 +10457,23 @@ fn draw_frame_attempt(
                                         area_labels::box_inside(rings, there, (w * label_factor, h * label_factor))
                                     })
                                 };
-                                let of = |at| (u8::from(holds(at, (bw, bh))) * AS_BUILT) | (u8::from(holds(at, two)) * ON_TWO);
+                                let mut of = |at| {
+                                    let fits = (u8::from(holds(at, (bw, bh))) * AS_BUILT)
+                                        | (u8::from(two.is_some_and(|size| holds(at, size))) * ON_TWO);
+                                    if rank_by_room && let Some(there) = to_shown(at) {
+                                        include(there, fits);
+                                    }
+                                    // Only a name that breaks prefers inside places to its usual order.
+                                    if two.is_some() { fits } else { 0 }
+                                };
                                 inside = of((px, py));
                                 // (With one place, its label point is the first.)
                                 own_inside = if first.is_some() && own { of((lx, ly)) } else { 0 };
+                            }
+                            if let Some(bounds) = centres.iter().find(|b| !b.is_empty()) {
+                                // Count one point of width and height at a single centre, so a
+                                // row of choices has more room than a single choice.
+                                move_room = ((bounds.width() + 1.0) * (bounds.height() + 1.0)) as f32;
                             }
                             // Each place on the map, while the lock is taken (never from a tilted
                             // view): it keeps the one it took.
@@ -10452,7 +10518,7 @@ fn draw_frame_attempt(
                         // Heavier classes first (#2803; labels moved by hand before all of them,
                         // so the others keep off them), then, among equals, layers above, the
                         // classes listed first (#732), then the class's own priority (#4826), then
-                        // bigger polygons, then the smaller box (`box_area`): a class (ci ≤
+                        // less room to move, bigger polygons, then the smaller box (`box_area`): a class (ci ≤
                         // MAX_LABEL_CLASSES, 1e9 each) never outweighs a layer (1e12), nor an area
                         // (≤ 1e8) a class. A line's repeats come after its label at the middle,
                         // nearest first (lines have no area), and share its rank: a line that ranks
@@ -10615,6 +10681,7 @@ fn draw_frame_attempt(
                                 weight,
                                 tier,
                                 rank,
+                                room: move_room,
                                 priority: pri - i as f64,
                                 box_area: if moved.is_some() || class.by.size.is_some() { 0.0 } else { box_area },
                                 key,
@@ -15347,6 +15414,8 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
             map.label_lock = None;
             map.label_lock_line_anchors.clear();
         }
+        // Its picture goes before the next one is made: an export plans for one ([`beside_picture`]).
+        drop(r);
         r = render_cpu(map, view, true, record, failed_source, env)?;
     }
     Some(r)
@@ -15364,14 +15433,6 @@ pub fn render_drawing(map: &mut Map, view: &View) -> Result<vector::Drawing, Str
     }
 }
 
-/// A map drawn as pixels, not recorded, placed on a recording for a drawing; refused when the
-/// recording can't be allocated, as an export too large to draw.
-fn pixels_on_recording(pixmap: &Pixmap) -> Result<Canvas, String> {
-    let mut c = Canvas::try_recording(pixmap.width(), pixmap.height()).ok_or_else(|| "the map is too large to draw".to_string())?;
-    c.draw_pixmap(0, 0, pixmap.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-    Ok(c)
-}
-
 /// Completes the recording, retaining a fatal source's identity through the pixel fallback.
 fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u64>) -> Result<vector::Drawing, String> {
     let (r, allocation_failed) = with_fallible_render_canvas(|| render_complete_recorded(map, view, failed_source));
@@ -15382,7 +15443,7 @@ fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u
     refuse_incomplete(map, (&r.partial, &r.pending_in_place), "drawing")?;
     let mut pm = match r.recorded {
         Some(c) => c,
-        None => pixels_on_recording(&r.pixmap)?,
+        None => Canvas::recording_of(r.pixmap).ok_or_else(|| "could not draw the map".to_string())?,
     };
     draw_labels(&mut pm, (&r.unplaced, &r.labels, &r.label_layers), map, view.pixels_per_point as f32);
     text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
@@ -16617,6 +16678,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            room: f32::INFINITY,
             box_area: 0.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
@@ -16677,6 +16739,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            room: f32::INFINITY,
             box_area: 0.0,
             key: (1, 0, 0, 0),
             way: None,
@@ -16732,6 +16795,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            room: f32::INFINITY,
             box_area: 0.0,
             key: (1, 0, 0, 0),
             way: None,
@@ -16772,6 +16836,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            room: f32::INFINITY,
             box_area: 0.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
@@ -16842,6 +16907,7 @@ mod tests {
                         tier: 0.0,
                         rank: Rank::NONE,
                         priority: -f64::from(i),
+                        room: f32::INFINITY,
                         box_area: 0.0,
                         key: (u32::MAX, i as u64, 0, 0),
                         alternatives,
@@ -20350,16 +20416,33 @@ mod tests {
         assert_eq!(result.err().as_deref(), Some("the map is too large to draw"));
     }
 
-    /// A drawing whose map came back as pixels refuses, rather than aborts, when the recording
-    /// it places them on can't be allocated.
+    /// A drawing whose map came back as pixels needs no second canvas of its size: an export plans
+    /// for one ([`beside_picture`]).
     #[test]
-    fn a_vector_map_export_refuses_a_failed_pixel_fallback() {
-        let pixmap = Pixmap::new(40, 30).unwrap();
-        crate::canvas::FAIL_SIDE.set(Some((40, 30)));
-        let refused = pixels_on_recording(&pixmap).err();
-        crate::canvas::FAIL_SIDE.set(None);
-        assert_eq!(refused.as_deref(), Some("the map is too large to draw"));
-        assert!(pixels_on_recording(&pixmap).is_ok_and(|c| c.is_recording()));
+    fn a_vector_map_export_keeps_one_canvas_for_a_pixel_fallback() {
+        let mut pixmap = Pixmap::new(40, 30).unwrap();
+        pixmap.pixels_mut()[45] = tiny_skia::ColorU8::from_rgba(200, 100, 50, 128).premultiply();
+        let (shown, at) = (pixmap.clone(), pixmap.data().as_ptr());
+        let c = Canvas::recording_of(pixmap).unwrap();
+        assert_eq!(c.pixmap().data().as_ptr(), at);
+        assert!(c.pixmap().pixels().iter().all(|p| p.alpha() == 0));
+        let (_, _, items) = c.into_drawing().unwrap().finish();
+        let [vector::Item::Image(image)] = &items[..] else { panic!("{} items", items.len()) };
+        assert_eq!(image.pixels.pixmap().unwrap().data(), shown.data());
+    }
+
+    /// A picture that can't be compressed is refused, not left out; one with nothing showing is an
+    /// empty drawing.
+    #[test]
+    fn a_vector_map_export_refuses_a_picture_it_cannot_compress() {
+        let mut shown = Pixmap::new(4, 3).unwrap();
+        shown.fill(tiny_skia::Color::BLACK);
+        crate::vector::FAIL_DEFLATE.set(true);
+        let refused = Canvas::recording_of(shown).is_none();
+        let blank = Canvas::recording_of(Pixmap::new(4, 3).unwrap());
+        crate::vector::FAIL_DEFLATE.set(false);
+        assert!(refused);
+        assert!(blank.unwrap().into_drawing().unwrap().finish().2.is_empty());
     }
 
     /// A sprite that failed to allocate keeps its key in the cache, so a layer picture records
@@ -24782,8 +24865,15 @@ mod tests {
         let base = Symbol { size: 10.0, ..Symbol::default_for(GeometryType::Point, 0) };
         let circle = LineMarkers { mark: LineMark::Marker(Marker::Circle), size: 10.0, ..LineMarkers::default() };
         if let Some(l) = m.layer_mut(id) {
-            l.renderer =
-                rustgis_map::Renderer::Proportional { field: "a".into(), base, min_size: 5.0, max_size: 40.0, min: 0.0, max: 100.0 };
+            l.renderer = rustgis_map::Renderer::Proportional {
+                field: "a".into(),
+                base,
+                min_size: 5.0,
+                max_size: 40.0,
+                min: 0.0,
+                max: 100.0,
+                legend_values: Vec::new(),
+            };
             l.line_strokes =
                 vec![LineStroke { color: Some(Rgba::rgb(255, 0, 0)), width: Some(0.0), markers: Some(circle), ..LineStroke::default() }];
         }

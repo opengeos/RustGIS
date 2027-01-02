@@ -2300,6 +2300,11 @@ mod tests {
         let known = || [text("01"), text("2"), text("B")];
         let list = json!({"flowValues": "01=with,1=against,2=against,b=both"});
         assert_eq!(said(known(), list), (vec![0, 1, 2], vec![], vec![]));
+        // Text that only equals a listed code as a number isn't that code; a number is.
+        let list = json!({"flowValues": "01=with,2=against,3=with", "unknownFlow": "left out"});
+        assert_eq!(said([text("01"), text("2"), text("3")], list.clone()).0, [0, 1, 2]);
+        assert_eq!(said([text("01"), text("2.0"), text("3")], list.clone()).0, [0]);
+        assert_eq!(said([Value::Int(1), Value::Float(2.0), Value::Int(3)], list).0, [0, 1, 2]);
         let (rows, notes, losses) = said([Value::Null, Value::Null, Value::Null], json!({"direction": "connected"}));
         assert_eq!(rows, [0, 1, 2]);
         assert_eq!(notes, ["Trace Network: a connected trace goes both ways, so the flow in flow wasn't used"]);
@@ -2309,9 +2314,13 @@ mod tests {
     #[test]
     fn trace_network_refuses_a_flow_it_cannot_read() {
         let all = || pipes([Value::Int(1), Value::Int(2), Value::Int(0)]);
+        let listed = |n: usize| (1..=n).map(|i| format!("{i}=with")).collect::<Vec<_>>().join(",");
+        assert!(traced(all(), 0., json!({"flowField": "flow", "flowValues": listed(200)})).is_ok());
         for (more, why) in [
             (json!({"flowField": "nope"}), "no field named 'nope'"),
             (json!({"flowValues": "1=with"}), "Flow Values needs a Flow Field"),
+            (json!({"unknownFlow": "left out"}), "Unknown Flow needs a Flow Field"),
+            (json!({"flowField": "flow", "flowValues": listed(201)}), "Flow Values takes at most 200 entries"),
             (json!({"flowValues": {"1": "with"}}), "Flow Values must be text"),
             (json!({"flowField": "flow", "flowValues": {"1": "with", "2": "against"}}), "Flow Values must be text"),
             (json!({"flowField": "flow", "flowValues": "1"}), "entries such as 1=with, not '1'"),

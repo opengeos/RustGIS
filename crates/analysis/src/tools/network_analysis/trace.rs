@@ -23,6 +23,9 @@ const BOTH_WAYS: u8 = WITH | AGAINST;
 /// What to do with the lines whose flow direction isn't known.
 pub(in crate::tools) const UNKNOWN_FLOW: &[&str] = &["both ways", "left out"];
 
+/// The most entries Flow Values takes: each is compared with the others, and with every line's value.
+const MOST_VALUES: usize = 200;
+
 /// Which way each line flows, by a field of the network.
 struct Flow<'a> {
     ds: &'a Dataset,
@@ -69,14 +72,20 @@ impl<'a> Flow<'a> {
             if values.iter().any(|(listed, _)| listed.eq_ignore_ascii_case(value)) {
                 return Err(format!("{TOOL}: Flow Values lists '{value}' more than once"));
             }
+            if values.len() == MOST_VALUES {
+                return Err(format!("{TOOL}: Flow Values takes at most {MOST_VALUES} entries"));
+            }
             values.push((value.to_string(), ways));
         }
         let name = s(p, "flowField").trim();
         if name.is_empty() {
-            return match values.is_empty() {
-                true => Ok(None),
-                false => Err(format!("{TOOL}: Flow Values needs a Flow Field")),
-            };
+            if !values.is_empty() {
+                return Err(format!("{TOOL}: Flow Values needs a Flow Field"));
+            }
+            if unknown != BOTH_WAYS {
+                return Err(format!("{TOOL}: Unknown Flow needs a Flow Field"));
+            }
+            return Ok(None);
         }
         let field =
             ds.field_index(name).ok_or_else(|| ErrorCode::FieldNotFound.message(format!("'{}' has no field named '{name}'", ds.name)))?;
@@ -117,10 +126,10 @@ impl<'a> Flow<'a> {
             // A line closed both ways, which a road can be, says nothing about its flow.
             return way_of(value).filter(|&ways| ways != 0);
         }
-        // The text as written wins over an equal number: "01" and "1" can be two codes.
+        // Text is a code as written, since "01" and "1" can be two; a number is its value.
         let written = self.values.iter().find(|(listed, _)| !text.is_empty() && listed.eq_ignore_ascii_case(text));
         let listed = written.or_else(|| {
-            let number = value.as_f64()?;
+            let number = if matches!(value, ValueRef::Text(_)) { None } else { value.as_f64() }?;
             self.values.iter().find(|(listed, _)| listed.parse() == Ok(number))
         });
         listed.and_then(|&(_, ways)| ways)

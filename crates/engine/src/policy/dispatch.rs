@@ -262,8 +262,8 @@ impl Session {
         let original_params = params;
         // Zooms without params (the ribbon's Full Extent and Zoom To Layer), label commands, Paste
         // Symbology, Suggest Visibility Ranges, tasks, notebooks, Feature Cache's fills, Prepare
-        // Plugin Environment and summaries and trends over time and a STAC search with null params
-        // read as `{}`; other reads still need an object.
+        // Plugin Environment and summaries and trends over time, a STAC search or collection list and
+        // Check Map Colors with null params read as `{}`; other reads still need an object.
         let null_as_empty = crate::cmd::shown::COMMANDS.contains(&command)
             || matches!(
                 command,
@@ -280,6 +280,8 @@ impl Session {
                     | "cube.reduce"
                     | "cube.trend"
                     | "stac.search"
+                    | "stac.collections"
+                    | "map.checkColors"
             );
         let mut params = if null_as_empty && params.is_null() {
             Default::default()
@@ -312,6 +314,8 @@ impl Session {
                 | "raster.scaled"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
+                | "layer.styleRoads"
+                | "map.checkColors"
                 | "analysis.route"
                 | "analysis.simulate"
                 | "style.apply"
@@ -1796,6 +1800,13 @@ impl Session {
             s.resume(c, |s| s.run_plugin(op))?
         })
     }
+    /// Whether the executing command was admitted with a file effect. A raster job captures
+    /// this before leaving the command so a later memory decision cannot add that effect.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn admitted_file_effect(&self, command: &str) -> bool {
+        self.policy.nodes.last().is_some_and(|node| node.id() == command && node.effects.contains(super::Effect::Files))
+    }
+
     /// Applies the engine decision to non-command plugin host capabilities.
     pub(crate) fn host_effect(&self, effects: super::Effects, what: &'static str) -> Result<(), String> {
         let node = Node {

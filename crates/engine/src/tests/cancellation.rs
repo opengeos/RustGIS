@@ -586,6 +586,10 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         let base = super::stac_catalog(100_000);
         read(&s, "stac.search", &json!({"url": format!("{base}/v1"), "intersects": shape, "buffer": 50}));
         read(&s, "stac.search", &json!({"url": format!("{base}/c/catalog.json")}));
+        // Its list of collections and an item's asset to add are asked for on it too (#6402).
+        read(&s, "stac.collections", &json!({"url": format!("{base}/c/catalog.json")}));
+        let item = json!({"type": "Feature", "id": "a", "geometry": null, "properties": {}, "links": [], "assets": {"d": {"href": "https://data.example.com/d.geojson", "roles": ["data"]}}});
+        read(&s, "stac.addAsset", &json!({"item": item}));
     }
     // A warp of a raster through its control points is made ahead on a thread, a Cancel reaching its rows.
     read(
@@ -822,6 +826,19 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     // Automatic size bounds scan the numeric field on that queue too.
     s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "field": "name"})).unwrap();
     read(&s, "layer.sizeBy", &json!({"layer": "Cities", "field": "pop_max"}));
+    // The road types of a layer are read from every feature (#6288).
+    {
+        use rustgis_data::{Coord, Dataset, Field, FieldType, GeometryType};
+        let mut roads = Session::new(s.project.clone());
+        let mut ds = Dataset::new("roads", GeometryType::Polyline, vec![Field::new("highway", FieldType::Text)]);
+        for i in 0..5_000 {
+            let y = f64::from(i) / 100.0;
+            let line = rustgis_data::Geometry::Line(vec![vec![Coord::new(0.0, y), Coord::new(1.0, y)]]);
+            ds.push(Some(line), vec![rustgis_data::Value::Text(if i % 2 == 0 { "primary" } else { "path" }.into())]);
+        }
+        roads.map_mut().add_dataset(ds);
+        read(&roads, "layer.styleRoads", &json!({"layer": "roads"}));
+    }
     // A Zarr variable summarised over its dates, a slice at a time (#2008).
     {
         let _cache = super::zarr_cache_lock();
@@ -1076,6 +1093,12 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     s.run("layer.addData", &json!({"path": out("towns.shp"), "name": "towns in place", "stream": true})).unwrap();
     read(&s, "layer.loadAll", &json!({"layer": "towns in place"}));
     read(&s, "labels.convert", &json!({"layer": "towns in place"}));
+    // The colours of a layer's classes, and which of its polygons touch.
+    {
+        let mut land = Session::new(s.project.clone());
+        land.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent", "ramp": "Ember"})).unwrap();
+        read(&land, "map.checkColors", &json!({"layer": "Countries"}));
+    }
     // The same on a layer held in memory: its labels are placed on the thread too.
     read(&s, "labels.convert", &json!({"layer": "Cities"}));
     // The report draws the same frame, and reads nothing it doesn't count.
