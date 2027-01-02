@@ -3170,33 +3170,9 @@ impl RustGisApp {
             rustgis_engine::cmd::raster::use_default_style(&mut self.session, d);
         }
         self.ui.raster_defaults_saved = self.session.raster_defaults_chosen;
-        // The recent projects, the recent and favourite coordinate systems and what is saved by name.
-        // Before the favourite arrangement, which may name a saved one.
+        // The recent projects, the recent and favourite coordinate systems and what is saved by name,
+        // with the favourite arrangement, which may name a saved one.
         startlists::load(&mut self);
-        // The favourite arrangement of publication layouts; one no longer valid is passed over,
-        // said, and classic used.
-        if let Some(text) = self.services.load_pref.as_ref().and_then(|load| load(LAYOUT_FAVOURITE_PREF)) {
-            let saved = &self.session.layout_arrangements;
-            let read = serde_json::from_str::<Value>(&text)
-                .map_err(|e| e.to_string())
-                .and_then(|v| rustgis_engine::cmd::layout::parse_arrangement(&v, saved).map(|_| v));
-            match read {
-                // A saved null is the default, named.
-                Ok(v) if v.is_null() => self.session.layout_favourite = Value::String("classic".into()),
-                Ok(v) => self.session.layout_favourite = v,
-                Err(why) => {
-                    self.session.layout_favourite = Value::String("classic".into());
-                    self.session.notify(
-                        crate::i18n::fmt(
-                            "The saved favourite arrangement of publication layouts can't be used ({why}), so \"classic\" is used.",
-                            &[("why", &why)],
-                        ),
-                        false,
-                    );
-                }
-            }
-        }
-        self.ui.layout_favourite_saved = self.session.layout_favourite.clone();
         self.forms.distance_units = self
             .services
             .load_pref
@@ -3284,6 +3260,33 @@ impl RustGisApp {
             }
         }
         self.ui.layout_arrangements_saved = self.session.layout_arrangements.clone();
+    }
+
+    /// Takes the favourite arrangement of publication layouts from its preference, after those saved by
+    /// name, which it may name; one no longer valid is passed over, said, and classic used.
+    fn read_layout_favourite(&mut self, stored: Option<&str>) {
+        if let Some(text) = stored {
+            let saved = &self.session.layout_arrangements;
+            let read = serde_json::from_str::<Value>(text)
+                .map_err(|e| e.to_string())
+                .and_then(|v| rustgis_engine::cmd::layout::parse_arrangement(&v, saved).map(|_| v));
+            match read {
+                // A saved null is the default, named.
+                Ok(v) if v.is_null() => self.session.layout_favourite = Value::String("classic".into()),
+                Ok(v) => self.session.layout_favourite = v,
+                Err(why) => {
+                    self.session.layout_favourite = Value::String("classic".into());
+                    self.session.notify(
+                        crate::i18n::fmt(
+                            "The saved favourite arrangement of publication layouts can't be used ({why}), so \"classic\" is used.",
+                            &[("why", &why)],
+                        ),
+                        false,
+                    );
+                }
+            }
+        }
+        self.ui.layout_favourite_saved = self.session.layout_favourite.clone();
     }
 
     /// Takes the relief presets saved by name (#3150) from their preference: those this version can't
@@ -7426,6 +7429,7 @@ impl RustGisApp {
             return;
         }
         self.ui.layout_favourite_saved = self.session.layout_favourite.clone();
+        self.ui.start_lists.choose_favourite();
         if let Some(save) = &self.services.save_pref {
             save(LAYOUT_FAVOURITE_PREF, &self.session.layout_favourite.to_string());
         }

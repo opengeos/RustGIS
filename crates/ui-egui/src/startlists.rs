@@ -2,10 +2,12 @@
 //! recent and favourite coordinate systems, and the layout arrangements and relief presets saved by
 //! name. When the preferences can't be read at the start, which isn't the same as none saved, none of
 //! them is saved until a later read works, so what is stored is never written over by the short list
-//! of this session. What was added here meanwhile is then added to what is stored (#6573).
+//! of this session. The favourite arrangement, which may name a saved one, is read with them. What was added here meanwhile is then added to what is stored (#6573).
 
 use crate::sourcespane::{BUSY_RETRY, Retry, read_pref};
 use crate::{RustGisApp, Services, backstage, crsexplorer, crspicker};
+use rustgis_engine::cmd::relief_presets::same;
+use serde_json::{Map, Value};
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -15,6 +17,8 @@ pub(crate) struct State {
     retry: Retry,
     /// The recent coordinate systems were cleared meanwhile: those stored go too.
     recent_crs_cleared: bool,
+    /// A favourite arrangement was chosen meanwhile: it stays, whatever is stored.
+    favourite_chosen: bool,
 }
 
 impl State {
@@ -26,6 +30,11 @@ impl State {
     pub(crate) fn forget_recent_crs(&mut self) {
         self.recent_crs_cleared = self.waiting;
     }
+
+    /// A favourite arrangement was chosen: the one still to be read doesn't take its place.
+    pub(crate) fn choose_favourite(&mut self) {
+        self.favourite_chosen = self.waiting;
+    }
 }
 
 /// The lists as they are stored.
@@ -34,6 +43,7 @@ struct Stored {
     recent_crs: Option<String>,
     favorite_crs: Option<String>,
     arrangements: Option<String>,
+    favourite: Option<String>,
     relief_presets: Option<String>,
 }
 
@@ -45,6 +55,7 @@ impl Stored {
             recent_crs: read_pref(services, crspicker::RECENT_PREF)?,
             favorite_crs: read_pref(services, crsexplorer::FAVORITES_PREF)?,
             arrangements: read_pref(services, crate::LAYOUT_ARRANGEMENTS_PREF)?,
+            favourite: read_pref(services, crate::LAYOUT_FAVOURITE_PREF)?,
             relief_presets: read_pref(services, crate::RELIEF_PRESETS_PREF)?,
         })
     }
@@ -60,6 +71,7 @@ pub(crate) fn load(app: &mut RustGisApp) {
             app.ui.recent_crs = crspicker::from_pref(stored.recent_crs.as_deref().unwrap_or_default());
             app.ui.favorite_crs = crspicker::from_pref(stored.favorite_crs.as_deref().unwrap_or_default());
             app.read_layout_arrangements(stored.arrangements.as_deref());
+            app.read_layout_favourite(stored.favourite.as_deref());
             app.read_relief_presets(stored.relief_presets.as_deref());
         }
         Err(_) => {
@@ -119,21 +131,61 @@ fn merge(app: &mut RustGisApp, stored: &Stored) {
         app.save_start_list(crsexplorer::FAVORITES_PREF, &app.ui.favorite_crs.join("\n"));
     }
 
-    // One saved here replaces one stored under the same name but for case, as saving it does.
     let added = std::mem::take(&mut app.session.layout_arrangements);
     app.read_layout_arrangements(stored.arrangements.as_deref());
-    add_named(&mut app.session.layout_arrangements, added);
+    let most = rustgis_engine::cmd::layout::MAX_SAVED_ARRANGEMENTS;
+    let (arrangements, left_out) = add_named(app.session.layout_arrangements.clone(), &app.ui.layout_arrangements_unread, &added, most);
+    app.session.layout_arrangements = arrangements;
+    if state.favourite_chosen || app.session.layout_favourite != app.ui.layout_favourite_saved {
+        // A favourite named after one left out keeps its corners, as when it is removed.
+        let favourite = app.session.layout_favourite.as_str().map(str::trim);
+        if let Some((_, corners)) = added.iter().find(|(name, _)| left_out.contains(name) && favourite.is_some_and(|f| same(f, name))) {
+            app.session.layout_favourite = corners.clone();
+        }
+    } else {
+        app.read_layout_favourite(stored.favourite.as_deref());
+    }
+    if !left_out.is_empty() {
+        app.session.warn(crate::i18n::fmt(
+            "Arrangements of publication layouts saved while the settings couldn't be read aren't kept, as their name is taken or {limit} are saved already: {names}. Save them again under another name, or remove one first.",
+            &[("names", &left_out.join(", ")), ("limit", &most.to_string())],
+        ));
+    }
+
     let added = std::mem::take(&mut app.session.relief_presets);
     app.read_relief_presets(stored.relief_presets.as_deref());
-    add_named(&mut app.session.relief_presets, added);
+    let most = rustgis_engine::cmd::relief_presets::MAX_SAVED;
+    let (presets, left_out) = add_named(app.session.relief_presets.clone(), &app.session.relief_presets_unread, &added, most);
+    app.session.relief_presets = presets;
+    if !left_out.is_empty() {
+        app.session.warn(crate::i18n::fmt(
+            "Relief presets saved while the settings couldn't be read aren't kept, as their name is taken or {limit} are saved already: {names}. Save them again under another name, or remove one first.",
+            &[("names", &left_out.join(", ")), ("limit", &most.to_string())],
+        ));
+    }
 }
 
-/// Adds `added` to `named`, in the place of those under the same names but for case.
-fn add_named(named: &mut serde_json::Map<String, serde_json::Value>, added: serde_json::Map<String, serde_json::Value>) {
+/// `kept`, as it is stored, with `added`, and the names left out: another is stored under the name
+/// (among `passed` too, those this version can't use), or `most` are stored already. What is stored
+/// stays: whoever saved the other didn't know of it, as it couldn't be read.
+fn add_named(
+    mut kept: Map<String, Value>,
+    passed: &Map<String, Value>,
+    added: &Map<String, Value>,
+    most: usize,
+) -> (Map<String, Value>, Vec<String>) {
+    let mut left_out = Vec::new();
     for (name, value) in added {
-        named.retain(|kept, _| kept.to_lowercase() != name.to_lowercase());
-        named.insert(name, value);
+        match kept.iter().chain(passed).find(|(stored, _)| same(stored, name)) {
+            // The same one, saved again.
+            Some((_, stored)) if stored == value => {}
+            None if kept.len() < most => {
+                kept.insert(name.clone(), value.clone());
+            }
+            _ => left_out.push(name.clone()),
+        }
     }
+    (kept, left_out)
 }
 
 /// As the app closes: lists still to be read are tried once more, whatever their delay. What was added
@@ -160,7 +212,7 @@ pub(crate) fn save_at_exit(app: &mut RustGisApp) {
         log::warn!("some settings changed in this session weren't saved: {why}");
         app.session.warn(crate::i18n::fmt(
             "Some settings changed in this session weren't saved as RustGIS closed: {why}.",
-            &[("why", crate::tl!("the saved ones couldn't be read"))],
+            &[("why", crate::tl_raw!("the saved ones couldn't be read"))],
         ));
     }
 }
@@ -178,7 +230,7 @@ impl RustGisApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     use std::rc::Rc;
@@ -192,6 +244,8 @@ mod tests {
     struct File {
         stored: Rc<RefCell<BTreeMap<String, String>>>,
         unreadable: Rc<Cell<bool>>,
+        /// Unreadable for `read_pref` alone.
+        list_unreadable: Rc<Cell<bool>>,
         saves: Rc<Cell<usize>>,
     }
 
@@ -216,7 +270,11 @@ mod tests {
             RustGisApp::with_sample().with_services(Services {
                 load_pref: Some(Box::new(move |key| (!load.unreadable.get()).then(|| load.stored.borrow().get(key).cloned()).flatten())),
                 read_pref: Some(Box::new(move |key| {
-                    if read.unreadable.get() { Err("held open".into()) } else { Ok(read.stored.borrow().get(key).cloned()) }
+                    if read.unreadable.get() || read.list_unreadable.get() {
+                        Err("held open".into())
+                    } else {
+                        Ok(read.stored.borrow().get(key).cloned())
+                    }
                 })),
                 save_pref: Some(Box::new(move |key, value| {
                     save.saves.set(save.saves.get() + 1);
@@ -291,6 +349,86 @@ mod tests {
         // From here a list is saved as it changes.
         app.toggle_favorite_crs("EPSG:3035");
         assert_eq!(file.get(crsexplorer::FAVORITES_PREF), "EPSG:4326\nEPSG:2154");
+    }
+
+    /// A favourite naming a saved arrangement isn't given up while those can't be read, and one chosen
+    /// meanwhile stays.
+    #[test]
+    fn the_favourite_waits_for_the_saved_arrangements() {
+        for (chosen, want) in [(&[][..], json!("Mine")), (&["mirrored"], json!("mirrored")), (&["mirrored", "classic"], json!("classic"))] {
+            let file = File::stored();
+            file.stored.borrow_mut().insert(crate::LAYOUT_FAVOURITE_PREF.into(), json!("Mine").to_string());
+            // Only the reads that tell a failure fail: the next one, of the same file, works.
+            file.list_unreadable.set(true);
+            let mut app = file.start();
+            assert!(app.ui.start_lists.waiting());
+            assert!(!app.session.notices.iter().any(|n| n.text.contains("favourite")), "not said to be unusable");
+            for name in chosen {
+                app.run("layout.arrangement", json!({"favourite": name})).unwrap();
+                app.save_layout_favourite();
+            }
+            file.list_unreadable.set(false);
+            frame(&mut app);
+            assert_eq!(app.session.layout_favourite, want);
+            assert_eq!(file.get(crate::LAYOUT_FAVOURITE_PREF), want.to_string());
+        }
+    }
+
+    /// What was saved by name meanwhile never takes the place of what is stored, nor goes past the
+    /// limits; what isn't kept is said, and a favourite named after it keeps its corners.
+    #[test]
+    fn names_taken_and_full_lists_keep_what_is_stored() {
+        use rustgis_engine::cmd::{layout::MAX_SAVED_ARRANGEMENTS, relief_presets::MAX_SAVED};
+        let all = |n: usize, value: &Value| Value::Object((0..n).map(|i| (format!("s{i:02}"), value.clone())).collect()).to_string();
+        let said = |app: &RustGisApp, name: &str| {
+            app.session.notices.iter().filter(|n| n.text.contains("aren't kept") && n.text.contains(name)).count()
+        };
+
+        // Full lists.
+        let file = File::stored();
+        file.stored.borrow_mut().extend([
+            (crate::LAYOUT_ARRANGEMENTS_PREF.to_string(), all(MAX_SAVED_ARRANGEMENTS, &corners("top-left", "top-right"))),
+            (crate::RELIEF_PRESETS_PREF.to_string(), all(MAX_SAVED, &json!({"altitude": 30}))),
+        ]);
+        let before = file.stored.borrow().clone();
+        file.unreadable.set(true);
+        let mut app = file.start();
+        add_to_each(&mut app);
+        app.run("layout.arrangement", json!({"favourite": "Poster"})).unwrap();
+        file.unreadable.set(false);
+        frame(&mut app);
+        assert_eq!(app.session.layout_arrangements.len(), MAX_SAVED_ARRANGEMENTS);
+        assert_eq!(app.session.relief_presets.len(), MAX_SAVED);
+        assert_eq!((said(&app, "Poster"), said(&app, "Jura")), (1, 1));
+        assert_eq!(app.session.layout_favourite, corners("top-right", "top-left"));
+        for key in [crate::LAYOUT_ARRANGEMENTS_PREF, crate::RELIEF_PRESETS_PREF] {
+            assert_eq!(file.get(key), before[key], "{key}");
+        }
+
+        // Names taken, one by a preset this version can't use.
+        let file = File::stored();
+        let before = file.stored.borrow().clone();
+        file.unreadable.set(true);
+        let mut app = file.start();
+        app.run("layout.arrangement", json!({"save": "mine", "arrangement": corners("top-right", "top-left")})).unwrap();
+        app.run("layout.arrangement", json!({"save": "Newer", "arrangement": "mirrored"})).unwrap();
+        app.session.relief_presets.insert("alps".into(), json!({"altitude": 50}));
+        app.session.relief_presets.insert("Newer".into(), json!({"altitude": 60}));
+        file.unreadable.set(false);
+        frame(&mut app);
+        assert_eq!((said(&app, "mine"), said(&app, "alps"), said(&app, "Newer")), (1, 1, 2));
+        for key in [crate::LAYOUT_ARRANGEMENTS_PREF, crate::RELIEF_PRESETS_PREF] {
+            assert_eq!(file.get(key), before[key], "{key}");
+        }
+
+        // The very same ones, saved again: nothing to say.
+        let file = File::stored();
+        file.unreadable.set(true);
+        let mut app = file.start();
+        app.run("layout.arrangement", json!({"save": "Mine", "arrangement": corners("top-left", "top-right")})).unwrap();
+        file.unreadable.set(false);
+        frame(&mut app);
+        assert_eq!(said(&app, ""), 0);
     }
 
     /// With nothing added, the lists are only read.
