@@ -725,6 +725,46 @@ fn postgis_add_database_counts_the_tables_without_geometry_live() {
     assert_eq!(said_non_spatial(&mut s, &url, Some(&sites)), []);
 }
 
+/// The partitions of a table the user can't read are counted, as nothing else stands for them, and
+/// those of one they can read aren't.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database in RUSTGIS_TEST_POSTGIS whose user may make roles"]
+fn postgis_partitions_of_an_unreadable_table_are_counted_live() {
+    struct Role(postgres::Client, String);
+    impl Drop for Role {
+        fn drop(&mut self) {
+            let _ = self.0.batch_execute(&format!("DROP OWNED BY {0}; DROP ROLE {0}", self.1));
+        }
+    }
+    let Some(mut live) = ExportDb::open(&["role_sites", "role_parts"]) else { return };
+    let [sites, parts] = [0, 1].map(|i| format!("public.{}", live.tables[i]));
+    let name = format!("rustgis_reader_{}", std::process::id());
+    let mut role = Role(postgres::Client::connect(&live.url, postgres::NoTls).unwrap(), name.clone());
+    role.0.batch_execute(&format!("CREATE ROLE {name}")).unwrap();
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {sites} (id int PRIMARY KEY, geom geometry(Point, 4326));
+             INSERT INTO {sites} VALUES (1, ST_SetSRID(ST_MakePoint(5, 6), 4326));
+             CREATE TABLE {parts} (id int) PARTITION BY RANGE (id);
+             CREATE TABLE {parts}_a PARTITION OF {parts} FOR VALUES FROM (0) TO (9);
+             CREATE TABLE {parts}_b PARTITION OF {parts} FOR VALUES FROM (9) TO (19);
+             GRANT SELECT ON {sites}, {parts}_a, {parts}_b TO {name};"
+        ))
+        .unwrap();
+    let url = if live.url.contains("://") {
+        let sep = if live.url.contains('?') { '&' } else { '?' };
+        format!("{}{sep}options=-c%20role%3D{name}", live.url)
+    } else {
+        format!("{} options='-c role={name}'", live.url)
+    };
+    let mut s = crate::common::new_session(Project::default());
+    let counts = |s: &mut Session| said_non_spatial(s, &url, None).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+    assert_eq!(counts(&mut s), [2]);
+    live.db.batch_execute(&format!("GRANT SELECT ON {parts} TO {name}")).unwrap();
+    assert_eq!(counts(&mut s), [1]);
+}
+
 /// A shape edit must not replace a stored curve type with the segments drawn on the map (#6167).
 /// Exercise the command path in the live PostGIS job, including an attribute-only save.
 #[cfg(not(target_arch = "wasm32"))]

@@ -1970,17 +1970,21 @@ mod tests {
         let super::super::duckdb::Database::Mysql(address) = super::super::duckdb::Database::parse(&given) else {
             panic!("not a connection")
         };
+        // The connection RustGIS reads by only reads.
         let conn = connect(&address, true).unwrap_or_else(|e| panic!("{e}"));
-        let run = |sql: String| conn.with(|c| c.query_drop(sql.as_str())).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let cfg = config(&address).unwrap_or_else(|e| panic!("{e}"));
+        let password = super::super::duckdb::remembered_password(&address);
+        let (writer, _) = connect_tls(&cfg, password.as_deref(), Duration::from_secs(60)).unwrap_or_else(|e| panic!("{e}"));
         let name = format!("rustgis_others_{}", std::process::id());
-        struct Dropped<'a>(&'a Conn, &'a str);
-        impl Drop for Dropped<'_> {
+        struct Dropped(mysql::Conn, String);
+        impl Drop for Dropped {
             fn drop(&mut self) {
-                let _ = self.0.with(|c| c.query_drop(format!("DROP VIEW IF EXISTS {}_view", self.1)));
-                let _ = self.0.with(|c| c.query_drop(format!("DROP TABLE IF EXISTS {0}_sites, {0}_plain", self.1)));
+                let _ = self.0.query_drop(format!("DROP VIEW IF EXISTS {}_view", self.1));
+                let _ = self.0.query_drop(format!("DROP TABLE IF EXISTS {0}_sites, {0}_plain", self.1));
             }
         }
-        let _dropped = Dropped(&conn, &name);
+        let mut made = Dropped(writer, name.clone());
+        let mut run = |sql: String| made.0.query_drop(sql.as_str()).unwrap_or_else(|e| panic!("{sql}: {e}"));
         let count = || non_spatial(&conn).unwrap_or_else(|e| panic!("{e}")).unwrap();
         let before = count();
         run(format!("CREATE TABLE {name}_sites (id INT PRIMARY KEY, geom POINT)"));

@@ -9391,7 +9391,14 @@ fn say_non_spatial(s: &mut Session, path: &str, tables: Option<usize>) {
                 [("path", path.to_string().into()), ("n", n.to_string().into())],
             ),
         ),
-        None => s.notify(format!("{path}: tables and views without a geometry column aren't added, and couldn't be counted"), false),
+        // Not a loss: there may be none.
+        None => s.notify_text(
+            NoticeText::format(
+                "{path}: tables and views without a geometry column aren't added, and couldn't be counted",
+                [("path", path.to_string().into())],
+            ),
+            false,
+        ),
     }
 }
 

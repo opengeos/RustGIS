@@ -1663,12 +1663,14 @@ pub fn tables(conn: &Conn) -> Result<Vec<Table>> {
 
 /// How many tables and views [`tables`] has nothing of, as they have no geometry or geography
 /// column: those the user may read, without the system's, an extension's (as `spatial_ref_sys`) and
-/// the partitions of a table counted itself. `None` when the catalog takes too long to say.
+/// the partitions of a table the user may read, which is counted itself. `None` when the catalog takes too long to say.
 pub fn non_spatial(conn: &Conn) -> Result<Option<usize>> {
     let sql = "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-               WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition \
+               WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') \
                AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' \
                AND has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT') \
+               AND NOT (c.relispartition AND EXISTS (SELECT 1 FROM pg_inherits i JOIN pg_class p ON p.oid = i.inhparent \
+               WHERE i.inhrelid = c.oid AND has_schema_privilege(p.relnamespace, 'USAGE') AND has_table_privilege(p.oid, 'SELECT'))) \
                AND NOT EXISTS (SELECT 1 FROM pg_depend d \
                WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e') \
                AND NOT EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
