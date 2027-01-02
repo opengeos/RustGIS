@@ -257,7 +257,7 @@ fn content(app: &mut RustGisApp, draft: &mut Draft, ui: &mut egui::Ui) {
             ui.end_row();
             for r in &rows {
                 let edit = draft.rows.entry(r.instance).or_default();
-                let ready = edit.ready(r);
+                let mut ready = edit.ready(r);
                 // Ticked where Apply would change the layer.
                 let changes = !matches!(ready, Ready::Same);
                 let mut on = changes && !edit.skip;
@@ -265,6 +265,7 @@ fn content(app: &mut RustGisApp, draft: &mut Draft, ui: &mut egui::Ui) {
                 if tick.changed() {
                     edit.skip = !on;
                 }
+                let mut typed = false;
                 for (cell, now, head, key) in [(&mut edit.min, r.min, 1, "min"), (&mut edit.max, r.max, 2, "max")] {
                     let mut text = cell.text.clone().unwrap_or_else(|| shown(now));
                     let id = egui::Id::unique(("scale_range", r.instance, key));
@@ -283,7 +284,13 @@ fn content(app: &mut RustGisApp, draft: &mut Draft, ui: &mut egui::Ui) {
                         let own = text.trim() == shown(now);
                         *cell = if own { Cell::default() } else { Cell { text: Some(text), typed: true } };
                         edit.skip = false;
+                        typed = true;
                     }
+                }
+                // Apply, pressed in this same frame, sets what the boxes now show.
+                if typed {
+                    ready = edit.ready(r);
+                    on = !matches!(ready, Ready::Same);
                 }
                 let said = match &ready {
                     Ready::Wrong(why) => egui::RichText::new(why).color(t.red),
@@ -528,6 +535,19 @@ mod tests {
         assert_eq!((text(&h, "Meanwhile Out Beyond").as_str(), tick(&h, "Meanwhile")), ("1:2,000", (false, false)));
         h.get_by_label("Its range changed while the layers were measured.");
         assert_eq!((text(&h, "Town Out Beyond").as_str(), tick(&h, "Town")), ("1:10,000", (true, false)), "still unticked");
+    }
+
+    /// A key and a press of Apply can come in one frame, where the frame before took long.
+    #[test]
+    fn apply_sets_what_was_typed_in_the_same_frame() {
+        use egui::accesskit::{Action, ActionRequest};
+        let mut h = harness(RustGisApp::with_sample());
+        write(&mut h, "Rivers Out Beyond", "5000");
+        let (target_node, target_tree) = h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().locate();
+        let press = ActionRequest { action: Action::Click, target_tree, target_node, data: None };
+        h.input_mut().events.extend([egui::Event::Text("00".into()), egui::Event::AccessKitActionRequest(press)]);
+        h.run_steps(3);
+        assert_eq!(range(&h, "Rivers"), (Some(500_000.0), None));
     }
 
     /// What was typed and taken back isn't a change waiting for Apply: the box follows the layer again.
