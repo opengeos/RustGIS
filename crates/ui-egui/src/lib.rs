@@ -123,7 +123,7 @@ mod roadtypes;
 mod scalelistui;
 mod setup;
 #[cfg(not(target_arch = "wasm32"))]
-pub use readbudgetui::read_budget_save_pending;
+pub use readbudgetui::{read_budget_save_pending, settings_not_read_yet};
 pub use setup::{MAX_BYTES as SETUP_MAX_BYTES, file_too_large as setup_file_too_large, is_setup as is_setup_file};
 #[cfg(not(target_arch = "wasm32"))]
 mod readjob;
@@ -1087,6 +1087,21 @@ pub enum PrefsLeft {
     Failed,
 }
 
+/// Settings whose change here was dropped, as another copy of the app saved them meanwhile
+/// ([`Services::overtaken_prefs`]), with what they are now, from one read of the preferences.
+pub struct OvertakenPrefs {
+    pub keys: Vec<String>,
+    /// What a setting is now, as [`Services::load_pref`] gives it; this one can't fail.
+    pub load: Box<dyn Fn(&str) -> Option<String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<rustgis_engine::prefs::Overtaken> for OvertakenPrefs {
+    fn from(overtaken: rustgis_engine::prefs::Overtaken) -> Self {
+        Self { keys: overtaken.keys.clone(), load: Box::new(move |key| overtaken.load(key)) }
+    }
+}
+
 /// What a [`Services::update_pref`] came to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PrefUpdate {
@@ -1146,6 +1161,9 @@ pub struct Services {
     /// waits for another copy: [`PrefUpdate::Busy`] instead. `None` where one copy of the app
     /// keeps its preferences (the browser): `save_pref` is used.
     pub update_pref: Option<Box<dyn Fn(&str, &mut dyn FnMut(Option<&str>) -> Option<String>) -> PrefUpdate>>,
+    /// Like `load_pref`, telling preferences that can't be read now (why) from a setting that isn't
+    /// saved. `None` where a read never fails (the browser).
+    pub read_pref: Option<Box<dyn Fn(&str) -> Result<Option<String>, String>>>,
     /// Like [`Services::update_pref`], letting the callback refuse to overwrite an unreadable or
     /// newer-build value (`Err(())` -> [`PrefUpdate::Refused`]). On native desktop and mobile,
     /// validates and writes under the cross-process settings lock (falling back to unlocked writes
@@ -1158,10 +1176,16 @@ pub struct Services {
     /// a little as the app closes); whether any is still left. `None` where nothing is ever
     /// left (the browser).
     pub retry_prefs: Option<Box<dyn Fn(std::time::Duration) -> Option<PrefsLeft>>>,
-    /// The keys whose change `retry_prefs` dropped since the last call, as another copy of the
-    /// app saved them meanwhile: what the window keeps of them is read again
-    /// ([`RustGisApp::reload_prefs`]). `None` where none is ever dropped (the browser).
-    pub overtaken_prefs: Option<Box<dyn Fn() -> Vec<String>>>,
+    /// The settings whose change `retry_prefs` dropped, as another copy of the app saved them
+    /// meanwhile, with what is stored: what the window keeps of them is set from it
+    /// ([`RustGisApp::reload_overtaken`]). An error when the preferences can't be read (the hook
+    /// said why): the settings wait for the next call. `None` where none is ever dropped (the
+    /// browser).
+    pub overtaken_prefs: Option<Box<dyn Fn() -> Result<Option<OvertakenPrefs>, PrefsLeft>>>,
+    /// Whether a setting waits to be read again from what another copy of the app saved
+    /// (`overtaken_prefs`): the window doesn't save its own correction of one meanwhile, as a save
+    /// that fails then is kept as a choice. `None` where none ever waits (the browser).
+    pub pref_waits: Option<Box<dyn Fn(&str) -> bool>>,
     /// Reads an assistant access preference. Returns `None` only for a known absent key.
     /// If omitted, assistant access uses `load_pref`.
     pub load_access_pref: Option<Box<dyn Fn(&str) -> Option<String>>>,
@@ -1757,6 +1781,9 @@ pub struct UiState {
     pub(crate) pdf_georeference: bool,
     /// The resolution picked in Export Layout's menu, or the platform default before a choice.
     pub(crate) layout_export_dpi: Option<u32>,
+    /// The resolution picked in Export Map's menu, and its image size in pixels (none: the view's).
+    pub(crate) map_export_dpi: u32,
+    pub(crate) map_export_size: Option<[u32; 2]>,
     /// The native title bar the header is drawn into; set by the desktop app on macOS.
     pub titlebar: Option<TitlebarMetrics>,
     /// Saved pane arrangements: (name, left pane, right pane in view, ribbon tab, right panes open).
@@ -2242,6 +2269,8 @@ impl Default for UiState {
             history_jump: None,
             pdf_georeference: true,
             layout_export_dpi: None,
+            map_export_dpi: MAP_EXPORT_DPI,
+            map_export_size: None,
             titlebar: None,
             pane_sets: Vec::new(),
             layer_filter: String::new(),
@@ -2344,6 +2373,49 @@ fn export_target_alive(app: &RustGisApp, table: bool, id: u32, instance: Option<
     } else {
         owner.holds(&app.session) && app.session.map().layer(id).map(|l| l.instance_id()) == instance
     }
+}
+
+/// The resolution Export Map draws at when none is given.
+const MAP_EXPORT_DPI: u32 = 192;
+
+/// What `ui.exportMap` hands `share.exportMap`, and the format asked for (none: the save dialog
+/// offers them all). `width`, `height` and `dpi` are passed on as given, once they are numbers as the
+/// command reads them; a view too large for the resolution is drawn at the most that fits, and the
+/// export says so.
+fn map_export_params(p: &Value) -> Result<(Option<&'static str>, Value), String> {
+    let format = match p.get("format").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(["png", "tif", "pdf"].into_iter().find(|f| v == f).ok_or_else(|| tl!("format is png, tif or pdf").to_string())?),
+    };
+    let mut args = json!({"dpi": MAP_EXPORT_DPI, "fit": true});
+    for key in ["width", "height", "dpi"] {
+        if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+            let number = v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()));
+            if !number.is_some_and(f64::is_finite) {
+                return Err(crate::i18n::fmt("{name} takes a number, not {value}", &[("name", key), ("value", &v.to_string())]));
+            }
+            args[key] = v.clone();
+        }
+    }
+    Ok((format, args))
+}
+
+/// `path` as picked for a file of `format`, with the format's extension unless it ends in one: a
+/// dialog that adds none (on Linux) would leave the file a PNG, as it would a name whose last dot
+/// starts something else (`Estate map v1.5`). The dialog didn't ask about replacing that file, so one
+/// that exists is refused.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_map_extension(path: String, format: Option<&str>) -> Result<String, String> {
+    let Some(ext) = format else { return Ok(path) };
+    let typed = std::path::Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    if typed.eq_ignore_ascii_case(ext) || ext == "tif" && typed.eq_ignore_ascii_case("tiff") {
+        return Ok(path);
+    }
+    let path = format!("{path}.{ext}");
+    if std::path::Path::new(&path).exists() {
+        return Err(crate::i18n::fmt("{file} already exists: choose it by name to replace it", &[("file", &path)]));
+    }
+    Ok(path)
 }
 
 impl RustGisApp {
@@ -4898,7 +4970,11 @@ impl RustGisApp {
         if let Some(dark) = self.themes.iter().find(|t| t.name == self.ui.theme_name).map(|t| t.dark) {
             if self.ui.dark != dark {
                 self.ui.dark = dark;
-                self.save_pref("dark", if dark { "true" } else { "false" });
+                // The window's own correction, not a choice: not saved while another copy's look
+                // waits to be read again, which then sets it.
+                if !self.services.pref_waits.as_ref().is_some_and(|waits| waits("dark")) {
+                    self.save_pref("dark", if dark { "true" } else { "false" });
+                }
             }
             // The loaded theme owns its brightness; following the platform would overwrite it.
             self.ui.dark_follows_system = false;
@@ -4943,6 +5019,15 @@ impl RustGisApp {
         })
     }
 
+    /// [`Self::reload_prefs`] of the settings `overtaken`, all from the one read of the
+    /// preferences it holds: a later read could fail, which looks like a setting never saved.
+    /// What a setup in use names still comes from it, as in any read of the preferences.
+    pub(crate) fn reload_overtaken(&mut self, overtaken: OvertakenPrefs) {
+        let load_pref = self.services.load_pref.replace(self.setup.over(overtaken.load));
+        self.reload_prefs(&overtaken.keys);
+        self.services.load_pref = load_pref;
+    }
+
     /// Reads again the settings `keys` the window keeps in memory from the preferences, after a
     /// change made here was dropped because another copy of the app saved them meanwhile
     /// (`Services::overtaken_prefs`), so what the window shows and saves next is that copy's:
@@ -4953,7 +5038,9 @@ impl RustGisApp {
         let (mut look, mut worldview) = (false, false);
         for key in keys {
             match key.as_str() {
-                // Once for both, and without saying again an interface scale held at start.
+                // Once for both, and without saying again an interface scale held at start. The
+                // engine keeps a choice made here while one of these waits for all of them
+                // (`rustgis_engine::prefs::READ_AGAIN_TOGETHER`).
                 "theme" | "dark" | "dark_fallback" | "ui_scale" => look = true,
                 "language" => {
                     let lang = load(self, key).unwrap_or_else(|| i18n::AUTO.into());
@@ -9415,8 +9502,9 @@ impl RustGisApp {
                 };
             }
             "ui.exportMap" if self.services.download.is_some() => {
-                let name = format!("{}.png", self.session.map().name);
-                return self.run_offering("share.exportMap", &name, json!({"dpi": 192, "fit": true}), None);
+                let (format, args) = map_export_params(p)?;
+                let name = format!("{}.{}", self.session.map().name, format.unwrap_or("png"));
+                return self.run_offering("share.exportMap", &name, args, None);
             }
             // Without a format, the Export Features dialog asks for one.
             "ui.exportLayer" if p.get("format").and_then(Value::as_str).is_none() => {
@@ -9547,17 +9635,25 @@ impl RustGisApp {
                 });
             }
             "ui.exportMap" => {
-                let name = format!("{}.png", self.session.map().name);
+                let (format, mut args) = map_export_params(p)?;
                 let owner = dialogs::MapOwner::of(&self.session);
                 // A .tif is the view placed on the ground (a GeoTIFF), without the scale bar.
-                return self.ask_save(&name, &["png", "tif", "tiff", "pdf"], tl!("PNG image, GeoTIFF or PDF"), move |app, picked| {
+                let (exts, filter_label): (&[&str], _) = match format {
+                    Some("png") => (&["png"], tl!("PNG")),
+                    Some("tif") => (&["tif", "tiff"], tl!("GeoTIFF")),
+                    Some(_) => (&["pdf"], tl!("PDF")),
+                    None => (&["png", "tif", "tiff", "pdf"], tl!("PNG image, GeoTIFF or PDF")),
+                };
+                let name = format!("{}.{}", self.session.map().name, exts[0]);
+                return self.ask_save(&name, exts, filter_label, move |app, picked| {
                     if let Some(path) = picked {
                         if !owner.holds(&app.session) {
                             stale_pick(app, tl!("the project or map"));
                             return Ok(Value::Null);
                         }
-                        // 192 DPI, or the most a view too large for it holds (the export says so).
-                        let args = json!({"path": path, "dpi": 192, "fit": true});
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let path = with_map_extension(path, format)?;
+                        args["path"] = json!(path);
                         // Drawn on a thread of its own, with progress and Cancel in the status bar;
                         // here while a style added with its own view loads, as the command waits for
                         // it to move the map there first.
@@ -10725,6 +10821,7 @@ impl RustGisApp {
                 .map(|t| UnderWay { rows: t.rows.as_ref().and_then(|rows| rows.progress()), ..shown(t.id, &t.url, None) }),
         );
         let downloads = downloads.chain(self.ui.window_reads.iter().map(|(id, url, _, _, _, progress)| shown(*id, url, progress.as_ref())));
+        let downloads = downloads.chain(self.ui.service_pages.iter().map(|read| shown(read.landed.id, &read.landed.url, None)));
         #[cfg(not(target_arch = "wasm32"))]
         let downloads = downloads
             .chain(self.ui.page_reads.iter().map(|(l, ..)| shown(l.id, &l.url, None)))
@@ -10758,6 +10855,13 @@ impl RustGisApp {
             left.store(true, std::sync::atomic::Ordering::Relaxed);
             self.ui.windows_ending.push(std::sync::Arc::downgrade(&slot) as std::sync::Weak<dyn std::any::Any + Send + Sync>);
             Some((url, p))
+        });
+        // A service's features read page by page, or waiting to ask a busy server again: the pages
+        // read so far go too, and one being fetched is dropped.
+        let cancelled = cancelled.or_else(|| {
+            let i = self.ui.service_pages.iter().position(|read| read.landed.id == id)?;
+            let landed = self.ui.service_pages.remove(i).landed;
+            Some((landed.url, landed.params))
         });
         // A PDF page or GRIB file waiting for its turn gives it up; a GRIB file being read stops
         // once the message or band under way is done ([`read_download`]), and a page being drawn
@@ -11830,6 +11934,9 @@ impl RustGisApp {
         // too: a generation compared each frame. So is a default raster style it set.
         sourcespane::save(self);
         if let Some(retry) = sourcespane::retry_in(self) {
+            ctx.request_repaint_after(retry);
+        }
+        if let Some(retry) = sourcespane::retry_connections(self) {
             ctx.request_repaint_after(retry);
         }
         sourcespane::save_connections(self);
@@ -16750,6 +16857,24 @@ mod download_service_tests {
         assert!(!app.session.notices.iter().any(|n| n.text.contains("Download offered")));
     }
 
+    /// A name picked with no extension gets the one of the format chosen, never over a file that exists.
+    #[test]
+    fn an_exported_map_keeps_the_format_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = dir.path().join("map").display().to_string();
+        let named = |path: &str, format| super::with_map_extension(path.to_string(), format);
+        assert_eq!(named(&bare, Some("pdf")).unwrap(), format!("{bare}.pdf"));
+        assert_eq!(named(&bare, None).unwrap(), bare);
+        assert_eq!(named(&format!("{bare}.tiff"), Some("tif")).unwrap(), format!("{bare}.tiff"));
+        assert_eq!(named(&format!("{bare}.PDF"), Some("pdf")).unwrap(), format!("{bare}.PDF"));
+        for other in ["map v1.5", "map.png", "map.tiff"] {
+            let typed = dir.path().join(other).display().to_string();
+            assert_eq!(named(&typed, Some("pdf")).unwrap(), format!("{typed}.pdf"));
+        }
+        std::fs::write(format!("{bare}.pdf"), "kept").unwrap();
+        assert!(named(&bare, Some("pdf")).unwrap_err().contains("map.pdf already exists"));
+    }
+
     /// Every button that downloads a file holds it to what a download may be, as the same command
     /// in a script does: past it nothing is offered, and the refusal says what to do. Within it, or
     /// with no limit (a phone), one file is offered under the button's name.
@@ -16788,6 +16913,8 @@ mod download_service_tests {
             ("ui.exportTable", json!({"table": totals, "format": "csv"}), "Totals.csv".into()),
             ("ui.exportRaster", json!({}), "Dem.tif".into()),
             ("ui.exportMap", json!({}), format!("{map}.png")),
+            ("ui.exportMap", json!({"format": "tif", "dpi": 96}), format!("{map}.tif")),
+            ("ui.exportMap", json!({"format": "pdf"}), format!("{map}.pdf")),
             ("ui.exportLayout", json!({}), "Page.pdf".into()),
             ("ui.exportLayout", json!({"format": "png"}), "Page.png".into()),
             ("ui.printLayout", json!({}), "Page.pdf".into()),
@@ -16812,6 +16939,15 @@ mod download_service_tests {
                 assert!(!app.session.notices_since(mark).iter().any(|n| n.text.starts_with("Exported ")), "{id}");
             }
         }
+        let e = app.run("ui.exportMap", json!({"format": "svg"})).unwrap_err();
+        assert!(e.contains("format is png, tif or pdf"), "{e}");
+        // A size or resolution that isn't a number is refused, not left out.
+        for (key, value) in [("width", json!("wide")), ("height", json!([600])), ("dpi", json!("NaN"))] {
+            let e = app.run("ui.exportMap", json!({key: value})).unwrap_err();
+            assert!(e.contains(&format!("{key} takes a number")), "{e}");
+        }
+        let (_, args) = super::map_export_params(&json!({"width": " 640 ", "height": null})).unwrap();
+        assert_eq!(args, json!({"width": " 640 ", "dpi": 192, "fit": true}));
         // A script on the same session writes to its path again.
         let path = dir.path().join("after.geojson");
         app.run("share.exportLayer", json!({"layer": "Cities/Towns", "path": path})).unwrap();
@@ -18443,6 +18579,29 @@ mod look_tests {
         app.themes = vec![file];
         app.sync_named_brightness();
         assert!(!app.ui.dark, "the interface takes the brightness of the theme it names");
+    }
+
+    /// The brightness the window corrects to match a theme file isn't saved while another copy's
+    /// look waits to be read again (a save failing then would be kept as a choice); a theme the
+    /// user picks still is.
+    #[test]
+    fn a_corrected_brightness_waits_while_another_copys_look_is_read_again() {
+        use std::sync::{Arc, Mutex};
+        let saved: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = saved.clone();
+        let mut app = app_with(&[]);
+        app.services.save_pref = Some(Box::new(move |key: &str, _: &str| log.lock().unwrap().push(key.to_string())));
+        app.services.pref_waits = Some(Box::new(|key: &str| key == "dark"));
+        let mut file = builtin(true);
+        file.name = "Mine".to_string();
+        file.dark = false;
+        app.themes = vec![file];
+        app.ui.theme_name = "Mine".to_string();
+        app.ui.dark = true;
+        app.sync_named_brightness();
+        assert!(!app.ui.dark && saved.lock().unwrap().is_empty(), "corrected, not saved");
+        app.use_theme("Mine").unwrap();
+        assert_eq!(saved.lock().unwrap().as_slice(), ["theme", "dark"], "the user's pick is saved");
     }
 
     #[test]
