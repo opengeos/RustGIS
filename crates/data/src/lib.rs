@@ -51,6 +51,7 @@ pub mod mapinfo;
 pub mod mbtiles;
 pub mod memory;
 pub mod missing_codes;
+pub mod netcad;
 pub mod ogc;
 pub mod open_guard;
 pub mod osm;
