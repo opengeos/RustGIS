@@ -475,6 +475,28 @@ fn save(app: &mut RustGisApp) -> bool {
     }
 }
 
+/// Whether the canvas has changes the open project doesn't hold, in view or not. One left from a
+/// project replaced since doesn't count: it is dropped ([`forget_old_project`]).
+pub(crate) fn unsaved(app: &RustGisApp) -> bool {
+    app.mb.open && app.mb.project == app.session.project_starts && app.mb.dirty()
+}
+
+/// The model's name, as a question about it says it.
+pub(crate) fn shown_name(app: &RustGisApp) -> String {
+    let name = app.mb.name.trim();
+    if name.is_empty() { tl_raw!("Untitled model").to_string() } else { name.to_string() }
+}
+
+/// Saves the canvas to the project when it has changes the project doesn't hold. When that fails, which
+/// is said, Model Designer comes into view for the model to be put right.
+pub(crate) fn save_unsaved(app: &mut RustGisApp) -> bool {
+    let saved = !unsaved(app) || save(app);
+    if !saved {
+        show_view(app);
+    }
+    saved
+}
+
 /// Copies the canvas as script lines (`model.script`), saying why when it can't.
 fn copy_as_script(app: &mut RustGisApp, ctx: &egui::Context) {
     // Refused here too: the canvas graph of a model from a file would pass as the user's own.

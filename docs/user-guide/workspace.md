@@ -69,12 +69,17 @@ World Atlas sample, a template or a project dropped on the window would replace 
 - **Don't Save** goes on without saving.
 - **Cancel** (or Escape) goes back to the project.
 
+A model changed in [Model Designer](analysis.md#model-designer) and not saved to the project is asked
+about too, even when the project has no other changes: **Save** adds the model to the project, then
+saves the project. A model that can't be saved comes into view and nothing is discarded.
+
 Commands don't ask: `project.new`, `project.open` and the rest replace the project as they always
 have when a script, a task, the AI Assistant, the command line or an attached agent runs them.
 The browser app doesn't ask yet; it warns before you leave a page with unsaved changes. On macOS,
 **Quit RustGIS** (⌘Q) and the Dock's **Quit** don't ask yet either. With autosave on (the
 default), RustGIS keeps your changes as a [recovery copy](#autosave-and-recovery) and offers them
-back the next time it starts; with autosave off, they are lost, so save before you quit.
+back the next time it starts; with autosave off, they are lost, so save before you quit. A recovery
+copy doesn't hold a model's unsaved changes.
 
 Saving removes recognized credentials from supported layer and video addresses and from
 recognized task, model, notebook and history parameters. Notices count detected removals and
