@@ -5,11 +5,18 @@
 //! added, as before. A file Add Data can link instead of copying asks which, at the foot of the
 //! same window, or in it alone for a file of one layer (#2350).
 use crate::RustGisApp;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use crate::readjob::DropGroup;
 use crate::theme::Tokens;
 use serde_json::{Value, json};
 
+// The browser sends data through the inbox and never starts a desktop file drop.
+#[cfg(target_arch = "wasm32")]
+pub(crate) type DropGroup = std::convert::Infallible;
+
 /// A file whose layers are being listed, then chosen.
 pub struct Chooser {
+    group: Option<DropGroup>,
     path: String,
     /// The listing on its way (`info.fileLayers`, off the frame).
     listing: Option<crate::Slot<Result<Value, String>>>,
@@ -42,6 +49,21 @@ pub struct Chooser {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+impl Chooser {
+    fn window_id(&self) -> egui::Id {
+        egui::Id::unique(("choose_layers", &self.path))
+    }
+
+    /// egui releases focus before shortcuts run. A button in this window still
+    /// gives its Escape to Cancel. Text fields and other panes keep theirs.
+    pub(crate) fn owns_escape(&self, ctx: &egui::Context) -> bool {
+        !crate::widgets::text_box_has_escape(ctx)
+            && crate::widgets::escaped_this_pass(ctx)
+                .or_else(|| ctx.memory(|m| m.focused()))
+                .is_none_or(|id| ctx.read_response(id).is_some_and(|r| r.layer_id.id == self.window_id()))
+    }
+}
+
 #[cfg(test)]
 impl Chooser {
     /// The file it asks about.
@@ -58,6 +80,7 @@ impl Chooser {
         let slot: crate::Slot<Result<Value, String>> = crate::Slot::default();
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(listing));
         Chooser {
+            group: None,
             path: path.to_string(),
             listing: Some(slot),
             layers: Vec::new(),
@@ -180,6 +203,11 @@ pub(crate) fn adds_in_batch(path: &str) -> bool {
 /// Adds a file the user dropped, picked or double-clicked: a project opens, and a file with
 /// several layers asks which first (when the setting says to).
 pub fn add_file(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
+    add_file_in_drop(app, path, None)
+}
+
+/// Only data additions share the Undo step of a desktop drop, even when a prompt answers later.
+pub(crate) fn add_file_in_drop(app: &mut RustGisApp, path: &str, group: Option<DropGroup>) -> Result<Value, String> {
     // Opening a project replaces this one: asked about first when it has unsaved changes. Only
     // the interface comes here (drops, Add Data, the Browser pane, `ui.addFile`).
     // A project template starts a new project from it, named after the file.
@@ -201,9 +229,9 @@ pub fn add_file(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
     }
     // A drawing asks for its coordinate system and whether its blocks are drawn first.
     if rustgis_engine::data::dxf::is_dxf_name(path) {
-        return crate::dialogs::open_dxf_path(app, path);
+        return crate::dialogs::open_dxf_in_drop(app, path, crate::dialogs::DxfSource::Path(path.to_string()), group);
     }
-    with_package_folder(app, path, open_data)
+    with_package_folder(app, path, move |app, path| open_data(app, path, group))
 }
 
 /// A folder asked for to unpack a package in, until the dialog answers (#5086): the project it
@@ -317,10 +345,10 @@ pub(crate) fn ask_package_folder(
 }
 
 /// [`add_file`] for a data file: asks which layers to add, or adds it.
-fn open_data(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
+fn open_data(app: &mut RustGisApp, path: &str, group: Option<DropGroup>) -> Result<Value, String> {
     let pick = app.ui.ask_layers && lists_layers(path);
     if !pick && !links(path) {
-        return add(app, json!({"path": path}));
+        return add_grouped(app, json!({"path": path}), group);
     }
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wake = app.frame_ctx.clone();
@@ -341,6 +369,7 @@ fn open_data(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
     #[cfg(not(target_arch = "wasm32"))]
     let chosen = app.session.package_folder_chosen(path);
     app.ui.choosing.push(Chooser {
+        group,
         path: listed,
         listing: Some(slot),
         layers: Vec::new(),
@@ -446,6 +475,16 @@ pub(crate) fn add(app: &mut RustGisApp, p: Value) -> Result<Value, String> {
     app.run("layer.addData", p)
 }
 
+pub(crate) fn add_grouped(app: &mut RustGisApp, p: Value, group: Option<DropGroup>) -> Result<Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(group) = group {
+        return crate::readjob::run_dropped(app, p, group);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = group;
+    add(app, p)
+}
+
 /// The request that adds the layers ticked of `path` (none ticked: the whole file); `linked` as the
 /// user answered (#2350). One is added by its name; two or more go in one request (`"layers"`), so
 /// one Undo step takes them away, and those that fail are said while the rest are added (#4652,
@@ -477,13 +516,6 @@ fn ticked(layers: &[(String, bool)], datasets: bool) -> Vec<String> {
         return Vec::new();
     }
     layers.iter().filter(|(_, on)| *on).map(|(n, _)| n.clone()).collect()
-}
-
-/// Adds the layers ticked ([`request`]), after any file read before them.
-fn add_chosen(app: &mut RustGisApp, path: &str, layers: &[String], linked: Option<bool>, encoding: &str, columns: &[String]) {
-    // A failure is told by the command.
-    let _ = add(app, request(path, layers, linked, encoding, columns));
-    app.map.invalidate();
 }
 
 /// The Add Data request for a file whose listing (`listed`) gave one layer, or failed: the whole
@@ -626,16 +658,15 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             // One layer, or a listing error: layer.addData adds it, or says what is wrong.
             Some(listed) => {
                 let (path, folder) = (c.path.clone(), c.folder.clone());
-                app.ui.choosing.remove(0);
+                let group = app.ui.choosing.remove(0).group;
                 // A failure is told by the command.
-                let _ = unpacking_in(app, &path, folder, |app| add(app, one_layer_request(&path, listed)));
+                let _ = unpacking_in(app, &path, folder, |app| add_grouped(app, one_layer_request(&path, listed), group));
                 app.map.invalidate();
                 return;
             }
         }
     }
-    // Enter and Escape are the chooser's only while nothing else has the keyboard: a key pressed
-    // in a text box elsewhere (or in the chooser's filter) is that box's.
+    // Enter activates a focused control before it can accept the whole chooser.
     let keys_free = ctx.memory(|m| m.focused().is_none());
     let t = Tokens::get(ctx);
     let mut open = true;
@@ -646,7 +677,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         .map_or_else(|| c.path.clone(), |n| n.to_string_lossy().into_owned());
     let title = if c.layers.is_empty() { tl!("Add Data") } else { tl!("Choose Layers") };
     egui::Window::new(title)
-        .id(egui::Id::unique(("choose_layers", &c.path)))
+        .id(c.window_id())
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -732,8 +763,10 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 cancel = crate::widgets::dialog_button(ui, tl!("Cancel"), None, egui::vec2(84.0, 28.0)).clicked();
             });
         });
-    if keys_free && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        cancel = true;
+    if c.owns_escape(ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        app.ui.choosing.remove(0);
+        crate::inuse::drop_repeats(app, egui::Key::Escape);
+        return;
     }
     if let Some(mut layers) = add {
         if layers.is_empty() {
@@ -763,8 +796,10 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             app.session.notify(tl!("A project is opening: wait for it, or cancel it, then try again.").to_string(), false);
             return;
         }
-        app.ui.choosing.remove(0);
-        unpacking_in(app, &path, folder, |app| add_chosen(app, &path, &layers, linked, &encoding, &columns));
+        let group = app.ui.choosing.remove(0).group;
+        let p = request(&path, &layers, linked, &encoding, &columns);
+        let _ = unpacking_in(app, &path, folder, |app| add_grouped(app, p, group));
+        app.map.invalidate();
     } else if cancel || !open {
         app.ui.choosing.remove(0);
     }
@@ -916,6 +951,7 @@ mod tests {
         let slot: crate::Slot<Result<Value, String>> = crate::Slot::default();
         *slot.lock().unwrap() = Some(result);
         Chooser {
+            group: None,
             path: path.to_string(),
             listing: Some(slot),
             layers: Vec::new(),
