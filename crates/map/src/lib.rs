@@ -1093,6 +1093,16 @@ impl Layer {
         vec![shown]
     }
 
+    /// Drops the credits it was made from once its credit isn't what they join, such as back to its
+    /// file's. While the file isn't read its credit isn't known, and they stay.
+    pub fn drop_stale_credit_sources(&mut self) {
+        let unread =
+            self.credit.is_none() && self.raster.as_ref().is_some_and(|r| r.preview_ok("reading the file's copyright metadata").is_none());
+        if !unread && self.credits_shown().len() < 2 {
+            self.credit_sources.clear();
+        }
+    }
+
     /// Gives this layer, made from others, their `credits` ([`distinct_credits`]); none leaves its own.
     pub fn set_credits(&mut self, credits: Vec<String>) {
         let Some(joined) = join_credits(&credits) else { return };

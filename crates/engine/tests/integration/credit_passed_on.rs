@@ -369,6 +369,25 @@ fn a_summary_set_back_to_its_files_credit_shows_the_tags_text() {
     assert_eq!(credits(&s), ["© Fundação IBGE", "Agency B"]);
 }
 
+/// Set back to its file's credit, a tool's output, whose layer has none, holds no list of those it was
+/// made from: the project no longer asks for what reads one.
+#[test]
+fn an_output_set_back_to_its_files_credit_holds_no_list() {
+    let mut s = vectors();
+    credit(&mut s, "Zones", "Survey");
+    credit(&mut s, "Parcels", "Atlas");
+    intersect(&mut s, "Zones", "Parcels", "Both");
+    let asks = |s: &Session| {
+        let saved = serde_json::to_value(&s.project).unwrap();
+        saved["requires"].as_array().is_some_and(|r| r.contains(&json!("layer-credit-sources")))
+    };
+    assert!(asks(&s));
+    s.run("layer.credit", &json!({"layer": "Both", "credit": null})).unwrap();
+    assert_eq!((shown(&s, "Both"), asks(&s)), (None, false));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!((each(&s, "Both"), asks(&s)), (vec!["Survey".to_string(), "Atlas".to_string()], true));
+}
+
 /// Outside what #5081 names: a trend's rasters have no credit yet, rather than one not followed
 /// through every route.
 #[test]
